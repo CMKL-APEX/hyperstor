@@ -444,5 +444,9 @@ each choice are in 02-benchmarks.md (2026-11-27 and 2026-11-28) and
   for a message buffer, messages coded as log records. Each tree
   records its flavour, and a device feature bit is set by the first
   buffered node.
-- **Not yet settled:** a check of D408's sizes against real block
-  traces (MSR Cambridge, Tencent).
+- **Checked on real disks** (02-benchmarks.md, 2026-11-29): on the
+  pilot's devices (1 TiB mapped, mostly VM disks), D408's leaves and CRC pages take 1.17 GiB
+  per TiB, against 5.73 for per-block entries with 64-bit addresses.
+  Each device reports these sizes on its admin port
+  (`hyperstor_index_leaf_bytes`, I470). Traces (MSR Cambridge,
+  Tencent) were not run.

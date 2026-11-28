@@ -3271,3 +3271,44 @@ reading the log ahead in 16 MiB reads (I467). Before → after, in ms.
    a quarter of the log to replay** (was 21 and 27 s). Replay is now the
    largest part, most of it copying the index for a possible second
    replay (I188).
+
+## 2026-11-29: The on-device index's leaves on the pilot's own disks (D408, I470)
+
+D408's sizes checked against real block maps instead of traces (MSR's
+were skipped): the four-host pilot, hyperstor `1f62b41e` (with #480),
+each device's first pass over its index after the roll (2026-11-28,
+18:34 UTC), read from the admin ports (`hyperstor_index_leaf_bytes`,
+`hyperstor_index_mapped`). The three NVMe devices hold the pools of VM
+disks, written by people's VMs for weeks; the others, 64 GiB files, hold
+the test volumes and metadata. Leaf bytes per mapped 4 KiB block, keys
+of objects included.
+
+| Device | Objects | Data GiB | Runs | Blocks per run | Per-block, 64-bit | Ranges | Ranges + packed |
+|---|---|---|---|---|---|---|---|
+| NVMe (node 0) | 107,664 | 380.8 | 1,053,186 | 94.8 | 16.03 | 0.20 | 0.12 |
+| NVMe (node 1) | 112,550 | 397.2 | 177,896 | 585.2 | 16.03 | 0.06 | 0.06 |
+| NVMe (node 3) | 69,341 | 244.2 | 2,279,943 | 28.1 | 16.03 | 0.60 | 0.41 |
+| 7 files, together | 6,053 | 22.9 | 7,026 | 854 | 16.03 | 0.05 | 0.05 |
+| All | 295,608 | 1,045.2 | 3,518,051 | 77.9 | 16.03 | 0.24 | 0.16 |
+
+Per TiB of data, with leaves 70% full and, for the range formats, the
+checksums in pages of their own (1.11 GiB per TiB, D409):
+
+| Format | GiB per TiB |
+|---|---|
+| Per-block (D43 as first planned) | 4.30 |
+| Per-block, 64-bit | 5.73 |
+| Ranges | 1.20 |
+| Ranges + packed (D408) | 1.17 |
+
+1. **D408 holds on real disks: 1.17 GiB per TiB**, 73% less than
+   per-block entries and 80% less than per-block with 64-bit addresses;
+   at the low end of the 1.1–2.6 the synthetic workloads gave
+   (2026-11-27), because the pilot's disks are mostly written in long
+   runs (78 blocks a run on average).
+2. **Almost all of it is checksums**: leaves take 0.06 GiB per TiB, the
+   CRC pages 1.11. A smaller index now means a smaller checksum, not
+   fewer entries.
+3. **Packing pays where disks fragment**: the most fragmented device
+   (28 blocks a run) takes 0.41 bytes a block packed against 0.60 as
+   ranges, 32% less; the least fragmented gains nothing.
