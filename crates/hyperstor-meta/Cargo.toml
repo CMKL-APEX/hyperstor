@@ -38,6 +38,9 @@ libc.workspace = true
 # The replicated map (04-decisions.md D20, D71): glidex's store and Raft stack,
 # pinned to a revision of glidex (PRs #141, #143).
 glidex-raftstore = { workspace = true }
+# Long operations (I474): the record and its store, shared with glidex
+# (glidex's long-operations spec, decision 11).
+glidex-ops = { workspace = true }
 # Trust in glidex directories (19-administration.md §23.12, D306): the
 # checks of a redeem and an end, and the wire types, from glidex's own
 # crate (glidex 19-tenancy.md D84), pinned to the revision that has it.

@@ -31,23 +31,23 @@ fn now_unix() -> u64 {
 pub(super) fn op_pb(o: &Op) -> pb::Operation {
     use pb::OperationState as S;
     pb::Operation {
-        id: o.id.clone(),
-        kind: o.work.kind().into(),
-        target: o.target.clone(),
-        state: match o.state {
+        id: o.meta.id.clone(),
+        kind: o.spec.work.kind().into(),
+        target: o.spec.target.clone(),
+        state: match o.status.state {
             State::Running => S::OPERATION_STATE_RUNNING,
             State::Done => S::OPERATION_STATE_DONE,
             State::Failed => S::OPERATION_STATE_FAILED,
             State::Cancelled => S::OPERATION_STATE_CANCELLED,
         }
         .into(),
-        done: o.done,
-        total: o.total,
-        message: o.message.clone(),
-        started_unix: o.started_unix,
-        finished_unix: o.finished_unix,
-        created_by: o.created_by.clone(),
-        tenant: o.tenant,
+        done: u32::try_from(o.status.done).unwrap_or(u32::MAX),
+        total: u32::try_from(o.status.total).unwrap_or(u32::MAX),
+        message: o.status.message.clone(),
+        started_unix: crate::operations::started_unix(o),
+        finished_unix: crate::operations::finished_unix(o),
+        created_by: o.meta.created_by.clone(),
+        tenant: o.meta.scope,
         ..Default::default()
     }
 }
@@ -55,7 +55,11 @@ pub(super) fn op_pb(o: &Op) -> pb::Operation {
 /// `o` with its tenant's realm named from `realms` (D286).
 pub(super) fn op_pb_in(o: &Op, realms: &crate::realms::Realms) -> pb::Operation {
     pb::Operation {
-        realm: o.tenant.map(|t| realms.realm_name(t)).unwrap_or_default(),
+        realm: o
+            .meta
+            .scope
+            .map(|t| realms.realm_name(t))
+            .unwrap_or_default(),
         ..op_pb(o)
     }
 }
@@ -192,23 +196,16 @@ impl Runner {
         tenant: Option<u32>,
     ) -> Result<(Op, bool), TokenError> {
         self.fence().await?;
-        let started_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
-        let op = Op {
-            id: super::admin::random_hex(8),
+        let mut op = Op::new(
+            super::admin::random_hex(8),
             work,
             target,
-            state: State::Running,
-            done: 0,
-            total,
-            message,
-            started_unix: started_ms / 1000,
-            started_ms,
-            finished_unix: 0,
             created_by,
             tenant,
-        };
+            glidex_ops::now_ms(),
+        );
+        op.status.total = total.into();
+        op.status.message = message;
         let (op, new) = self.store(move |s| s.begin(&op)).await?;
         if new {
             self.start(op.clone(), false);
@@ -223,20 +220,21 @@ impl Runner {
             .running
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(op.id.clone())
+            .insert(op.meta.id.clone())
         {
             return;
         }
         let me = self.clone();
         tokio::spawn(async move {
-            let id = op.id.clone();
-            match op.work.clone() {
+            let id = op.meta.id.clone();
+            match op.spec.work.clone() {
                 Work::Drain { node, devices, pgs } => {
                     // A drain changes the working map, which is committed
                     // when it is published: one taken just before the
                     // leader stopped may be lost. Taking the devices out
-                    // again is a no-op if it wasn't.
-                    if resumed {
+                    // again is a no-op if it wasn't. One cancelled meanwhile
+                    // isn't taken out again: it is brought back in.
+                    if resumed && !op.cancelling() {
                         let (reply, rx) = oneshot();
                         let sent = me.tx.send(Admin::Drain {
                             node,
@@ -257,7 +255,7 @@ impl Runner {
                     // was, and it was forced or checked when it started; a
                     // device the map no longer has was removed, which the
                     // finish below finds.
-                    if resumed {
+                    if resumed && !op.cancelling() {
                         let (reply, rx) = oneshot();
                         let sent = me.tx.send(Admin::RemoveDevice {
                             device,
@@ -351,8 +349,12 @@ impl Runner {
                 } => {
                     let r = me.follow_scrub(&op, pool, pgs, deep, since).await;
                     let what = if deep { "scrubbed deep" } else { "scrubbed" };
-                    me.finish(&op, r, format!("pool {pool}: {} PG(s) {what}", op.total))
-                        .await;
+                    me.finish(
+                        &op,
+                        r,
+                        format!("pool {pool}: {} PG(s) {what}", op.status.total),
+                    )
+                    .await;
                 }
                 Work::DeletePool { pool } => {
                     let r = me.delete_pool(&op, pool).await;
@@ -428,18 +430,20 @@ impl Runner {
             }
             let mib = |a: &std::sync::atomic::AtomicU64| (a.load(Ordering::Relaxed) >> 20) as u32;
             let (d, t) = (mib(&progress.done), mib(&progress.total));
-            let id = op.id.clone();
+            let id = op.meta.id.clone();
             let now = self
                 .store(move |s| {
                     s.update(&id, |o| {
                         if o.running() && t > 0 {
-                            o.done = d;
-                            o.total = t;
+                            o.status.done = d.into();
+                            o.status.total = t.into();
                         }
                     })
                 })
                 .await;
-            if matches!(now, Ok(Some(o)) if !o.running()) {
+            // Asked to stop (I474), or ended elsewhere: the copy stops at its
+            // next step, and `finish` records how.
+            if matches!(now, Ok(Some(o)) if o.cancelling() || !o.running()) {
                 progress.cancel.store(true, Ordering::Relaxed);
             }
         }
@@ -459,11 +463,13 @@ impl Runner {
         since: u64,
     ) -> Option<Result<(), (crate::VolumeFault, String)>> {
         loop {
-            let id = op.id.clone();
-            let cancelled = matches!(
-                self.store(move |s| s.get(&id)).await,
-                Ok(Some(o)) if !o.running()
-            );
+            let id = op.meta.id.clone();
+            let cancelled = match self.store(move |s| s.get(&id)).await {
+                Ok(Some(o)) if o.cancelling() => true,
+                Ok(Some(o)) if o.running() => false,
+                // Ended elsewhere, or no longer this member's to follow.
+                _ => return None,
+            };
             let (reply, rx) = oneshot();
             self.tx
                 .send(Admin::ScrubNow {
@@ -481,18 +487,20 @@ impl Runner {
                 Err(e) => return Some(Err((crate::VolumeFault::InUse, e))),
             };
             if cancelled {
+                let m = format!("cancelled; {done} of {total} PG(s) scrubbed, the rest dropped");
+                self.end_cancelled(op, m).await;
                 return None;
             }
             if done >= total {
                 return Some(Ok(()));
             }
-            let id = op.id.clone();
+            let id = op.meta.id.clone();
             let _ = self
                 .store(move |s| {
                     s.update(&id, |o| {
                         if o.running() {
-                            o.done = done;
-                            o.total = total;
+                            o.status.done = done.into();
+                            o.status.total = total.into();
                         }
                     })
                 })
@@ -501,8 +509,10 @@ impl Runner {
         }
     }
 
-    /// Records how a flatten or purge ended (none: the map service stopped,
-    /// and a new leader resumes it).
+    /// Records how it ended (none: the map service stopped, and a new
+    /// leader resumes it), audited under the call that started it. One
+    /// that fails once a cancel was asked (I474) ends cancelled: a copy whose
+    /// new volume was deleted, a move before its switch.
     async fn finish(
         &self,
         op: &Op,
@@ -510,42 +520,73 @@ impl Runner {
         done: String,
     ) {
         let Some(r) = r else { return };
-        let (state, message) = match &r {
-            Ok(()) => (State::Done, done),
-            Err((_, e)) => (State::Failed, e.clone()),
+        let what = match op.spec.work {
+            Work::Copy { .. } => "its new volume is deleted",
+            Work::Move { .. } => "it stays in its pool",
+            _ => "stopped",
         };
-        let id = op.id.clone();
-        let m = message.clone();
-        let _ = self
+        let id = op.meta.id.clone();
+        let ended = self
             .store(move |s| {
-                s.update(&id, |o| {
-                    if o.running() {
-                        o.state = state;
-                        o.done = o.total;
-                        o.message = m;
-                        o.finished_unix = now_unix();
-                    }
-                })
+                let mut ended = false;
+                let o = s.update(&id, |o| {
+                    let now = glidex_ops::now_ms();
+                    ended = match r {
+                        Ok(()) => o.finish(State::Done, done, now),
+                        Err(_) if o.cancelling() => {
+                            o.finish(State::Cancelled, format!("cancelled; {what}"), now)
+                        }
+                        Err((_, e)) => o.finish(State::Failed, e, now),
+                    };
+                })?;
+                Ok(o.filter(|_| ended))
             })
             .await;
-        // Recorded under the call that started it, as the operation's.
-        let rpc = match op.work {
+        if let Ok(Some(o)) = ended {
+            self.audit_end(&o);
+        }
+    }
+
+    /// Ends `op` as cancelled with `message` (I474), unless it has ended
+    /// already, and audits that.
+    async fn end_cancelled(&self, op: &Op, message: String) {
+        let id = op.meta.id.clone();
+        let ended = self
+            .store(move |s| {
+                let mut ended = false;
+                let o = s.update(&id, |o| {
+                    ended = o.finish(State::Cancelled, message, glidex_ops::now_ms());
+                })?;
+                Ok(o.filter(|_| ended))
+            })
+            .await;
+        if let Ok(Some(o)) = ended {
+            self.audit_end(&o);
+        }
+    }
+
+    /// An operation's end, recorded under the call that started it.
+    fn audit_end(&self, o: &Op) {
+        let rpc = match o.spec.work {
             Work::Flatten { .. } => "FlattenVolume",
             Work::Copy { .. } => "CopyVolume",
             Work::Move { .. } => "MoveVolume",
             Work::DeletePool { .. } => "DeletePool",
+            Work::Drain { .. } => "DrainNode",
             Work::RemoveDevice { .. } => "RemoveDevice",
             Work::Scrub { .. } => "StartScrub",
             Work::MoveProject { .. } => "MoveProject",
-            _ => "PurgeFromTrash",
+            Work::Purge { .. } => "PurgeFromTrash",
         };
+        let (id, m) = (&o.meta.id, &o.status.message);
         audit(
-            &op.created_by,
+            &o.meta.created_by,
             rpc,
-            &op.target,
-            &match state {
-                State::Done => format!("ok, operation {} done", op.id),
-                _ => format!("failed: operation {}: {message}", op.id),
+            &o.spec.target,
+            &match o.status.state {
+                State::Done => format!("ok, operation {id} done"),
+                State::Cancelled => format!("cancelled: operation {id}: {m}"),
+                _ => format!("failed: operation {id}: {m}"),
             },
         );
     }
@@ -563,7 +604,7 @@ impl Runner {
     ) -> Option<Result<(), (crate::VolumeFault, String)>> {
         let mut last_err = None;
         loop {
-            let id = op.id.clone();
+            let id = op.meta.id.clone();
             match self.store(move |s| s.get(&id)).await {
                 Ok(Some(now)) if now.running() => {}
                 _ => return None,
@@ -585,14 +626,14 @@ impl Runner {
             if left.is_empty() {
                 break;
             }
-            let id = op.id.clone();
-            let n = left.len() as u32;
+            let id = op.meta.id.clone();
+            let n = left.len() as u64;
             let _ = self
                 .store(move |s| {
                     s.update(&id, |o| {
-                        o.total = o.total.max(n + 1);
-                        o.done = o.total - n - 1;
-                        o.message = format!("{n} volume(s) left");
+                        o.status.total = o.status.total.max(n + 1);
+                        o.status.done = o.status.total - n - 1;
+                        o.status.message = format!("{n} volume(s) left");
                     })
                 })
                 .await;
@@ -610,11 +651,11 @@ impl Runner {
                         .ok()?;
                     let r = rx.recv().await?;
                     audit(
-                        &op.created_by,
+                        &op.meta.created_by,
                         "DeleteVolume",
                         &format!("{target} force"),
                         &match &r {
-                            Ok(_) => format!("ok, operation {}", op.id),
+                            Ok(_) => format!("ok, operation {}", op.meta.id),
                             Err((_, e)) => format!("failed: {e}"),
                         },
                     );
@@ -635,11 +676,11 @@ impl Runner {
                     .ok()?;
                 let r = rx.recv().await?;
                 audit(
-                    &op.created_by,
+                    &op.meta.created_by,
                     "PurgeFromTrash",
                     &target,
                     &match &r {
-                        Ok(_) => format!("ok, operation {}", op.id),
+                        Ok(_) => format!("ok, operation {}", op.meta.id),
                         Err((_, e)) => format!("failed: {e}"),
                     },
                 );
@@ -693,10 +734,14 @@ impl Runner {
                     }
                 }
             }
-            let id = op.id.clone();
+            let id = op.meta.id.clone();
             let Ok(Some(now)) = self.store(move |s| s.get(&id)).await else {
                 return false;
             };
+            if now.cancelling() {
+                self.bring_back_in(&now).await;
+                return false;
+            }
             if !now.running() {
                 return false;
             }
@@ -721,33 +766,32 @@ impl Runner {
                         pg.acting != pg.up || pg.acting.iter().any(|d| devices.contains(d))
                     })
                 })
-                .count() as u32;
-            let id = op.id.clone();
+                .count() as u64;
+            let id = op.meta.id.clone();
             let (what, done) = (what.to_string(), done.clone());
             let r = self
                 .store(move |s| {
                     s.update(&id, |o| {
-                        if !o.running() {
+                        // A cancel asked meanwhile is seen next time round.
+                        if !o.running() || o.cancelling() {
                             return;
                         }
-                        o.done = o.total - left.min(o.total);
+                        let now = glidex_ops::now_ms();
+                        o.status.done = o.status.total - left.min(o.status.total);
                         if back_in {
-                            o.state = State::Failed;
-                            o.message = format!("{what}: brought back in");
-                            o.finished_unix = now_unix();
+                            o.finish(State::Failed, format!("{what}: brought back in"), now);
                         } else if left == 0 && seen_out {
                             if let Some(done) = &done {
-                                o.state = State::Done;
-                                o.message = done.clone();
-                                o.finished_unix = now_unix();
+                                o.finish(State::Done, done.clone(), now);
                             }
                         } else {
-                            o.message = format!("{left} PG(s) still moving off {what}");
+                            o.status.message = format!("{left} PG(s) still moving off {what}");
                         }
                     })
                 })
                 .await;
             match r {
+                Ok(Some(o)) if o.cancelling() => {}
                 Ok(Some(o)) if o.running() => {
                     if left == 0 && seen_out {
                         return true;
@@ -758,6 +802,68 @@ impl Runner {
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+    }
+
+    /// A drain or removal cancelled (I474): its devices still in the map
+    /// brought back in, then it ends cancelled; a device already removed
+    /// from the map stays removed. Also what a new leader does with one it
+    /// resumes with a cancel asked.
+    async fn bring_back_in(&self, op: &Op) {
+        let (reply, rx) = oneshot();
+        if self.tx.send(Admin::Published(reply)).is_err() {
+            return;
+        }
+        let Some((map, ..)) = rx.recv().await else {
+            return;
+        };
+        let (back, what): (Vec<u32>, String) = match &op.spec.work {
+            Work::Drain { node, .. } => (
+                map.devices
+                    .values()
+                    .filter(|d| d.node == *node)
+                    .map(|d| d.id)
+                    .collect(),
+                format!("node {node}'s devices are"),
+            ),
+            Work::RemoveDevice { device, .. } => (
+                map.devices.get(device).map(|d| d.id).into_iter().collect(),
+                format!("device {device} is"),
+            ),
+            _ => return,
+        };
+        let mut message = String::new();
+        if back.is_empty() {
+            message = format!("cancelled; {} had left the map already", op.spec.target);
+        }
+        for device in back {
+            let (reply, rx) = oneshot();
+            if self
+                .tx
+                .send(Admin::SetDeviceIn {
+                    device,
+                    up_in: true,
+                    reply,
+                })
+                .is_err()
+            {
+                return;
+            }
+            match rx.recv().await {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    message = format!("cancelled; device {device} not brought back in: {e}");
+                    break;
+                }
+                // The map service stopped: a new leader does it again.
+                None => return,
+            }
+        }
+        if message.is_empty() {
+            // Each `SetDeviceIn` answered once the map that has it back
+            // was published (D236), so what's read next shows it.
+            message = format!("cancelled; {what} back in");
+        }
+        self.end_cancelled(op, message).await;
     }
 
     /// While this member leads, once it has fenced the last leader:
@@ -940,13 +1046,15 @@ impl Runner {
     async fn purges(&self, now: u64) -> (HashSet<String>, HashSet<String>) {
         let (mut running, mut failed) = (HashSet::new(), HashSet::new());
         for o in self.store(|s| s.list()).await.unwrap_or_default() {
-            if o.work.kind() != "purge" {
+            if o.spec.work.kind() != "purge" {
                 continue;
             }
             if o.running() {
-                running.insert(o.target);
-            } else if o.state == State::Failed && o.finished_unix + 3600 > now {
-                failed.insert(o.target);
+                running.insert(o.spec.target);
+            } else if o.status.state == State::Failed
+                && crate::operations::finished_unix(&o) + 3600 > now
+            {
+                failed.insert(o.spec.target);
             }
         }
         (running, failed)
@@ -1118,15 +1226,15 @@ impl crate::transfer::Steps for Moving<'_> {
             Err(crate::transfer::Stop::Failed(e)) => format!("failed: {e}"),
             Err(crate::transfer::Stop::Lost) => return Err(crate::transfer::Stop::Lost),
         };
-        audit(&self.op.created_by, "MoveProject", &target, &outcome);
+        audit(&self.op.meta.created_by, "MoveProject", &target, &outcome);
         r?;
-        let id = self.op.id.clone();
+        let id = self.op.meta.id.clone();
         let _ = self
             .me
             .store(move |s| {
                 s.update(&id, |o| {
-                    if o.running() && o.done + 1 < o.total {
-                        o.done += 1;
+                    if o.running() && o.status.done + 1 < o.status.total {
+                        o.status.done += 1;
                     }
                 })
             })

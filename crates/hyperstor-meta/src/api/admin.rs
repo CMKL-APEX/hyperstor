@@ -39,6 +39,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// How long `CancelOperation` waits for the runner to end what it asked to
+/// stop (I474).
+const CANCEL_WAIT: Duration = Duration::from_secs(30);
+
 /// What a member needs to sign joins and renewals.
 pub struct Signing {
     /// The intermediate CA (§23.8).
@@ -1778,7 +1782,7 @@ impl OperationService for Api {
                         return None;
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
-                    let id = last.id.clone();
+                    let id = last.meta.id.clone();
                     match runner.store(move |s| s.get(&id)).await {
                         Ok(Some(o)) => {
                             if Some(&o) != w.last.as_ref()
@@ -1804,228 +1808,74 @@ impl OperationService for Api {
         ctx: RequestContext,
         req: ServiceRequest<'_, pb::CancelOperationRequest>,
     ) -> ServiceResult<pb::Operation> {
-        use crate::operations::{State as S, Work};
+        use crate::operations::Work;
         let target = format!("operation {}", req.id);
         let who = self.authorize(&ctx, "CancelOperation", &target, true)?;
         let op = self.op(req.id).await?;
-        // Only a drain, a removal, a copy, a move or a scrub stops part
-        // way: a flatten or a purge runs to its end (D121).
-        let devices = |map: &hyperstor_map::ClusterMap| -> Vec<u32> {
-            match &op.work {
-                Work::Drain { node, .. } => map
-                    .devices
-                    .values()
-                    .filter(|d| d.node == *node)
-                    .map(|d| d.id)
-                    .collect(),
-                Work::RemoveDevice { device, .. } => {
-                    map.devices.get(device).map(|d| d.id).into_iter().collect()
-                }
-                _ => Vec::new(),
-            }
-        };
-        // A copy or a move stops at its next step (D214): a copy's new
-        // volume is deleted; a move that has switched pools finishes.
-        if matches!(op.work, Work::Copy { .. } | Work::Move { .. }) {
-            if !op.running() {
-                return Err(with_reason(
-                    ConnectError::failed_precondition(format!("operation {} has finished", op.id)),
-                    "finished",
-                ));
-            }
-            let id = op.id.clone();
-            let r = self
-                .admin
-                .runner
-                .store(move |s| {
-                    s.update(&id, |o| {
-                        if o.running() {
-                            o.state = S::Cancelled;
-                            o.finished_unix = now_unix();
-                            o.message = "cancelled; it stops at its next step".into();
-                        }
-                    })
-                })
-                .await;
-            return match r {
-                Ok(Some(o)) if o.state == S::Cancelled => {
-                    audit(&who, "CancelOperation", &target, "ok, cancelled");
-                    Ok(super::ops::op_pb(&o).into())
-                }
-                Ok(_) => Err(with_reason(
-                    ConnectError::failed_precondition(format!("operation {} has finished", op.id)),
-                    "finished",
-                )),
-                Err(e) => Err(self.token_error(e).await),
-            };
-        }
-        // A scrub started now (D229) stops asking, and its PGs not yet
-        // scrubbed are dropped by their primaries; the normal schedule
-        // goes on (I473).
-        if let Work::Scrub {
-            pool,
-            pgs,
-            deep,
-            since,
-        } = &op.work
-        {
-            if !op.running() {
-                return Err(with_reason(
-                    ConnectError::failed_precondition(format!("operation {} has finished", op.id)),
-                    "finished",
-                ));
-            }
-            let id = op.id.clone();
-            let r = self
-                .admin
-                .runner
-                .store(move |s| {
-                    s.update(&id, |o| {
-                        if o.running() {
-                            o.state = S::Cancelled;
-                            o.finished_unix = now_unix();
-                            o.message = "cancelled".into();
-                        }
-                    })
-                })
-                .await;
-            match r {
-                Ok(Some(o)) if o.state == S::Cancelled => {}
-                Ok(_) => {
-                    return Err(with_reason(
-                        ConnectError::failed_precondition(format!(
-                            "operation {} has finished",
-                            op.id
-                        )),
-                        "finished",
-                    ));
-                }
-                Err(e) => return Err(self.token_error(e).await),
-            }
-            // Dropped now, not at the follower's next look, which a change
-            // of leader would skip: a cancelled operation isn't resumed.
-            let (pool, pgs, deep, since) = (*pool, pgs.clone(), *deep, *since);
-            let message = match self
-                .ask(|reply| Admin::ScrubNow {
-                    pool,
-                    pgs,
-                    deep,
-                    since,
-                    cancel: true,
-                    reply,
-                })
-                .await?
-            {
-                Ok((done, total)) => {
-                    format!("cancelled; {done} of {total} PG(s) scrubbed, the rest dropped")
-                }
-                Err(e) => format!("cancelled; the rest not dropped: {e}"),
-            };
-            audit(&who, "CancelOperation", &target, &format!("ok, {message}"));
-            let id = op.id.clone();
-            let m = message.clone();
-            return match self
-                .admin
-                .runner
-                .store(move |s| s.update(&id, |o| o.message = m))
-                .await
-            {
-                Ok(Some(o)) => Ok(super::ops::op_pb(&o).into()),
-                Ok(None) => Err(with_reason(
-                    ConnectError::not_found("no such operation"),
-                    "not_found",
-                )),
-                Err(e) => Err(self.token_error(e).await),
-            };
-        }
-        let what = match &op.work {
-            Work::Drain { node, .. } => format!("node {node}'s devices are"),
-            Work::RemoveDevice { device, .. } => format!("device {device} is"),
-            _ => {
-                return Err(with_reason(
-                    ConnectError::failed_precondition(format!(
-                        "a {} can't be cancelled",
-                        op.work.kind()
-                    )),
-                    "not_cancellable",
-                ));
-            }
-        };
-        if !op.running() {
+        // A drain, a removal, a copy, a move or a scrub stops part way: a
+        // flatten, a purge, a pool's delete or a project's move runs to its
+        // end (D121).
+        if !matches!(
+            op.spec.work,
+            Work::Drain { .. }
+                | Work::RemoveDevice { .. }
+                | Work::Copy { .. }
+                | Work::Move { .. }
+                | Work::Scrub { .. }
+        ) {
             return Err(with_reason(
-                ConnectError::failed_precondition(format!("operation {} has finished", op.id)),
-                "finished",
+                ConnectError::failed_precondition(format!(
+                    "a {} can't be cancelled",
+                    op.spec.work.kind()
+                )),
+                "not_cancellable",
             ));
         }
-        let id = op.id.clone();
-        let cancelled = self
-            .admin
-            .runner
-            .store(move |s| {
-                s.update(&id, |o| {
-                    if o.running() {
-                        o.state = S::Cancelled;
-                        o.finished_unix = now_unix();
-                        o.message = "cancelled".into();
-                    }
-                })
-            })
-            .await;
-        match cancelled {
-            Ok(Some(o)) if o.state == S::Cancelled => {}
-            Ok(_) => {
+        let finished = |id: &str| {
+            with_reason(
+                ConnectError::failed_precondition(format!("operation {id} has finished")),
+                "finished",
+            )
+        };
+        if !op.running() {
+            return Err(finished(&op.meta.id));
+        }
+        // Asked through its spec (I474): its runner
+        // undoes what it can (a drain's or removal's devices back in, a
+        // copy's new volume deleted, a scrub's PGs not yet begun dropped)
+        // and ends it, here or after a change of leader.
+        let (id, by) = (op.meta.id.clone(), who.clone());
+        match self.admin.runner.store(move |s| s.cancel(&id, &by)).await {
+            Ok(Some(o)) if o.running() => {}
+            Ok(Some(_)) => return Err(finished(&op.meta.id)),
+            Ok(None) => {
                 return Err(with_reason(
-                    ConnectError::failed_precondition(format!("operation {} has finished", op.id)),
-                    "finished",
+                    ConnectError::not_found("no such operation"),
+                    "not_found",
                 ));
             }
             Err(e) => return Err(self.token_error(e).await),
         }
-        // A cancelled drain or removal brings the devices back in; a
-        // device already removed from the map stays removed.
-        let mut message = String::new();
-        let (map, ..) = self.published().await?;
-        let mut epoch = 0;
-        let back = devices(&map);
-        if back.is_empty() {
-            message = format!("cancelled; {} had left the map already", op.target);
-        }
-        for device in back {
-            let r = self
-                .ask(|reply| Admin::SetDeviceIn {
-                    device,
-                    up_in: true,
-                    reply,
-                })
-                .await?;
-            match r {
-                Ok(e) => epoch = epoch.max(e),
-                Err(e) => {
-                    message = format!("cancelled; device {device} not brought back in: {e}");
-                    break;
+        audit(&who, "CancelOperation", &target, "ok, asked");
+        // Answered once the runner has ended it, as before I474, or as it
+        // is after a while: still running, the cancel asked.
+        let until = std::time::Instant::now() + CANCEL_WAIT;
+        loop {
+            let id = op.meta.id.clone();
+            let now = match self.admin.runner.store(move |s| s.get(&id)).await {
+                Ok(Some(o)) => o,
+                Ok(None) => {
+                    return Err(with_reason(
+                        ConnectError::not_found("no such operation"),
+                        "not_found",
+                    ));
                 }
+                Err(e) => return Err(self.token_error(e).await),
+            };
+            if !now.running() || std::time::Instant::now() >= until {
+                return Ok(super::ops::op_pb(&now).into());
             }
-        }
-        if message.is_empty() {
-            // Each `SetDeviceIn` answered once the map that has it back
-            // was published (D236), so what's read next shows it.
-            message = format!("cancelled; {what} back in");
-        }
-        audit(&who, "CancelOperation", &target, &format!("ok, {message}"));
-        let id = op.id.clone();
-        let m = message.clone();
-        let r = self
-            .admin
-            .runner
-            .store(move |s| s.update(&id, |o| o.message = m))
-            .await;
-        match r {
-            Ok(Some(o)) => Ok(super::ops::op_pb(&o).into()),
-            Ok(None) => Err(with_reason(
-                ConnectError::not_found("no such operation"),
-                "not_found",
-            )),
-            Err(e) => Err(self.token_error(e).await),
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 }

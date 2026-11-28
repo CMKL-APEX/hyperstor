@@ -1515,8 +1515,8 @@ impl ClusterService for Api {
             "StartScrub",
             &target,
             &match &op {
-                Ok((o, true)) => format!("ok, {total} PG(s), operation {} started", o.id),
-                Ok((o, false)) => format!("ok, operation {} already running", o.id),
+                Ok((o, true)) => format!("ok, {total} PG(s), operation {} started", o.meta.id),
+                Ok((o, false)) => format!("ok, operation {} already running", o.meta.id),
                 Err(e) => format!("failed: {e:?}"),
             },
         );
@@ -3195,9 +3195,9 @@ impl ClusterService for Api {
                 Ok((o, true)) => format!(
                     "ok, {n} PG(s) move, {} pool(s) short, operation {} started",
                     removal.short.len(),
-                    o.id
+                    o.meta.id
                 ),
-                Ok((o, false)) => format!("ok, operation {} already running", o.id),
+                Ok((o, false)) => format!("ok, operation {} already running", o.meta.id),
                 Err(e) => format!("failed: {e:?}"),
             },
         );
@@ -4244,8 +4244,8 @@ impl Api {
             rpc,
             &target,
             &match &r {
-                Ok((o, true)) => format!("ok, operation {} started", o.id),
-                Ok((o, false)) => format!("ok, operation {} already running", o.id),
+                Ok((o, true)) => format!("ok, operation {} started", o.meta.id),
+                Ok((o, false)) => format!("ok, operation {} already running", o.meta.id),
                 Err(e) => format!("failed: {e:?}"),
             },
         );
