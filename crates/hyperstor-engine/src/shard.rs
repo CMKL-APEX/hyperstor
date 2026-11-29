@@ -1166,6 +1166,73 @@ impl Shard {
         r
     }
 
+    /// Moves the shard's block maps into a new tree (HS22 X2c, D436): an
+    /// operator's conversion, as [`Shard::upgrade`] is for the second
+    /// format. Deferred writes are applied and the log checkpointed
+    /// first; then every object gets a number and its runs go into the
+    /// tree, and a full checkpoint names the tree. Until that checkpoint's
+    /// superblock is written, the shard opens as it was: the tree's pages
+    /// are in free space.
+    pub fn convert_to_tree(&mut self) -> Result<(), EngineError> {
+        self.check()?;
+        if self.tree.is_some() {
+            return Ok(());
+        }
+        if !self.v2 {
+            return Err(EngineError::Corrupt(
+                "convert the device to the second format first (D274)".into(),
+            ));
+        }
+        self.apply_deferred()?;
+        if self.head_lsn != self.tail_lsn || self.fuzzy.is_some() {
+            self.checkpoint()?;
+        }
+        if self.head_lsn != self.tail_lsn {
+            return Err(EngineError::NoSpace);
+        }
+        let r = self.fill_tree();
+        if r.is_err() {
+            self.poisoned = true;
+        }
+        r
+    }
+
+    fn fill_tree(&mut self) -> Result<(), EngineError> {
+        let end = self.region.start + self.region.blocks;
+        self.attach_tree(TreeRec {
+            root: crate::tree::map::Root {
+                crcs: crate::tree::radix::Radix::new(end),
+                used: crate::tree::radix::Radix::bitmap(end),
+                ..Default::default()
+            },
+            next_number: 1,
+        });
+        let tree = self.tree.clone().expect("attached");
+        let keys: Vec<ObjKey> = self.index.objects.keys().cloned().collect();
+        for (i, k) in keys.iter().enumerate() {
+            let number = i as u64 + 1;
+            self.top_up_tree_pages()?;
+            let o = self.index.objects.get_mut(k).expect("listed");
+            let runs = o.blocks.runs();
+            o.blocks = crate::index::BlockMap::Tree(crate::tree::TreeRef {
+                number,
+                tree: Some(tree.clone()),
+            });
+            for (lb, pb, crcs) in runs {
+                self.top_up_tree_pages()?;
+                tree.get().map(number, lb, pb, &crcs)?;
+            }
+        }
+        self.index.next_number = keys.len() as u64 + 1;
+        self.tree_error()?;
+        // Every object's record changes: rewrite every page.
+        self.index.mark(None);
+        for b in self.index.bounds.clone() {
+            self.index.mark(Some(b));
+        }
+        self.checkpoint()
+    }
+
     /// Gives the region's last block up to the device, for its backup
     /// superblock (D271), if nothing uses it: the shard's region is then one
     /// block shorter, which the device superblock records. Whether it was

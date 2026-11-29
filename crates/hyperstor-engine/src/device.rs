@@ -403,6 +403,25 @@ pub fn upgrade(dev: &Arc<dyn BlockDev>) -> Result<(DeviceInfo, Vec<Shard>), Engi
     Ok((info, shards))
 }
 
+/// Converts a device's shards to keep their block maps in trees (HS22
+/// X2c, D436), an operator's step taken while its node is stopped. The
+/// device's feature flag goes first, so builds without the tree refuse it
+/// from then on; each shard then switches when its checkpoint naming the
+/// tree is written, and a shard not yet switched opens as before, so a
+/// conversion cut short is run again. A device of the first format is
+/// converted to the second first ([`upgrade`]).
+pub fn convert_to_tree(dev: &Arc<dyn BlockDev>) -> Result<(DeviceInfo, Vec<Shard>), EngineError> {
+    let (mut info, mut shards) = upgrade(dev)?;
+    if !info.features.tree() {
+        info.features.incompat |= INCOMPAT_TREE_INDEX;
+        rewrite(dev, &info)?;
+    }
+    for sh in &mut shards {
+        sh.convert_to_tree()?;
+    }
+    Ok((info, shards))
+}
+
 /// Opens every shard of a formatted device, recovering each. A device with
 /// a feature this build can't use is refused before anything is read
 /// further (D157).
