@@ -55,7 +55,7 @@ pub struct PoolStats {
 
 pub struct Pool {
     dev: Arc<dyn BlockDev>,
-    salt: u32,
+    seed: u32,
     frames: Vec<Frame>,
     table: HashMap<u64, usize, BuildHasherDefault<Mul>>,
     capacity: usize,
@@ -65,12 +65,12 @@ pub struct Pool {
 
 impl Pool {
     /// A pool of at most `capacity` frames over `dev`, for a tree whose
-    /// pages are sealed with `salt` (page numbers are device blocks).
-    pub fn new(dev: Arc<dyn BlockDev>, salt: u32, capacity: usize) -> Self {
+    /// pages are sealed with `seed` (page numbers are device blocks).
+    pub fn new(dev: Arc<dyn BlockDev>, seed: u32, capacity: usize) -> Self {
         assert!(capacity > 0);
         Self {
             dev,
-            salt,
+            seed,
             frames: Vec::new(),
             table: HashMap::default(),
             capacity,
@@ -104,7 +104,7 @@ impl Pool {
         let f = self.free_frame()?;
         self.dev
             .read(pno * PAGE as u64, &mut self.frames[f].buf[..PAGE])?;
-        page::check(&self.frames[f].buf[..PAGE], pno, self.salt)?;
+        page::check(&self.frames[f].buf[..PAGE], pno, self.seed)?;
         self.stats.reads += 1;
         self.install(f, pno, false);
         Ok(FrameId(f))
@@ -165,11 +165,11 @@ impl Pool {
     /// many. Durability is the caller's: a checkpoint flushes the device
     /// before it names the new root.
     pub fn flush(&mut self) -> Result<usize, EngineError> {
-        let salt = self.salt;
+        let seed = self.seed;
         let mut at = Vec::new();
         for (i, fr) in self.frames.iter_mut().enumerate() {
             if let (Some(pno), true) = (fr.pno, fr.dirty) {
-                page::seal(&mut fr.buf[..PAGE], pno, salt);
+                page::seal(&mut fr.buf[..PAGE], pno, seed);
                 at.push((i, pno));
             }
         }
@@ -308,7 +308,7 @@ mod tests {
         dev.write(5 * PAGE as u64, &blk[..PAGE]).unwrap();
         assert!(matches!(p.get(5), Err(EngineError::Corrupt(_))));
         assert_eq!(p.cached().0, 0);
-        // Another tree's salt can't read it either.
+        // Another tree's seed can't read it either.
         let mut other = Pool::new(dev, 2, 4);
         assert!(other.get(5).is_err());
     }

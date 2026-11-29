@@ -11,12 +11,13 @@
 //! | 4 | format version ([`VERSION`]) |
 //! | 5 | flags ([`flags`]); a page with a flag this build doesn't know is refused |
 //! | 6–7 | count of entries |
-//! | 8–11 | checksum: CRC32C seeded with the tree's salt, over the page number and then the page with these four bytes zero |
+//! | 8–11 | checksum: CRC32C seeded with the shard's salt (D266), over the page number and then the page with these four bytes zero |
 //! | 12–15 | generation: the checkpoint that wrote the page |
 //!
 //! Seeding the checksum with the page number makes a page written to the
 //! wrong place, or an old copy read from where a newer page now lives
-//! under another salt, fail like damage.
+//! under another salt, fail like damage. The salt is the checksum's
+//! seed, named `seed` here: a CRC32C seed, not a cryptographic salt.
 
 use crate::EngineError;
 use hyperstor_codec::crc32c_append;
@@ -116,17 +117,17 @@ impl Header {
     }
 }
 
-fn checksum(page: &[u8], pno: u64, salt: u32) -> u32 {
-    let c = crc32c_append(salt, &pno.to_le_bytes());
+fn checksum(page: &[u8], pno: u64, seed: u32) -> u32 {
+    let c = crc32c_append(seed, &pno.to_le_bytes());
     let c = crc32c_append(c, &page[..CHECKSUM.start]);
     let c = crc32c_append(c, &[0; 4]);
     crc32c_append(c, &page[CHECKSUM.end..PAGE])
 }
 
 /// Sets the checksum of `page`, to be written as page `pno` of a tree
-/// salted `salt`.
-pub fn seal(page: &mut [u8], pno: u64, salt: u32) {
-    let c = checksum(page, pno, salt);
+/// whose checksums are seeded with `seed`.
+pub fn seal(page: &mut [u8], pno: u64, seed: u32) {
+    let c = checksum(page, pno, seed);
     page[CHECKSUM].copy_from_slice(&c.to_le_bytes());
 }
 
@@ -134,13 +135,13 @@ pub fn seal(page: &mut [u8], pno: u64, salt: u32) {
 /// as corrupt when its checksum fails (damage, or a page written
 /// elsewhere or by another tree), and as unsupported when it is of a
 /// newer version or has flags this build doesn't read.
-pub fn check(page: &[u8], pno: u64, salt: u32) -> Result<Header, EngineError> {
+pub fn check(page: &[u8], pno: u64, seed: u32) -> Result<Header, EngineError> {
     let corrupt = |what: &str| EngineError::Corrupt(format!("index page {pno}: {what}"));
     if page.len() != PAGE {
         return Err(corrupt("not a whole page"));
     }
     let stored = u32::from_le_bytes(page[CHECKSUM].try_into().unwrap());
-    if page[0..2] != MAGIC || checksum(page, pno, salt) != stored {
+    if page[0..2] != MAGIC || checksum(page, pno, seed) != stored {
         return Err(corrupt("checksum"));
     }
     if page[4] > VERSION {
@@ -173,14 +174,14 @@ pub fn parse(page: &[u8], pno: u64) -> Result<Header, EngineError> {
 mod tests {
     use super::*;
 
-    fn sealed(pno: u64, salt: u32) -> Vec<u8> {
+    fn sealed(pno: u64, seed: u32) -> Vec<u8> {
         let mut p = vec![0u8; PAGE];
         Header::new(Kind::Inner, 2, 7, 41).put(&mut p);
         p[HEADER..]
             .iter_mut()
             .enumerate()
             .for_each(|(i, b)| *b = i as u8);
-        seal(&mut p, pno, salt);
+        seal(&mut p, pno, seed);
         p
     }
 
