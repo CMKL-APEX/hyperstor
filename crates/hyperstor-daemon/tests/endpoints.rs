@@ -152,6 +152,7 @@ impl Rig {
                     stray_grace: Duration::ZERO,
                     io_timeout: Duration::ZERO,
                     read_timeout: Duration::ZERO,
+                    index_cache: 0,
                     perf_every: Duration::ZERO,
                     usage_every: Duration::ZERO,
                     commit_delays: None,

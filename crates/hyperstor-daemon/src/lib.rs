@@ -242,6 +242,10 @@ pub struct NodeConfig {
     /// How long a read may wait for the device before the primary serves
     /// it from a member (D190); zero: [`READ_TIMEOUT`].
     pub read_timeout: Duration,
+    /// Bytes each device's on-device index may cache (HS22, D442); zero:
+    /// [`hyperstor_engine::shard::INDEX_CACHE`]. Only devices with the
+    /// on-device index use it.
+    pub index_cache: u64,
     /// How often each device reports its load to the map service (D218);
     /// zero: `HS_PERF_MS` if set, else [`PERF_EVERY`]. Tests set it short.
     pub perf_every: Duration,
@@ -549,6 +553,10 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
             Duration::ZERO => READ_TIMEOUT,
             t => t,
         };
+        let index_cache = match cfg.index_cache {
+            0 => hyperstor_engine::shard::INDEX_CACHE,
+            b => b,
+        };
         let perf_every = match cfg.perf_every {
             Duration::ZERO => std::env::var("HS_PERF_MS")
                 .ok()
@@ -622,6 +630,7 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
                         *st.networks.borrow_mut() = networks;
                         // Before any commit: the free space is queued too.
                         st.shard.get_mut().await.set_discard(discard);
+                        st.shard.get_mut().await.set_index_cache(index_cache);
                         let l = TcpListener::from_std(sh.listener);
                         let udp = if no_udp {
                             Err(std::io::Error::other("test hook"))
@@ -2445,6 +2454,13 @@ impl ShardState {
                 m.discard_queued_bytes
                     .store(st.discard_queued_blocks * block, Relaxed);
                 m.map_epoch.store(self.map().epoch, Relaxed);
+                let (hits, reads, evictions, cached, dirty) =
+                    self.shard.get().await.index_cache_stats();
+                m.cache_hits.store(hits, Relaxed);
+                m.cache_reads.store(reads, Relaxed);
+                m.cache_evictions.store(evictions, Relaxed);
+                m.cache_bytes.store(cached, Relaxed);
+                m.cache_dirty_bytes.store(dirty, Relaxed);
             }
             sleep(Duration::from_secs(1)).await;
         }

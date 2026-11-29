@@ -1801,7 +1801,7 @@ tests = [
     "hyperstor_engine::tree::page::tests::a_buffered_node_or_a_newer_version_is_refused",
     "hyperstor_engine::tree::inner::tests::a_full_node_round_trips_and_finds_each_range",
     "hyperstor_engine::tree::pool::tests::pages_written_come_back_after_eviction",
-    "hyperstor_engine::tree::pool::tests::dirty_and_pinned_pages_stay_and_a_full_pool_says_so",
+    "hyperstor_engine::tree::pool::tests::dirty_and_pinned_pages_stay_and_a_full_pool_grows_past_its_size",
     "hyperstor_engine::tree::pool::tests::a_damaged_page_is_refused_and_not_cached",
     "hyperstor_engine::tree::pool::tests::the_pool_matches_a_model",
 ]
@@ -1840,8 +1840,11 @@ tests = [
 
 [[milestone.item]]
 what = "X4: a memory budget with eviction, the head map for long version chains, and the pilot's devices converted"
-spec = ["08-engine.md §7.6", "D415"]
-status = "planned"
+spec = ["08-engine.md §7.6", "D415", "D442", "D443"]
+status = "partial"
+tests = [
+    "engine::a_small_index_cache_evicts_and_checkpoints_and_loses_nothing",
+]
 
 [[milestone]]
 id = "AD0"

@@ -1568,3 +1568,66 @@ fn metadata_tree_keys_past_the_limit_are_refused_and_large_values_kept() {
     );
     assert_eq!(o.kv.len(), 2);
 }
+
+/// HS22 X4 (D442): with a page cache far smaller than the index, a shard
+/// with trees evicts clean pages, checkpoints when dirty pages fill half
+/// of it, and reads everything back, before and after a reopen.
+#[test]
+fn a_small_index_cache_evicts_and_checkpoints_and_loses_nothing() {
+    let dev: Arc<dyn BlockDev> = Arc::new(MemDev::new(512 << 20));
+    format(
+        &dev,
+        &DeviceConfig {
+            device_id: 1,
+            cluster_id: 1,
+            shards: 1,
+            log_blocks: Some(4096),
+            features: Features::with_tree(),
+        },
+    )
+    .unwrap();
+    let mut sh = open(&dev).unwrap().1.pop().unwrap();
+    sh.set_index_cache(0);
+    // 2,000 objects of 16 single blocks written apart: many leaves and
+    // checksum pages, far over 1 MiB of index.
+    let objs = 2000u64;
+    let write = |o: u64, b: u64| OpList {
+        key: ObjKey::new(
+            1,
+            (o % 64) as u32,
+            Namespace::Vol,
+            o.to_le_bytes().to_vec(),
+            0,
+        ),
+        ops: vec![Op::Write {
+            off: b * 2 * BLOCK as u64,
+            data: vec![(o + b) as u8; BLOCK].into(),
+            crcs: None,
+        }],
+    };
+    for b in 0..16 {
+        for chunk in (0..objs).collect::<Vec<_>>().chunks(64) {
+            let r = sh
+                .commit(chunk.iter().map(|&o| write(o, b)).collect())
+                .unwrap();
+            assert!(r.iter().all(|x| x.is_ok()));
+        }
+    }
+    let check = |sh: &Shard| {
+        for o in (0..objs).step_by(37) {
+            let l = write(o, 7);
+            let got = sh.read(&l.key, 7 * 2 * BLOCK as u64, BLOCK as u64).unwrap();
+            assert!(got.iter().all(|&x| x == (o + 7) as u8), "object {o}");
+        }
+    };
+    check(&sh);
+    let (_, reads, evictions, cached, _) = sh.index_cache_stats();
+    assert!(evictions > 1000 && reads > 1000, "{evictions} {reads}");
+    assert!(cached <= 1 << 20, "the cache holds {cached} bytes");
+    assert!(sh.stats().checkpoints > 1);
+    drop(sh);
+    let mut sh = open(&dev).unwrap().1.pop().unwrap();
+    sh.set_index_cache(0);
+    sh.check_tree_space().unwrap();
+    check(&sh);
+}

@@ -50,6 +50,9 @@ fn meta_keys_fit(list: &OpList) -> bool {
     })
 }
 
+/// The trees' page caches' default budget per shard: 256 MiB (D442).
+pub const INDEX_CACHE: u64 = 256 << 20;
+
 /// Pages a shard with a tree keeps ready for a round's changes.
 const TREE_RESERVE: u64 = 1024;
 
@@ -656,6 +659,9 @@ pub struct Shard {
     tree_pages: std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
     /// The metadata tree, on a device with metadata trees (X3, D439).
     meta: Option<crate::tree::SharedMeta>,
+    /// Bytes the trees' page caches may hold (D442): three quarters for
+    /// the block-map tree, a quarter for the metadata tree.
+    index_cache: u64,
     /// Deferred in-place writes not yet applied (physical block -> data).
     pending: BTreeMap<u64, Box<[u8]>>,
     /// Deferred writes being applied in the round in flight, read from
@@ -1053,6 +1059,7 @@ impl Shard {
             tree: None,
             tree_pages: Default::default(),
             meta: None,
+            index_cache: INDEX_CACHE,
         };
         let mut t = std::time::Instant::now();
         let lap = |t: &mut std::time::Instant| {
@@ -1291,12 +1298,13 @@ impl Shard {
             crc32c(&self.device_id.to_le_bytes()),
             &self.shard.to_le_bytes(),
         );
-        let frames = (8 * self.ring as usize).max(4096);
+        let (frames, meta_frames) = self.cache_frames();
+        let _ = frames;
         let m = crate::tree::MetaCell::new(crate::tree::meta::MetaTree::open(
             self.dev.clone(),
             seed,
             Box::new(TreePages(self.tree_pages.clone())),
-            frames,
+            meta_frames,
             Default::default(),
         ));
         self.meta = Some(m.clone());
@@ -1476,7 +1484,7 @@ impl Shard {
             crc32c(&self.device_id.to_le_bytes()),
             &self.shard.to_le_bytes(),
         );
-        let frames = (8 * self.ring as usize).max(4096);
+        let (frames, meta_frames) = self.cache_frames();
         let tree = crate::tree::map::MapTree::open(
             self.dev.clone(),
             seed,
@@ -1493,7 +1501,7 @@ impl Shard {
                 self.dev.clone(),
                 seed,
                 Box::new(TreePages(self.tree_pages.clone())),
-                frames,
+                meta_frames,
                 root,
             ))
         });
@@ -1634,6 +1642,57 @@ impl Shard {
             r.extend(s..s + n);
         }
         Ok(())
+    }
+
+    /// The page cache's frames for the block-map tree and the metadata
+    /// tree, from [`Shard::set_index_cache`]'s budget (D442).
+    fn cache_frames(&self) -> (usize, usize) {
+        let frames = (self.index_cache / BLOCK as u64) as usize;
+        if self.meta.is_some() || self.tree.is_none() {
+            (frames * 3 / 4, frames / 4)
+        } else {
+            (frames, frames / 4)
+        }
+    }
+
+    /// Sets how much memory the trees' page caches may hold (HS22 X4,
+    /// D442): clean pages beyond it are evicted, and when dirty pages fill
+    /// half of it a checkpoint starts, writing them so they can be.
+    pub fn set_index_cache(&mut self, bytes: u64) {
+        self.index_cache = bytes.max(64 * BLOCK as u64);
+        let (frames, meta_frames) = self.cache_frames();
+        if let Some(t) = &self.tree {
+            t.get().set_cache(frames);
+        }
+        if let Some(m) = &self.meta {
+            m.get().set_cache(meta_frames);
+        }
+    }
+
+    /// The trees' page caches, for gauges: (hits, reads, evictions,
+    /// bytes cached, bytes dirty), both trees together.
+    pub fn index_cache_stats(&self) -> (u64, u64, u64, u64, u64) {
+        let mut out = (0, 0, 0, 0, 0);
+        let mut add = |(st, cached, dirty): (crate::tree::pool::PoolStats, usize, usize)| {
+            out.0 += st.hits;
+            out.1 += st.reads;
+            out.2 += st.evictions;
+            out.3 += (cached * BLOCK) as u64;
+            out.4 += (dirty * BLOCK) as u64;
+        };
+        if let Some(t) = &self.tree {
+            add(t.get().cache());
+        }
+        if let Some(m) = &self.meta {
+            add(m.get().cache());
+        }
+        out
+    }
+
+    /// Whether a tree's dirty pages call for a checkpoint now (D442).
+    fn tree_pressure(&self) -> bool {
+        self.tree.as_ref().is_some_and(|t| t.get().pressure())
+            || self.meta.as_ref().is_some_and(|m| m.get().pressure())
     }
 
     /// Pages the tree's reserve is filled to: [`TREE_RESERVE`], or a
@@ -2174,7 +2233,7 @@ impl Shard {
             // Room again: checkpoint now, which lifts the stall (nothing
             // that would grow the log is let through until then).
             self.checkpoint_inner()
-        } else if used > self.ring * 3 / 4 {
+        } else if used > self.ring * 3 / 4 || (self.fuzzy.is_some() && self.tree_pressure()) {
             if self.fuzzy.is_some() {
                 self.checkpoint_forced += 1;
             }
@@ -2186,7 +2245,7 @@ impl Shard {
                 self.slice_bytes
             };
             self.checkpoint_slice(slice)
-        } else if used > self.ring / 4 {
+        } else if used > self.ring / 4 || (used > 0 && self.tree_pressure()) {
             self.checkpoint_start()
                 .and_then(|()| self.checkpoint_slice(self.slice_bytes))
         } else {

@@ -119,6 +119,13 @@ pub struct ShardMetrics {
     pub leaf_ranges: AtomicU64,
     pub leaf_packed: AtomicU64,
     pub leaf_passes: AtomicU64,
+    /// The on-device index's page cache (HS22, D442): pages found cached,
+    /// read from the device and evicted, and bytes cached and dirty.
+    pub cache_hits: AtomicU64,
+    pub cache_reads: AtomicU64,
+    pub cache_evictions: AtomicU64,
+    pub cache_bytes: AtomicU64,
+    pub cache_dirty_bytes: AtomicU64,
     /// Connections served a request without having authenticated (D373).
     pub unauthenticated: AtomicU64,
     /// Connections dropped for a revoked certificate (D384).
@@ -326,6 +333,29 @@ pub fn render(node: u32, shards: &[(u32, Arc<ShardMetrics>)]) -> String {
                 ("objects", g(&m.leaf_objects)),
                 ("blocks", g(&m.leaf_blocks)),
                 ("runs", g(&m.leaf_runs)),
+            ]
+        },
+    );
+    family(
+        "hyperstor_index_cache_bytes",
+        "gauge",
+        "Bytes the on-device index's page cache holds, and of them changed since the last checkpoint; 0 on devices without the on-device index.",
+        &|m| {
+            vec![
+                ("cached", g(&m.cache_bytes)),
+                ("dirty", g(&m.cache_dirty_bytes)),
+            ]
+        },
+    );
+    family(
+        "hyperstor_index_cache_total",
+        "counter",
+        "The on-device index's page cache: pages found cached, read from the device, and evicted.",
+        &|m| {
+            vec![
+                ("hits", g(&m.cache_hits)),
+                ("reads", g(&m.cache_reads)),
+                ("evictions", g(&m.cache_evictions)),
             ]
         },
     );
@@ -545,7 +575,10 @@ mod tests {
         ));
         assert!(t.contains("hyperstor_index_mapped{node=\"4\",device=\"4000\",kind=\"runs\"} 0\n"));
         assert!(t.contains("hyperstor_index_passes_total{node=\"4\",device=\"4000\"} 0\n"));
-        assert_eq!(t.matches("# TYPE ").count(), 33);
+        assert!(t.contains(
+            "hyperstor_index_cache_total{node=\"4\",device=\"4000\",kind=\"evictions\"} 0\n"
+        ));
+        assert_eq!(t.matches("# TYPE ").count(), 35);
         // Histograms are cumulative and end at +Inf with the count.
         let c = Arc::new(ShardMetrics::default());
         for us in [10, 20, 100, 100_000] {

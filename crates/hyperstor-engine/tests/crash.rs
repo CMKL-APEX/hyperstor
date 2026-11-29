@@ -332,6 +332,9 @@ fn open_shard(d: &Arc<dyn BlockDev>) -> Result<Shard, EngineError> {
             sh.set_dense_policy(p);
         }
         sh.set_discard(true);
+        // The smallest page cache (D442): evictions, and checkpoints
+        // the dirty pages start, on every run.
+        sh.set_index_cache(0);
         if !CONVERT.with(|c| c.get()) {
             assert_eq!(sh.has_tree(), TREE.with(|f| f.get()), "the shard's format");
         }

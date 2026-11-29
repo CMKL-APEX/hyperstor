@@ -51,6 +51,8 @@ pub struct PoolStats {
     pub reads: u64,
     pub evictions: u64,
     pub writes: u64,
+    /// Frames taken past the pool's size because none could be evicted.
+    pub overflows: u64,
 }
 
 pub struct Pool {
@@ -61,6 +63,8 @@ pub struct Pool {
     capacity: usize,
     hand: usize,
     stats: PoolStats,
+    /// Frames holding a page changed since it was last written.
+    dirty: usize,
 }
 
 impl Pool {
@@ -76,7 +80,53 @@ impl Pool {
             capacity,
             hand: 0,
             stats: PoolStats::default(),
+            dirty: 0,
         }
+    }
+
+    /// Sets how many frames the pool may hold (HS22 X4, D442), dropping
+    /// clean, unpinned pages until it holds no more, where it can.
+    pub fn set_capacity(&mut self, frames: usize) {
+        self.capacity = frames.max(16);
+        if self.frames.len() <= self.capacity {
+            return;
+        }
+        let mut kept = Vec::with_capacity(self.capacity);
+        let mut over = self.frames.len() - self.capacity;
+        for fr in std::mem::take(&mut self.frames) {
+            if fr.pno.is_none() || (over > 0 && !fr.dirty && fr.pins == 0) {
+                if let Some(p) = fr.pno {
+                    self.table.remove(&p);
+                    self.stats.evictions += 1;
+                }
+                over = over.saturating_sub(1);
+                continue;
+            }
+            kept.push(fr);
+        }
+        self.frames = kept;
+        self.table = self
+            .frames
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| f.pno.map(|p| (p, i)))
+            .collect();
+        self.hand = 0;
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Whether dirty pages fill half the pool: time to write them (a
+    /// checkpoint), before nothing is left to evict.
+    pub fn pressure(&self) -> bool {
+        self.dirty * 2 >= self.capacity
+    }
+
+    /// Pages dirty now.
+    pub fn dirty(&self) -> usize {
+        self.dirty
     }
 
     pub fn stats(&self) -> PoolStats {
@@ -85,13 +135,7 @@ impl Pool {
 
     /// Pages cached now, and dirty among them.
     pub fn cached(&self) -> (usize, usize) {
-        (
-            self.table.len(),
-            self.frames
-                .iter()
-                .filter(|f| f.pno.is_some() && f.dirty)
-                .count(),
-        )
+        (self.table.len(), self.dirty)
     }
 
     /// The frame holding page `pno`, read and checked if it isn't cached.
@@ -128,6 +172,9 @@ impl Pool {
     /// The page in frame `f`, to change: it is dirty until flushed.
     pub fn page_mut(&mut self, f: FrameId) -> &mut [u8] {
         let fr = &mut self.frames[f.0];
+        if !fr.dirty {
+            self.dirty += 1;
+        }
         fr.dirty = true;
         fr.used = true;
         &mut fr.buf[..PAGE]
@@ -156,6 +203,9 @@ impl Pool {
         if let Some(f) = self.table.remove(&pno) {
             let fr = &mut self.frames[f];
             assert_eq!(fr.pins, 0, "page {pno} is pinned");
+            if fr.dirty {
+                self.dirty -= 1;
+            }
             fr.pno = None;
             fr.dirty = false;
         }
@@ -181,11 +231,19 @@ impl Pool {
         for &(i, _) in &at {
             self.frames[i].dirty = false;
         }
+        self.dirty = 0;
         self.stats.writes += at.len() as u64;
+        // Grown past its size while every frame was dirty: back to it.
+        if self.frames.len() > self.capacity {
+            self.set_capacity(self.capacity);
+        }
         Ok(at.len())
     }
 
     fn install(&mut self, f: usize, pno: u64, dirty: bool) {
+        if dirty {
+            self.dirty += 1;
+        }
         let fr = &mut self.frames[f];
         fr.pno = Some(pno);
         fr.dirty = dirty;
@@ -228,13 +286,18 @@ impl Pool {
             self.stats.evictions += 1;
             return Ok(f);
         }
-        Err(EngineError::Io(std::io::Error::new(
-            std::io::ErrorKind::OutOfMemory,
-            format!(
-                "the index's buffer pool is full: {} frames, all pinned or dirty",
-                self.frames.len()
-            ),
-        )))
+        // Every frame pinned or dirty: go past the budget for now rather
+        // than fail a change; the shard's next round sees the pressure and
+        // checkpoints, and later evictions bring the pool back (D442).
+        self.stats.overflows += 1;
+        self.frames.push(Frame {
+            buf: AlignedBuf::zeroed(PAGE),
+            pno: None,
+            dirty: false,
+            pins: 0,
+            used: false,
+        });
+        Ok(self.frames.len() - 1)
     }
 }
 
@@ -277,14 +340,17 @@ mod tests {
     }
 
     #[test]
-    fn dirty_and_pinned_pages_stay_and_a_full_pool_says_so() {
+    fn dirty_and_pinned_pages_stay_and_a_full_pool_grows_past_its_size() {
         let mut p = pool(2);
         let a = p.create(1).unwrap();
         fill(&mut p, a, 1);
         let b = p.create(2).unwrap();
         fill(&mut p, b, 2);
-        // Both dirty: nothing to evict.
-        assert!(matches!(p.create(3), Err(EngineError::Io(_))));
+        // Both dirty: nothing to evict, so the pool goes past its size.
+        let c = p.create(3).unwrap();
+        assert_eq!(p.stats().overflows, 1);
+        p.forget(3);
+        let _ = c;
         p.flush().unwrap();
         p.pin(a);
         // `b` is clean and unpinned: it goes.
@@ -381,5 +447,12 @@ mod tests {
             assert!(p.page(f)[HEADER..].iter().all(|b| b == v), "page {pno}");
         }
         assert!(p.stats().evictions > 100, "{:?}", p.stats());
+        assert_eq!(
+            p.dirty,
+            p.frames
+                .iter()
+                .filter(|f| f.pno.is_some() && f.dirty)
+                .count()
+        );
     }
 }

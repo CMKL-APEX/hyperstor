@@ -300,7 +300,7 @@ covered by tests that run on every change.
 | X1: the copy-on-write B+tree for block maps on its own, with range and packed leaves, CRC pages and checkpoints as new roots, tested against a model with crashes | Done |
 | X2: the tree in the shard behind a new incompatible format flag, with log replay into it, bitmap free space, 64-bit blocks and a conversion an operator asks for | Done |
 | X3: metadata trees for key-value tables and attributes, with variable-length keys | Done |
-| X4: a memory budget with eviction, the head map for long version chains, and the pilot's devices converted | Planned |
+| X4: a memory budget with eviction, the head map for long version chains, and the pilot's devices converted | In progress |
 
 ## AD0: Administration API, identities and CLI
 
