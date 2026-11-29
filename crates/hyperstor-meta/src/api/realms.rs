@@ -88,12 +88,12 @@ impl Scope {
         if self.whole() {
             return true;
         }
-        match op.tenant {
+        match op.meta.scope {
             Some(t) => self.tenant(t),
             None => {
-                op.created_by == who
+                op.meta.created_by == who
                     && matches!(
-                        op.work,
+                        op.spec.work,
                         Work::Flatten { .. }
                             | Work::Copy { .. }
                             | Work::Move { .. }
@@ -834,7 +834,7 @@ impl Api {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::operations::{Op, State, Work};
+    use crate::operations::{Op, Work};
 
     /// D283, D286: in realms, the operations on their tenants' volumes and
     /// one's own are seen, the cluster's are not; a creation naming no
@@ -857,22 +857,18 @@ mod tests {
             realms: realms.clone(),
             ..Default::default()
         };
-        let op = |tenant: Option<u32>, by: &str| Op {
-            id: "o".into(),
-            work: Work::Purge {
-                volume: 1,
-                epoch: None,
-            },
-            target: String::new(),
-            state: State::Running,
-            done: 0,
-            total: 1,
-            message: String::new(),
-            started_unix: 0,
-            started_ms: 0,
-            finished_unix: 0,
-            created_by: by.into(),
-            tenant,
+        let op = |tenant: Option<u32>, by: &str| {
+            Op::new(
+                "o".into(),
+                Work::Purge {
+                    volume: 1,
+                    epoch: None,
+                },
+                String::new(),
+                by.into(),
+                tenant,
+                0,
+            )
         };
         let acme = scope(Some(vec![1]));
         assert!(acme.op(&op(Some(7), "ann"), "bob"));
@@ -887,7 +883,7 @@ mod tests {
         );
         assert!(!acme.op(&op(None, "ann"), "bob"));
         let mut drain = op(None, "bob");
-        drain.work = Work::Drain {
+        drain.spec.work = Work::Drain {
             node: 1,
             devices: vec![],
             pgs: vec![],

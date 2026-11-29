@@ -348,7 +348,7 @@ impl Api {
             .map_err(|e| ConnectError::unavailable(format!("operations: {e:?}")))?
             .into_iter()
             .filter(|o| o.running())
-            .filter_map(|o| match o.work {
+            .filter_map(|o| match o.spec.work {
                 Work::Copy { new_id, .. } => Some(new_id),
                 Work::Move { volume, .. } => Some(volume),
                 _ => None,
