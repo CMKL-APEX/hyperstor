@@ -390,7 +390,8 @@ the outline it refines.
 The index moves out of memory into a copy-on-write B+tree in each
 shard's data region (D43). Built in stages (D433): X0, the pages and the buffer pool, is in
 (I475); X1, the block-map tree on its own, is in (I476); X2a, shards
-with their block maps in the tree, opt-in, is in (I477). Designed, not built; the measurements behind
+with their block maps in the tree, opt-in, is in (I477); X2b, free
+space from the tree's bitmap and exact replay, is in (I478). Designed, not built; the measurements behind
 each choice are in 02-benchmarks.md (2026-11-27 and 2026-11-28) and
 05-decision-log.md points 368–373.
 

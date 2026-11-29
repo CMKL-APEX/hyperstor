@@ -181,6 +181,8 @@ impl Super {
                 .u8(t.root.height)
                 .u64(t.root.crcs.root)
                 .u8(t.root.crcs.levels)
+                .u64(t.root.used.root)
+                .u8(t.root.used.levels)
                 .u32(t.root.generation)
                 .u64(t.next_number);
         }
@@ -232,6 +234,10 @@ impl Super {
                         tree: d.u64()?,
                         height: d.u8()?,
                         crcs: crate::tree::radix::Radix {
+                            root: d.u64()?,
+                            levels: d.u8()?,
+                        },
+                        used: crate::tree::radix::Radix {
                             root: d.u64()?,
                             levels: d.u8()?,
                         },
@@ -371,6 +377,10 @@ struct Fuzzy {
     written: BTreeMap<Option<ObjKey>, PageLoc>,
     /// Pages of the last checkpoint this one replaces or drops.
     replaced: Vec<Option<ObjKey>>,
+    /// The block-map tree as of `start_lsn` (HS22): its pages are durable
+    /// from the start, so replay from `start_lsn` applies every record over
+    /// exactly the tree it followed.
+    tree_root: Option<crate::tree::map::Root>,
 }
 
 /// A checkpoint whose pages and directory are written and whose
@@ -866,6 +876,7 @@ impl Shard {
         let tree = tree.then(|| TreeRec {
             root: crate::tree::map::Root {
                 crcs: crate::tree::radix::Radix::new(region.start + region.blocks),
+                used: crate::tree::radix::Radix::bitmap(region.start + region.blocks),
                 ..Default::default()
             },
             next_number: 1,
@@ -1169,6 +1180,55 @@ impl Shard {
     }
 
     /// Whether the shard is in the second format (D266, D267, D270).
+    /// For tests: checks that the tree's bitmap holds exactly the blocks
+    /// its items map, and that every item belongs to an object (HS22).
+    pub fn check_tree_space(&self) -> Result<(), String> {
+        let Some(t) = &self.tree else {
+            return Ok(());
+        };
+        let numbers: std::collections::HashSet<u64> = self
+            .index
+            .objects
+            .values()
+            .filter_map(|o| match &o.blocks {
+                crate::index::BlockMap::Tree(r) => Some(r.number),
+                _ => None,
+            })
+            .collect();
+        let mut tree = t.get();
+        let mut mapped: Vec<u64> = Vec::new();
+        for it in tree.all_items().map_err(|e| e.to_string())? {
+            if !numbers.contains(&it.object) {
+                return Err(format!(
+                    "entries of object {} that no object has",
+                    it.object
+                ));
+            }
+            if let crate::tree::mapleaf::What::Mapped { physical, .. } = it.what {
+                mapped.extend(physical..physical + it.count);
+            }
+        }
+        mapped.sort_unstable();
+        let bits: Vec<u64> = tree
+            .used_runs()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .flat_map(|(p, n)| p..p + n)
+            .collect();
+        if bits != mapped {
+            let b: std::collections::BTreeSet<u64> = bits.iter().copied().collect();
+            let m: std::collections::BTreeSet<u64> = mapped.iter().copied().collect();
+            return Err(format!(
+                "the bitmap has {} blocks, the items map {}: mapped not set {:?}, set not mapped {:?}",
+                bits.len(),
+                mapped.len(),
+                m.difference(&b).collect::<Vec<_>>(),
+                b.difference(&m).collect::<Vec<_>>()
+            ));
+        }
+        Ok(())
+    }
+
     /// Whether the shard's block maps are in its tree (HS22).
     pub fn has_tree(&self) -> bool {
         self.tree.is_some()
@@ -1179,24 +1239,12 @@ impl Shard {
     }
 
     fn rebuild_allocator(&mut self) -> Result<(), EngineError> {
-        let mut orphans = Vec::new();
         let mut used: Vec<(u64, u64)> = match &self.tree {
             None => self.index.used_extents().collect(),
             Some(t) => {
-                // One walk of the tree for every object's blocks and its
-                // own pages (until D412's bitmap pages, X2b), noting
-                // numbers no object has: entries a delete replayed over a
-                // later tree left behind.
-                let numbers: std::collections::HashSet<u64> = self
-                    .index
-                    .objects
-                    .values()
-                    .filter_map(|o| match &o.blocks {
-                        crate::index::BlockMap::Tree(r) => Some(r.number),
-                        _ => None,
-                    })
-                    .collect();
-                // The reserve's pages are free again: the tree doesn't use them.
+                // The tree's pages, those replaced since the last durable
+                // checkpoint, and its bitmap of the blocks it maps (D412):
+                // no leaf is read.
                 self.tree_pages.borrow_mut().clear();
                 let mut tree = t.get();
                 let mut used: Vec<(u64, u64)> = tree
@@ -1205,19 +1253,7 @@ impl Shard {
                     .chain(tree.held_pages())
                     .map(|p| (p, 1))
                     .collect();
-                for it in tree.all_items()? {
-                    if !numbers.contains(&it.object) {
-                        // An orphan's blocks were freed by the delete and
-                        // may be another object's now: not counted.
-                        if orphans.last() != Some(&it.object) {
-                            orphans.push(it.object);
-                        }
-                        continue;
-                    }
-                    if let crate::tree::mapleaf::What::Mapped { physical, .. } = it.what {
-                        used.push((physical, it.count));
-                    }
-                }
+                used.extend(tree.used_runs()?);
                 used
             }
         };
@@ -1251,14 +1287,6 @@ impl Shard {
             }
         }
         self.alloc = a;
-        if !orphans.is_empty() {
-            self.top_up_tree_pages()?;
-            let t = self.tree.clone().expect("orphans come from a tree");
-            for n in orphans {
-                // Their blocks are already free, or another object's.
-                t.get().unmap(n, 0, crate::tree::mapleaf::MAX_BLOCK + 1)?;
-            }
-        }
         Ok(())
     }
 
@@ -1313,11 +1341,7 @@ impl Shard {
         {
             let mut tree = t.get();
             used.extend(tree.pages()?.into_iter().map(|p| (p, 1)));
-            for it in tree.all_items()? {
-                if let crate::tree::mapleaf::What::Mapped { physical, .. } = it.what {
-                    used.push((physical, it.count));
-                }
-            }
+            used.extend(tree.used_runs()?);
         }
         if let Some(c) = &self.ckpt {
             used.extend(c.runs.iter().copied());
@@ -2148,6 +2172,21 @@ impl Shard {
         }
         let mut rops = Vec::new();
         let step = |idx: &mut Index, fx: &mut Effects, rop: ROp, rops: &mut Vec<ROp>| {
+            // In a tree (HS22): the object's number goes in the log first,
+            // and before whatever creates it, so replay uses the same one.
+            if idx.tree.is_some() && !matches!(rop, ROp::Take(_)) {
+                let n = match idx.number_of(&key) {
+                    Some(n) if rops.is_empty() => Some(n),
+                    Some(_) => None,
+                    None if !matches!(rop, ROp::Delete | ROp::Drop(_)) => Some(idx.next_number),
+                    None => None,
+                };
+                if let Some(n) = n {
+                    let num = ROp::Number(n);
+                    idx.apply_op(&key, &num, fx);
+                    rops.push(num);
+                }
+            }
             idx.apply_op(&key, &rop, fx);
             rops.push(rop);
         };
@@ -2269,9 +2308,20 @@ impl Shard {
                 Op::KvPut(k, v) => step(&mut self.index, fx, ROp::KvPut(k, v), &mut rops),
                 Op::KvDel(k) => step(&mut self.index, fx, ROp::KvDel(k), &mut rops),
                 Op::KvDelRange(a, b) => step(&mut self.index, fx, ROp::KvDelRange(a, b), &mut rops),
-                Op::Delete => step(&mut self.index, fx, ROp::Delete, &mut rops),
+                Op::Delete => {
+                    // The tree drops the object's entries by number, even
+                    // when replayed over a checkpoint without it.
+                    if let Some(n) = self.index.number_of(&key) {
+                        step(&mut self.index, fx, ROp::Drop(n), &mut rops);
+                    }
+                    step(&mut self.index, fx, ROp::Delete, &mut rops)
+                }
                 Op::Take(src) => {
                     if self.index.objects.contains_key(&src) {
+                        // What this object held before goes, by number.
+                        if let Some(n) = self.index.number_of(&key) {
+                            step(&mut self.index, fx, ROp::Drop(n), &mut rops);
+                        }
                         step(&mut self.index, fx, ROp::Take(src), &mut rops);
                     }
                 }
@@ -2308,6 +2358,10 @@ impl Shard {
                             n: c.len() as u64,
                         })
                         .collect();
+                    if let Some(n) = self.index.number_of(&src) {
+                        sops.insert(0, ROp::Number(n));
+                        sops.push(ROp::Drop(n));
+                    }
                     sops.push(ROp::Delete);
                     for op in &sops {
                         self.index.apply_op(&src, op, fx);
@@ -2698,6 +2752,10 @@ impl Shard {
             cur: None,
             written: BTreeMap::new(),
             replaced: Vec::new(),
+            tree_root: match &self.tree {
+                Some(t) => Some(t.get().checkpoint()?),
+                None => None,
+            },
         });
         Ok(())
     }
@@ -2958,15 +3016,13 @@ impl Shard {
             ckpt: Some(ckpt.clone()),
             v2: self.v2,
             chain: f.start_chain,
-            // The tree's pages are durable before the superblock that
-            // names them; those they replaced are freed once it is.
-            tree: match &self.tree {
-                Some(t) => Some(TreeRec {
-                    root: t.get().checkpoint()?,
-                    next_number: self.index.next_number,
-                }),
-                None => None,
-            },
+            // The tree as of the start, written then; the pages it replaced
+            // are freed once this superblock is durable. Numbers are given
+            // out up to now, so replay's new objects take later ones.
+            tree: f.tree_root.map(|root| TreeRec {
+                root,
+                next_number: self.index.next_number,
+            }),
         };
         let buf = sup.encode();
         self.sealing = Some(Seal {

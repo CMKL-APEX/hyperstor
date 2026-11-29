@@ -306,6 +306,23 @@ impl BlockMap {
         }
     }
 
+    /// Drops the mappings of `[lb, lb + n)` whose blocks another object now
+    /// maps (an absorb's `Forget`): unlike [`BlockMap::unmap`], a tree
+    /// keeps them in its bitmap.
+    pub fn forget(&mut self, lb: u64, n: u64) {
+        match self {
+            BlockMap::Tree(t) => {
+                let hi = lb.saturating_add(n).min(END);
+                if lb < hi {
+                    t.cell().run(|m| m.forget(t.number, lb, hi - lb));
+                }
+            }
+            _ => {
+                self.unmap(lb, n);
+            }
+        }
+    }
+
     /// Drops every mapping and returns the physical extents they held: for
     /// an object deleted or replaced (in a tree, its entries go too).
     pub fn clear(&mut self) -> Vec<(u64, u64)> {
