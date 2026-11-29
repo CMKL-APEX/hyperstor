@@ -385,11 +385,12 @@ the outline it refines.
   older than the oldest running transaction, and at most after ten
   minutes.
 
-### 7.6 The on-device index (designed, being built as HS22; D43, D44, D408–D413, D415–D419, D433, D434; #299, #486)
+### 7.6 The on-device index (designed, being built as HS22; D43, D44, D408–D413, D415–D419, D433–D437; #299, #486)
 
 The index moves out of memory into a copy-on-write B+tree in each
 shard's data region (D43). Built in stages (D433): X0, the pages and the buffer pool, is in
-(I475); X1, the block-map tree on its own, is in (I476). Designed, not built; the measurements behind
+(I475); X1, the block-map tree on its own, is in (I476); X2a, shards
+with their block maps in the tree, opt-in, is in (I477). Designed, not built; the measurements behind
 each choice are in 02-benchmarks.md (2026-11-27 and 2026-11-28) and
 05-decision-log.md points 368–373.
 

@@ -111,6 +111,12 @@ impl Cow {
         }
     }
 
+    /// Pages replaced but not yet free: the last durable checkpoint (or
+    /// one being made durable) still names them.
+    pub fn held(&self) -> impl Iterator<Item = u64> + '_ {
+        self.retired.iter().chain(&self.pending).copied()
+    }
+
     /// Bytes of a page, copied: for code that reads one page while
     /// changing another.
     pub fn copy_of(&mut self, pno: u64) -> Result<Vec<u8>, EngineError> {

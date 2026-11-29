@@ -163,6 +163,11 @@ pub struct Index {
     /// bound; `first_dirty` for the first page.
     pub dirty: BTreeSet<ObjKey>,
     pub first_dirty: bool,
+    /// On a device formatted for the on-device index (HS22): the shard's
+    /// block-map tree, which new objects' block maps go into, and the
+    /// number the next object gets (D435). Numbers are never reused.
+    pub tree: Option<crate::tree::SharedTree>,
+    pub next_number: u64,
 }
 
 impl PartialEq for Index {
@@ -222,24 +227,32 @@ impl Index {
         self.touch(key);
         {
             if let ROp::Delete = op {
-                if let Some(o) = self.objects.remove(key) {
-                    fx.free(o.blocks.extents());
+                if let Some(mut o) = self.objects.remove(key) {
+                    fx.free(o.blocks.clear());
                 }
                 return;
             }
             if let ROp::Take(src) = op {
                 if let Some(o) = self.objects.remove(src) {
                     self.touch(src);
-                    if let Some(old) = self.objects.insert(key.clone(), o) {
-                        fx.free(old.blocks.extents());
+                    if let Some(mut old) = self.objects.insert(key.clone(), o) {
+                        fx.free(old.blocks.clear());
                     }
                 }
                 return;
             }
-            let o = match self.objects.get_mut(key) {
-                Some(o) => o,
-                None => self.objects.entry(key.clone()).or_default(),
-            };
+            if !self.objects.contains_key(key) {
+                let mut o = Object::default();
+                if let Some(t) = &self.tree {
+                    o.blocks = BlockMap::Tree(crate::tree::TreeRef {
+                        number: self.next_number,
+                        tree: Some(t.clone()),
+                    });
+                    self.next_number += 1;
+                }
+                self.objects.insert(key.clone(), o);
+            }
+            let o = self.objects.get_mut(key).expect("inserted above");
             match op {
                 ROp::Delete | ROp::Take(_) => unreachable!(),
                 ROp::SetSize(s) => o.size = *s,
@@ -369,6 +382,18 @@ impl Index {
         }
     }
 
+    /// Gives every object's block map in a tree, and objects made from now
+    /// on, the shard's tree.
+    pub fn attach(&mut self, tree: crate::tree::SharedTree, next_number: u64) {
+        for o in self.objects.values_mut() {
+            if let BlockMap::Tree(t) = &mut o.blocks {
+                t.tree = Some(tree.clone());
+            }
+        }
+        self.tree = Some(tree);
+        self.next_number = next_number;
+    }
+
     /// Makes every dense block map count from `base` (D270).
     pub fn rebase(&mut self, base: u64) {
         self.base = base;
@@ -423,6 +448,10 @@ pub fn encode_object(k: &ObjKey, o: &Object, e: &mut Enc) {
                 e.u64(*slot);
             }
         }
+        // Its blocks are in the shard's tree, under its number (D435).
+        BlockMap::Tree(t) => {
+            e.u8(2).u64(t.number);
+        }
     }
     e.u32(o.attrs.len() as u32);
     for (k, v) in &o.attrs {
@@ -454,6 +483,11 @@ pub fn decode_object(d: &mut Dec<'_>, base: u64) -> Result<(ObjKey, Object), Dec
             BlockMap::Runs(m)
         }
         1 => BlockMap::Dense(d.seq(8, |d| d.u64())?, base),
+        // Attached to the shard's tree once loaded ([`Index::attach`]).
+        2 => BlockMap::Tree(crate::tree::TreeRef {
+            number: d.u64()?,
+            tree: None,
+        }),
         v => {
             return Err(DecodeError::Invalid {
                 field: "block map",

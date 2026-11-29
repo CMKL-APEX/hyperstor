@@ -228,6 +228,52 @@ impl MapTree {
         Ok(out)
     }
 
+    /// The items of `object` that overlap `[lo, hi)`, cut to it.
+    pub fn items_in(&mut self, object: u64, lo: u64, hi: u64) -> Result<Vec<Item>, EngineError> {
+        let mut out = Vec::new();
+        if self.root == 0 || lo >= hi {
+            return Ok(out);
+        }
+        let mut key = Key { object, block: lo };
+        loop {
+            let (_, leaf, next) = self.descend(key)?;
+            for it in self.read_leaf(leaf)? {
+                if it.object == object && it.end() > lo && it.block < hi {
+                    out.push(it.slice(it.block.max(lo), it.end().min(hi)));
+                }
+            }
+            match next {
+                Some(k) if k.object == object && k.block < hi => key = k,
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// The checksum the table holds for physical block `p` (D434).
+    pub fn table_crc(&mut self, p: u64) -> Result<u32, EngineError> {
+        self.crcs.get(&mut self.cow, p)
+    }
+
+    /// Every item in the tree, in key order: for the walk at open (until
+    /// D412's bitmap pages replace it) and orphan sweeps.
+    pub fn all_items(&mut self) -> Result<Vec<Item>, EngineError> {
+        let mut out = Vec::new();
+        if self.root == 0 {
+            return Ok(out);
+        }
+        let mut key = Key::default();
+        loop {
+            let (_, leaf, next) = self.descend(key)?;
+            out.extend(self.read_leaf(leaf)?);
+            match next {
+                Some(k) => key = k,
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
     /// Replaces `[lo, lo + count)` of `object` with `what` (or nothing),
     /// leaf by leaf.
     fn edit(
@@ -476,6 +522,12 @@ impl MapTree {
     /// The last checkpoint's root is recorded: free what it replaced.
     pub fn durable(&mut self) {
         self.cow.durable();
+    }
+
+    /// Pages replaced since the last durable checkpoint, which it still
+    /// names: in use until [`MapTree::durable`] frees them.
+    pub fn held_pages(&self) -> Vec<u64> {
+        self.cow.held().collect()
     }
 
     /// Every page the tree and its checksum table use.

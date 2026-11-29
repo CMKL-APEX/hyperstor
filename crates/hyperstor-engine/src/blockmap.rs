@@ -16,6 +16,9 @@
 //! per block too). The gap is hysteresis, so an object near the boundary
 //! doesn't flip on every write. Equality compares content, not representation.
 
+use crate::tree::TreeRef;
+use crate::tree::map::Loc as TreeLoc;
+use crate::tree::mapleaf::What as TreeWhat;
 use std::collections::BTreeMap;
 
 /// A contiguous run of logical blocks mapped to contiguous physical blocks.
@@ -82,6 +85,9 @@ pub enum BlockMap {
     /// it (D270), so a shard's dense maps reach 16 TiB past its start
     /// rather than past the device's.
     Dense(Vec<u64>, u64),
+    /// In the shard's block-map tree, under the object's number (HS22,
+    /// D435, 08-engine.md §7.6): on devices formatted for it.
+    Tree(TreeRef),
 }
 
 impl Default for BlockMap {
@@ -132,6 +138,18 @@ impl BlockMap {
                 Some((pblock, crc)) => Loc::Mapped { pblock, crc },
                 None => Loc::Hole,
             },
+            BlockMap::Tree(t) => t
+                .cell()
+                .run(|m| {
+                    Ok(match m.lookup(t.number, lb)? {
+                        TreeLoc::Mapped { physical, crc } => Some(Loc::Mapped {
+                            pblock: physical,
+                            crc,
+                        }),
+                        _ => None,
+                    })
+                })
+                .unwrap_or(Loc::Hole),
         }
     }
 
@@ -152,6 +170,10 @@ impl BlockMap {
             BlockMap::Dense(v, _) => {
                 (lb..lb + n).all(|b| v.get(b as usize).is_some_and(|s| unpack(*s, 0).is_some()))
             }
+            BlockMap::Tree(t) => {
+                let mapped: u64 = tree_runs(t, lb, lb + n).iter().map(|r| r.2).sum();
+                mapped == n
+            }
         }
     }
 
@@ -160,6 +182,7 @@ impl BlockMap {
         match self {
             BlockMap::Runs(m) => m.values().map(Run::len).sum(),
             BlockMap::Dense(v, _) => v.iter().filter(|s| unpack(**s, 0).is_some()).count() as u64,
+            BlockMap::Tree(t) => tree_runs(t, 0, END).iter().map(|r| r.2).sum(),
         }
     }
 
@@ -200,6 +223,17 @@ impl BlockMap {
                     out.push(w);
                 }
             }
+            BlockMap::Tree(t) => {
+                for (lb, _, n) in tree_runs(t, 0, END) {
+                    let end = lb + n;
+                    if out.len() < end.div_ceil(64) as usize {
+                        out.resize(end.div_ceil(64) as usize, 0);
+                    }
+                    for b in lb..end {
+                        out[(b / 64) as usize] |= 1 << (b % 64);
+                    }
+                }
+            }
         }
     }
 
@@ -228,6 +262,21 @@ impl BlockMap {
                     }
                 }
             }
+            BlockMap::Tree(t) => {
+                let items = t.cell().run(|m| m.items_in(t.number, 0, END));
+                for it in items {
+                    let TreeWhat::Mapped { physical, crcs } = &it.what else {
+                        continue;
+                    };
+                    for k in 0..it.count {
+                        let c = match crcs {
+                            Some(c) => c[k as usize],
+                            None => t.cell().run(|m| m.table_crc(physical + k)),
+                        };
+                        push(it.block + k, physical + k, c);
+                    }
+                }
+            }
         }
         out
     }
@@ -249,6 +298,20 @@ impl BlockMap {
                     }
                 }
             }
+            BlockMap::Tree(t) => {
+                for (lb, pb, n) in tree_runs(t, 0, END) {
+                    f(lb, pb, n);
+                }
+            }
+        }
+    }
+
+    /// Drops every mapping and returns the physical extents they held: for
+    /// an object deleted or replaced (in a tree, its entries go too).
+    pub fn clear(&mut self) -> Vec<(u64, u64)> {
+        match self {
+            BlockMap::Tree(_) => self.unmap(0, END),
+            _ => self.extents(),
         }
     }
 
@@ -257,6 +320,7 @@ impl BlockMap {
         match self {
             BlockMap::Runs(m) => m.len() as u64,
             BlockMap::Dense(v, _) => dense_runs(v).0,
+            BlockMap::Tree(t) => tree_runs(t, 0, END).len() as u64,
         }
     }
 
@@ -269,6 +333,10 @@ impl BlockMap {
                 .into_iter()
                 .map(|(_, p, c)| (p, c.len() as u64))
                 .collect(),
+            BlockMap::Tree(t) => tree_runs(t, 0, END)
+                .into_iter()
+                .map(|(_, p, n)| (p, n))
+                .collect(),
         }
     }
 
@@ -279,6 +347,8 @@ impl BlockMap {
                 m.len() as u64 * RUN_OVERHEAD + 4 * m.values().map(Run::len).sum::<u64>()
             }
             BlockMap::Dense(v, _) => 8 * v.capacity() as u64,
+            // In the tree's pages, not the object's memory.
+            BlockMap::Tree(_) => 0,
         }
     }
 
@@ -322,6 +392,13 @@ impl BlockMap {
                 }
                 freed
             }
+            BlockMap::Tree(t) => {
+                let hi = lb.saturating_add(n).min(END);
+                if lb >= hi {
+                    return Vec::new();
+                }
+                t.cell().run(|m| m.unmap(t.number, lb, hi - lb))
+            }
         }
     }
 
@@ -355,6 +432,11 @@ impl BlockMap {
                     v[lb as usize + i] = pack(pblock + i as u64, *base, *c);
                 }
             }
+            BlockMap::Tree(t) => {
+                // The range is unmapped, so nothing comes back freed.
+                t.cell()
+                    .run(|m| m.map(t.number, lb, pblock, crcs).map(|_| ()));
+            }
         }
     }
 
@@ -378,6 +460,18 @@ impl BlockMap {
                     let (pb, _) = unpack(*slot, *base).expect("mapped block");
                     *slot = pack(pb, *base, c);
                     out.push(pb);
+                }
+            }
+            BlockMap::Tree(t) => {
+                // Mapped again in place: the same blocks, the new checksums.
+                for (i, &c) in crcs.iter().enumerate() {
+                    let b = lb + i as u64;
+                    let Loc::Mapped { pblock, .. } = BlockMap::Tree(t.clone()).lookup(b) else {
+                        panic!("mapped block");
+                    };
+                    t.cell()
+                        .run(|m| m.map(t.number, b, pblock, &[c]).map(|_| ()));
+                    out.push(pblock);
                 }
             }
         }
@@ -423,6 +517,7 @@ impl BlockMap {
                     self.make_runs();
                 }
             }
+            BlockMap::Tree(_) => {}
         }
     }
 
@@ -512,6 +607,22 @@ impl PartialEq for BlockMap {
 }
 
 impl Eq for BlockMap {}
+
+/// One past the last logical block a tree leaf holds.
+const END: u64 = crate::tree::mapleaf::MAX_BLOCK + 1;
+
+/// An object's mapped runs in its tree within `[lo, hi)`: (logical,
+/// physical, blocks).
+fn tree_runs(t: &TreeRef, lo: u64, hi: u64) -> Vec<(u64, u64, u64)> {
+    t.cell()
+        .run(|m| m.items_in(t.number, lo, hi))
+        .into_iter()
+        .filter_map(|it| match it.what {
+            TreeWhat::Mapped { physical, .. } => Some((it.block, physical, it.count)),
+            TreeWhat::Zeros => None,
+        })
+        .collect()
+}
 
 #[cfg(test)]
 mod tests {
