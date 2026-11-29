@@ -297,7 +297,7 @@ covered by tests that run on every change.
 | Feature | Status |
 |---|---|
 | X0: index pages with checksums that name their place, block-map inner nodes, and the buffer pool with a page table | Done |
-| X1: the copy-on-write B+tree for block maps on its own, with range and packed leaves, CRC pages and checkpoints as new roots, tested against a model with crashes | Planned |
+| X1: the copy-on-write B+tree for block maps on its own, with range and packed leaves, CRC pages and checkpoints as new roots, tested against a model with crashes | Done |
 | X2: the tree in the shard behind a new incompatible format flag, with log replay into it, bitmap free space, 64-bit blocks and a conversion an operator asks for | Planned |
 | X3: metadata trees for key-value tables and attributes, with variable-length keys | Planned |
 | X4: a memory budget with eviction, the head map for long version chains, and the pilot's devices converted | Planned |
