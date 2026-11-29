@@ -1,6 +1,7 @@
 //! `hyperstord --node N --meta ADDR --shard [ID@]ADDR=PATH:SIZE_GIB [--shard ...]
 //!            [--cpus 2,3] [--buffered] [--hdd] [--spin-us N] [--peer-timeout-ms N]
 //!            [--admin ADDR] [--io-timeout-secs N] [--read-timeout-ms N]
+//!            [--index-cache-mib N]
 //!            [--no-discard ID[,ID...]|all] [--api ADDR[,ADDR...] --identity DIR]`
 //!
 //! Runs storage node N: one reactor per `--shard`, listening at ADDR (as in
@@ -53,7 +54,7 @@ fn main() {
     };
     let usage = || -> ! {
         eprintln!(
-            "usage: hyperstord --node N --meta ADDR --shard [ID@]ADDR=PATH:SIZE_GIB [--shard ...] [--cpus 2,3] [--buffered] [--hdd] [--admin ADDR] [--io-timeout-secs N] [--read-timeout-ms N] [--no-discard ID[,ID...]|all] [--endpoint DEV=ADDR ...] [--networks NAME[,NAME...]] [--api ADDR[,ADDR...] --identity DIR]"
+            "usage: hyperstord --node N --meta ADDR --shard [ID@]ADDR=PATH:SIZE_GIB [--shard ...] [--cpus 2,3] [--buffered] [--hdd] [--admin ADDR] [--io-timeout-secs N] [--read-timeout-ms N] [--index-cache-mib N] [--no-discard ID[,ID...]|all] [--endpoint DEV=ADDR ...] [--networks NAME[,NAME...]] [--api ADDR[,ADDR...] --identity DIR]"
         );
         std::process::exit(2)
     };
@@ -157,6 +158,15 @@ fn main() {
             })
             .unwrap_or(hyperstor_daemon::READ_TIMEOUT.as_millis() as u64),
     );
+    // HS22 (D442): the on-device index's page cache per device, in MiB.
+    let index_cache = get("--index-cache-mib")
+        .map(|s| {
+            s.parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .unwrap_or_else(|| usage())
+        })
+        .map_or(0, |m| m << 20);
     // More addresses a device's reactor listens on, one per endpoint in
     // the map (26-networks.md §29.5, D207).
     let mut endpoints = Vec::new();
@@ -268,6 +278,7 @@ fn main() {
         stray_grace: std::time::Duration::ZERO,
         io_timeout,
         read_timeout,
+        index_cache,
         perf_every: std::time::Duration::ZERO,
         usage_every: std::time::Duration::ZERO,
         commit_delays: None,

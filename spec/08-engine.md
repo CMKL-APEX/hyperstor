@@ -385,7 +385,7 @@ the outline it refines.
   older than the oldest running transaction, and at most after ten
   minutes.
 
-### 7.6 The on-device index (designed, being built as HS22; D43, D44, D408–D413, D415–D419, D433–D441; #299, #486)
+### 7.6 The on-device index (designed, being built as HS22; D43, D44, D408–D413, D415–D419, D433–D443; #299, #486)
 
 The index moves out of memory into a copy-on-write B+tree in each
 shard's data region (D43). Built in stages (D433): X0, the pages and the buffer pool, is in
@@ -394,7 +394,8 @@ with their block maps in the tree, opt-in, is in (I477); X2b, free
 space from the tree's bitmap and exact replay, is in (I478); X2c,
 formatting with the tree and converting to it with `hyperstor-install`,
 is in (I479, D438); X3, object metadata in metadata trees, the
-index's final layout, is in (I480, D439–D441). Designed, not built; the measurements behind
+index's final layout, is in (I480, D439–D441); X4a, the page cache's
+budget, is in (I481, D442). Designed, not built; the measurements behind
 each choice are in 02-benchmarks.md (2026-11-27 and 2026-11-28) and
 05-decision-log.md points 368–373.
 
@@ -425,7 +426,8 @@ each choice are in 02-benchmarks.md (2026-11-27 and 2026-11-28) and
   the shard; inner nodes are written twice or read by deep scrub, as
   today's checkpoint directory and pages are (D269). Which, is settled
   with the node format.
-- **Buffer pool** (D411). Pages are cached in frames found through a
+- **Buffer pool** (D411, D442: 256 MiB a device by default, `hyperstord
+  --index-cache-mib`). Pages are cached in frames found through a
   page table (page number to frame); inner nodes stay resident and
   leaves and CRC pages are evicted by use, within a memory budget per
   device. Opening a shard reads its superblock and root; log replay

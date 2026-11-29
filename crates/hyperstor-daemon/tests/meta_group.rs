@@ -204,6 +204,7 @@ impl Group {
             stray_grace: std::time::Duration::ZERO,
             io_timeout: std::time::Duration::ZERO,
             read_timeout: std::time::Duration::ZERO,
+            index_cache: 0,
             perf_every: std::time::Duration::ZERO,
             usage_every: std::time::Duration::ZERO,
             commit_delays: None,

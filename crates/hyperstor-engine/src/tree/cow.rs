@@ -111,6 +111,11 @@ impl Cow {
         }
     }
 
+    /// Whether the pool's dirty pages call for a checkpoint (D442).
+    pub fn pressure(&self) -> bool {
+        self.pool.pressure()
+    }
+
     /// Pages replaced but not yet free: the last durable checkpoint (or
     /// one being made durable) still names them.
     pub fn held(&self) -> impl Iterator<Item = u64> + '_ {

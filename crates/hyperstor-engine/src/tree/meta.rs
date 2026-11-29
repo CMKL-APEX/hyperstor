@@ -577,6 +577,22 @@ impl MetaTree {
         Ok(self.root())
     }
 
+    /// Sets the page cache's size, in pages (D442).
+    pub fn set_cache(&mut self, frames: usize) {
+        self.cow.pool.set_capacity(frames);
+    }
+
+    /// Whether dirty pages call for a checkpoint (D442).
+    pub fn pressure(&self) -> bool {
+        self.cow.pressure()
+    }
+
+    /// The page cache's counters, and pages cached and dirty.
+    pub fn cache(&self) -> (super::pool::PoolStats, usize, usize) {
+        let (cached, dirty) = self.cow.pool.cached();
+        (self.cow.pool.stats(), cached, dirty)
+    }
+
     pub fn durable(&mut self) {
         self.cow.durable();
     }
