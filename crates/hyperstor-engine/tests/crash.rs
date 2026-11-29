@@ -302,6 +302,9 @@ thread_local! {
     /// Recovery sometimes converts the device to the block-map tree (HS22
     /// X2c), and power may go out while it does.
     static CONVERT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Runs format devices in X2's layout: block maps in a tree, metadata
+    /// in paged checkpoints.
+    static X2_LAYOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The block-map policy each open applies (the dense-map test forces
     /// dense maps for every object with more than one run).
     static POLICY: std::cell::Cell<Option<DensePolicy>> = const { std::cell::Cell::new(None) };
@@ -357,11 +360,19 @@ fn run(seed: u64) -> usize {
             shards: 1,
             // Without deferred writes (D38) the tree's records are small: a
             // smaller log, so checkpoints still come often.
-            log_blocks: Some(if TREE.with(|f| f.get()) { 24 } else { 64 }),
+            log_blocks: Some(if TREE.with(|f| f.get()) || X2_LAYOUT.with(|f| f.get()) {
+                24
+            } else {
+                64
+            }),
             features: if FIRST_FORMAT.with(|f| f.get()) {
                 Features::default()
             } else if TREE.with(|f| f.get()) {
                 Features::with_tree()
+            } else if X2_LAYOUT.with(|f| f.get()) {
+                let mut f = Features::current();
+                f.incompat |= INCOMPAT_TREE_INDEX;
+                f
             } else {
                 Features::current()
             },
@@ -482,7 +493,7 @@ fn run(seed: u64) -> usize {
             }
         }
         if CONVERT.with(|c| c.get())
-            && !device_info(&d).unwrap().features.tree()
+            && !device_info(&d).unwrap().features.meta_tree()
             && rng.random_bool(0.5)
         {
             if rng.random_bool(0.6) {
@@ -583,7 +594,11 @@ fn run_seeds(label: &str) {
         "{label}: {runs} runs, {crashes} crashes recovered and checked ({mid} so far during a fuzzy checkpoint, {discarded} blocks discarded)"
     );
     if runs >= 100 {
-        assert!(mid > 50, "crashes during fuzzy checkpoints were exercised");
+        // With metadata trees (X3) a checkpoint writes no pages and ends
+        // in the round it starts: there is no "during".
+        if !TREE.with(|t| t.get()) {
+            assert!(mid > 50, "crashes during fuzzy checkpoints were exercised");
+        }
         assert!(discarded > 0, "freed blocks were discarded");
     }
 }
@@ -634,6 +649,20 @@ fn a_device_converted_to_the_tree_while_power_fails_keeps_every_change() {
     let done = CONVERTED.load(std::sync::atomic::Ordering::Relaxed);
     let crashed = CONVERT_CRASHED.load(std::sync::atomic::Ordering::Relaxed);
     eprintln!("conversions to the tree: {done} done, {crashed} interrupted by power loss");
+    assert!(done > 50 && crashed > 50, "conversions were exercised");
+}
+
+/// HS22 X3: devices in X2's layout (block maps in a tree, metadata in
+/// paged checkpoints) converted to metadata trees during recovery, power
+/// lost at random points: every change survives either way.
+#[test]
+fn a_device_of_x2s_layout_converted_to_metadata_trees_keeps_every_change() {
+    X2_LAYOUT.with(|c| c.set(true));
+    CONVERT.with(|c| c.set(true));
+    run_seeds("X2 layout converted");
+    let done = CONVERTED.load(std::sync::atomic::Ordering::Relaxed);
+    let crashed = CONVERT_CRASHED.load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!("conversions to metadata trees: {done} done, {crashed} interrupted by power loss");
     assert!(done > 50 && crashed > 50, "conversions were exercised");
 }
 

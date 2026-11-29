@@ -1517,3 +1517,54 @@ fn an_aligned_write_goes_to_the_device_from_where_it_arrived() {
         assert!(sh.read(&key(name), 0, len as u64).unwrap()[..] == data[..]);
     }
 }
+
+/// HS22 X3 (D440): on a device with metadata trees, a list whose
+/// key-value key wouldn't fit the tree's keys is refused whole as too
+/// large, and the shard goes on; keys that fit, and large values, are
+/// kept and survive a reopen.
+#[test]
+fn metadata_tree_keys_past_the_limit_are_refused_and_large_values_kept() {
+    let dev: Arc<dyn BlockDev> = Arc::new(MemDev::new(64 << 20));
+    format(
+        &dev,
+        &DeviceConfig {
+            device_id: 1,
+            cluster_id: 1,
+            shards: 1,
+            log_blocks: None,
+            features: Features::with_tree(),
+        },
+    )
+    .unwrap();
+    let mut sh = open(&dev).unwrap().1.pop().unwrap();
+    let key = ObjKey::new(1, 0, Namespace::Kv, b"range".to_vec(), 0);
+    let big = vec![7u8; 300_000];
+    let r = sh
+        .commit(vec![
+            OpList {
+                key: key.clone(),
+                ops: vec![Op::KvPut(vec![b'k'; 4000], b"v".to_vec())],
+            },
+            OpList {
+                key: key.clone(),
+                ops: vec![
+                    Op::KvPut(b"small".to_vec(), b"v".to_vec()),
+                    Op::KvPut(b"large".to_vec(), big.clone()),
+                ],
+            },
+        ])
+        .unwrap();
+    assert!(matches!(r[0], Err(OpError::TooLarge)), "{:?}", r[0]);
+    assert!(r[1].is_ok(), "{:?}", r[1]);
+    sh.checkpoint().unwrap();
+    drop(sh);
+    let sh = open(&dev).unwrap().1.pop().unwrap();
+    sh.check_tree_space().unwrap();
+    let o = sh.index().objects.get(&key).unwrap();
+    assert_eq!(o.kv.get(&b"large"[..]), Some(&big));
+    assert_eq!(
+        o.kv.get(&b"small"[..]).map(|v| v.as_slice()),
+        Some(&b"v"[..])
+    );
+    assert_eq!(o.kv.len(), 2);
+}

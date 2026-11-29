@@ -95,3 +95,44 @@ impl PartialEq for TreeRef {
 }
 
 impl Eq for TreeRef {}
+pub mod meta;
+
+/// A shard's metadata tree (HS22 X3), shared with its index, which writes
+/// every metadata change through to it; the first error is kept, as
+/// [`TreeCell`] keeps the block-map tree's.
+pub struct MetaCell {
+    tree: RefCell<meta::MetaTree>,
+    error: RefCell<Option<EngineError>>,
+}
+
+pub type SharedMeta = Rc<MetaCell>;
+
+impl std::fmt::Debug for MetaCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MetaCell")
+    }
+}
+
+impl MetaCell {
+    pub fn new(tree: meta::MetaTree) -> SharedMeta {
+        Rc::new(MetaCell {
+            tree: RefCell::new(tree),
+            error: RefCell::new(None),
+        })
+    }
+
+    /// Runs `f` on the tree, keeping the first error.
+    pub fn run(&self, f: impl FnOnce(&mut meta::MetaTree) -> Result<(), EngineError>) {
+        if let Err(e) = f(&mut self.tree.borrow_mut()) {
+            self.error.borrow_mut().get_or_insert(e);
+        }
+    }
+
+    pub fn get(&self) -> std::cell::RefMut<'_, meta::MetaTree> {
+        self.tree.borrow_mut()
+    }
+
+    pub fn take_error(&self) -> Option<EngineError> {
+        self.error.borrow_mut().take()
+    }
+}
