@@ -289,6 +289,8 @@ static DENSE_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// conversions power loss interrupted (D274).
 static UPGRADED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static UPGRADE_CRASHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CONVERTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CONVERT_CRASHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 thread_local! {
     /// Runs format devices of the first shard format, as before v0.0.8.
@@ -297,6 +299,9 @@ thread_local! {
     /// Recovery sometimes converts the device to the second format, and
     /// power may go out while it does.
     static UPGRADE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Recovery sometimes converts the device to the block-map tree (HS22
+    /// X2c), and power may go out while it does.
+    static CONVERT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The block-map policy each open applies (the dense-map test forces
     /// dense maps for every object with more than one run).
     static POLICY: std::cell::Cell<Option<DensePolicy>> = const { std::cell::Cell::new(None) };
@@ -312,7 +317,11 @@ fn open_shard(d: &Arc<dyn BlockDev>) -> Result<Shard, EngineError> {
         // is lost in the middle of them.
         // With block maps in a tree, objects are small: smaller slices
         // still.
-        sh.set_checkpoint_slice(if TREE.with(|f| f.get()) { 48 } else { 1024 });
+        sh.set_checkpoint_slice(if TREE.with(|f| f.get()) || CONVERT.with(|c| c.get()) {
+            48
+        } else {
+            1024
+        });
         if let Some(b) = PAGE.with(|p| p.get()) {
             sh.set_checkpoint_page(b);
         }
@@ -320,7 +329,9 @@ fn open_shard(d: &Arc<dyn BlockDev>) -> Result<Shard, EngineError> {
             sh.set_dense_policy(p);
         }
         sh.set_discard(true);
-        assert_eq!(sh.has_tree(), TREE.with(|f| f.get()), "the shard's format");
+        if !CONVERT.with(|c| c.get()) {
+            assert_eq!(sh.has_tree(), TREE.with(|f| f.get()), "the shard's format");
+        }
         if let Err(e) = sh.check_tree_space() {
             panic!("after open: {e}");
         }
@@ -470,6 +481,28 @@ fn run(seed: u64) -> usize {
                 }
             }
         }
+        if CONVERT.with(|c| c.get())
+            && !device_info(&d).unwrap().features.tree()
+            && rng.random_bool(0.5)
+        {
+            if rng.random_bool(0.6) {
+                fd.fail_after(rng.random_range(0..80));
+            }
+            match convert_to_tree(&d) {
+                Ok((info, shards)) => {
+                    assert!(info.features.tree());
+                    assert!(shards.iter().all(|s| s.has_tree()));
+                    CONVERTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(_) => {
+                    CONVERT_CRASHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let p = rng.random_range(0.0..1.0);
+                    let img = fd.crash_image(|_| rng.random_bool(p));
+                    fd = Arc::new(FaultDev::from_image(img));
+                    d = fd.clone();
+                }
+            }
+        }
         fd.fail_after(u64::MAX);
         sh = open_shard(&d).unwrap_or_else(|e| panic!("seed {seed}: recovery failed: {e}"));
         crashes += 1;
@@ -583,6 +616,25 @@ fn random_crashes_with_dense_block_maps() {
 fn random_crashes_with_the_block_map_tree() {
     TREE.with(|f| f.set(true));
     run_seeds("block-map tree");
+}
+
+/// HS22 X2c: devices converted to the block-map tree during recovery,
+/// power lost at random points of the conversion, with dense block maps
+/// so that converting reads them: every change survives either way.
+#[test]
+fn a_device_converted_to_the_tree_while_power_fails_keeps_every_change() {
+    CONVERT.with(|c| c.set(true));
+    POLICY.with(|p| {
+        p.set(Some(DensePolicy {
+            disabled: false,
+            run_overhead: 1 << 20,
+        }))
+    });
+    run_seeds("converted to the tree");
+    let done = CONVERTED.load(std::sync::atomic::Ordering::Relaxed);
+    let crashed = CONVERT_CRASHED.load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!("conversions to the tree: {done} done, {crashed} interrupted by power loss");
+    assert!(done > 50 && crashed > 50, "conversions were exercised");
 }
 
 /// Devices of the first shard format, as every device was before v0.0.8,

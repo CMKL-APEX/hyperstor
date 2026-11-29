@@ -1820,10 +1820,12 @@ tests = [
 
 [[milestone.item]]
 what = "X2: the tree in the shard behind a new incompatible format flag, with log replay into it, bitmap free space, 64-bit blocks and a conversion an operator asks for"
-spec = ["08-engine.md §7.6", "D412", "D413", "D435", "D436", "D437"]
-status = "partial"
+spec = ["08-engine.md §7.6", "D412", "D413", "D435", "D436", "D437", "D438"]
+status = "done"
 tests = [
     "crash::random_crashes_with_the_block_map_tree",
+    "crash::a_device_converted_to_the_tree_while_power_fails_keeps_every_change",
+    "hyperstor_install::tests::devices_get_the_on_device_index_when_formatted_or_converted",
 ]
 
 [[milestone.item]]

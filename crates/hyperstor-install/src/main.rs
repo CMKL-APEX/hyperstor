@@ -82,7 +82,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const USAGE: &str = "usage: hyperstor-install check|install|uninstall|root-backup|root-restore|format-device [--all-in-one] [--cluster FILE] [--join API] [--token-file F] [--token T] [--address IP] [--reactors N] [--rack R] [--role R] [--node N] [--map ADDR] [--members LIST] [--member-id N] [--raft-port P] [--force] [--nodes N] [--size-gib G] [--data-dir DIR] [--api-port P] [--map-port P] [--node-port P] [--admin-port P] [--mgmt-port P] [--root DIR] [--no-start] [--json] [--out FILE] [--in FILE] [--passphrase-file F] [--remove-key] [--ui DIR] [--libblkid-deb DIR] [--mgmt-listen all|loopback] [--endpoints auto|off] [--client-networks auto|none|NAME,...] [--web-tls DIR] [--mgmt-hosts NAME,...] [--mgmt-proxy-ca FILE] [--mgmt-trusted-proxies CIDR,...] [--mgmt-proxy-only on|off] [--tailscale-cert] [--no-tailscale-cert] [--vhost] [--no-vhost] [--vhost-user NAME]... [--vhost-cpus auto|LIST] [--s3] [--no-s3] [--s3-port P] [--s3-tls DIR] [--s3-realm NAME] [--s3-domain NAME] [--device PATH]... [--device-address IP:PORT] [--remove-device ID]... [--path P] [--id D] [--force-format]";
+const USAGE: &str = "usage: hyperstor-install check|install|uninstall|root-backup|root-restore|format-device|convert-device [--all-in-one] [--cluster FILE] [--join API] [--token-file F] [--token T] [--address IP] [--reactors N] [--rack R] [--role R] [--node N] [--map ADDR] [--members LIST] [--member-id N] [--raft-port P] [--force] [--nodes N] [--size-gib G] [--data-dir DIR] [--api-port P] [--map-port P] [--node-port P] [--admin-port P] [--mgmt-port P] [--root DIR] [--no-start] [--json] [--out FILE] [--in FILE] [--passphrase-file F] [--remove-key] [--ui DIR] [--libblkid-deb DIR] [--mgmt-listen all|loopback] [--endpoints auto|off] [--client-networks auto|none|NAME,...] [--web-tls DIR] [--mgmt-hosts NAME,...] [--mgmt-proxy-ca FILE] [--mgmt-trusted-proxies CIDR,...] [--mgmt-proxy-only on|off] [--tailscale-cert] [--no-tailscale-cert] [--vhost] [--no-vhost] [--vhost-user NAME]... [--vhost-cpus auto|LIST] [--s3] [--no-s3] [--s3-port P] [--s3-tls DIR] [--s3-realm NAME] [--s3-domain NAME] [--device PATH]... [--device-address IP:PORT] [--remove-device ID]... [--path P] [--id D] [--force-format] [--index runs|tree]";
 
 const BINARIES: [&str; 8] = [
     "hyperstor-meta",
@@ -447,6 +447,9 @@ fn main() {
     };
     if cmd == "format-device" {
         format_device_cmd(&args[1..]);
+    }
+    if cmd == "convert-device" {
+        convert_device_cmd(&args[1..]);
     }
     if !matches!(
         cmd.as_str(),
@@ -5436,7 +5439,7 @@ fn add_devices(
             }
         };
         let id = register_device(who, &api, &pki, s.api_port, n, addr);
-        match format_device(root, path, id, force) {
+        match format_device(root, path, id, force, false) {
             Ok(done) => println!("{done}"),
             Err(e) => fail(&e),
         }
@@ -5612,11 +5615,22 @@ fn register_device(
     fail("adding the device: the leader kept moving; run it again")
 }
 
-/// `format-device --path P --id D [--force-format] [--root DIR]`
-/// (D168): formats a block device for `hyperstord`, which formats only
-/// files. Exits.
+/// `--index runs|tree`: whether a device keeps its block maps in an
+/// on-device tree (HS22, D436), opt-in.
+fn parse_index(v: &str) -> bool {
+    match v {
+        "runs" => false,
+        "tree" => true,
+        _ => usage(),
+    }
+}
+
+/// `format-device --path P --id D [--force-format] [--index runs|tree]
+/// [--root DIR]` (D168): formats a block device for `hyperstord`, which
+/// formats only files. Exits.
 fn format_device_cmd(args: &[String]) -> ! {
     let (mut path, mut device, mut force, mut root) = (None, None, false, PathBuf::from("/"));
+    let mut tree = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().unwrap_or_else(|| usage());
@@ -5624,6 +5638,7 @@ fn format_device_cmd(args: &[String]) -> ! {
             "--path" => path = Some(val()),
             "--id" => device = Some(val().parse::<u32>().unwrap_or_else(|_| usage())),
             "--force-format" => force = true,
+            "--index" => tree = parse_index(&val()),
             "--root" => root = PathBuf::from(val()),
             _ => usage(),
         }
@@ -5631,7 +5646,7 @@ fn format_device_cmd(args: &[String]) -> ! {
     let (Some(path), Some(device)) = (path, device) else {
         usage()
     };
-    match format_device(&root, &path, device, force) {
+    match format_device(&root, &path, device, force, tree) {
         Ok(done) => {
             println!("{done}");
             std::process::exit(0)
@@ -5645,7 +5660,13 @@ fn format_device_cmd(args: &[String]) -> ! {
 /// and last 128 KiB are zeroed first, so no old signature is left for
 /// other tools to find. The cluster is the installed cluster file's, or
 /// 0, which the node replaces with the map's at its first start (I203).
-fn format_device(root: &Path, path: &str, id: u32, force: bool) -> Result<String, String> {
+fn format_device(
+    root: &Path,
+    path: &str,
+    id: u32,
+    force: bool,
+    tree: bool,
+) -> Result<String, String> {
     use hyperstor_engine::{AlignedBuf, DeviceConfig};
     let dev = open_device(path)?;
     // Run again (a later install): already this device, so done.
@@ -5681,14 +5702,103 @@ fn format_device(root: &Path, path: &str, id: u32, force: bool) -> Result<String
             device_id: id as u128,
             cluster_id: cluster,
             shards: 1,
+            features: if tree {
+                hyperstor_engine::Features::with_tree()
+            } else {
+                hyperstor_engine::Features::current()
+            },
             ..Default::default()
         },
     )
     .map_err(|e| format!("{path}: {e}"))?;
+    let with = if tree {
+        ", with the on-device index"
+    } else {
+        ""
+    };
     Ok(match found {
-        Some(sig) => format!("formatted {path} as device {id} of cluster {cluster}, over {sig}"),
-        None => format!("formatted {path} as device {id} of cluster {cluster}"),
+        Some(sig) => {
+            format!("formatted {path} as device {id} of cluster {cluster}{with}, over {sig}")
+        }
+        None => format!("formatted {path} as device {id} of cluster {cluster}{with}"),
     })
+}
+
+/// `convert-device --path P --index tree` (HS22 X2c, D436): moves a
+/// formatted device's block maps into its on-device index, while its node
+/// is stopped. Exits.
+fn convert_device_cmd(args: &[String]) -> ! {
+    let (mut path, mut tree) = (None, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = || it.next().cloned().unwrap_or_else(|| usage());
+        match a.as_str() {
+            "--path" => path = Some(val()),
+            "--index" => tree = Some(parse_index(&val())),
+            _ => usage(),
+        }
+    }
+    let (Some(path), Some(true)) = (path, tree) else {
+        usage()
+    };
+    match convert_device(&path) {
+        Ok(done) => {
+            println!("{done}");
+            std::process::exit(0)
+        }
+        Err(e) => fail(&e),
+    }
+}
+
+/// Converts `path`'s shards to the on-device index. Refused while a
+/// process has the device open: its node must be stopped, since the
+/// conversion rewrites every shard's checkpoint. A conversion cut short
+/// (power, a crash) is run again; each shard switches atomically.
+fn convert_device(path: &str) -> Result<String, String> {
+    if let Some(pid) = opened_by(path) {
+        return Err(format!(
+            "{path} is open in process {pid}: stop its storage node (systemctl stop hyperstord@N) first"
+        ));
+    }
+    let dev = open_device(path)?;
+    let info = hyperstor_engine::device_info(&dev).map_err(|e| format!("{path}: {e}"))?;
+    if info.features.tree() {
+        return Ok(format!(
+            "{path} (device {}) has the on-device index already",
+            info.device_id
+        ));
+    }
+    let (info, shards) =
+        hyperstor_engine::convert_to_tree(&dev).map_err(|e| format!("{path}: {e}"))?;
+    Ok(format!(
+        "converted {path} (device {}) to the on-device index: {} shard(s)",
+        info.device_id,
+        shards.len()
+    ))
+}
+
+/// A process that has `path` open, if any, from `/proc/*/fd`.
+fn opened_by(path: &str) -> Option<u32> {
+    let want = fs::canonicalize(path).ok()?;
+    let me = std::process::id();
+    for p in fs::read_dir("/proc").ok()?.flatten() {
+        let Ok(pid) = p.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid == me {
+            continue;
+        }
+        let Ok(fds) = fs::read_dir(p.path().join("fd")) else {
+            continue;
+        };
+        if fds
+            .flatten()
+            .any(|fd| fs::read_link(fd.path()).is_ok_and(|t| t == want))
+        {
+            return Some(pid);
+        }
+    }
+    None
 }
 
 fn root_backup(root: &Path, out: &str, passphrase: &str, remove_key: bool) {
@@ -6273,10 +6383,10 @@ mod tests {
         f.set_len(64 << 20).unwrap();
         drop(f);
         let d = disk.to_str().unwrap();
-        let done = format_device(&dir, d, 1002, false).unwrap();
+        let done = format_device(&dir, d, 1002, false, false).unwrap();
         assert_eq!(done, format!("formatted {d} as device 1002 of cluster 42"));
         // Formatted already: refused, naming it.
-        let e = format_device(&dir, d, 1003, false).unwrap_err();
+        let e = format_device(&dir, d, 1003, false, false).unwrap_err();
         assert!(
             e.contains("hyperstor device (device 1002 of cluster 42)"),
             "{e}"
@@ -6292,17 +6402,55 @@ mod tests {
             .unwrap()
             .set_len(64 << 20)
             .unwrap();
-        let e = format_device(&dir, d, 1003, false).unwrap_err();
+        let e = format_device(&dir, d, 1003, false, false).unwrap_err();
         assert!(
             e.contains("an LVM physical volume") && e.contains("--force-format"),
             "{e}"
         );
-        let done = format_device(&dir, d, 1003, true).unwrap();
+        let done = format_device(&dir, d, 1003, true, false).unwrap();
         assert!(done.ends_with("over an LVM physical volume"), "{done}");
         let head = fs::read(&disk).unwrap();
         assert!(
             !head.windows(8).any(|w| w == b"LABELONE"),
             "the label is gone"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// HS22 X2c: a device formatted with the on-device index has it; one
+    /// formatted without is converted, keeping its id, and converting it
+    /// again changes nothing.
+    #[test]
+    fn devices_get_the_on_device_index_when_formatted_or_converted() {
+        let dir = std::env::temp_dir().join(format!("hs-treedev-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("etc/hyperstor")).unwrap();
+        fs::write(dir.join("etc/hyperstor/cluster.txt"), "cluster 7\n").unwrap();
+        let tree_of = |p: &std::path::Path| {
+            let dev = open_device(p.to_str().unwrap()).unwrap();
+            hyperstor_engine::device_info(&dev).unwrap().features.tree()
+        };
+        for name in ["a", "b"] {
+            let f = fs::File::create(dir.join(name)).unwrap();
+            f.set_len(64 << 20).unwrap();
+        }
+        let a = dir.join("a");
+        let done = format_device(&dir, a.to_str().unwrap(), 1001, false, true).unwrap();
+        assert!(done.ends_with("with the on-device index"), "{done}");
+        assert!(tree_of(&a));
+        let b = dir.join("b");
+        format_device(&dir, b.to_str().unwrap(), 1002, false, false).unwrap();
+        assert!(!tree_of(&b));
+        let done = convert_device(b.to_str().unwrap()).unwrap();
+        assert!(
+            done.contains("(device 1002) to the on-device index"),
+            "{done}"
+        );
+        assert!(tree_of(&b));
+        let again = convert_device(b.to_str().unwrap()).unwrap();
+        assert!(
+            again.ends_with("has the on-device index already"),
+            "{again}"
         );
         fs::remove_dir_all(&dir).unwrap();
     }
