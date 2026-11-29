@@ -38,6 +38,18 @@ const SUPER_MAGIC: u64 = 0x4853_5348_5244_3031; // "HSSHRD01"
 const SUPER_MAGIC2: u64 = 0x4853_5348_5244_3032; // "HSSHRD02"
 /// A second-format shard whose block maps are in its tree (HS22, D436):
 /// the superblock also names the tree's root and the next object number.
+/// Whether every attribute name and key-value key of `list` fits the
+/// metadata tree's keys (D440) under its object's key.
+fn meta_keys_fit(list: &OpList) -> bool {
+    let room = crate::tree::meta::MAX_KEY
+        .saturating_sub(crate::index::meta_keys::prefix(&list.key).len() + 1);
+    list.ops.iter().all(|op| match op {
+        Op::SetAttr(k, _) | Op::RmAttr(k) | Op::KvPut(k, _) | Op::KvDel(k) => k.len() <= room,
+        Op::KvDelRange(a, b) => a.len() <= room && b.len() <= room,
+        _ => true,
+    })
+}
+
 /// Pages a shard with a tree keeps ready for a round's changes.
 const TREE_RESERVE: u64 = 1024;
 
@@ -55,6 +67,9 @@ impl crate::tree::cow::PageAlloc for TreePages {
 }
 
 const SUPER_MAGIC3: u64 = 0x4853_5348_5244_3033; // "HSSHRD03"
+/// A shard whose object metadata is in its metadata tree too (HS22 X3,
+/// D439): the superblock also names that tree's root.
+const SUPER_MAGIC4: u64 = 0x4853_5348_5244_3034; // "HSSHRD04"
 const LOG_MAGIC: u32 = 0x4853_4c47; // "HSLG"
 /// A checkpoint of one blob of objects (I33), read from devices written
 /// before paged checkpoints.
@@ -148,6 +163,8 @@ struct TreeRec {
     root: crate::tree::map::Root,
     /// The number the next object gets (D435).
     next_number: u64,
+    /// The metadata tree (X3), where the shard has one.
+    meta: Option<crate::tree::meta::MetaRoot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +181,7 @@ impl Super {
     fn encode(&self) -> AlignedBuf {
         let mut e = Enc::with_capacity(BLOCK);
         e.u64(match (self.v2, self.tree.is_some()) {
+            (_, true) if self.tree.is_some_and(|t| t.meta.is_some()) => SUPER_MAGIC4,
             (_, true) => SUPER_MAGIC3,
             (true, false) => SUPER_MAGIC2,
             (false, false) => SUPER_MAGIC,
@@ -185,6 +203,9 @@ impl Super {
                 .u8(t.root.used.levels)
                 .u32(t.root.generation)
                 .u64(t.next_number);
+            if let Some(m) = &t.meta {
+                e.u64(m.tree).u8(m.height).u32(m.generation);
+            }
         }
         match &self.ckpt {
             None => {
@@ -216,10 +237,11 @@ impl Super {
     fn decode(buf: &[u8]) -> Option<Self> {
         let mut d = Dec::new(buf);
         let parse = |d: &mut Dec<'_>| -> Result<Super, DecodeError> {
-            let (v2, has_tree) = match d.u64()? {
-                SUPER_MAGIC => (false, false),
-                SUPER_MAGIC2 => (true, false),
-                SUPER_MAGIC3 => (true, true),
+            let (v2, has_tree, has_meta) = match d.u64()? {
+                SUPER_MAGIC => (false, false, false),
+                SUPER_MAGIC2 => (true, false, false),
+                SUPER_MAGIC3 => (true, true, false),
+                SUPER_MAGIC4 => (true, true, true),
                 _ => return Err(DecodeError::Magic(0)),
             };
             let seq = d.u64()?;
@@ -244,9 +266,21 @@ impl Super {
                         generation: d.u32()?,
                     },
                     next_number: d.u64()?,
+                    meta: None,
                 })
             } else {
                 None
+            };
+            let tree = match (tree, has_meta) {
+                (Some(mut t), true) => {
+                    t.meta = Some(crate::tree::meta::MetaRoot {
+                        tree: d.u64()?,
+                        height: d.u8()?,
+                        generation: d.u32()?,
+                    });
+                    Some(t)
+                }
+                (t, _) => t,
             };
             let ckpt = if d.bool()? {
                 let len = d.u64()?;
@@ -381,6 +415,8 @@ struct Fuzzy {
     /// from the start, so replay from `start_lsn` applies every record over
     /// exactly the tree it followed.
     tree_root: Option<crate::tree::map::Root>,
+    /// The metadata tree as of `start_lsn` (X3).
+    meta_root: Option<crate::tree::meta::MetaRoot>,
 }
 
 /// A checkpoint whose pages and directory are written and whose
@@ -618,6 +654,8 @@ pub struct Shard {
     /// round, and given back what checkpoints free.
     tree: Option<crate::tree::SharedTree>,
     tree_pages: std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+    /// The metadata tree, on a device with metadata trees (X3, D439).
+    meta: Option<crate::tree::SharedMeta>,
     /// Deferred in-place writes not yet applied (physical block -> data).
     pending: BTreeMap<u64, Box<[u8]>>,
     /// Deferred writes being applied in the round in flight, read from
@@ -742,7 +780,9 @@ impl ReadPlan {
 pub(crate) fn holds_super(blk: &[u8]) -> bool {
     blk.get(..8)
         .map(|m| u64::from_le_bytes(m.try_into().unwrap()))
-        .is_some_and(|m| m == SUPER_MAGIC || m == SUPER_MAGIC2 || m == SUPER_MAGIC3)
+        .is_some_and(|m| {
+            m == SUPER_MAGIC || m == SUPER_MAGIC2 || m == SUPER_MAGIC3 || m == SUPER_MAGIC4
+        })
 }
 
 /// Parses a record header of the second format (`v2`) or the first: its
@@ -859,7 +899,7 @@ impl Shard {
         shard: u32,
         v2: bool,
     ) -> Result<(), EngineError> {
-        Self::format_with(dev, region, device_id, shard, v2, false)
+        Self::format_with(dev, region, device_id, shard, v2, false, false)
     }
 
     /// Formats an empty shard, with its block maps in a tree when `tree`
@@ -871,8 +911,10 @@ impl Shard {
         shard: u32,
         v2: bool,
         tree: bool,
+        meta: bool,
     ) -> Result<(), EngineError> {
         assert!(v2 || !tree, "the tree needs the second shard format");
+        assert!(tree || !meta, "the metadata tree needs the block-map tree");
         let tree = tree.then(|| TreeRec {
             root: crate::tree::map::Root {
                 crcs: crate::tree::radix::Radix::new(region.start + region.blocks),
@@ -880,6 +922,7 @@ impl Shard {
                 ..Default::default()
             },
             next_number: 1,
+            meta: meta.then(crate::tree::meta::MetaRoot::default),
         });
         let s = Super {
             seq: 1,
@@ -1009,6 +1052,7 @@ impl Shard {
             open_times: OpenTimes::default(),
             tree: None,
             tree_pages: Default::default(),
+            meta: None,
         };
         let mut t = std::time::Instant::now();
         let lap = |t: &mut std::time::Instant| {
@@ -1022,6 +1066,7 @@ impl Shard {
         sh.index.base = sh.dense_base();
         if let Some(t) = sup.tree {
             sh.attach_tree(t);
+            sh.load_meta()?;
         }
         sh.open_times.checkpoint = lap(&mut t);
         let mut records = sh.scan_log()?;
@@ -1060,6 +1105,7 @@ impl Shard {
                 }
                 sh.index.base = sh.dense_base();
                 sh.attach_tree(sup.tree.expect("a shard with a tree"));
+                sh.load_meta()?;
                 std::mem::take(&mut sh.index)
             } else if records.is_empty() || sh.tree.is_some() {
                 std::mem::take(&mut base_index)
@@ -1175,7 +1221,7 @@ impl Shard {
     /// are in free space.
     pub fn convert_to_tree(&mut self) -> Result<(), EngineError> {
         self.check()?;
-        if self.tree.is_some() {
+        if self.tree.is_some() && self.meta.is_some() {
             return Ok(());
         }
         if !self.v2 {
@@ -1198,6 +1244,10 @@ impl Shard {
     }
 
     fn fill_tree(&mut self) -> Result<(), EngineError> {
+        if self.tree.is_some() {
+            // Block maps are in the tree already (X2): metadata only.
+            return self.fill_meta();
+        }
         let end = self.region.start + self.region.blocks;
         self.attach_tree(TreeRec {
             root: crate::tree::map::Root {
@@ -1206,6 +1256,7 @@ impl Shard {
                 ..Default::default()
             },
             next_number: 1,
+            meta: None,
         });
         let tree = self.tree.clone().expect("attached");
         let keys: Vec<ObjKey> = self.index.objects.keys().cloned().collect();
@@ -1229,6 +1280,32 @@ impl Shard {
         self.index.mark(None);
         for b in self.index.bounds.clone() {
             self.index.mark(Some(b));
+        }
+        self.fill_meta()
+    }
+
+    /// Writes every object's metadata into a new metadata tree (X3), then
+    /// a checkpoint that names it and drops the checkpoint's pages.
+    fn fill_meta(&mut self) -> Result<(), EngineError> {
+        let seed = crc32c_append(
+            crc32c(&self.device_id.to_le_bytes()),
+            &self.shard.to_le_bytes(),
+        );
+        let frames = (8 * self.ring as usize).max(4096);
+        let m = crate::tree::MetaCell::new(crate::tree::meta::MetaTree::open(
+            self.dev.clone(),
+            seed,
+            Box::new(TreePages(self.tree_pages.clone())),
+            frames,
+            Default::default(),
+        ));
+        self.meta = Some(m.clone());
+        self.index.meta = Some(m);
+        let keys: Vec<ObjKey> = self.index.objects.keys().cloned().collect();
+        for k in &keys {
+            self.top_up_tree_pages()?;
+            self.index.meta_rewrite(k);
+            self.tree_error()?;
         }
         self.checkpoint()
     }
@@ -1282,6 +1359,36 @@ impl Shard {
             .into_iter()
             .flat_map(|(p, n)| p..p + n)
             .collect();
+        if let Some(m) = &self.meta {
+            let mut want: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            use crate::index::meta_keys;
+            for (k, o) in &self.index.objects {
+                want.push((
+                    meta_keys::key(k, meta_keys::RECORD, &[]),
+                    crate::index::meta_record(o),
+                ));
+                for (a, v) in &o.attrs {
+                    want.push((meta_keys::key(k, meta_keys::ATTR, a), v.clone()));
+                }
+                for (kk, v) in &o.kv {
+                    want.push((meta_keys::key(k, meta_keys::KV, kk), v.clone()));
+                }
+            }
+            want.sort();
+            let got = m.get().scan(&[], &[]).map_err(|e| e.to_string())?;
+            if got != want {
+                let first = got
+                    .iter()
+                    .zip(&want)
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(got.len().min(want.len()));
+                return Err(format!(
+                    "the metadata tree has {} entries, the index {}; first difference at {first}",
+                    got.len(),
+                    want.len()
+                ));
+            }
+        }
         if bits != mapped {
             let b: std::collections::BTreeSet<u64> = bits.iter().copied().collect();
             let m: std::collections::BTreeSet<u64> = mapped.iter().copied().collect();
@@ -1321,6 +1428,10 @@ impl Shard {
                     .map(|p| (p, 1))
                     .collect();
                 used.extend(tree.used_runs()?);
+                if let Some(m) = &self.meta {
+                    let mut m = m.get();
+                    used.extend(m.pages()?.into_iter().chain(m.held_pages()).map(|p| (p, 1)));
+                }
                 used
             }
         };
@@ -1377,6 +1488,72 @@ impl Shard {
         self.index.attach(cell.clone(), rec.next_number);
         self.tree = Some(cell);
         self.defer_max = 0;
+        self.meta = rec.meta.map(|root| {
+            crate::tree::MetaCell::new(crate::tree::meta::MetaTree::open(
+                self.dev.clone(),
+                seed,
+                Box::new(TreePages(self.tree_pages.clone())),
+                frames,
+                root,
+            ))
+        });
+    }
+
+    /// On a shard with a metadata tree (X3): loads every object from it
+    /// into the index, which keeps them in memory (D439), and lets the
+    /// index write changes through to it.
+    fn load_meta(&mut self) -> Result<(), EngineError> {
+        use crate::index::{BlockMap, Object, meta_keys};
+        let Some(m) = self.meta.clone() else {
+            return Ok(());
+        };
+        let tree = self
+            .tree
+            .clone()
+            .expect("a metadata tree comes with a tree");
+        let entries = m.get().scan(&[], &[])?;
+        let mut objects: BTreeMap<ObjKey, Object> = BTreeMap::new();
+        for (k, v) in entries {
+            let mut d = Dec::new(&k);
+            let key = ObjKey::decode(&mut d)?;
+            let at = d.position();
+            let (kind, name) = (k[at], &k[at + 1..]);
+            let o = objects.entry(key).or_default();
+            match kind {
+                meta_keys::RECORD => {
+                    let mut d = Dec::new(&v);
+                    o.size = d.u64()?;
+                    o.revision = d.u64()?;
+                    o.blocks = BlockMap::Tree(crate::tree::TreeRef {
+                        number: d.u64()?,
+                        tree: Some(tree.clone()),
+                    });
+                }
+                meta_keys::ATTR => {
+                    o.attrs.insert(name.to_vec(), v);
+                }
+                meta_keys::KV => o.kv_put(name.to_vec(), v),
+                k => {
+                    return Err(EngineError::Corrupt(format!(
+                        "shard {}: metadata entry of kind {k}",
+                        self.shard
+                    )));
+                }
+            }
+        }
+        if let Some((k, _)) = objects
+            .iter()
+            .find(|(_, o)| !matches!(o.blocks, BlockMap::Tree(_)))
+        {
+            return Err(EngineError::Corrupt(format!(
+                "shard {}: object {k:?} has metadata but no record",
+                self.shard
+            )));
+        }
+        self.index.objects = objects;
+        self.index.bounds.clear();
+        self.index.meta = Some(m);
+        Ok(())
     }
 
     /// Fills the tree's page reserve from the allocator, for the pages a
@@ -1409,6 +1586,9 @@ impl Shard {
             let mut tree = t.get();
             used.extend(tree.pages()?.into_iter().map(|p| (p, 1)));
             used.extend(tree.used_runs()?);
+        }
+        if let Some(m) = &self.meta {
+            used.extend(m.get().pages()?.into_iter().map(|p| (p, 1)));
         }
         if let Some(c) = &self.ckpt {
             used.extend(c.runs.iter().copied());
@@ -1464,7 +1644,12 @@ impl Shard {
 
     /// The first error the tree met since the last look, as the shard's.
     fn tree_error(&self) -> Result<(), EngineError> {
-        match self.tree.as_ref().and_then(|t| t.take_error()) {
+        match self
+            .tree
+            .as_ref()
+            .and_then(|t| t.take_error())
+            .or_else(|| self.meta.as_ref().and_then(|m| m.take_error()))
+        {
             Some(e) => Err(e),
             None => Ok(()),
         }
@@ -2044,6 +2229,13 @@ impl Shard {
         };
         while let Some(list) = lists.front() {
             let est = self.estimate(list);
+            // A metadata tree's keys are bounded (D440): a list whose
+            // attribute or key-value key would pass it is refused whole.
+            if self.meta.is_some() && !meta_keys_fit(list) {
+                lists.pop_front();
+                results.push(Err(OpError::TooLarge));
+                continue;
+            }
             if est > budget {
                 lists.pop_front();
                 results.push(Err(if est > self.max_payload() {
@@ -2805,11 +2997,19 @@ impl Shard {
             let next = std::mem::take(&mut d.next);
             merge_runs(&mut d.sealing, next);
         }
-        if !self.pages.contains_key(&None) {
+        if self.meta.is_none() && !self.pages.contains_key(&None) {
             // A new shard: the first page is always written.
             self.index.mark(None);
         }
         let todo = self.index.take_dirty().into();
+        // With a metadata tree (X3) the checkpoint writes no pages: the
+        // tree holds the objects, and any pages from before go.
+        let (todo, replaced) = if self.meta.is_some() {
+            self.index.bounds.clear();
+            (Default::default(), self.pages.keys().cloned().collect())
+        } else {
+            (todo, Vec::new())
+        };
         self.fuzzy = Some(Fuzzy {
             start_lsn: self.tail_lsn,
             start_chain: self.chain,
@@ -2818,9 +3018,13 @@ impl Shard {
             todo,
             cur: None,
             written: BTreeMap::new(),
-            replaced: Vec::new(),
+            replaced,
             tree_root: match &self.tree {
                 Some(t) => Some(t.get().checkpoint()?),
+                None => None,
+            },
+            meta_root: match &self.meta {
+                Some(m) => Some(m.get().checkpoint()?),
                 None => None,
             },
         });
@@ -2995,10 +3199,11 @@ impl Shard {
         }
         pages.extend(f.written.clone());
         debug_assert!(
-            pages
-                .keys()
-                .cloned()
-                .eq(std::iter::once(None).chain(self.index.bounds.iter().cloned().map(Some))),
+            self.meta.is_some() && pages.is_empty()
+                || pages
+                    .keys()
+                    .cloned()
+                    .eq(std::iter::once(None).chain(self.index.bounds.iter().cloned().map(Some))),
             "checkpoint pages and index bounds differ"
         );
         let mut e = Enc::new();
@@ -3089,6 +3294,7 @@ impl Shard {
             tree: f.tree_root.map(|root| TreeRec {
                 root,
                 next_number: self.index.next_number,
+                meta: f.meta_root,
             }),
         };
         let buf = sup.encode();
@@ -3119,6 +3325,9 @@ impl Shard {
         } = seal;
         self.super_seq = seq;
         self.head_lsn = head_lsn;
+        if let Some(m) = &self.meta {
+            m.get().durable();
+        }
         if let Some(t) = &self.tree {
             t.get().durable();
             let mut r = self.tree_pages.borrow_mut();

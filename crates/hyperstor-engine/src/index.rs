@@ -178,6 +178,10 @@ pub struct Index {
     /// number the next object gets (D435). Numbers are never reused.
     pub tree: Option<crate::tree::SharedTree>,
     pub next_number: u64,
+    /// On a device with metadata trees (HS22 X3, D439): the tree every
+    /// metadata change is written through to, one entry per record,
+    /// attribute and key–value pair (D440).
+    pub meta: Option<crate::tree::SharedMeta>,
 }
 
 impl PartialEq for Index {
@@ -231,8 +235,16 @@ impl Index {
             .collect()
     }
 
-    /// Applies one resolved operation to the object `key`.
+    /// Applies one resolved operation to the object `key`, writing it
+    /// through to the metadata tree if the shard has one.
     pub fn apply_op(&mut self, key: &ObjKey, op: &ROp, fx: &mut Effects) {
+        self.apply_op_inner(key, op, fx);
+        if self.meta.is_some() {
+            self.meta_apply(key, op);
+        }
+    }
+
+    fn apply_op_inner(&mut self, key: &ObjKey, op: &ROp, fx: &mut Effects) {
         let (policy, base) = (self.policy, self.base);
         self.touch(key);
         {
@@ -473,6 +485,113 @@ impl Index {
             objects,
             ..Default::default()
         })
+    }
+}
+
+/// The metadata tree's keys (D440): the object's key, encoded so no
+/// object's prefix is another's, then a kind and a name.
+pub mod meta_keys {
+    use crate::types::ObjKey;
+    use hyperstor_codec::Enc;
+
+    pub const RECORD: u8 = 0;
+    pub const ATTR: u8 = 1;
+    pub const KV: u8 = 2;
+
+    pub fn prefix(k: &ObjKey) -> Vec<u8> {
+        let mut e = Enc::new();
+        k.encode(&mut e);
+        e.into_vec()
+    }
+
+    pub fn key(k: &ObjKey, kind: u8, name: &[u8]) -> Vec<u8> {
+        let mut out = prefix(k);
+        out.push(kind);
+        out.extend_from_slice(name);
+        out
+    }
+
+    /// Every key of object `k`: `[prefix, end)`.
+    pub fn end(k: &ObjKey) -> Vec<u8> {
+        let mut out = prefix(k);
+        out.push(0xff);
+        out
+    }
+}
+
+/// An object's record in the metadata tree: size, revision, number.
+pub fn meta_record(o: &Object) -> Vec<u8> {
+    let number = match &o.blocks {
+        BlockMap::Tree(t) => t.number,
+        _ => 0,
+    };
+    let mut e = Enc::new();
+    e.u64(o.size).u64(o.revision).u64(number);
+    e.into_vec()
+}
+
+impl Index {
+    /// Writes object `key` whole into the metadata tree, replacing what
+    /// it held there: its record, attributes and key–value entries.
+    pub fn meta_rewrite(&self, key: &ObjKey) {
+        let Some(m) = &self.meta else { return };
+        let Some(o) = self.objects.get(key) else {
+            return;
+        };
+        m.run(|t| {
+            t.delete_range(&meta_keys::prefix(key), &meta_keys::end(key))?;
+            t.put(
+                &meta_keys::key(key, meta_keys::RECORD, &[]),
+                &meta_record(o),
+            )?;
+            for (a, v) in &o.attrs {
+                t.put(&meta_keys::key(key, meta_keys::ATTR, a), v)?;
+            }
+            for (k, v) in &o.kv {
+                t.put(&meta_keys::key(key, meta_keys::KV, k), v)?;
+            }
+            Ok(())
+        });
+    }
+
+    /// Writes one op's effect on object `key` through to the metadata tree.
+    fn meta_apply(&self, key: &ObjKey, op: &ROp) {
+        let Some(m) = &self.meta else { return };
+        match op {
+            ROp::Delete => m.run(|t| t.delete_range(&meta_keys::prefix(key), &meta_keys::end(key))),
+            ROp::Take(src) => {
+                m.run(|t| t.delete_range(&meta_keys::prefix(src), &meta_keys::end(src)));
+                self.meta_rewrite(key);
+            }
+            ROp::SetAttr(a, v) => m.run(|t| t.put(&meta_keys::key(key, meta_keys::ATTR, a), v)),
+            ROp::RmAttr(a) => m.run(|t| t.delete(&meta_keys::key(key, meta_keys::ATTR, a))),
+            ROp::KvPut(k, v) => m.run(|t| t.put(&meta_keys::key(key, meta_keys::KV, k), v)),
+            ROp::KvDel(k) => m.run(|t| t.delete(&meta_keys::key(key, meta_keys::KV, k))),
+            ROp::KvDelRange(a, b) => {
+                if a < b {
+                    m.run(|t| {
+                        t.delete_range(
+                            &meta_keys::key(key, meta_keys::KV, a),
+                            &meta_keys::key(key, meta_keys::KV, b),
+                        )
+                    })
+                }
+            }
+            // Block maps are the block-map tree's.
+            ROp::Drop(_)
+            | ROp::Map { .. }
+            | ROp::Unmap { .. }
+            | ROp::Forget { .. }
+            | ROp::Deferred(_) => {}
+            // The record: size, revision and number. An object in a tree
+            // is made by its `Number` (D435), which writes its record.
+            ROp::Number(_) | ROp::SetSize(_) | ROp::SetRevision(_) => {
+                if let Some(o) = self.objects.get(key) {
+                    let rec = meta_record(o);
+                    m.run(|t| t.put(&meta_keys::key(key, meta_keys::RECORD, &[]), &rec));
+                }
+            }
+        }
     }
 }
 

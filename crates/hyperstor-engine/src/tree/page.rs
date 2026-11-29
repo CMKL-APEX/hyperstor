@@ -55,6 +55,9 @@ pub enum Kind {
     /// A page of child page numbers above checksum or bitmap pages: the
     /// array by physical block (D434, [`super::radix`]).
     Radix = 7,
+    /// A page of a large value of a metadata tree, chained to the next
+    /// (D441).
+    Overflow = 8,
 }
 
 impl Kind {
@@ -67,6 +70,7 @@ impl Kind {
             5 => Kind::Bitmap,
             6 => Kind::MetaLeaf,
             7 => Kind::Radix,
+            8 => Kind::Overflow,
             _ => return None,
         })
     }

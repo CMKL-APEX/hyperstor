@@ -5724,9 +5724,9 @@ fn format_device(
     })
 }
 
-/// `convert-device --path P --index tree` (HS22 X2c, D436): moves a
-/// formatted device's block maps into its on-device index, while its node
-/// is stopped. Exits.
+/// `convert-device --path P --index tree` (HS22 X2c, X3; D436, D438):
+/// moves a formatted device's block maps and object metadata into its
+/// on-device index, while its node is stopped. Exits.
 fn convert_device_cmd(args: &[String]) -> ! {
     let (mut path, mut tree) = (None, None);
     let mut it = args.iter();
@@ -5762,7 +5762,7 @@ fn convert_device(path: &str) -> Result<String, String> {
     }
     let dev = open_device(path)?;
     let info = hyperstor_engine::device_info(&dev).map_err(|e| format!("{path}: {e}"))?;
-    if info.features.tree() {
+    if info.features.tree() && info.features.meta_tree() {
         return Ok(format!(
             "{path} (device {}) has the on-device index already",
             info.device_id
@@ -6428,7 +6428,10 @@ mod tests {
         fs::write(dir.join("etc/hyperstor/cluster.txt"), "cluster 7\n").unwrap();
         let tree_of = |p: &std::path::Path| {
             let dev = open_device(p.to_str().unwrap()).unwrap();
-            hyperstor_engine::device_info(&dev).unwrap().features.tree()
+            let f = hyperstor_engine::device_info(&dev).unwrap().features;
+            // Block maps and metadata both (X3).
+            assert_eq!(f.tree(), f.meta_tree());
+            f.tree()
         };
         for name in ["a", "b"] {
             let f = fs::File::create(dir.join(name)).unwrap();

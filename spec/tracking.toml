@@ -1830,8 +1830,13 @@ tests = [
 
 [[milestone.item]]
 what = "X3: metadata trees for key-value tables and attributes, with variable-length keys"
-spec = ["08-engine.md §7.6", "D416", "D419"]
-status = "planned"
+spec = ["08-engine.md §7.6", "D416", "D419", "D439", "D440", "D441"]
+status = "done"
+tests = [
+    "hyperstor_engine::tree::meta::tests::the_metadata_tree_matches_a_model_across_crashes",
+    "crash::a_device_of_x2s_layout_converted_to_metadata_trees_keeps_every_change",
+    "engine::metadata_tree_keys_past_the_limit_are_refused_and_large_values_kept",
+]
 
 [[milestone.item]]
 what = "X4: a memory budget with eviction, the head map for long version chains, and the pilot's devices converted"
