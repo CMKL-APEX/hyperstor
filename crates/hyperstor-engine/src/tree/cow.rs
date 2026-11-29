@@ -34,13 +34,13 @@ pub struct Cow {
 impl Cow {
     pub fn new(
         dev: Arc<dyn BlockDev>,
-        salt: u32,
+        seed: u32,
         alloc: Box<dyn PageAlloc>,
         frames: usize,
         generation: u32,
     ) -> Self {
         Self {
-            pool: Pool::new(dev.clone(), salt, frames),
+            pool: Pool::new(dev.clone(), seed, frames),
             dev,
             alloc,
             fresh: HashSet::new(),

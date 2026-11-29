@@ -55,14 +55,14 @@ impl MapTree {
     /// An empty tree whose checksum table covers `blocks` physical blocks.
     pub fn create(
         dev: Arc<dyn BlockDev>,
-        salt: u32,
+        seed: u32,
         alloc: Box<dyn PageAlloc>,
         frames: usize,
         blocks: u64,
     ) -> Self {
         Self::open(
             dev,
-            salt,
+            seed,
             alloc,
             frames,
             Root {
@@ -75,13 +75,13 @@ impl MapTree {
     /// The tree a checkpoint left.
     pub fn open(
         dev: Arc<dyn BlockDev>,
-        salt: u32,
+        seed: u32,
         alloc: Box<dyn PageAlloc>,
         frames: usize,
         root: Root,
     ) -> Self {
         MapTree {
-            cow: Cow::new(dev, salt, alloc, frames, root.generation),
+            cow: Cow::new(dev, seed, alloc, frames, root.generation),
             root: root.tree,
             height: root.height,
             crcs: root.crcs,
