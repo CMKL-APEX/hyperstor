@@ -593,6 +593,18 @@ impl MetaTree {
         (self.cow.pool.stats(), cached, dirty)
     }
 
+    /// Ends a checkpoint interval without writing (D444): the root to
+    /// record and the pages to write before it is.
+    pub fn stage(&mut self) -> (MetaRoot, Vec<(u64, crate::AlignedBuf)>) {
+        let w = self.cow.stage();
+        (self.root(), w)
+    }
+
+    /// The pages [`Self::stage`] gave out are written: evictable again.
+    pub fn written(&mut self) {
+        self.cow.written();
+    }
+
     pub fn durable(&mut self) {
         self.cow.durable();
     }
