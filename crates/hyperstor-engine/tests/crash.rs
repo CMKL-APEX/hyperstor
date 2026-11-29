@@ -293,6 +293,7 @@ static UPGRADE_CRASHED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 thread_local! {
     /// Runs format devices of the first shard format, as before v0.0.8.
     static FIRST_FORMAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TREE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Recovery sometimes converts the device to the second format, and
     /// power may go out while it does.
     static UPGRADE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -309,7 +310,9 @@ fn open_shard(d: &Arc<dyn BlockDev>) -> Result<Shard, EngineError> {
         let mut sh = v.pop().unwrap();
         // Tiny slices: fuzzy checkpoints span many commit rounds, so power
         // is lost in the middle of them.
-        sh.set_checkpoint_slice(1024);
+        // With block maps in a tree, objects are small: smaller slices
+        // still.
+        sh.set_checkpoint_slice(if TREE.with(|f| f.get()) { 48 } else { 1024 });
         if let Some(b) = PAGE.with(|p| p.get()) {
             sh.set_checkpoint_page(b);
         }
@@ -317,6 +320,7 @@ fn open_shard(d: &Arc<dyn BlockDev>) -> Result<Shard, EngineError> {
             sh.set_dense_policy(p);
         }
         sh.set_discard(true);
+        assert_eq!(sh.has_tree(), TREE.with(|f| f.get()), "the shard's format");
         sh
     })
 }
@@ -337,9 +341,13 @@ fn run(seed: u64) -> usize {
             device_id: 1,
             cluster_id: 2,
             shards: 1,
-            log_blocks: Some(64),
+            // Without deferred writes (D38) the tree's records are small: a
+            // smaller log, so checkpoints still come often.
+            log_blocks: Some(if TREE.with(|f| f.get()) { 24 } else { 64 }),
             features: if FIRST_FORMAT.with(|f| f.get()) {
                 Features::default()
+            } else if TREE.with(|f| f.get()) {
+                Features::with_tree()
             } else {
                 Features::current()
             },
@@ -563,6 +571,15 @@ fn random_crashes_with_dense_block_maps() {
     let seen = DENSE_SEEN.load(std::sync::atomic::Ordering::Relaxed);
     eprintln!("commits with dense block maps present: {seen}");
     assert!(seen > 100, "dense maps were exercised");
+}
+
+/// Block maps in the on-device tree (HS22 X2a): recovery replays into the
+/// tree over the root the last checkpoint recorded, and checkpoints write
+/// it with the superblock.
+#[test]
+fn random_crashes_with_the_block_map_tree() {
+    TREE.with(|f| f.set(true));
+    run_seeds("block-map tree");
 }
 
 /// Devices of the first shard format, as every device was before v0.0.8,

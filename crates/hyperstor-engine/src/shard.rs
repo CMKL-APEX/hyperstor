@@ -36,6 +36,25 @@ const SUPER_MAGIC: u64 = 0x4853_5348_5244_3031; // "HSSHRD01"
 /// A superblock of the second shard format (D266, D267, D270): it also
 /// names the checksum the record at its head chains to.
 const SUPER_MAGIC2: u64 = 0x4853_5348_5244_3032; // "HSSHRD02"
+/// A second-format shard whose block maps are in its tree (HS22, D436):
+/// the superblock also names the tree's root and the next object number.
+/// Pages a shard with a tree keeps ready for a round's changes.
+const TREE_RESERVE: u64 = 1024;
+
+/// The tree's pages come from the shard's reserve ([`Shard::top_up_tree_pages`]),
+/// and go back to it when a checkpoint frees them.
+struct TreePages(std::rc::Rc<std::cell::RefCell<Vec<u64>>>);
+
+impl crate::tree::cow::PageAlloc for TreePages {
+    fn alloc(&mut self) -> Result<u64, EngineError> {
+        self.0.borrow_mut().pop().ok_or(EngineError::NoSpace)
+    }
+    fn free(&mut self, pno: u64) {
+        self.0.borrow_mut().push(pno);
+    }
+}
+
+const SUPER_MAGIC3: u64 = 0x4853_5348_5244_3033; // "HSSHRD03"
 const LOG_MAGIC: u32 = 0x4853_4c47; // "HSLG"
 /// A checkpoint of one blob of objects (I33), read from devices written
 /// before paged checkpoints.
@@ -119,6 +138,16 @@ struct Super {
     /// record before `head_lsn`, which the record there names (D266).
     v2: bool,
     chain: u32,
+    /// The block-map tree, on a device formatted for it (HS22).
+    tree: Option<TreeRec>,
+}
+
+/// What a superblock records of a shard's block-map tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TreeRec {
+    root: crate::tree::map::Root,
+    /// The number the next object gets (D435).
+    next_number: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,14 +163,26 @@ struct Ckpt {
 impl Super {
     fn encode(&self) -> AlignedBuf {
         let mut e = Enc::with_capacity(BLOCK);
-        e.u64(if self.v2 { SUPER_MAGIC2 } else { SUPER_MAGIC })
-            .u64(self.seq)
-            .u128(self.device_id)
-            .u32(self.shard)
-            .u32(self.salt)
-            .u64(self.head_lsn);
-        if self.v2 {
+        e.u64(match (self.v2, self.tree.is_some()) {
+            (_, true) => SUPER_MAGIC3,
+            (true, false) => SUPER_MAGIC2,
+            (false, false) => SUPER_MAGIC,
+        })
+        .u64(self.seq)
+        .u128(self.device_id)
+        .u32(self.shard)
+        .u32(self.salt)
+        .u64(self.head_lsn);
+        if self.v2 || self.tree.is_some() {
             e.u32(self.chain);
+        }
+        if let Some(t) = &self.tree {
+            e.u64(t.root.tree)
+                .u8(t.root.height)
+                .u64(t.root.crcs.root)
+                .u8(t.root.crcs.levels)
+                .u32(t.root.generation)
+                .u64(t.next_number);
         }
         match &self.ckpt {
             None => {
@@ -173,9 +214,10 @@ impl Super {
     fn decode(buf: &[u8]) -> Option<Self> {
         let mut d = Dec::new(buf);
         let parse = |d: &mut Dec<'_>| -> Result<Super, DecodeError> {
-            let v2 = match d.u64()? {
-                SUPER_MAGIC => false,
-                SUPER_MAGIC2 => true,
+            let (v2, has_tree) = match d.u64()? {
+                SUPER_MAGIC => (false, false),
+                SUPER_MAGIC2 => (true, false),
+                SUPER_MAGIC3 => (true, true),
                 _ => return Err(DecodeError::Magic(0)),
             };
             let seq = d.u64()?;
@@ -184,6 +226,22 @@ impl Super {
             let salt = d.u32()?;
             let head_lsn = d.u64()?;
             let chain = if v2 { d.u32()? } else { 0 };
+            let tree = if has_tree {
+                Some(TreeRec {
+                    root: crate::tree::map::Root {
+                        tree: d.u64()?,
+                        height: d.u8()?,
+                        crcs: crate::tree::radix::Radix {
+                            root: d.u64()?,
+                            levels: d.u8()?,
+                        },
+                        generation: d.u32()?,
+                    },
+                    next_number: d.u64()?,
+                })
+            } else {
+                None
+            };
             let ckpt = if d.bool()? {
                 let len = d.u64()?;
                 let crc = d.u32()?;
@@ -206,6 +264,7 @@ impl Super {
                 ckpt,
                 v2,
                 chain,
+                tree,
             })
         };
         let mut s = parse(&mut d).ok()?;
@@ -544,6 +603,11 @@ pub struct Shard {
     shard: u32,
     index: Index,
     alloc: Allocator,
+    /// The block-map tree on a device formatted for it (HS22, D436), and
+    /// the pages it takes new ones from: drawn from `alloc` before each
+    /// round, and given back what checkpoints free.
+    tree: Option<crate::tree::SharedTree>,
+    tree_pages: std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
     /// Deferred in-place writes not yet applied (physical block -> data).
     pending: BTreeMap<u64, Box<[u8]>>,
     /// Deferred writes being applied in the round in flight, read from
@@ -668,7 +732,7 @@ impl ReadPlan {
 pub(crate) fn holds_super(blk: &[u8]) -> bool {
     blk.get(..8)
         .map(|m| u64::from_le_bytes(m.try_into().unwrap()))
-        .is_some_and(|m| m == SUPER_MAGIC || m == SUPER_MAGIC2)
+        .is_some_and(|m| m == SUPER_MAGIC || m == SUPER_MAGIC2 || m == SUPER_MAGIC3)
 }
 
 /// Parses a record header of the second format (`v2`) or the first: its
@@ -785,6 +849,27 @@ impl Shard {
         shard: u32,
         v2: bool,
     ) -> Result<(), EngineError> {
+        Self::format_with(dev, region, device_id, shard, v2, false)
+    }
+
+    /// Formats an empty shard, with its block maps in a tree when `tree`
+    /// (HS22, D436; second format only).
+    pub fn format_with(
+        dev: Arc<dyn BlockDev>,
+        region: Region,
+        device_id: u128,
+        shard: u32,
+        v2: bool,
+        tree: bool,
+    ) -> Result<(), EngineError> {
+        assert!(v2 || !tree, "the tree needs the second shard format");
+        let tree = tree.then(|| TreeRec {
+            root: crate::tree::map::Root {
+                crcs: crate::tree::radix::Radix::new(region.start + region.blocks),
+                ..Default::default()
+            },
+            next_number: 1,
+        });
         let s = Super {
             seq: 1,
             device_id,
@@ -794,6 +879,7 @@ impl Shard {
             ckpt: None,
             v2,
             chain: 0,
+            tree,
         };
         let buf = s.encode();
         let zero = AlignedBuf::zeroed(BLOCK);
@@ -910,6 +996,8 @@ impl Shard {
             read_gen: 0,
             held: Default::default(),
             open_times: OpenTimes::default(),
+            tree: None,
+            tree_pages: Default::default(),
         };
         let mut t = std::time::Instant::now();
         let lap = |t: &mut std::time::Instant| {
@@ -921,6 +1009,9 @@ impl Shard {
             sh.load_checkpoint(c)?;
         }
         sh.index.base = sh.dense_base();
+        if let Some(t) = sup.tree {
+            sh.attach_tree(t);
+        }
         sh.open_times.checkpoint = lap(&mut t);
         let mut records = sh.scan_log()?;
         sh.open_times.scan = lap(&mut t);
@@ -945,12 +1036,29 @@ impl Shard {
         // for a replay, which may need it again: a copy of a large index
         // takes seconds (I188).
         let mut dropped = Vec::new();
+        let mut pass = 0;
         let mut fx = loop {
-            sh.index = if records.is_empty() {
+            sh.index = if pass > 0 && sh.tree.is_some() {
+                // The tree holds the first pass's changes: read the
+                // checkpoint and the tree's root again instead (a copy
+                // would share the tree).
+                if let Some(c) = &sup.ckpt {
+                    sh.load_checkpoint(c)?;
+                } else {
+                    sh.index = Index::default();
+                }
+                sh.index.base = sh.dense_base();
+                sh.attach_tree(sup.tree.expect("a shard with a tree"));
+                std::mem::take(&mut sh.index)
+            } else if records.is_empty() || sh.tree.is_some() {
                 std::mem::take(&mut base_index)
             } else {
                 base_index.clone()
             };
+            pass += 1;
+            if sh.tree.is_some() {
+                sh.provisional_tree_pages(&records)?;
+            }
             sh.next_revision = base_rev;
             sh.next_group = base_group;
             sh.tail_lsn = sh.head_lsn;
@@ -1061,12 +1169,58 @@ impl Shard {
     }
 
     /// Whether the shard is in the second format (D266, D267, D270).
+    /// Whether the shard's block maps are in its tree (HS22).
+    pub fn has_tree(&self) -> bool {
+        self.tree.is_some()
+    }
+
     pub fn is_v2(&self) -> bool {
         self.v2
     }
 
     fn rebuild_allocator(&mut self) -> Result<(), EngineError> {
-        let mut used: Vec<(u64, u64)> = self.index.used_extents().collect();
+        let mut orphans = Vec::new();
+        let mut used: Vec<(u64, u64)> = match &self.tree {
+            None => self.index.used_extents().collect(),
+            Some(t) => {
+                // One walk of the tree for every object's blocks and its
+                // own pages (until D412's bitmap pages, X2b), noting
+                // numbers no object has: entries a delete replayed over a
+                // later tree left behind.
+                let numbers: std::collections::HashSet<u64> = self
+                    .index
+                    .objects
+                    .values()
+                    .filter_map(|o| match &o.blocks {
+                        crate::index::BlockMap::Tree(r) => Some(r.number),
+                        _ => None,
+                    })
+                    .collect();
+                // The reserve's pages are free again: the tree doesn't use them.
+                self.tree_pages.borrow_mut().clear();
+                let mut tree = t.get();
+                let mut used: Vec<(u64, u64)> = tree
+                    .pages()?
+                    .into_iter()
+                    .chain(tree.held_pages())
+                    .map(|p| (p, 1))
+                    .collect();
+                for it in tree.all_items()? {
+                    if !numbers.contains(&it.object) {
+                        // An orphan's blocks were freed by the delete and
+                        // may be another object's now: not counted.
+                        if orphans.last() != Some(&it.object) {
+                            orphans.push(it.object);
+                        }
+                        continue;
+                    }
+                    if let crate::tree::mapleaf::What::Mapped { physical, .. } = it.what {
+                        used.push((physical, it.count));
+                    }
+                }
+                used
+            }
+        };
         if let Some(c) = &self.ckpt {
             used.extend(c.runs.iter().copied());
         }
@@ -1097,7 +1251,132 @@ impl Shard {
             }
         }
         self.alloc = a;
+        if !orphans.is_empty() {
+            self.top_up_tree_pages()?;
+            let t = self.tree.clone().expect("orphans come from a tree");
+            for n in orphans {
+                // Their blocks are already free, or another object's.
+                t.get().unmap(n, 0, crate::tree::mapleaf::MAX_BLOCK + 1)?;
+            }
+        }
         Ok(())
+    }
+
+    /// Opens the block-map tree a superblock names and gives it to the
+    /// index's objects (HS22). Deferred writes are for hard disks (D38),
+    /// and the tree isn't for them yet: off.
+    fn attach_tree(&mut self, rec: TreeRec) {
+        let seed = crc32c_append(
+            crc32c(&self.device_id.to_le_bytes()),
+            &self.shard.to_le_bytes(),
+        );
+        let frames = (8 * self.ring as usize).max(4096);
+        let tree = crate::tree::map::MapTree::open(
+            self.dev.clone(),
+            seed,
+            Box::new(TreePages(self.tree_pages.clone())),
+            frames,
+            rec.root,
+        );
+        let cell = crate::tree::TreeCell::new(tree);
+        self.index.attach(cell.clone(), rec.next_number);
+        self.tree = Some(cell);
+        self.defer_max = 0;
+    }
+
+    /// Fills the tree's page reserve from the allocator, for the pages a
+    /// round's changes copy or add.
+    fn top_up_tree_pages(&mut self) -> Result<(), EngineError> {
+        if self.tree.is_none() {
+            return Ok(());
+        }
+        let want = self.tree_reserve();
+        let have = self.tree_pages.borrow().len() as u64;
+        if have >= want / 2 {
+            return Ok(());
+        }
+        let runs = self.alloc.alloc(want - have).ok_or(EngineError::NoSpace)?;
+        let mut r = self.tree_pages.borrow_mut();
+        for (s, n) in runs {
+            r.extend(s..s + n);
+        }
+        Ok(())
+    }
+
+    /// Before replay, before the allocator exists: fills the tree's reserve
+    /// with blocks nothing can be using: not the checkpoint's pages and
+    /// directory, not the tree's pages or the blocks it maps at its root,
+    /// and not any block a record being replayed maps.
+    fn provisional_tree_pages(&mut self, records: &[LogRecord]) -> Result<(), EngineError> {
+        let t = self.tree.clone().expect("a shard with a tree");
+        let mut used: Vec<(u64, u64)> = Vec::new();
+        {
+            let mut tree = t.get();
+            used.extend(tree.pages()?.into_iter().map(|p| (p, 1)));
+            for it in tree.all_items()? {
+                if let crate::tree::mapleaf::What::Mapped { physical, .. } = it.what {
+                    used.push((physical, it.count));
+                }
+            }
+        }
+        if let Some(c) = &self.ckpt {
+            used.extend(c.runs.iter().copied());
+            used.extend(c.copy.iter().copied());
+        }
+        used.extend(self.legacy_blob.iter().copied());
+        used.extend(self.pages.values().flat_map(|p| p.runs.iter().copied()));
+        for r in records {
+            for l in &r.lists {
+                for op in &l.ops {
+                    if let ROp::Map { pblock, crcs, .. } = op {
+                        used.push((*pblock, crcs.len() as u64));
+                    }
+                }
+            }
+        }
+        // Overlaps are expected here (a record replayed over a tree that
+        // already has it): merge rather than refuse.
+        used.retain(|e| e.1 > 0);
+        used.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(used.len());
+        for (s, n) in used {
+            match merged.last_mut() {
+                Some((ms, mn)) if s <= *ms + *mn => *mn = (*mn).max(s + n - *ms),
+                _ => merged.push((s, n)),
+            }
+        }
+        let start = self.region.data_start();
+        let end = start + self.region.data_blocks();
+        merged.retain(|&(s, n)| s + n > start && s < end);
+        for e in merged.iter_mut() {
+            let (s, t) = (e.0.max(start), (e.0 + e.1).min(end));
+            *e = (s, t - s);
+        }
+        let mut a = Allocator::from_used(start, self.region.data_blocks(), merged)
+            .map_err(|(s, n)| EngineError::Corrupt(format!("extent {s}+{n} at open")))?;
+        // Enough for replay's copies: a few pages a record, as a round's.
+        let want = (8 * records.len() as u64 + self.tree_reserve()).min(a.free_blocks());
+        let runs = a.alloc(want).unwrap_or_default();
+        let mut r = self.tree_pages.borrow_mut();
+        r.clear();
+        for (s, n) in runs {
+            r.extend(s..s + n);
+        }
+        Ok(())
+    }
+
+    /// Pages the tree's reserve is filled to: [`TREE_RESERVE`], or a
+    /// sixteenth of a small shard's data region.
+    fn tree_reserve(&self) -> u64 {
+        TREE_RESERVE.min(self.region.data_blocks() / 16).max(16)
+    }
+
+    /// The first error the tree met since the last look, as the shard's.
+    fn tree_error(&self) -> Result<(), EngineError> {
+        match self.tree.as_ref().and_then(|t| t.take_error()) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     fn read_extents(&self, runs: &[(u64, u64)], len: u64) -> Result<AlignedBuf, EngineError> {
@@ -1526,7 +1805,11 @@ impl Shard {
     ) -> Result<Round, EngineError> {
         self.check()?;
         assert!(!self.in_flight, "a commit round is already in flight");
-        match self.commit_round(lists) {
+        self.top_up_tree_pages()?;
+        match self
+            .commit_round(lists)
+            .and_then(|r| self.tree_error().map(|()| r))
+        {
             Ok(r) => {
                 self.in_flight = !r.writes.is_empty() || r.seal.is_some();
                 Ok(r)
@@ -2675,6 +2958,15 @@ impl Shard {
             ckpt: Some(ckpt.clone()),
             v2: self.v2,
             chain: f.start_chain,
+            // The tree's pages are durable before the superblock that
+            // names them; those they replaced are freed once it is.
+            tree: match &self.tree {
+                Some(t) => Some(TreeRec {
+                    root: t.get().checkpoint()?,
+                    next_number: self.index.next_number,
+                }),
+                None => None,
+            },
         };
         let buf = sup.encode();
         self.sealing = Some(Seal {
@@ -2704,6 +2996,15 @@ impl Shard {
         } = seal;
         self.super_seq = seq;
         self.head_lsn = head_lsn;
+        if let Some(t) = &self.tree {
+            t.get().durable();
+            let mut r = self.tree_pages.borrow_mut();
+            let keep = 4 * TREE_RESERVE.min(self.region.data_blocks() / 16).max(16);
+            while r.len() as u64 > keep {
+                let p = r.pop().expect("over the limit");
+                self.alloc.free(p, 1);
+            }
+        }
         if let Some(old) = self.ckpt.replace(ckpt) {
             free.extend(old.runs);
             free.extend(old.copy);
@@ -2732,6 +3033,7 @@ impl Shard {
     /// else can change the shard.
     pub fn read(&self, key: &ObjKey, off: u64, len: u64) -> Result<AlignedBuf, EngineError> {
         let plan = self.plan_object(key, off, len)?;
+        self.tree_error()?;
         self.read_through(plan)
     }
 
@@ -2745,6 +3047,7 @@ impl Shard {
         len: u64,
     ) -> Result<ReadPlan, EngineError> {
         let plan = self.plan_object(key, off, len)?;
+        self.tree_error()?;
         Ok(self.track(plan))
     }
 
@@ -3880,6 +4183,7 @@ mod tests {
             }),
             v2: false,
             chain: 0,
+            tree: None,
         };
         dev.write((region.start + sup.seq % 2) * BLOCK as u64, &sup.encode())
             .unwrap();
@@ -3942,6 +4246,7 @@ mod tests {
             }),
             v2: true,
             chain: 3,
+            tree: None,
         };
         let without = sup.encode();
         sup.ckpt.as_mut().unwrap().copy = vec![(310, 1)];

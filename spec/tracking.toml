@@ -1820,8 +1820,11 @@ tests = [
 
 [[milestone.item]]
 what = "X2: the tree in the shard behind a new incompatible format flag, with log replay into it, bitmap free space, 64-bit blocks and a conversion an operator asks for"
-spec = ["08-engine.md §7.6", "D412", "D413"]
-status = "planned"
+spec = ["08-engine.md §7.6", "D412", "D413", "D435", "D436", "D437"]
+status = "partial"
+tests = [
+    "crash::random_crashes_with_the_block_map_tree",
+]
 
 [[milestone.item]]
 what = "X3: metadata trees for key-value tables and attributes, with variable-length keys"

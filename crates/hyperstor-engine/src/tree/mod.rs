@@ -10,3 +10,88 @@ pub mod mapleaf;
 pub mod page;
 pub mod pool;
 pub mod radix;
+
+use crate::EngineError;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// A shard's block-map tree, shared by its objects' block maps
+/// ([`crate::blockmap::BlockMap::Tree`]). Block maps can't fail, so the
+/// first error a tree operation meets is kept here for the shard to see
+/// after each change or read, and fail with (it is poisoned).
+pub struct TreeCell {
+    tree: RefCell<map::MapTree>,
+    error: RefCell<Option<EngineError>>,
+}
+
+pub type SharedTree = Rc<TreeCell>;
+
+impl std::fmt::Debug for TreeCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "TreeCell")
+    }
+}
+
+impl TreeCell {
+    pub fn new(tree: map::MapTree) -> SharedTree {
+        Rc::new(TreeCell {
+            tree: RefCell::new(tree),
+            error: RefCell::new(None),
+        })
+    }
+
+    /// Runs `f` on the tree; on an error, keeps the first and returns the
+    /// default.
+    pub fn run<T: Default>(
+        &self,
+        f: impl FnOnce(&mut map::MapTree) -> Result<T, EngineError>,
+    ) -> T {
+        match f(&mut self.tree.borrow_mut()) {
+            Ok(v) => v,
+            Err(e) => {
+                self.error.borrow_mut().get_or_insert(e);
+                T::default()
+            }
+        }
+    }
+
+    /// The tree, for the shard's own calls that return their errors.
+    pub fn get(&self) -> std::cell::RefMut<'_, map::MapTree> {
+        self.tree.borrow_mut()
+    }
+
+    /// The first error since the last call, if any.
+    pub fn take_error(&self) -> Option<EngineError> {
+        self.error.borrow_mut().take()
+    }
+}
+
+/// An object's place in its shard's tree: its number (D435), and the tree
+/// once attached.
+#[derive(Clone)]
+pub struct TreeRef {
+    pub number: u64,
+    pub tree: Option<SharedTree>,
+}
+
+impl TreeRef {
+    pub fn cell(&self) -> &TreeCell {
+        self.tree
+            .as_deref()
+            .expect("an object's tree is attached when its shard opens")
+    }
+}
+
+impl std::fmt::Debug for TreeRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "TreeRef({})", self.number)
+    }
+}
+
+impl PartialEq for TreeRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.number == other.number
+    }
+}
+
+impl Eq for TreeRef {}

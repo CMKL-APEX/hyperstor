@@ -23,12 +23,16 @@ const FORMAT_V2: u32 = 2;
 /// flag here.
 const KNOWN_COMPAT: u64 = COMPAT_BACKUP_SUPER;
 const KNOWN_RO_COMPAT: u64 = 0;
-const KNOWN_INCOMPAT: u64 = INCOMPAT_SHARD_V2;
+const KNOWN_INCOMPAT: u64 = INCOMPAT_SHARD_V2 | INCOMPAT_TREE_INDEX;
 /// The second shard format (v0.0.8): chained log records (D266), superblock
 /// mirrors at the end of each log ring (D267) and dense block maps relative
 /// to each shard's data start (D270). New devices are formatted with it; an
 /// operator converts older ones (D274, [`upgrade`]).
 pub const INCOMPAT_SHARD_V2: u64 = 1 << 0;
+/// Block maps in an on-device copy-on-write tree per shard (HS22, D436,
+/// 08-engine.md §7.6), with the second shard format. Opt-in until the
+/// tree has its memory budget (X4): only devices formatted asking for it.
+pub const INCOMPAT_TREE_INDEX: u64 = 1 << 1;
 /// A third copy of the superblock in the device's last block (D271), read
 /// when both at its start fail: they sit in its first 8 KiB, which a
 /// partition table or a mistaken `dd` overwrites. Older builds ignore it,
@@ -69,6 +73,18 @@ impl Features {
     /// Whether the device's shards are in the second format.
     pub fn shard_v2(&self) -> bool {
         self.incompat & INCOMPAT_SHARD_V2 != 0
+    }
+
+    /// Whether the device's shards keep their block maps in trees.
+    pub fn tree(&self) -> bool {
+        self.incompat & INCOMPAT_TREE_INDEX != 0
+    }
+
+    /// The current features with the on-device index (HS22, opt-in).
+    pub fn with_tree() -> Self {
+        let mut f = Features::current();
+        f.incompat |= INCOMPAT_TREE_INDEX;
+        f
     }
 
     pub fn is_empty(&self) -> bool {
@@ -247,12 +263,13 @@ pub fn format(dev: &Arc<dyn BlockDev>, cfg: &DeviceConfig) -> Result<DeviceInfo,
         features: cfg.features,
     };
     for (i, r) in info.regions.iter().enumerate() {
-        Shard::format_as(
+        Shard::format_with(
             dev.clone(),
             *r,
             cfg.device_id,
             i as u32,
             info.features.shard_v2(),
+            info.features.tree(),
         )?;
     }
     let sb = info.encode();
