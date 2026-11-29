@@ -1788,6 +1788,45 @@ spec = ["31-csi.md §34.9", "D390", "G72"]
 status = "planned"
 
 [[milestone]]
+id = "HS22"
+title = "The on-device index"
+
+[[milestone.item]]
+what = "X0: index pages with checksums that name their place, block-map inner nodes, and the buffer pool with a page table"
+spec = ["08-engine.md §7.6", "D411", "D419", "D433"]
+status = "done"
+tests = [
+    "hyperstor_engine::tree::page::tests::a_sealed_page_checks_and_gives_its_header_back",
+    "hyperstor_engine::tree::page::tests::damage_a_wrong_place_or_another_tree_fail",
+    "hyperstor_engine::tree::page::tests::a_buffered_node_or_a_newer_version_is_refused",
+    "hyperstor_engine::tree::inner::tests::a_full_node_round_trips_and_finds_each_range",
+    "hyperstor_engine::tree::pool::tests::pages_written_come_back_after_eviction",
+    "hyperstor_engine::tree::pool::tests::dirty_and_pinned_pages_stay_and_a_full_pool_says_so",
+    "hyperstor_engine::tree::pool::tests::a_damaged_page_is_refused_and_not_cached",
+    "hyperstor_engine::tree::pool::tests::the_pool_matches_a_model",
+]
+
+[[milestone.item]]
+what = "X1: the copy-on-write B+tree for block maps on its own, with range and packed leaves, CRC pages and checkpoints as new roots, tested against a model with crashes"
+spec = ["08-engine.md §7.6", "D408", "D409", "D410"]
+status = "planned"
+
+[[milestone.item]]
+what = "X2: the tree in the shard behind a new incompatible format flag, with log replay into it, bitmap free space, 64-bit blocks and a conversion an operator asks for"
+spec = ["08-engine.md §7.6", "D412", "D413"]
+status = "planned"
+
+[[milestone.item]]
+what = "X3: metadata trees for key-value tables and attributes, with variable-length keys"
+spec = ["08-engine.md §7.6", "D416", "D419"]
+status = "planned"
+
+[[milestone.item]]
+what = "X4: a memory budget with eviction, the head map for long version chains, and the pilot's devices converted"
+spec = ["08-engine.md §7.6", "D415"]
+status = "planned"
+
+[[milestone]]
 id = "AD0"
 title = "Administration API, identities and CLI"
 

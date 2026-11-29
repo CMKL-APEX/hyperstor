@@ -1,0 +1,385 @@
+//! The buffer pool of the on-device index (08-engine.md §7.6, D411; HS22
+//! X0): pages cached in frames found through a page table, page number to
+//! frame, with no pointers swizzled into the pages.
+//!
+//! It runs on one reactor's thread, so it takes no locks. A frame is
+//! evicted by the clock hand when unpinned and clean; dirty pages stay
+//! until [`Pool::flush`] writes them, which a checkpoint does (D410). A
+//! memory budget across a device's trees comes with X4.
+
+use super::page::{self, Header, PAGE};
+use crate::{AlignedBuf, BlockDev, EngineError};
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::Arc;
+
+/// A multiplicative hash for page numbers: a page table lookup cost
+/// 0.18–0.47 µs more than a swizzled pointer with it (02-benchmarks.md,
+/// 2026-11-28, M6), against more with SipHash.
+#[derive(Default)]
+struct Mul(u64);
+
+impl Hasher for Mul {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("page numbers only")
+    }
+    fn write_u64(&mut self, x: u64) {
+        self.0 = x.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+/// A frame of the pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FrameId(usize);
+
+struct Frame {
+    buf: AlignedBuf,
+    pno: Option<u64>,
+    dirty: bool,
+    pins: u32,
+    /// Set on each use; the clock hand clears it before evicting.
+    used: bool,
+}
+
+/// Counters, for tests and gauges.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PoolStats {
+    pub hits: u64,
+    pub reads: u64,
+    pub evictions: u64,
+    pub writes: u64,
+}
+
+pub struct Pool {
+    dev: Arc<dyn BlockDev>,
+    seed: u32,
+    frames: Vec<Frame>,
+    table: HashMap<u64, usize, BuildHasherDefault<Mul>>,
+    capacity: usize,
+    hand: usize,
+    stats: PoolStats,
+}
+
+impl Pool {
+    /// A pool of at most `capacity` frames over `dev`, for a tree whose
+    /// pages are sealed with `seed` (page numbers are device blocks).
+    pub fn new(dev: Arc<dyn BlockDev>, seed: u32, capacity: usize) -> Self {
+        assert!(capacity > 0);
+        Self {
+            dev,
+            seed,
+            frames: Vec::new(),
+            table: HashMap::default(),
+            capacity,
+            hand: 0,
+            stats: PoolStats::default(),
+        }
+    }
+
+    pub fn stats(&self) -> PoolStats {
+        self.stats
+    }
+
+    /// Pages cached now, and dirty among them.
+    pub fn cached(&self) -> (usize, usize) {
+        (
+            self.table.len(),
+            self.frames
+                .iter()
+                .filter(|f| f.pno.is_some() && f.dirty)
+                .count(),
+        )
+    }
+
+    /// The frame holding page `pno`, read and checked if it isn't cached.
+    pub fn get(&mut self, pno: u64) -> Result<FrameId, EngineError> {
+        if let Some(&f) = self.table.get(&pno) {
+            self.frames[f].used = true;
+            self.stats.hits += 1;
+            return Ok(FrameId(f));
+        }
+        let f = self.free_frame()?;
+        self.dev
+            .read(pno * PAGE as u64, &mut self.frames[f].buf[..PAGE])?;
+        page::check(&self.frames[f].buf[..PAGE], pno, self.seed)?;
+        self.stats.reads += 1;
+        self.install(f, pno, false);
+        Ok(FrameId(f))
+    }
+
+    /// A new, zeroed page `pno`, dirty: a copy-on-write tree writes each
+    /// changed page to a new place. `pno` must not be cached.
+    pub fn create(&mut self, pno: u64) -> Result<FrameId, EngineError> {
+        assert!(!self.table.contains_key(&pno), "page {pno} is cached");
+        let f = self.free_frame()?;
+        self.frames[f].buf[..PAGE].fill(0);
+        self.install(f, pno, true);
+        Ok(FrameId(f))
+    }
+
+    /// The page in frame `f`.
+    pub fn page(&self, f: FrameId) -> &[u8] {
+        &self.frames[f.0].buf[..PAGE]
+    }
+
+    /// The page in frame `f`, to change: it is dirty until flushed.
+    pub fn page_mut(&mut self, f: FrameId) -> &mut [u8] {
+        let fr = &mut self.frames[f.0];
+        fr.dirty = true;
+        fr.used = true;
+        &mut fr.buf[..PAGE]
+    }
+
+    /// The header of the page in frame `f`, as written into it.
+    pub fn header(&self, f: FrameId) -> Result<Header, EngineError> {
+        let fr = &self.frames[f.0];
+        page::parse(&fr.buf[..PAGE], fr.pno.expect("a frame in use"))
+    }
+
+    /// Keeps frame `f` from eviction until [`Pool::unpin`].
+    pub fn pin(&mut self, f: FrameId) {
+        self.frames[f.0].pins += 1;
+    }
+
+    pub fn unpin(&mut self, f: FrameId) {
+        let fr = &mut self.frames[f.0];
+        assert!(fr.pins > 0, "unpinned twice");
+        fr.pins -= 1;
+    }
+
+    /// Forgets page `pno`, dirty or not: a page a checkpoint replaced, or
+    /// one written since that the tree no longer needs.
+    pub fn forget(&mut self, pno: u64) {
+        if let Some(f) = self.table.remove(&pno) {
+            let fr = &mut self.frames[f];
+            assert_eq!(fr.pins, 0, "page {pno} is pinned");
+            fr.pno = None;
+            fr.dirty = false;
+        }
+    }
+
+    /// Seals and writes every dirty page in one batch, and returns how
+    /// many. Durability is the caller's: a checkpoint flushes the device
+    /// before it names the new root.
+    pub fn flush(&mut self) -> Result<usize, EngineError> {
+        let seed = self.seed;
+        let mut at = Vec::new();
+        for (i, fr) in self.frames.iter_mut().enumerate() {
+            if let (Some(pno), true) = (fr.pno, fr.dirty) {
+                page::seal(&mut fr.buf[..PAGE], pno, seed);
+                at.push((i, pno));
+            }
+        }
+        let writes: Vec<(u64, &[u8])> = at
+            .iter()
+            .map(|&(i, pno)| (pno * PAGE as u64, &self.frames[i].buf[..PAGE]))
+            .collect();
+        self.dev.write_batch(&writes)?;
+        for &(i, _) in &at {
+            self.frames[i].dirty = false;
+        }
+        self.stats.writes += at.len() as u64;
+        Ok(at.len())
+    }
+
+    fn install(&mut self, f: usize, pno: u64, dirty: bool) {
+        let fr = &mut self.frames[f];
+        fr.pno = Some(pno);
+        fr.dirty = dirty;
+        fr.used = true;
+        fr.pins = 0;
+        self.table.insert(pno, f);
+    }
+
+    /// A frame to load into: an unused one, a new one under the capacity,
+    /// or one the clock hand evicts. Fails when every frame is pinned or
+    /// dirty: the caller must flush, or the pool is too small.
+    fn free_frame(&mut self) -> Result<usize, EngineError> {
+        if let Some(f) = self.frames.iter().position(|f| f.pno.is_none()) {
+            return Ok(f);
+        }
+        if self.frames.len() < self.capacity {
+            self.frames.push(Frame {
+                buf: AlignedBuf::zeroed(PAGE),
+                pno: None,
+                dirty: false,
+                pins: 0,
+                used: false,
+            });
+            return Ok(self.frames.len() - 1);
+        }
+        // Two turns: the first clears the use bits it passes.
+        for _ in 0..2 * self.frames.len() {
+            let f = self.hand;
+            self.hand = (self.hand + 1) % self.frames.len();
+            let fr = &mut self.frames[f];
+            if fr.pins > 0 || fr.dirty {
+                continue;
+            }
+            if fr.used {
+                fr.used = false;
+                continue;
+            }
+            let pno = fr.pno.take().expect("every frame is in use here");
+            self.table.remove(&pno);
+            self.stats.evictions += 1;
+            return Ok(f);
+        }
+        Err(EngineError::Io(std::io::Error::new(
+            std::io::ErrorKind::OutOfMemory,
+            format!(
+                "the index's buffer pool is full: {} frames, all pinned or dirty",
+                self.frames.len()
+            ),
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::page::{HEADER, Kind};
+    use super::*;
+    use crate::MemDev;
+
+    fn pool(capacity: usize) -> Pool {
+        Pool::new(Arc::new(MemDev::new(256 * PAGE as u64)), 0x5a17, capacity)
+    }
+
+    fn fill(p: &mut Pool, f: FrameId, v: u8) {
+        let pg = p.page_mut(f);
+        Header::new(Kind::Crcs, 0, 0, 1).put(pg);
+        pg[HEADER..].fill(v);
+    }
+
+    #[test]
+    fn pages_written_come_back_after_eviction() {
+        let mut p = pool(4);
+        for pno in 10..20 {
+            let f = p.create(pno).unwrap();
+            fill(&mut p, f, pno as u8);
+            if p.cached().1 == 4 {
+                p.flush().unwrap();
+            }
+        }
+        p.flush().unwrap();
+        for pno in (10..20).rev() {
+            let f = p.get(pno).unwrap();
+            assert!(
+                p.page(f)[HEADER..].iter().all(|&b| b == pno as u8),
+                "page {pno}"
+            );
+        }
+        let s = p.stats();
+        assert!(s.evictions > 0 && s.reads > 0, "{s:?}");
+    }
+
+    #[test]
+    fn dirty_and_pinned_pages_stay_and_a_full_pool_says_so() {
+        let mut p = pool(2);
+        let a = p.create(1).unwrap();
+        fill(&mut p, a, 1);
+        let b = p.create(2).unwrap();
+        fill(&mut p, b, 2);
+        // Both dirty: nothing to evict.
+        assert!(matches!(p.create(3), Err(EngineError::Io(_))));
+        p.flush().unwrap();
+        p.pin(a);
+        // `b` is clean and unpinned: it goes.
+        let c = p.create(3).unwrap();
+        fill(&mut p, c, 3);
+        assert!(p.page(a)[HEADER..].iter().all(|&x| x == 1));
+        p.unpin(a);
+    }
+
+    #[test]
+    fn a_damaged_page_is_refused_and_not_cached() {
+        let dev: Arc<dyn BlockDev> = Arc::new(MemDev::new(64 * PAGE as u64));
+        let mut p = Pool::new(dev.clone(), 1, 4);
+        let f = p.create(5).unwrap();
+        fill(&mut p, f, 9);
+        p.flush().unwrap();
+        p.forget(5);
+        let mut blk = AlignedBuf::zeroed(PAGE);
+        dev.read(5 * PAGE as u64, &mut blk[..PAGE]).unwrap();
+        blk[2000] ^= 0x40;
+        dev.write(5 * PAGE as u64, &blk[..PAGE]).unwrap();
+        assert!(matches!(p.get(5), Err(EngineError::Corrupt(_))));
+        assert_eq!(p.cached().0, 0);
+        // Another tree's seed can't read it either.
+        let mut other = Pool::new(dev, 2, 4);
+        assert!(other.get(5).is_err());
+    }
+
+    /// Random creates, reads, changes, forgets and flushes on a small pool,
+    /// against a model of what each page holds and what the device holds.
+    #[test]
+    fn the_pool_matches_a_model() {
+        let mut x = 0x9e37_79b9u64;
+        let mut next = |m: u64| {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (x >> 33) % m
+        };
+        let mut p = pool(8);
+        let mut now: HashMap<u64, u8> = HashMap::new();
+        let mut on_dev: HashMap<u64, u8> = HashMap::new();
+        // A pool of dirty pages only is flushed first, as a checkpoint
+        // would be.
+        fn room(p: &mut Pool, now: &HashMap<u64, u8>, on_dev: &mut HashMap<u64, u8>) {
+            if p.cached().1 >= 8 {
+                p.flush().unwrap();
+                on_dev.extend(now.iter().map(|(&k, &v)| (k, v)));
+            }
+        }
+        for step in 0..20_000u64 {
+            let pno = 1 + next(40);
+            let v = step as u8;
+            match next(5) {
+                0 if !now.contains_key(&pno) => {
+                    room(&mut p, &now, &mut on_dev);
+                    let f = p.create(pno).unwrap();
+                    fill(&mut p, f, v);
+                    now.insert(pno, v);
+                }
+                1 if now.contains_key(&pno) => {
+                    if on_dev.get(&pno) != now.get(&pno) {
+                        assert!(p.table.contains_key(&pno), "a dirty page left the pool");
+                    }
+                    room(&mut p, &now, &mut on_dev);
+                    let f = p.get(pno).unwrap();
+                    assert!(
+                        p.page(f)[HEADER..].iter().all(|&b| b == now[&pno]),
+                        "step {step}"
+                    );
+                }
+                2 if now.contains_key(&pno) => {
+                    room(&mut p, &now, &mut on_dev);
+                    let f = p.get(pno).unwrap();
+                    fill(&mut p, f, v);
+                    now.insert(pno, v);
+                }
+                3 => {
+                    p.flush().unwrap();
+                    on_dev.extend(now.iter().map(|(&k, &v)| (k, v)));
+                }
+                4 if now.contains_key(&pno) => {
+                    // Dropped unwritten changes leave what the device has.
+                    p.forget(pno);
+                    match on_dev.get(&pno) {
+                        Some(&d) => now.insert(pno, d),
+                        None => now.remove(&pno),
+                    };
+                }
+                _ => {}
+            }
+        }
+        p.flush().unwrap();
+        for (pno, v) in &now {
+            let f = p.get(*pno).unwrap();
+            assert!(p.page(f)[HEADER..].iter().all(|b| b == v), "page {pno}");
+        }
+        assert!(p.stats().evictions > 100, "{:?}", p.stats());
+    }
+}

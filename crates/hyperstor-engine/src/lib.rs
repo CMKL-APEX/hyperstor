@@ -14,6 +14,7 @@ pub mod index;
 pub mod leaf;
 pub mod probe;
 pub mod shard;
+pub mod tree;
 pub mod types;
 
 pub use align::{AlignedBuf, BLOCK, WriteBuf};
