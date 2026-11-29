@@ -314,7 +314,7 @@ thread_local! {
 }
 
 fn open_shard(d: &Arc<dyn BlockDev>) -> Result<Shard, EngineError> {
-    open(d).map(|(_, mut v)| {
+    open(d).and_then(|(_, mut v)| {
         let mut sh = v.pop().unwrap();
         // Tiny slices: fuzzy checkpoints span many commit rounds, so power
         // is lost in the middle of them.
@@ -338,10 +338,13 @@ fn open_shard(d: &Arc<dyn BlockDev>) -> Result<Shard, EngineError> {
         if !CONVERT.with(|c| c.get()) {
             assert_eq!(sh.has_tree(), TREE.with(|f| f.get()), "the shard's format");
         }
-        if let Err(e) = sh.check_tree_space() {
-            panic!("after open: {e}");
+        match sh.check_tree_space() {
+            Ok(()) => Ok(sh),
+            // The device failed under the check (power is lost on purpose
+            // during some opens): an open that didn't finish.
+            Err(e) if e.contains("I/O error") => Err(EngineError::Io(std::io::Error::other(e))),
+            Err(e) => panic!("after open: {e}"),
         }
-        sh
     })
 }
 

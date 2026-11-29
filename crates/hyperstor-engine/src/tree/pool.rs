@@ -42,6 +42,9 @@ struct Frame {
     pins: u32,
     /// Set on each use; the clock hand clears it before evicting.
     used: bool,
+    /// Taken by [`Pool::take_dirty`] and not yet known written: kept, so
+    /// nothing reads the page back from the device before it is there.
+    writing: bool,
 }
 
 /// Counters, for tests and gauges.
@@ -94,7 +97,7 @@ impl Pool {
         let mut kept = Vec::with_capacity(self.capacity);
         let mut over = self.frames.len() - self.capacity;
         for fr in std::mem::take(&mut self.frames) {
-            if fr.pno.is_none() || (over > 0 && !fr.dirty && fr.pins == 0) {
+            if fr.pno.is_none() || (over > 0 && !fr.dirty && !fr.writing && fr.pins == 0) {
                 if let Some(p) = fr.pno {
                     self.table.remove(&p);
                     self.stats.evictions += 1;
@@ -240,6 +243,36 @@ impl Pool {
         Ok(at.len())
     }
 
+    /// Seals every dirty page and returns copies of them to write, by byte
+    /// offset, marking them clean (HS22 X4b, D444): the caller writes them
+    /// with a commit round, before anything reads the pool again.
+    pub fn take_dirty(&mut self) -> Vec<(u64, AlignedBuf)> {
+        let seed = self.seed;
+        let mut out = Vec::new();
+        for fr in self.frames.iter_mut() {
+            if let (Some(pno), true) = (fr.pno, fr.dirty) {
+                page::seal(&mut fr.buf[..PAGE], pno, seed);
+                out.push((pno * PAGE as u64, AlignedBuf::from_slice(&fr.buf[..PAGE])));
+                fr.dirty = false;
+                fr.writing = true;
+            }
+        }
+        self.dirty = 0;
+        self.stats.writes += out.len() as u64;
+        if self.frames.len() > self.capacity {
+            self.set_capacity(self.capacity);
+        }
+        out
+    }
+
+    /// The pages [`Pool::take_dirty`] gave out are on the device: they may
+    /// be evicted again.
+    pub fn written(&mut self) {
+        for fr in self.frames.iter_mut() {
+            fr.writing = false;
+        }
+    }
+
     fn install(&mut self, f: usize, pno: u64, dirty: bool) {
         if dirty {
             self.dirty += 1;
@@ -249,6 +282,7 @@ impl Pool {
         fr.dirty = dirty;
         fr.used = true;
         fr.pins = 0;
+        fr.writing = false;
         self.table.insert(pno, f);
     }
 
@@ -266,6 +300,7 @@ impl Pool {
                 dirty: false,
                 pins: 0,
                 used: false,
+                writing: false,
             });
             return Ok(self.frames.len() - 1);
         }
@@ -274,7 +309,7 @@ impl Pool {
             let f = self.hand;
             self.hand = (self.hand + 1) % self.frames.len();
             let fr = &mut self.frames[f];
-            if fr.pins > 0 || fr.dirty {
+            if fr.pins > 0 || fr.dirty || fr.writing {
                 continue;
             }
             if fr.used {
@@ -296,6 +331,7 @@ impl Pool {
             dirty: false,
             pins: 0,
             used: false,
+            writing: false,
         });
         Ok(self.frames.len() - 1)
     }
@@ -377,6 +413,39 @@ mod tests {
         // Another tree's seed can't read it either.
         let mut other = Pool::new(dev, 2, 4);
         assert!(other.get(5).is_err());
+    }
+
+    /// D444: pages handed out to be written with a round stay in the pool
+    /// until they are known written: a page read back before then would be
+    /// the old one.
+    #[test]
+    fn pages_being_written_are_not_evicted_until_written() {
+        let mut p = pool(2);
+        for pno in [1, 2] {
+            let f = p.create(pno).unwrap();
+            fill(&mut p, f, pno as u8);
+        }
+        let w = p.take_dirty();
+        assert_eq!(w.len(), 2);
+        assert_eq!(p.cached(), (2, 0));
+        // Both being written: a new page goes past the pool's size.
+        let f = p.create(3).unwrap();
+        fill(&mut p, f, 3);
+        assert_eq!(p.stats().overflows, 1);
+        assert!(p.table.contains_key(&1) && p.table.contains_key(&2));
+        // Written: evictable again.
+        p.dev
+            .write_batch(&w.iter().map(|(o, b)| (*o, &b[..])).collect::<Vec<_>>())
+            .unwrap();
+        p.written();
+        p.flush().unwrap();
+        let f = p.create(4).unwrap();
+        fill(&mut p, f, 4);
+        assert_eq!(p.stats().overflows, 1, "evicted, not grown");
+        for pno in [1, 2] {
+            let f = p.get(pno).unwrap();
+            assert!(p.page(f)[HEADER..].iter().all(|&b| b == pno as u8));
+        }
     }
 
     /// Random creates, reads, changes, forgets and flushes on a small pool,

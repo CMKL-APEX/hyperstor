@@ -1844,6 +1844,7 @@ spec = ["08-engine.md §7.6", "D415", "D442", "D443"]
 status = "partial"
 tests = [
     "engine::a_small_index_cache_evicts_and_checkpoints_and_loses_nothing",
+    "hyperstor_engine::tree::pool::tests::pages_being_written_are_not_evicted_until_written",
 ]
 
 [[milestone]]

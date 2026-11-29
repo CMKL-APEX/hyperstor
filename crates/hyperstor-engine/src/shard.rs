@@ -675,6 +675,11 @@ pub struct Shard {
     /// directory (dropped with it if it is abandoned).
     staged: Vec<(u64, AlignedBuf)>,
     staged_ckpt: Vec<(u64, AlignedBuf)>,
+    /// The trees' pages a checkpoint's start staged (D444): written with
+    /// the next round, before the superblock that names them, and kept
+    /// even when the checkpoint is abandoned, since the pages' cache has
+    /// let them go.
+    staged_tree: Vec<(u64, AlignedBuf)>,
     /// A checkpoint ready to be named.
     sealing: Option<Seal>,
     salt: u32,
@@ -1020,6 +1025,7 @@ impl Shard {
             pending_limit: PENDING_LIMIT,
             staged: Vec::new(),
             staged_ckpt: Vec::new(),
+            staged_tree: Vec::new(),
             sealing: None,
             salt: sup.salt,
             super_seq: sup.seq,
@@ -1689,6 +1695,16 @@ impl Shard {
         out
     }
 
+    /// The trees' staged pages are written: their cache may evict them.
+    fn trees_written(&mut self) {
+        if let Some(t) = &self.tree {
+            t.get().written();
+        }
+        if let Some(m) = &self.meta {
+            m.get().written();
+        }
+    }
+
     /// Whether a tree's dirty pages call for a checkpoint now (D442).
     fn tree_pressure(&self) -> bool {
         self.tree.as_ref().is_some_and(|t| t.get().pressure())
@@ -2175,6 +2191,7 @@ impl Shard {
             self.tail_lsn += round.nblocks;
             self.records += 1;
         }
+        self.trees_written();
         if let Some(seal) = round.seal {
             self.seal_done(seal);
         }
@@ -2330,6 +2347,7 @@ impl Shard {
         // checkpoint the round completes names it.
         let mut io: Vec<(u64, WriteBuf)> = std::mem::take(&mut self.staged)
             .into_iter()
+            .chain(std::mem::take(&mut self.staged_tree))
             .chain(std::mem::take(&mut self.staged_ckpt))
             .map(|(at, b)| (at, b.into()))
             .collect();
@@ -2762,6 +2780,7 @@ impl Shard {
     /// a flush. A failure poisons the shard.
     fn write_staged(&mut self) -> Result<(), EngineError> {
         let mut writes = std::mem::take(&mut self.staged);
+        writes.append(&mut self.staged_tree);
         writes.append(&mut self.staged_ckpt);
         let seal = self.sealing.take();
         let io: Vec<(u64, &[u8])> = writes.iter().map(|(o, b)| (*o, &b[..])).collect();
@@ -2779,6 +2798,9 @@ impl Shard {
                 .and_then(|()| self.dev.flush());
         }
         self.applying.clear();
+        if r.is_ok() {
+            self.trees_written();
+        }
         if let Err(e) = r {
             self.poisoned = true;
             return Err(e.into());
@@ -2810,6 +2832,16 @@ impl Shard {
     /// changes that take space are refused until a checkpoint completes.
     fn abandon_checkpoint(&mut self) {
         self.ckpt_stalled = true;
+        // The trees' staged pages go out anyway: their cache let them go.
+        if !self.staged_tree.is_empty() {
+            let w = std::mem::take(&mut self.staged_tree);
+            let io: Vec<(u64, &[u8])> = w.iter().map(|(o, b)| (*o, &b[..])).collect();
+            if self.dev.write_batch(&io).is_err() {
+                self.poisoned = true;
+            } else {
+                self.trees_written();
+            }
+        }
         // Pages not yet written go with it: their extents are free again.
         self.staged_ckpt.clear();
         let Some(f) = self.fuzzy.take() else { return };
@@ -3078,12 +3110,22 @@ impl Shard {
             cur: None,
             written: BTreeMap::new(),
             replaced,
+            // The trees as of here: their pages go with this round's
+            // writes, durable before the superblock that names them.
             tree_root: match &self.tree {
-                Some(t) => Some(t.get().checkpoint()?),
+                Some(t) => {
+                    let (root, w) = t.get().stage();
+                    self.staged_tree.extend(w);
+                    Some(root)
+                }
                 None => None,
             },
             meta_root: match &self.meta {
-                Some(m) => Some(m.get().checkpoint()?),
+                Some(m) => {
+                    let (root, w) = m.get().stage();
+                    self.staged_tree.extend(w);
+                    Some(root)
+                }
                 None => None,
             },
         });

@@ -92,6 +92,23 @@ impl Cow {
         }
     }
 
+    /// Ends a checkpoint interval without writing (D444): returns the
+    /// changed pages to write, which a commit round makes durable before
+    /// the superblock that records the new roots; [`Cow::durable`] once it
+    /// is.
+    pub fn stage(&mut self) -> Vec<(u64, crate::AlignedBuf)> {
+        let w = self.pool.take_dirty();
+        self.pending.append(&mut self.retired);
+        self.fresh.clear();
+        self.generation = self.generation.wrapping_add(1);
+        w
+    }
+
+    /// The pages [`Cow::stage`] gave out are written.
+    pub fn written(&mut self) {
+        self.pool.written();
+    }
+
     /// Writes every changed page and makes them durable. The caller then
     /// records the new roots durably and calls [`Cow::durable`].
     pub fn checkpoint(&mut self) -> Result<usize, EngineError> {
