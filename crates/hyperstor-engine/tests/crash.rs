@@ -321,6 +321,9 @@ fn open_shard(d: &Arc<dyn BlockDev>) -> Result<Shard, EngineError> {
         }
         sh.set_discard(true);
         assert_eq!(sh.has_tree(), TREE.with(|f| f.get()), "the shard's format");
+        if let Err(e) = sh.check_tree_space() {
+            panic!("after open: {e}");
+        }
         sh
     })
 }

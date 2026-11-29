@@ -110,6 +110,16 @@ pub enum ROp {
     /// Moves object `src` here whole ([`crate::Op::Take`]), freeing what
     /// this object mapped before; nothing if `src` is gone.
     Take(ObjKey),
+    /// Drops every entry of object number `n` from the shard's tree and
+    /// frees their blocks (HS22): logged before a delete of an object in
+    /// the tree, so replay drops its entries even when the checkpoint no
+    /// longer has the object.
+    Drop(u64),
+    /// The object's number in the shard's tree from here on (HS22): logged
+    /// at the start of each of its lists and before an op that creates
+    /// it, so replay gives it the number it had, whatever incarnation of
+    /// it a fuzzy checkpoint holds.
+    Number(u64),
 }
 
 /// One list's resolved operations.
@@ -226,6 +236,35 @@ impl Index {
         let (policy, base) = (self.policy, self.base);
         self.touch(key);
         {
+            if let ROp::Number(n) = op {
+                let Some(t) = self.tree.clone() else {
+                    return;
+                };
+                let r = crate::tree::TreeRef {
+                    number: *n,
+                    tree: Some(t),
+                };
+                match self.objects.get_mut(key) {
+                    Some(o) => o.blocks = BlockMap::Tree(r),
+                    None => {
+                        self.objects.insert(
+                            key.clone(),
+                            Object {
+                                blocks: BlockMap::Tree(r),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+                self.next_number = self.next_number.max(n + 1);
+                return;
+            }
+            if let ROp::Drop(n) = op {
+                if let Some(t) = &self.tree {
+                    fx.free(t.run(|m| m.unmap(*n, 0, crate::tree::mapleaf::MAX_BLOCK + 1)));
+                }
+                return;
+            }
             if let ROp::Delete = op {
                 if let Some(mut o) = self.objects.remove(key) {
                     fx.free(o.blocks.clear());
@@ -254,7 +293,7 @@ impl Index {
             }
             let o = self.objects.get_mut(key).expect("inserted above");
             match op {
-                ROp::Delete | ROp::Take(_) => unreachable!(),
+                ROp::Delete | ROp::Take(_) | ROp::Drop(_) | ROp::Number(_) => unreachable!(),
                 ROp::SetSize(s) => o.size = *s,
                 ROp::Map { lb, pblock, crcs } => {
                     // Replayed over a fuzzy checkpoint that already has
@@ -345,7 +384,7 @@ impl Index {
                 ROp::SetRevision(r) => o.revision = *r,
                 ROp::Forget { lb, n } => {
                     // Now another object's: not freed.
-                    let _ = o.unmap(*lb, *n);
+                    o.blocks.forget(*lb, *n);
                     o.blocks.rebalance(&policy, base, *n);
                 }
             }
@@ -379,6 +418,15 @@ impl Index {
             if !keep {
                 fx.pending.remove(&pb);
             }
+        }
+    }
+
+    /// The number of object `key`'s entries in the shard's tree, if it has
+    /// any (HS22).
+    pub fn number_of(&self, key: &ObjKey) -> Option<u64> {
+        match &self.objects.get(key)?.blocks {
+            BlockMap::Tree(t) => Some(t.number),
+            _ => None,
         }
     }
 
@@ -562,6 +610,12 @@ impl ROp {
                 e.u8(14);
                 src.encode(e);
             }
+            ROp::Drop(n) => {
+                e.u8(15).u64(*n);
+            }
+            ROp::Number(n) => {
+                e.u8(16).u64(*n);
+            }
         }
     }
 
@@ -611,6 +665,8 @@ impl ROp {
                 n: d.u64()?,
             },
             14 => ROp::Take(ObjKey::decode(d)?),
+            15 => ROp::Drop(d.u64()?),
+            16 => ROp::Number(d.u64()?),
             v => {
                 return Err(DecodeError::Invalid {
                     field: "resolved op",

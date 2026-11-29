@@ -26,6 +26,9 @@ pub struct Root {
     pub height: u8,
     /// The checksum table.
     pub crcs: Radix,
+    /// The bitmap of blocks the tree maps (D412): one bit a physical
+    /// block, set while an item maps it.
+    pub used: Radix,
     /// The generation the next pages are written with.
     pub generation: u32,
 }
@@ -49,6 +52,7 @@ pub struct MapTree {
     root: u64,
     height: u8,
     crcs: Radix,
+    used: Radix,
 }
 
 impl MapTree {
@@ -67,6 +71,7 @@ impl MapTree {
             frames,
             Root {
                 crcs: Radix::new(blocks),
+                used: Radix::bitmap(blocks),
                 ..Default::default()
             },
         )
@@ -85,6 +90,7 @@ impl MapTree {
             root: root.tree,
             height: root.height,
             crcs: root.crcs,
+            used: root.used,
         }
     }
 
@@ -173,7 +179,7 @@ impl MapTree {
             return Ok(Vec::new());
         }
         self.crcs.set(&mut self.cow, physical, crcs)?;
-        self.edit(
+        let freed = self.edit(
             object,
             block,
             crcs.len() as u64,
@@ -181,7 +187,10 @@ impl MapTree {
                 physical,
                 crcs: Some(crcs.to_vec()),
             }),
-        )
+        )?;
+        self.used
+            .set_bits(&mut self.cow, physical, crcs.len() as u64, true)?;
+        Ok(freed)
     }
 
     /// Makes `[block, block + count)` of `object` read as zeros, with no
@@ -204,6 +213,14 @@ impl MapTree {
         count: u64,
     ) -> Result<Vec<(u64, u64)>, EngineError> {
         self.edit(object, block, count, None)
+    }
+
+    /// Drops `[block, block + count)` of `object` without freeing its
+    /// blocks: they now belong to another object, which maps them (an
+    /// absorb's `Forget`). The bitmap keeps them.
+    pub fn forget(&mut self, object: u64, block: u64, count: u64) -> Result<(), EngineError> {
+        self.edit_keeping(object, block, count, None, true)
+            .map(|_| ())
     }
 
     /// Every item of `object`, in order.
@@ -250,6 +267,12 @@ impl MapTree {
         Ok(out)
     }
 
+    /// The blocks the tree maps, from its bitmap (D412): what opening a
+    /// shard reads instead of every leaf.
+    pub fn used_runs(&mut self) -> Result<Vec<(u64, u64)>, EngineError> {
+        self.used.bit_runs(&mut self.cow)
+    }
+
     /// The checksum the table holds for physical block `p` (D434).
     pub fn table_crc(&mut self, p: u64) -> Result<u32, EngineError> {
         self.crcs.get(&mut self.cow, p)
@@ -282,6 +305,19 @@ impl MapTree {
         lo: u64,
         count: u64,
         what: Option<What>,
+    ) -> Result<Vec<(u64, u64)>, EngineError> {
+        self.edit_keeping(object, lo, count, what, false)
+    }
+
+    /// [`MapTree::edit`], leaving the bitmap's bits for what it drops when
+    /// `keep`.
+    fn edit_keeping(
+        &mut self,
+        object: u64,
+        lo: u64,
+        count: u64,
+        what: Option<What>,
+        keep: bool,
     ) -> Result<Vec<(u64, u64)>, EngineError> {
         let hi = lo + count;
         if hi > MAX_BLOCK + 1 {
@@ -348,6 +384,11 @@ impl MapTree {
             start = end;
         }
         self.collapse()?;
+        if !keep {
+            for &(p, n) in &freed {
+                self.used.set_bits(&mut self.cow, p, n, false)?;
+            }
+        }
         Ok(freed)
     }
 
@@ -515,6 +556,7 @@ impl MapTree {
             tree: self.root,
             height: self.height,
             crcs: self.crcs,
+            used: self.used,
             generation: self.cow.generation,
         }
     }
@@ -550,6 +592,7 @@ impl MapTree {
             }
         }
         self.crcs.pages(&mut self.cow, &mut out)?;
+        self.used.pages(&mut self.cow, &mut out)?;
         Ok(out)
     }
 }
@@ -765,6 +808,21 @@ mod tests {
                     durable = (root, model.clone());
                     t.durable();
                     checkpoints += 1;
+                    // The bitmap holds exactly the blocks mapped (D412).
+                    let bits: BTreeSet<u64> = t
+                        .used_runs()
+                        .unwrap()
+                        .into_iter()
+                        .flat_map(|(p, n)| p..p + n)
+                        .collect();
+                    let mapped: BTreeSet<u64> = model
+                        .values()
+                        .filter_map(|m| match m {
+                            M::Mapped(p, _) => Some(*p),
+                            M::Zero => None,
+                        })
+                        .collect();
+                    assert_eq!(bits, mapped, "seed {seed} step {step}: the bitmap");
                     // Every page is in use by the tree or free, never both.
                     let used: BTreeSet<u64> = t.pages().unwrap().into_iter().collect();
                     let f = free.borrow();
