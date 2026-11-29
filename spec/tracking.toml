@@ -1808,8 +1808,15 @@ tests = [
 
 [[milestone.item]]
 what = "X1: the copy-on-write B+tree for block maps on its own, with range and packed leaves, CRC pages and checkpoints as new roots, tested against a model with crashes"
-spec = ["08-engine.md §7.6", "D408", "D409", "D410"]
-status = "planned"
+spec = ["08-engine.md §7.6", "D408", "D409", "D410", "D434"]
+status = "done"
+tests = [
+    "hyperstor_engine::tree::mapleaf::tests::ranges_zeros_and_objects_round_trip",
+    "hyperstor_engine::tree::mapleaf::tests::a_fragmented_stretch_is_packed_with_its_checksums",
+    "hyperstor_engine::tree::mapleaf::tests::a_full_leaf_fits_and_one_more_entry_does_not",
+    "hyperstor_engine::tree::map::tests::the_tree_matches_a_model_across_crashes",
+    "hyperstor_engine::tree::map::tests::a_large_object_splits_into_leaves_and_levels_and_reads_back",
+]
 
 [[milestone.item]]
 what = "X2: the tree in the shard behind a new incompatible format flag, with log replay into it, bitmap free space, 64-bit blocks and a conversion an operator asks for"
