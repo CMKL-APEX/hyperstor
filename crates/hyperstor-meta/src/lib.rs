@@ -522,9 +522,6 @@ pub enum Admin {
     /// Whether this member leads: `Ok`, or why not (with the leader's
     /// map service address when known).
     Leads(hyperstor_reactor::chan::OneSender<Result<(), String>>),
-    /// The shard format each device reported to this member, if it leads
-    /// (D274).
-    DeviceFormats(hyperstor_reactor::chan::OneSender<BTreeMap<u32, u8>>),
     /// The bytes on each of the pool's PGs' primaries (D155), unless the
     /// reports are still at version `since` (`None`); only the leader has
     /// them.
@@ -1305,8 +1302,8 @@ pub type DeviceSpace = BTreeMap<u32, (u64, u64)>;
 const TIB: f64 = (1u64 << 40) as f64;
 
 /// What only the leader knows, for `GetStatus` (I197): how long ago each
-/// node was last heard from, scrub's unrepaired PGs, flapping nodes and
-/// each device's space.
+/// node was last heard from, scrub's unrepaired PGs, flapping nodes,
+/// each device's space and each device's shard format (#497).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LeaderView {
     pub heard: BTreeMap<u32, Duration>,
@@ -1316,6 +1313,8 @@ pub struct LeaderView {
     pub stuck: Stuck,
     /// Devices whose drives aren't answering, with their notes (#369).
     pub drives: Vec<(u32, String)>,
+    /// The shard format each device reported (D274, #497).
+    pub formats: BTreeMap<u32, u8>,
 }
 
 /// How long a follower keeps the leader's view: `GetStatus` is polled
@@ -1996,6 +1995,7 @@ impl Meta {
             space: self.space.borrow().clone(),
             stuck: self.stuck_now(now),
             drives: self.drives_not_answering(),
+            formats: self.device_formats(),
         }
     }
 
@@ -2041,7 +2041,12 @@ impl Meta {
                 Ok((hyperstor_proto::Msg::DriveStateOk { drives }, _)) => drives,
                 _ => Vec::new(),
             };
-            Some((state, stuck, drives))
+            // And formats (#497): a leader from before shows none.
+            let formats = match c.call(&hyperstor_proto::Msg::FormatState, &[]).await {
+                Ok((hyperstor_proto::Msg::FormatStateOk { formats }, _)) => formats,
+                _ => Vec::new(),
+            };
+            Some((state, stuck, drives, formats))
         };
         let Ok(Some((
             (
@@ -2055,6 +2060,7 @@ impl Meta {
             ),
             stuck,
             drives,
+            formats,
         ))) = hyperstor_reactor::time::timeout(LEADER_VIEW_FOR, asked).await
         else {
             return None;
@@ -2072,6 +2078,7 @@ impl Meta {
             space: space.into_iter().map(|(d, t, f)| (d, (t, f))).collect(),
             stuck,
             drives,
+            formats: formats.into_iter().collect(),
         };
         *self.leader_view.borrow_mut() = Some((Instant::now(), v.clone()));
         Some(v)
@@ -3690,9 +3697,6 @@ impl Meta {
                 } => {
                     let _ = reply.send(self.clone().scrub_now(pool, pgs, deep, since, cancel));
                 }
-                Admin::DeviceFormats(reply) => {
-                    let _ = reply.send(self.device_formats());
-                }
                 Admin::Leads(reply) => {
                     let _ = reply.send(if self.leads() {
                         Ok(())
@@ -5263,6 +5267,7 @@ impl Meta {
                     | Msg::Stuck { .. }
                     | Msg::StuckState
                     | Msg::DriveState
+                    | Msg::FormatState
                     | Msg::ScrubAges { .. }
                     | Msg::PgUsage { .. }
                     | Msg::PerfReport { .. }
@@ -5471,6 +5476,9 @@ impl Meta {
             },
             Ok(Msg::DriveState) => Msg::DriveStateOk {
                 drives: self.drives_not_answering(),
+            },
+            Ok(Msg::FormatState) => Msg::FormatStateOk {
+                formats: self.device_formats().into_iter().collect(),
             },
             Ok(Msg::LeaderState) => {
                 let v = self.own_view(Instant::now());
@@ -8036,7 +8044,7 @@ mod tests {
 
     /// I197: a follower's view of what only the leader knows comes from
     /// the leader over the map protocol, kept a second; with no leader,
-    /// none.
+    /// none. Devices' shard formats too (#497).
     #[test]
     fn a_follower_asks_the_leader_for_its_view() {
         use hyperstor_proto::*;
@@ -8050,6 +8058,11 @@ mod tests {
             free_bytes: 1 << 29,
         }));
         leader.inconsistent.borrow_mut().insert((1, 2), 3);
+        let formatted = *leader.map.borrow().devices.keys().next().unwrap();
+        leader.handle(Ok(Msg::DeviceFormat {
+            device: formatted,
+            format: 4,
+        }));
         let (commits, _committed) = tokio::sync::mpsc::unbounded_channel::<replica::Commit>();
         let f = Meta::replicated(map(), Duration::from_millis(200), commits);
         block_on(async move {
@@ -8065,6 +8078,7 @@ mod tests {
             assert_eq!(v.space.get(&7), Some(&(1 << 30, 1 << 29)));
             assert_eq!(v.inconsistent.get(&(1, 2)), Some(&3));
             assert!(v.heard[&1] < Duration::from_secs(1), "{v:?}");
+            assert_eq!(v.formats.get(&formatted), Some(&4), "{v:?}");
             // Kept a second: a change on the leader shows after.
             leader.handle(Ok(Msg::DeviceSpace {
                 device: 7,
