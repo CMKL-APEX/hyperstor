@@ -3405,3 +3405,4 @@ blocks in 950 runs) were asked with `hsctl device upgrade --device D
    devices: formats reported by nodes are kept only by the leader
    (D274), while the ask (`>4`) is in the replicated map, so a follower
    shows `>4` until the conversion and blank after. The leader shows 4.
+   Fixed by #497 (I485): a follower asks the leader for the formats.
