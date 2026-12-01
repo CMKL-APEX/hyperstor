@@ -3312,3 +3312,95 @@ checksums in pages of their own (1.11 GiB per TiB, D409):
 3. **Packing pays where disks fragment**: the most fragmented device
    (28 blocks a run) takes 0.41 bytes a block packed against 0.60 as
    ranges, 32% less; the least fragmented gains nothing.
+
+## 2026-12-02: The on-device index against today's block maps, and the pilot's first converted node (HS22 X4d, #486)
+
+Question: what does the on-device index (D433–D445) cost in throughput,
+latency and memory against the block maps in RAM, and what did
+converting the pilot's node 2 change?
+
+### The engine alone, on the same disk
+
+Host: one AMD EPYC 9124 (16 cores), WD_BLACK SN770 1 TB (a consumer
+NVMe drive, the filesystem holding node 2's device files), Linux 7.0.
+Command, once per layout:
+
+```sh
+HS_BENCH_SECS=5 HS_BENCH_OBJECTS=2048 [HS_BENCH_INDEX=tree [HS_INDEX_CACHE_MIB=1]] \
+  hyperstor-bench engine <file> 16
+```
+
+8 GiB of 4 MiB objects written in 1 MiB pieces, then the overwrites and
+reads of the engine suite over them, one shard, one thread, every call
+synchronous. "Tree" is the default cache (256 MiB, more than this
+index); "1 MiB cache" makes most index pages come from the drive.
+
+| Test | Runs ops/s | Tree ops/s | Tree, 1 MiB cache | Runs p50 / p99 µs | Tree p50 / p99 µs | 1 MiB cache p50 / p99 µs |
+|---|---|---|---|---|---|---|
+| 1 MiB writes, new extents, QD1 | 2,218 | 2,005 (−10%) | 1,932 | 421 / 873 | 474 / 923 | 474 / 1,947 |
+| 4 KiB overwrites, batch 1 | 5,591 | 3,986 (−29%) | 3,025 | 169 / 218 | 237 / 365 | 305 / 1,048 |
+| 4 KiB overwrites, batch 8 | 34,120 | 16,272 (−52%) | 4,879 | 188 / 270 | 471 / 683 | 1,488 / 3,852 |
+| 4 KiB overwrites, batch 32 | 71,509 | 21,922 (−69%) | 5,374 | 284 / 422 | 1,406 / 2,249 | 5,932 / 6,723 |
+| 4 KiB overwrites, batch 128 | 99,092 | 23,880 (−76%) | 6,465 | 684 / 1,088 | 5,250 / 6,516 | 19,658 / 24,775 |
+| 64 KiB overwrites, batch 1 | 4,832 | 4,027 (−17%) | 2,613 | 194 / 301 | 232 / 426 | 352 / 1,211 |
+| 64 KiB overwrites, batch 32 | 14,317 | 10,512 (−27%) | 4,623 | 2,141 / 3,559 | 2,920 / 5,573 | 6,664 / 13,957 |
+| 4 KiB random reads, QD1 | 17,203 | 18,956 (+10%) | 6,730 | 56 / 117 | 52 / 63 | 152 / 181 |
+| 128 KiB random reads, QD1 | 6,751 | 5,321 (−21%) | 2,611 | 140 / 276 | 185 / 255 | 366 / 593 |
+| 1 MiB random reads, QD1 | 1,597 | 1,083 (−32%) | 556 | 614 / 860 | 919 / 1,095 | 1,787 / 2,298 |
+
+| | Runs | Tree | Tree, 1 MiB cache |
+|---|---|---|---|
+| Process memory after the suite | +62 MiB | +99 MiB (24 MiB of it dirty index pages) | +15 MiB |
+| Index cache hits / reads from the drive | – | 37.7 M / 0 | 14.6 M / 401 k |
+| Checkpoint after the suite | 10 ms | 26 ms | 1 ms |
+| Open after it | 343 ms | 395 ms | 360 ms |
+
+1. **Small overwrites are where the tree costs: 29% fewer at batch 1,
+   76% fewer at batch 128**, where the tree stops near 24,000 writes a
+   second, about 40 µs of CPU a write. Each write decodes the whole
+   leaf it changes, edits it and encodes it again
+   (`tree/map.rs`, `edit_keeping`), and sets its checksum and bitmap
+   bits page by page; with 8 GiB overwritten at random the leaves are
+   packed and full. Editing leaves in place is the fix, and needs no
+   format change.
+2. **Large reads are 21–32% slower** because ranges keep their
+   checksums in the table (D434) and a read looks each block's up on its
+   own: 256 descents of the table for 1 MiB (`MapTree::lookup`). One
+   descent per table page would make it a few; no format change.
+3. **4 KiB reads are no slower** (52 against 56 µs p50, p99 63 against
+   117): with the index cached, the drive's read dominates; the
+   difference in p99 is within this consumer drive's noise.
+4. **An index larger than its cache costs a drive read per miss**:
+   4 KiB reads 152 µs instead of 52 with a 1 MiB cache. The default
+   256 MiB holds the index of about 210 GiB of data at D408's
+   1.17 GiB per TiB; the pilot's 3.5 TiB drives would hold about 4 GiB
+   of index, so random reads over a whole drive would miss.
+5. Memory here is not the tree's case: 8 GiB of data takes little RAM
+   as runs. Its saving is on large, fragmented devices (2026-11-29:
+   4.30 GiB per TiB in RAM against a bounded cache).
+6. An earlier run on an 8 GiB file that the 8 GiB fill nearly filled
+   gave overwrite rates of 1.6 M a second and failed its reads; it is
+   discarded.
+
+### The pilot's node 2, converted (2026-12-01 22:04 UTC)
+
+Node 2's two 63 GiB file devices (3.3 GiB of data each, about 850,000
+blocks in 950 runs) were asked with `hsctl device upgrade --device D
+--index tree` and converted at a restart of the node.
+
+| | Before (runs) | After (tree) |
+|---|---|---|
+| Conversion at open | – | 111 ms and 152 ms |
+| Device open | 6,755 and 6,854 ms | 6,720 and 6,760 ms |
+| Node resident memory | 78 MiB (after 4 h 40 min) | 55 MiB (after 1 h) |
+| Index cache | – | 3.7 and 4.8 MiB, no reads from the drive |
+| Node down while restarting | | about 15 s; health ok 18 s after the start |
+
+1. **Converting is quick**: 111–152 ms for 3.3 GiB of data; the open
+   time is the same, so most of the 6.7 s is not the index.
+2. The devices take no requests yet (none of their PGs is primary with
+   traffic), so the pilot shows nothing about I/O; the engine figures
+   above stand for it.
+3. `hsctl nodes` showed a blank FORMAT for the two devices for a while
+   after the restart, then 4: the leader's table of formats had no entry
+   until the node's report came through.
