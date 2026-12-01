@@ -3401,6 +3401,7 @@ blocks in 950 runs) were asked with `hsctl device upgrade --device D
 2. The devices take no requests yet (none of their PGs is primary with
    traffic), so the pilot shows nothing about I/O; the engine figures
    above stand for it.
-3. `hsctl nodes` showed a blank FORMAT for the two devices for a while
-   after the restart, then 4: the leader's table of formats had no entry
-   until the node's report came through.
+3. `hsctl nodes` asked of a follower shows a blank FORMAT for the two
+   devices: formats reported by nodes are kept only by the leader
+   (D274), while the ask (`>4`) is in the replicated map, so a follower
+   shows `>4` until the conversion and blank after. The leader shows 4.
