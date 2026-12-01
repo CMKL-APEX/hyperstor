@@ -469,13 +469,18 @@ message Device {
   string fullness = 11;
   // Its endpoints on other networks (D207).
   repeated Endpoint endpoints = 12;
-  // Its shard format (1, or 2 for v0.0.8's), from its last report to the
-  // leader; absent on another member, before a report, or from a node
-  // before v0.0.8 (04-decisions.md D274).
+  // Its shard format (1, 2 for v0.0.8's, 3 or 4 with the on-device index:
+  // 4 its final layout, HS22), from its last report to the leader; absent
+  // on another member, before a report, or from a node before v0.0.8
+  // (04-decisions.md D274).
   optional uint32 format = 13;
   // An operator asked for it to be converted (UpgradeDevices); its node
   // converts it at its next start.
   bool upgrade_asked = 14 [json_name = "upgrade_asked"];
+  // An operator asked for it to be converted to the on-device index
+  // (UpgradeDevices with index "tree"); its node converts it at its next
+  // start (D445).
+  bool tree_asked = 15 [json_name = "tree_asked"];
 }
 
 message Pool {
@@ -929,6 +934,10 @@ message UpgradeDevicesRequest {
   // The devices to convert; with all, every device.
   repeated uint32 devices = 1;
   bool all = 2;
+  // What to convert to: empty or "runs" for v0.0.8's shard format
+  // (D274), "tree" for the on-device index (HS22 X4c, D445), which
+  // converts to v0.0.8's format first where needed.
+  string index = 3;
 }
 
 message UpgradeDevicesResponse {

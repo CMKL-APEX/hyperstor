@@ -1108,6 +1108,7 @@ pub fn status(
                         kind: map.kinds.get(&d.id).map_or("", |k| k.name()).into(),
                         class_fixed: map.fixed_classes.contains(&d.id),
                         upgrade_asked: map.upgrades.contains(&d.id),
+                        tree_asked: map.tree_upgrades.contains(&d.id),
                         endpoints: map
                             .endpoints
                             .get(&d.id)
@@ -2523,10 +2524,22 @@ impl ClusterService for Api {
         req: ServiceRequest<'_, pb::UpgradeDevicesRequest>,
     ) -> ServiceResult<pb::UpgradeDevicesResponse> {
         let devices: Vec<u32> = req.devices.iter().copied().collect();
-        let target = if req.all {
-            "every device".to_string()
-        } else {
-            format!("devices {devices:?}")
+        let tree = match req.index {
+            "" | "runs" => false,
+            "tree" => true,
+            other => {
+                return Err(meta_error(
+                    format!("unknown index {other:?}: runs or tree"),
+                    ConnectError::invalid_argument,
+                    "invalid_argument",
+                ));
+            }
+        };
+        let target = match (req.all, tree) {
+            (true, false) => "every device".to_string(),
+            (true, true) => "every device, to the on-device index".to_string(),
+            (false, false) => format!("devices {devices:?}"),
+            (false, true) => format!("devices {devices:?}, to the on-device index"),
         };
         let who = self.authorize(&ctx, "UpgradeDevices", &target, true)?;
         let (reply, rx) = oneshot();
@@ -2534,6 +2547,7 @@ impl ClusterService for Api {
             .send(Admin::UpgradeDevices {
                 devices,
                 all: req.all,
+                tree,
                 reply,
             })
             .map_err(|_| ConnectError::unavailable("map service stopped"))?;

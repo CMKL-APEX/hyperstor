@@ -1524,23 +1524,41 @@ impl ShardState {
         // opens; the map service stops asking once it reports the format.
         // One without room for the checkpoint that converts it is left in
         // the first format, as it was, and opened so.
-        let opened = match client
-            .map()
-            .upgrades
-            .contains(&me)
-            .then(|| (std::time::Instant::now(), hyperstor_engine::upgrade(&dev)))
-        {
+        // HS22 X4c (D445): likewise to the on-device index, which converts
+        // to v0.0.8's format first where needed.
+        let (asked, tree) = {
+            let map = client.map();
+            if map.tree_upgrades.contains(&me) {
+                (true, true)
+            } else {
+                (map.upgrades.contains(&me), false)
+            }
+        };
+        let what = if tree {
+            "the on-device index"
+        } else {
+            "v0.0.8's shard format"
+        };
+        let opened = match asked.then(|| {
+            let t = std::time::Instant::now();
+            let r = if tree {
+                hyperstor_engine::convert_to_tree(&dev)
+            } else {
+                hyperstor_engine::upgrade(&dev)
+            };
+            (t, r)
+        }) {
             Some((t, Ok(r))) => {
                 eprintln!(
-                    "hyperstord: device {me}: converted to v0.0.8's shard format in {:?}",
+                    "hyperstord: device {me}: converted to {what} in {:?}",
                     t.elapsed()
                 );
                 r
             }
             Some((_, Err(EngineError::NoSpace))) => {
                 eprintln!(
-                    "hyperstord: device {me}: not converted to v0.0.8's shard format: no room to \
-                     rewrite its index; free space and restart the node"
+                    "hyperstord: device {me}: not converted to {what}: no room to rewrite its \
+                     index; free space and restart the node"
                 );
                 hyperstor_engine::open(&dev).map_err(refused)?
             }
@@ -1554,7 +1572,14 @@ impl ShardState {
                  the copy, and the fresh checkpoint wrote both again (D269)"
             );
         }
-        let format = if shard.is_v2() { 2 } else { 1 };
+        // 1, 2 (v0.0.8's), 3 (block maps in the tree, X2's layout) or 4 (the
+        // on-device index's final layout).
+        let format = match (shard.has_meta_tree(), shard.has_tree(), shard.is_v2()) {
+            (true, _, _) => 4,
+            (false, true, _) => 3,
+            (false, false, true) => 2,
+            _ => 1,
+        };
         shard.set_defer_max(defer.unwrap_or(0));
         shard.set_pending_limit(PENDING_BLOCKS);
         Ok(Rc::new(ShardState {

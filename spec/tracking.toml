@@ -1840,11 +1840,14 @@ tests = [
 
 [[milestone.item]]
 what = "X4: a memory budget with eviction, the head map for long version chains, and the pilot's devices converted"
-spec = ["08-engine.md §7.6", "D415", "D442", "D443"]
+spec = ["08-engine.md §7.6", "D415", "D442", "D443", "D445"]
 status = "partial"
 tests = [
     "engine::a_small_index_cache_evicts_and_checkpoints_and_loses_nothing",
     "hyperstor_engine::tree::pool::tests::pages_being_written_are_not_evicted_until_written",
+    "hyperstor_map::port_tests::devices_to_convert_to_the_tree_travel_only_while_asked",
+    "hyperstor_meta::tests::devices_convert_to_the_tree_until_they_report_format_4",
+    "cluster::devices_convert_to_the_tree_at_their_nodes_next_start",
 ]
 
 [[milestone]]

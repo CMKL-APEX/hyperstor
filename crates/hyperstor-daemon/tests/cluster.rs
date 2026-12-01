@@ -50,6 +50,10 @@ enum MetaCmd {
     /// Asks for every device to be converted to v0.0.8's shard format
     /// (D274); answers the devices asked.
     UpgradeAll(std::sync::mpsc::Sender<Result<Vec<u32>, String>>),
+    /// Asks every device to convert to the on-device index (HS22 X4c).
+    UpgradeAllToTree(std::sync::mpsc::Sender<Result<Vec<u32>, String>>),
+    /// Devices asked to convert to the on-device index.
+    TreeAsked(std::sync::mpsc::Sender<Vec<u32>>),
     /// Each device's reported shard format, and the devices the published
     /// map still asks to convert.
     Formats(std::sync::mpsc::Sender<(std::collections::BTreeMap<u32, u8>, Vec<u32>)>),
@@ -540,6 +544,19 @@ impl Cluster {
                         }
                         MetaCmd::UpgradeAll(tx) => {
                             let _ = tx.send(meta.upgrade_devices(&[], true).map(|r| r.1));
+                        }
+                        MetaCmd::UpgradeAllToTree(tx) => {
+                            let _ = tx.send(meta.upgrade_devices_to_tree(&[], true).map(|r| r.1));
+                        }
+                        MetaCmd::TreeAsked(tx) => {
+                            let asked = meta
+                                .published
+                                .borrow()
+                                .tree_upgrades
+                                .iter()
+                                .copied()
+                                .collect();
+                            let _ = tx.send(asked);
                         }
                         MetaCmd::Formats(tx) => {
                             let asked = meta.published.borrow().upgrades.iter().copied().collect();
@@ -1062,6 +1079,98 @@ fn devices_convert_at_their_nodes_next_start() {
     for (id, d) in devs {
         let info = hyperstor_engine::device_info(&d).unwrap();
         assert!(info.features.shard_v2(), "device {id}");
+    }
+}
+
+/// HS22 X4c (D445): devices convert to the on-device index only when asked,
+/// each at its node's next start, in a rolling restart that keeps serving;
+/// what they held reads back the same, and they report format 4.
+#[test]
+fn devices_convert_to_the_tree_at_their_nodes_next_start() {
+    let mut c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    let data = pattern(43, 8 * CHUNK as usize);
+    let d = data.clone();
+    std::thread::spawn(move || {
+        block_on(async move {
+            let cl = Client::connect(meta, 5).await.unwrap();
+            cl.write(POOL, 1, 0, d).await.unwrap();
+        })
+    })
+    .join()
+    .unwrap();
+    let formats = |c: &Cluster| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(c.meta_tx.send(MetaCmd::Formats(tx)).is_ok());
+        rx.recv().unwrap().0
+    };
+    let tree_asked = |c: &Cluster| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(c.meta_tx.send(MetaCmd::TreeAsked(tx)).is_ok());
+        rx.recv().unwrap()
+    };
+    let t = std::time::Instant::now();
+    while formats(&c).len() < 4 {
+        assert!(t.elapsed().as_secs() < 30, "formats reported");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(
+        formats(&c).values().all(|&f| f == 2),
+        "nothing converts unasked"
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    assert!(c.meta_tx.send(MetaCmd::UpgradeAllToTree(tx)).is_ok());
+    assert_eq!(rx.recv().unwrap().unwrap().len(), 4);
+    let t = std::time::Instant::now();
+    while tree_asked(&c).len() < 4 {
+        assert!(t.elapsed().as_secs() < 10, "the request published");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    for n in 0..4 {
+        c.kill(n);
+        c.restart(n);
+        std::thread::spawn(move || {
+            block_on(async move {
+                let cl = Client::connect(meta, 6 + n as u64).await.unwrap();
+                wait_all_up(&cl).await;
+                wait_backfilled(&cl).await;
+            })
+        })
+        .join()
+        .unwrap();
+    }
+    let t = std::time::Instant::now();
+    loop {
+        let (f, asked) = (formats(&c), tree_asked(&c));
+        if f.values().all(|&f| f == 4) && asked.is_empty() {
+            break;
+        }
+        assert!(
+            t.elapsed().as_secs() < 30,
+            "converted: {f:?}, still asked {asked:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let d = data.clone();
+    std::thread::spawn(move || {
+        block_on(async move {
+            let cl = Client::connect(meta, 20).await.unwrap();
+            assert!(cl.read(POOL, 1, 0, d.len() as u64).await.unwrap() == d);
+            // Writes go on to converted devices.
+            let more = pattern(44, CHUNK as usize);
+            cl.write(POOL, 1, 0, more.clone()).await.unwrap();
+            assert!(cl.read(POOL, 1, 0, more.len() as u64).await.unwrap() == more);
+        })
+    })
+    .join()
+    .unwrap();
+    let (_, devs) = c.stop();
+    for (id, d) in devs {
+        let info = hyperstor_engine::device_info(&d).unwrap();
+        assert!(
+            info.features.tree() && info.features.meta_tree(),
+            "device {id}"
+        );
     }
 }
 

@@ -811,6 +811,30 @@ fn installed_devices_report_the_new_format() {
         let a = c.ctl(&["audit", "list", "--op", "UpgradeDevices"]).ok();
         a.has("every device").then_some(())
     });
+    // HS22 X4c (D445): to the on-device index, devices are asked; `nodes`
+    // and `status` show it; an unknown index is refused, as is --index
+    // with another command.
+    let up = c
+        .ctl(&["device", "upgrade", "--all", "--index", "tree"])
+        .ok();
+    assert!(
+        up.has("devices 0, 1000 convert to the on-device index at their node's next start"),
+        "{}",
+        up.out
+    );
+    wait_for("the tree conversion published", 20, || {
+        let n = c.ctl(&["nodes"]).ok();
+        (n.has("2>4") && n.has(">4 converts to the on-device index")).then_some(())
+    });
+    let s = c.ctl(&["status", "--json"]).ok();
+    assert!(s.has("\"tree_asked\":true"), "{}", s.out);
+    c.ctl(&["device", "upgrade", "--all", "--index", "btree"])
+        .expect(2);
+    c.ctl(&["nodes", "--index", "tree"]).expect(2);
+    wait_for("the tree upgrade in the audit log", 20, || {
+        let a = c.ctl(&["audit", "list", "--op", "UpgradeDevices"]).ok();
+        a.has("to the on-device index").then_some(())
+    });
 }
 
 /// D237: an operator gives a port a role, `port list` shows it as set,

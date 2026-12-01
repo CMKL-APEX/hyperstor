@@ -246,7 +246,7 @@ use hyperstor_ctl::*;
 mod login;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] status|nodes|pools|pgs|pg-grid|pg promote|perf|top-volumes|advise|volumes|space|create-volume|delete-volume|io-test|out|in|weight|full-ratios|device add|device remove|device class|device endpoints|device upgrade|port list|port role|port lending|network list|network set|network remove|claim list|claim port|claim renew|claim release|pool create|pool set|pool copies|pool add-device|pool remove-device|pool delete|drain|token create|token list|token revoke|op list|op get|op watch|op cancel|cert list|cert revoke|cert show|cert renew|sealing-key list|sealing-key rotate|data-tls status|data-tls set|map backup|member list|member add|member remove|snapshot list|snapshot create|snapshot delete|snapshot group|snapshot group-delete|clone-volume|rollback-volume|flatten-volume|copy-volume|move-volume|expand-volume|write-volume|read-volume|enroll|trash list|trash restore|trash purge|trash settings|audit list|audit settings|scrub status|scrub pgs|scrub start|scrub set|s3 key create|s3 key list|s3 key revoke|s3 placement set|s3 placement list|s3 placement delete|s3 bucket list|s3 bucket show|s3 bucket delete|realm create|realm list|realm delete|realm tenant|realm pool|realm host|realm client|realm client-tokens|tenant create|tenant list|tenant rename|tenant delete|project create|project list|project rename|project delete|project move|dataset list|dataset get|dataset set|dataset inherit|admission offer|admission list|admission revoke|admission directories|admission end|admission staleness|admission pending|admission approve|admission reject|admission directory|cluster set-operator|auth login [--wait SECS] [--pool P] [--pg N] [--mib N] [--networks NAME[,NAME...]|none] [--device D] [--weight W|auto] [--nearfull PCT] [--backfillfull PCT] [--full PCT] [--node N] [--address A] [--class C] [--endpoints NET=ADDR[,NET=ADDR...]|none] [--classes C,C...|any] [--kind K] [--copies N] [--min N] [--pgs N] [--autoscale on|off] [--cache-grace SECS] [--capabilities on|off] [--chunk B] [--domain D] [--size S] [--name N] [--id ID] [--force] [--role R] [--ttl SECS] [--holder H] [--host H] [--client C] [--exclusive] [--all] [--lending off|idle|always|default] [--mode off|allow|require] [--encrypt on|off] [--match subnet CIDR|ib PREFIX] [--trusted] [--dry-run] [--serial S] [--file F] [--out FILE] [--raft ADDR] [--map ADDR[,ADDR...]] [--epoch E] [--ids ID,ID...] [--group G] [--new-id ID] [--grace SECS] [--on-full keep|purge] [--since AGO] [--principal P] [--op OP] [--limit N] [--retention-days N] [--offset O] [--sparse] [--usage] [--overdue] [--deep] [--heat read|write] [--hours N] [--deep-every N] [--hole-repair repair|report] [--deep-rate MIB] [--reason TEXT] [--tenant N] [--project N] [--directory-project ID] [--to N] [--realm R[,R...]|any] [--description TEXT] [--data-pool NAME] [--index-pool NAME] [--directory ISSUER] [--url URL] [--pin SHA256] [--ui URL] [--days N] [--minutes N] [--admit open|approval] [--cap POOL=BYTES[,POOL=BYTES...]|none] [--directory-pin SHA256] [--dataset D] [--property P[=V]]... [--under TENANT[/PROJECT]]";
+const USAGE: &str = "usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] status|nodes|pools|pgs|pg-grid|pg promote|perf|top-volumes|advise|volumes|space|create-volume|delete-volume|io-test|out|in|weight|full-ratios|device add|device remove|device class|device endpoints|device upgrade|port list|port role|port lending|network list|network set|network remove|claim list|claim port|claim renew|claim release|pool create|pool set|pool copies|pool add-device|pool remove-device|pool delete|drain|token create|token list|token revoke|op list|op get|op watch|op cancel|cert list|cert revoke|cert show|cert renew|sealing-key list|sealing-key rotate|data-tls status|data-tls set|map backup|member list|member add|member remove|snapshot list|snapshot create|snapshot delete|snapshot group|snapshot group-delete|clone-volume|rollback-volume|flatten-volume|copy-volume|move-volume|expand-volume|write-volume|read-volume|enroll|trash list|trash restore|trash purge|trash settings|audit list|audit settings|scrub status|scrub pgs|scrub start|scrub set|s3 key create|s3 key list|s3 key revoke|s3 placement set|s3 placement list|s3 placement delete|s3 bucket list|s3 bucket show|s3 bucket delete|realm create|realm list|realm delete|realm tenant|realm pool|realm host|realm client|realm client-tokens|tenant create|tenant list|tenant rename|tenant delete|project create|project list|project rename|project delete|project move|dataset list|dataset get|dataset set|dataset inherit|admission offer|admission list|admission revoke|admission directories|admission end|admission staleness|admission pending|admission approve|admission reject|admission directory|cluster set-operator|auth login [--wait SECS] [--pool P] [--pg N] [--mib N] [--networks NAME[,NAME...]|none] [--device D] [--weight W|auto] [--nearfull PCT] [--backfillfull PCT] [--full PCT] [--node N] [--address A] [--class C] [--endpoints NET=ADDR[,NET=ADDR...]|none] [--classes C,C...|any] [--kind K] [--copies N] [--min N] [--pgs N] [--autoscale on|off] [--cache-grace SECS] [--capabilities on|off] [--chunk B] [--domain D] [--size S] [--name N] [--id ID] [--force] [--role R] [--ttl SECS] [--holder H] [--host H] [--client C] [--exclusive] [--all] [--lending off|idle|always|default] [--mode off|allow|require] [--encrypt on|off] [--match subnet CIDR|ib PREFIX] [--trusted] [--dry-run] [--serial S] [--file F] [--out FILE] [--raft ADDR] [--map ADDR[,ADDR...]] [--epoch E] [--ids ID,ID...] [--group G] [--new-id ID] [--grace SECS] [--on-full keep|purge] [--since AGO] [--principal P] [--op OP] [--limit N] [--retention-days N] [--offset O] [--sparse] [--index runs|tree] [--usage] [--overdue] [--deep] [--heat read|write] [--hours N] [--deep-every N] [--hole-repair repair|report] [--deep-rate MIB] [--reason TEXT] [--tenant N] [--project N] [--directory-project ID] [--to N] [--realm R[,R...]|any] [--description TEXT] [--data-pool NAME] [--index-pool NAME] [--directory ISSUER] [--url URL] [--pin SHA256] [--ui URL] [--days N] [--minutes N] [--admit open|approval] [--cap POOL=BYTES[,POOL=BYTES...]|none] [--directory-pin SHA256] [--dataset D] [--property P[=V]]... [--under TENANT[/PROJECT]]";
 
 /// Prints with `ok` on success; a refusal the caller can act on (not
 /// found, invalid, claimed) as a message and exit 1. Not being allowed
@@ -358,6 +358,9 @@ struct Args {
     exclusive: bool,
     /// `device upgrade`: every device.
     all: bool,
+    /// `device upgrade`: to the on-device index (`tree`, HS22 X4c) or
+    /// v0.0.8's format (`runs`, the default).
+    index: Option<String>,
     /// `port lending`: off, idle, always or default (D209).
     lending: Option<String>,
     /// `data-tls set`: off, allow or require (D373).
@@ -600,6 +603,7 @@ fn main() {
         client: None,
         exclusive: false,
         all: false,
+        index: None,
         lending: None,
         mode: None,
         encrypt: None,
@@ -726,6 +730,13 @@ fn main() {
             "--description" => a.description = Some(it.next().cloned().unwrap_or_else(|| usage())),
             "--data-pool" => a.data_pool = Some(it.next().cloned().unwrap_or_else(|| usage())),
             "--index-pool" => a.index_pool = Some(it.next().cloned().unwrap_or_else(|| usage())),
+            "--index" => {
+                let v = it.next().cloned().unwrap_or_else(|| usage());
+                if v != "runs" && v != "tree" {
+                    usage();
+                }
+                a.index = Some(v);
+            }
             "--dataset" => a.dataset = Some(it.next().cloned().unwrap_or_else(|| usage())),
             "--property" => a
                 .properties
@@ -1178,6 +1189,7 @@ fn main() {
         || (cmd != "claim port" && a.exclusive)
         || (cmd == "device upgrade" && (a.all == a.device.is_some() || a.node.is_some()))
         || (cmd != "device upgrade" && a.all)
+        || (cmd != "device upgrade" && a.index.is_some())
         || (matches!(cmd.as_str(), "claim port" | "claim renew") && a.ttl == 0)
     {
         usage();
@@ -3020,9 +3032,11 @@ where
                 .upgrade_devices(pb::UpgradeDevicesRequest {
                     devices: a.device.into_iter().collect(),
                     all: a.all,
+                    index: a.index.clone().unwrap_or_default(),
                     ..Default::default()
                 })
                 .await;
+            let tree = a.index.as_deref() == Some("tree");
             refused_or(r, |r| {
                 let r = r.into_owned();
                 let list = |v: &[u32]| {
@@ -3031,7 +3045,14 @@ where
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
-                if !r.asked.is_empty() {
+                if !r.asked.is_empty() && tree {
+                    println!(
+                        "devices {} convert to the on-device index at their node's next start (map epoch {}); \
+                         builds without it can't open them after",
+                        list(&r.asked),
+                        r.map_epoch
+                    );
+                } else if !r.asked.is_empty() {
                     println!(
                         "devices {} convert to v0.0.8's format at their node's next start (map epoch {}); \
                          builds before v0.0.8 can't open them after",
@@ -3039,7 +3060,9 @@ where
                         r.map_epoch
                     );
                 }
-                if !r.done.is_empty() {
+                if !r.done.is_empty() && tree {
+                    println!("devices {} have the on-device index already", list(&r.done));
+                } else if !r.done.is_empty() {
                     println!("devices {} are already in v0.0.8's format", list(&r.done));
                 }
             })?
