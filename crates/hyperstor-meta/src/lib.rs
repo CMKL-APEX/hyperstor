@@ -2670,7 +2670,7 @@ impl Meta {
     }
 
     /// Asks devices to convert to the on-device index at their node's next
-    /// start (HS22 X4c, D445): as [`MapService::upgrade_devices`], devices
+    /// start (HS22 X4c, D445): as [`Meta::upgrade_devices`], devices
     /// that report format 4 (the index's final layout) are done already.
     pub fn upgrade_devices_to_tree(&self, devices: &[u32], all: bool) -> Result<Upgraded, String> {
         if !self.leads() {
