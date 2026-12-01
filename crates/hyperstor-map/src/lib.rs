@@ -486,6 +486,11 @@ pub struct ClusterMap {
     /// the next time it opens them, and the map service drops a device
     /// once it reports the new format.
     pub upgrades: BTreeSet<u32>,
+    /// Devices an operator asked to convert to the on-device index (HS22
+    /// X4c, `hsctl device upgrade --index tree`): each node converts its own
+    /// the next time it opens them, and the map service drops a device
+    /// once it reports the index's format (4).
+    pub tree_upgrades: BTreeSet<u32>,
     /// Each node's host name, as it reports it (D348): for people, to find
     /// the machine. Not in the encoding, which clients read: the map
     /// service keeps them as rows of its own beside the map.
@@ -1110,6 +1115,7 @@ impl ClusterMap {
             &mut self.fixed_weights,
             &mut self.fixed_classes,
             &mut self.upgrades,
+            &mut self.tree_upgrades,
         ] {
             set.remove(&id);
         }
@@ -2127,7 +2133,9 @@ impl ClusterMap {
         // that is on.
         // 26: read-only volumes and buckets (D420), only while there are
         // any.
-        let format = if !self.readonly.is_empty() || !self.readonly_buckets.is_empty() {
+        let format = if !self.tree_upgrades.is_empty() {
+            27
+        } else if !self.readonly.is_empty() || !self.readonly_buckets.is_empty() {
             26
         } else if self.data_tls_encrypt {
             25
@@ -2467,13 +2475,19 @@ impl ClusterMap {
                 e.u32(*tenant).str(name);
             }
         }
+        if format >= 27 {
+            let up: Vec<u32> = self.tree_upgrades.iter().copied().collect();
+            e.seq(&up, |e, d| {
+                e.u32(*d);
+            });
+        }
         e.into_vec()
     }
 
     pub fn decode(b: &[u8]) -> Result<Self, DecodeError> {
         let mut d = Dec::new(b);
         let v = d.u32()?;
-        if !(1..=26).contains(&v) {
+        if !(1..=27).contains(&v) {
             return Err(DecodeError::Invalid {
                 field: "map version",
                 value: v as u64,
@@ -2824,6 +2838,9 @@ impl ClusterMap {
             for _ in 0..d.u32()? {
                 m.readonly_buckets.insert((d.u32()?, d.str()?.to_string()));
             }
+        }
+        if v >= 27 {
+            m.tree_upgrades = d.seq(4, |d| d.u32())?.into_iter().collect();
         }
         d.finish()?;
         Ok(m)
@@ -4615,5 +4632,20 @@ pool 1 v replicated size 2 min 1 pgs 8
         assert_eq!(ClusterMap::decode(&b).unwrap(), m);
         m.remove_device(1000);
         assert!(m.upgrades.is_empty());
+    }
+
+    /// HS22 X4c: devices to convert to the on-device index travel in format
+    /// 27, only while one is asked; a removed device's request goes too.
+    #[test]
+    fn devices_to_convert_to_the_tree_travel_only_while_asked() {
+        let mut m = ClusterMap::new(7);
+        m.add_node(1, &["127.0.0.1:7001".parse().unwrap()], 0);
+        m.tree_upgrades.insert(1000);
+        let b = m.encode();
+        assert_eq!(u32::from_le_bytes(b[..4].try_into().unwrap()), 27);
+        assert_eq!(ClusterMap::decode(&b).unwrap(), m);
+        m.remove_device(1000);
+        assert!(m.tree_upgrades.is_empty());
+        assert_ne!(u32::from_le_bytes(m.encode()[..4].try_into().unwrap()), 27);
     }
 }

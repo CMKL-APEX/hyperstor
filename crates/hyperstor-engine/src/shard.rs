@@ -1417,6 +1417,12 @@ impl Shard {
         Ok(())
     }
 
+    /// Whether the shard keeps its object metadata in a metadata tree too:
+    /// the on-device index's final layout (HS22 X3).
+    pub fn has_meta_tree(&self) -> bool {
+        self.meta.is_some()
+    }
+
     /// Whether the shard's block maps are in its tree (HS22).
     pub fn has_tree(&self) -> bool {
         self.tree.is_some()

@@ -223,6 +223,7 @@ pub fn nodes_text(s: &pb::GetStatusResponse) -> String {
     let mut fixed = false;
     let mut class_set = false;
     let mut asked = false;
+    let mut tree_asked = false;
     for n in &s.nodes {
         for d in &n.devices {
             // In TiB from the device's capacity, unless set (D158).
@@ -234,10 +235,17 @@ pub fn nodes_text(s: &pb::GetStatusResponse) -> String {
             // Its shard format, as reported to the leader (blank on
             // another member), and whether it is to convert (D274).
             asked |= d.upgrade_asked;
+            tree_asked |= d.tree_asked;
             let format = format!(
                 "{}{}",
                 d.format.map(|f| f.to_string()).unwrap_or_default(),
-                if d.upgrade_asked { ">2" } else { "" }
+                if d.tree_asked {
+                    ">4"
+                } else if d.upgrade_asked {
+                    ">2"
+                } else {
+                    ""
+                }
             );
             let _ = writeln!(
                 o,
@@ -278,6 +286,12 @@ pub fn nodes_text(s: &pb::GetStatusResponse) -> String {
         let _ = writeln!(
             o,
             ">2 converts to format 2 (v0.0.8) at its node's next start (hsctl device upgrade)"
+        );
+    }
+    if tree_asked {
+        let _ = writeln!(
+            o,
+            ">4 converts to the on-device index at its node's next start (hsctl device upgrade --index tree)"
         );
     }
     o

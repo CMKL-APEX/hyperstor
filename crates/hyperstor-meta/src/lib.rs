@@ -408,6 +408,8 @@ pub enum Admin {
     UpgradeDevices {
         devices: Vec<u32>,
         all: bool,
+        /// To the on-device index (HS22 X4c) rather than v0.0.8's format.
+        tree: bool,
         reply: hyperstor_reactor::chan::OneSender<Result<Upgraded, String>>,
     },
     /// Sets a device's class, or lets it follow its kind (D178). Replies
@@ -2667,6 +2669,47 @@ impl Meta {
         Ok((map.epoch, asked, done))
     }
 
+    /// Asks devices to convert to the on-device index at their node's next
+    /// start (HS22 X4c, D445): as [`Meta::upgrade_devices`], devices
+    /// that report format 4 (the index's final layout) are done already.
+    pub fn upgrade_devices_to_tree(&self, devices: &[u32], all: bool) -> Result<Upgraded, String> {
+        if !self.leads() {
+            return Err(self.not_leader());
+        }
+        let mut map = self.map.borrow_mut();
+        let which: Vec<u32> = if all {
+            map.devices.keys().copied().collect()
+        } else {
+            devices.to_vec()
+        };
+        if which.is_empty() {
+            return Err("no devices".into());
+        }
+        let formats = self.formats.borrow();
+        let (mut asked, mut done) = (Vec::new(), Vec::new());
+        for &d in &which {
+            if !map.devices.contains_key(&d) {
+                return Err(format!("no device {d}"));
+            }
+            match formats.get(&d) {
+                None => {
+                    return Err(format!(
+                        "device {d} hasn't reported its format: its node runs an older build, \
+                         is down, or hasn't reported yet (every 5 s)"
+                    ));
+                }
+                Some(&f) if f >= 4 => done.push(d),
+                Some(_) => asked.push(d),
+            }
+        }
+        let before = map.tree_upgrades.len();
+        map.tree_upgrades.extend(asked.iter().copied());
+        if map.tree_upgrades.len() != before {
+            map.epoch += 1;
+        }
+        Ok((map.epoch, asked, done))
+    }
+
     /// The shard format each device last reported to this leader (D274).
     pub fn device_formats(&self) -> BTreeMap<u32, u8> {
         self.formats.borrow().clone()
@@ -3757,9 +3800,14 @@ impl Meta {
                 Admin::UpgradeDevices {
                     devices,
                     all,
+                    tree,
                     reply,
                 } => {
-                    let r = self.upgrade_devices(&devices, all);
+                    let r = if tree {
+                        self.upgrade_devices_to_tree(&devices, all)
+                    } else {
+                        self.upgrade_devices(&devices, all)
+                    };
                     self.reply_published(reply, r, |e| e);
                 }
                 Admin::SetDeviceClass {
@@ -5495,6 +5543,10 @@ impl Meta {
                     self.formats.borrow_mut().insert(device, format);
                     let mut map = self.map.borrow_mut();
                     if format >= 2 && map.upgrades.remove(&device) {
+                        map.epoch += 1;
+                    }
+                    // HS22 X4c: on the on-device index's final layout.
+                    if format >= 4 && map.tree_upgrades.remove(&device) {
                         map.epoch += 1;
                     }
                 }
@@ -7349,6 +7401,33 @@ mod tests {
         report(rest[0], 2);
         assert!(!m.map.borrow().upgrades.contains(&rest[0]));
         assert_eq!(m.device_formats().get(&rest[0]), Some(&2));
+    }
+
+    /// HS22 X4c (D445): devices asked to convert to the on-device index are
+    /// those not yet at format 4; one that reports 4 leaves the list, and
+    /// the v0.0.8 request for a device stays apart from it.
+    #[test]
+    fn devices_convert_to_the_tree_until_they_report_format_4() {
+        use hyperstor_proto::Msg;
+        let m = Meta::new(map());
+        let devices: Vec<u32> = m.map.borrow().devices.keys().copied().collect();
+        let report = |device: u32, format: u8| m.handle(Ok(Msg::DeviceFormat { device, format }));
+        let (first, rest) = devices.split_first().unwrap();
+        report(*first, 4);
+        let err = m.upgrade_devices_to_tree(&[], true).unwrap_err();
+        assert!(err.contains("hasn't reported its format"), "{err}");
+        for d in rest {
+            report(*d, 2);
+        }
+        let (_, asked, done) = m.upgrade_devices_to_tree(&[], true).unwrap();
+        assert_eq!((asked.as_slice(), done.as_slice()), (rest, &[*first][..]));
+        assert_eq!(m.map.borrow().tree_upgrades.len(), rest.len());
+        assert!(m.map.borrow().upgrades.is_empty());
+        // At format 3 (block maps in the tree) still asked; at 4, done.
+        report(rest[0], 3);
+        assert!(m.map.borrow().tree_upgrades.contains(&rest[0]));
+        report(rest[0], 4);
+        assert!(!m.map.borrow().tree_upgrades.contains(&rest[0]));
     }
 
     /// D158: weights follow each device's capacity in TiB, all at once
