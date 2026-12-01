@@ -108,7 +108,23 @@ fn key(i: u64) -> ObjKey {
     )
 }
 
+fn env_u64(name: &str) -> Option<u64> {
+    std::env::var(name).ok().and_then(|s| s.parse().ok())
+}
+
 fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
+    // HS_BENCH_INDEX=tree formats with the on-device index (HS22),
+    // HS_INDEX_CACHE_MIB caps its page cache, HS_BENCH_OBJECTS sets how
+    // many 4 MiB objects the fill may write (64 by default).
+    let tree = std::env::var("HS_BENCH_INDEX").is_ok_and(|v| v == "tree");
+    let cache = env_u64("HS_INDEX_CACHE_MIB").map(|m| m << 20);
+    let objects = env_u64("HS_BENCH_OBJECTS").unwrap_or(OBJECTS);
+    let label = &format!(
+        "{label}, {}{}",
+        if tree { "tree" } else { "runs" },
+        cache.map_or(String::new(), |c| format!(" cache {} MiB", c >> 20))
+    );
+    let rss0 = rss_bytes();
     format(
         &dev,
         &DeviceConfig {
@@ -116,12 +132,19 @@ fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
             cluster_id: 1,
             shards: 1,
             log_blocks: None,
-            ..Default::default()
+            features: if tree {
+                Features::with_tree()
+            } else {
+                Features::current()
+            },
         },
     )
     .unwrap();
     let (_, mut v) = open(&dev).unwrap();
     let mut sh = v.pop().unwrap();
+    if let Some(c) = cache {
+        sh.set_index_cache(c);
+    }
     let defer: Option<usize> = std::env::var("HS_DEFER_MAX")
         .ok()
         .and_then(|s| s.parse().ok());
@@ -137,7 +160,7 @@ fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
     let mut lat = Lat(Vec::new());
     let t = Instant::now();
     let mut ops = 0;
-    'fill: for o in 0..OBJECTS {
+    'fill: for o in 0..objects {
         for c in 0..(OBJ_BLOCKS / 256) {
             let s = Instant::now();
             sh.commit(vec![OpList {
@@ -236,7 +259,9 @@ fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
             let k = key(rng.random_range(0..objs));
             let off = rng.random_range(0..OBJ_BLOCKS / len) * len * BLOCK as u64;
             let s = Instant::now();
-            let r = sh.read(&k, off, len * BLOCK as u64).unwrap();
+            let r = sh
+                .read(&k, off, len * BLOCK as u64)
+                .unwrap_or_else(|e| panic!("read {k:?} at {off} of {objs}: {e:?}"));
             lat.0.push(s.elapsed());
             std::hint::black_box(&r);
             ops += 1;
@@ -251,6 +276,20 @@ fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
     }
     let st = sh.stats();
     eprintln!("{label}: {st:?}");
+    let (hits, reads, evictions, cached, dirty) = sh.index_cache_stats();
+    eprintln!(
+        "{label}: index cache hits {hits}, reads {reads}, evictions {evictions}, \
+         cached {cached} B, dirty {dirty} B; process RSS +{} MiB",
+        rss_bytes().saturating_sub(rss0) >> 20
+    );
+    let t = Instant::now();
+    sh.checkpoint().unwrap();
+    eprintln!("{label}: checkpoint {} ms", t.elapsed().as_millis());
+    drop(sh);
+    let t = Instant::now();
+    let (_, v) = open(&dev).unwrap();
+    eprintln!("{label}: open {} ms", t.elapsed().as_millis());
+    drop(v);
 }
 
 fn raw_suite(dev: &UringDev, secs: f64) {
