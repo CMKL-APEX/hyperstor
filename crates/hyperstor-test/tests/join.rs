@@ -779,6 +779,24 @@ fn map_service_members_join_the_first() {
     assert!(n.has("G "), "{}", n.out);
     let st = ctl(&bin, &apis[follower], &pkis[follower], &["status"]).ok();
     assert!(!st.has("ask it for those"), "{}", st.out);
+    // And each device's shard format (D274, #497).
+    wait_for("the follower to show each device's format", 30, || {
+        let r = ctl(
+            &bin,
+            &apis[follower],
+            &pkis[follower],
+            &["status", "--json"],
+        )
+        .ok();
+        let v: serde_json::Value = serde_json::from_str(&r.out).unwrap();
+        let formats: Vec<Option<u64>> = v["nodes"]
+            .as_array()?
+            .iter()
+            .flat_map(|n| n["devices"].as_array().cloned().unwrap_or_default())
+            .map(|d| d["format"].as_u64())
+            .collect();
+        (!formats.is_empty() && formats.iter().all(Option::is_some)).then_some(())
+    });
     // Every member lists the tokens: they are replicated.
     for i in 0..3 {
         let r = ctl(&bin, &apis[i], &pkis[i], &["token", "list"]).ok();

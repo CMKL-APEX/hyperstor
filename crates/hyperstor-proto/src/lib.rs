@@ -639,6 +639,14 @@ pub enum Msg {
     DriveStateOk {
         drives: Vec<(u32, String)>,
     },
+    /// Follower to leader: the shard format each device reported (D274),
+    /// for a follower's status (#497). A leader from before it answers
+    /// with an error.
+    FormatState,
+    /// Answer to `FormatState`: (device, format).
+    FormatStateOk {
+        formats: Vec<(u32, u8)>,
+    },
     /// Primary `device` to map service: the bytes its copy of each PG
     /// holds (D155), for the PGs whose bytes changed since its last
     /// report, or for all it is primary of if `full`.
@@ -987,6 +995,8 @@ mod kind {
     pub const UNAUTHENTICATED: u16 = 105;
     pub const START_TLS_OFFER: u16 = 106;
     pub const START_TLS_ENCRYPTED: u16 = 107;
+    pub const FORMAT_STATE: u16 = 108;
+    pub const FORMAT_STATE_OK: u16 = 109;
 }
 
 /// Who may send a message once connections authenticate (D377;
@@ -1054,6 +1064,7 @@ impl Msg {
             | Msg::ScrubNowOk { .. }
             | Msg::StuckStateOk { .. }
             | Msg::DriveStateOk { .. }
+            | Msg::FormatStateOk { .. }
             | Msg::PgUsageOk { .. }
             | Msg::PgSpaceOk { .. }
             | Msg::LeaderStateOk { .. }
@@ -1121,7 +1132,8 @@ impl Msg {
             | Msg::ScrubNow { .. }
             | Msg::LeaderState
             | Msg::StuckState
-            | Msg::DriveState => Sender::Meta,
+            | Msg::DriveState
+            | Msg::FormatState => Sender::Meta,
             Msg::Digests { .. } => Sender::NodeOrMeta,
         }
     }
@@ -1285,6 +1297,8 @@ impl Msg {
             Msg::StuckStateOk { .. } => STUCK_STATE_OK,
             Msg::DriveState => DRIVE_STATE,
             Msg::DriveStateOk { .. } => DRIVE_STATE_OK,
+            Msg::FormatState => FORMAT_STATE,
+            Msg::FormatStateOk { .. } => FORMAT_STATE_OK,
             Msg::Noted { .. } => NOTED,
             Msg::PgUsage { .. } => PG_USAGE,
             Msg::PerfReport { .. } => PERF_REPORT,
@@ -1345,6 +1359,7 @@ impl Msg {
                 | Msg::LeaderStateOk { .. }
                 | Msg::StuckStateOk { .. }
                 | Msg::DriveStateOk { .. }
+                | Msg::FormatStateOk { .. }
                 | Msg::FetchOk { .. }
                 | Msg::FetchPartOk { .. }
                 | Msg::VersionsOk { .. }
@@ -1681,6 +1696,12 @@ impl Msg {
             Msg::DriveStateOk { drives } => {
                 e.seq(drives, |e, (d, note)| {
                     e.u32(*d).str(note);
+                });
+            }
+            Msg::FormatState => {}
+            Msg::FormatStateOk { formats } => {
+                e.seq(formats, |e, (d, f)| {
+                    e.u32(*d).u8(*f);
                 });
             }
             Msg::PgUsage { device, full, pgs } => {
@@ -2088,6 +2109,10 @@ impl Msg {
             DRIVE_STATE => Msg::DriveState,
             DRIVE_STATE_OK => Msg::DriveStateOk {
                 drives: d.seq(8, |d| Ok((d.u32()?, d.str()?.to_string())))?,
+            },
+            FORMAT_STATE => Msg::FormatState,
+            FORMAT_STATE_OK => Msg::FormatStateOk {
+                formats: d.seq(5, |d| Ok((d.u32()?, d.u8()?)))?,
             },
             NOTED => Msg::Noted {
                 map_epoch: d.u64()?,
@@ -3185,6 +3210,10 @@ mod tests {
             Msg::DriveState,
             Msg::DriveStateOk {
                 drives: vec![(2, "controller resetting: not read".into())],
+            },
+            Msg::FormatState,
+            Msg::FormatStateOk {
+                formats: vec![(2, 2), (3, 4)],
             },
             Msg::PgUsage {
                 device: 2000,

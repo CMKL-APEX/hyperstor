@@ -1391,7 +1391,6 @@ impl ClusterService for Api {
             .send(Admin::Uncommitted(reply))
             .map_err(|_| ConnectError::unavailable("map service stopped"))?;
         let uncommitted = rx.recv().await.flatten();
-        let leading = leads.is_ok();
         let (map, ..) = self.published().await?;
         // What only the leader knows, asked of it by a follower (I197).
         let (reply, rx) = oneshot();
@@ -1411,6 +1410,10 @@ impl ClusterService for Api {
                 fullness(&mut s, &map, &v.space);
                 stuck(&mut s, &v.stuck);
                 drives(&mut s, &v.drives);
+                // Devices' shard formats (D274), a follower's too (#497).
+                for d in s.nodes.iter_mut().flat_map(|n| n.devices.iter_mut()) {
+                    d.format = v.formats.get(&d.id).map(|&f| f as u32);
+                }
                 s
             }
             // No leader, or it didn't answer: the map alone.
@@ -1423,17 +1426,6 @@ impl ClusterService for Api {
                 leads,
             ),
         };
-        // Devices' shard formats (D274): only the leader has them.
-        if leading {
-            let (reply, rx) = oneshot();
-            self.tx
-                .send(Admin::DeviceFormats(reply))
-                .map_err(|_| ConnectError::unavailable("map service stopped"))?;
-            let formats = rx.recv().await.unwrap_or_default();
-            for d in s.nodes.iter_mut().flat_map(|n| n.devices.iter_mut()) {
-                d.format = formats.get(&d.id).map(|&f| f as u32);
-            }
-        }
         let records = self.scrub_records().await?;
         scrub_health(&mut s, &map, &records, crate::unix_now());
         if let Some(d) = uncommitted {

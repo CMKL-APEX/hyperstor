@@ -225,7 +225,7 @@ tests = [
 
 [[milestone.item]]
 what = "The v0.0.8 shard format: chained log records, superblock mirrors in the log ring, dense block maps relative to the shard; new devices formatted with it, older ones converted when an operator asks (hsctl device upgrade), at their node's next start"
-spec = ["08-engine.md §7.1", "08-engine.md §7.3", "I309", "I319", "D266", "D267", "D270", "D274"]
+spec = ["08-engine.md §7.1", "08-engine.md §7.3", "I309", "I319", "D266", "D267", "D270", "D274", "I485"]
 status = "done"
 tests = [
     "cluster::devices_convert_at_their_nodes_next_start",

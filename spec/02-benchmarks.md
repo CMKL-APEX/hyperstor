@@ -3405,11 +3405,12 @@ blocks in 950 runs) were asked with `hsctl device upgrade --device D
    devices: formats reported by nodes are kept only by the leader
    (D274), while the ask (`>4`) is in the replicated map, so a follower
    shows `>4` until the conversion and blank after. The leader shows 4.
+   Fixed by #497 (I485): a follower asks the leader for the formats.
 
 ## 2026-12-02: The on-device index after X4d's write-path fixes (#486)
 
 Same host, drive, file and command as the morning's comparison (8 GiB of
-data in a 16 GiB file), with the fixes of I485, and the same build for
+data in a 16 GiB file), with the fixes of I486, and the same build for
 both layouts. Also on memory (`hyperstor-bench mem`, `HS_BENCH_OBJECTS=200`,
 2 s a test), where only the CPU counts.
 
