@@ -427,8 +427,17 @@ pub fn convert_to_tree(dev: &Arc<dyn BlockDev>) -> Result<(DeviceInfo, Vec<Shard
         info.features.incompat |= INCOMPAT_TREE_INDEX | INCOMPAT_META_TREE;
         rewrite(dev, &info)?;
     }
-    for sh in &mut shards {
-        sh.convert_to_tree()?;
+    for (i, sh) in shards.iter_mut().enumerate() {
+        if let Err(e) = sh.convert_to_tree() {
+            // The caller sees only the error; the operator needs where it
+            // stopped to tell a full device from a reserve too small.
+            let (step, done, of) = sh.conversion_progress();
+            eprintln!(
+                "hyperstor-engine: shard {i}: conversion to the tree stopped in its {step} \
+                 ({done} of {of} objects): {e}"
+            );
+            return Err(e);
+        }
     }
     Ok((info, shards))
 }

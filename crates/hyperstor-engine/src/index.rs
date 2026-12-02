@@ -535,6 +535,23 @@ pub fn meta_record(o: &Object) -> Vec<u8> {
 }
 
 impl Index {
+    /// Object `key`'s entries in the metadata tree, in key order: its
+    /// record, attributes and key–value entries.
+    pub fn meta_entries(&self, key: &ObjKey) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let Some(o) = self.objects.get(key) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(1 + o.attrs.len() + o.kv.len());
+        out.push((meta_keys::key(key, meta_keys::RECORD, &[]), meta_record(o)));
+        for (a, v) in &o.attrs {
+            out.push((meta_keys::key(key, meta_keys::ATTR, a), v.clone()));
+        }
+        for (k, v) in &o.kv {
+            out.push((meta_keys::key(key, meta_keys::KV, k), v.clone()));
+        }
+        out
+    }
+
     /// Writes object `key` whole into the metadata tree, replacing what
     /// it held there: its record, attributes and key–value entries.
     pub fn meta_rewrite(&self, key: &ObjKey) {

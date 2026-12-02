@@ -1849,6 +1849,7 @@ tests = [
     "hyperstor_meta::tests::devices_convert_to_the_tree_until_they_report_format_4",
     "cluster::devices_convert_to_the_tree_at_their_nodes_next_start",
     "hyperstor_engine::tree::map::tests::single_block_rewrites_change_leaves_in_place",
+    "engine::an_object_with_many_keys_converts_to_the_tree",
 ]
 
 [[milestone]]
