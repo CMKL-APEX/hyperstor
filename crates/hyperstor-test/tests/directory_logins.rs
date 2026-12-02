@@ -260,6 +260,8 @@ fn people_sign_in_through_a_directory() {
     assert_eq!(me["user"], "u1@acme");
     assert_eq!(me["method"], "directory-mfa");
     assert_eq!(me["directory"], issuer.as_str());
+    // Her name there, as the directory's feed gives it (I486).
+    assert_eq!(me["display_name"], "Ann");
     assert_eq!(
         roles(&me),
         vec!["security-admin@tenant:acme", "storage-admin@tenant:acme"]
@@ -331,6 +333,23 @@ fn people_sign_in_through_a_directory() {
         (code == 200).then_some(())
     });
     assert!(roles(&whoami(&c, &ann_s).1).contains(&"viewer".to_string()));
+    // The People page names her by her directory's name (I486); a local
+    // account has none.
+    let (code, _, b) = c.as_session(&admin, "GET", "/auth/users", "");
+    assert_eq!(code, 200, "{b}");
+    let users = json(&b);
+    let by = |n: &str| {
+        users["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["name"] == n)
+            .cloned()
+            .unwrap_or_else(|| panic!("{n} not listed: {b}"))
+    };
+    assert_eq!(by("u1@acme")["display_name"], "Ann");
+    assert!(by("u1@acme")["roles"].as_array().unwrap().len() == 2, "{b}");
+    assert!(by("ann")["display_name"].is_null(), "{b}");
 
     // Through hsctl: a directory's access token in a token file,
     // and a glidex API token in $HYPERSTOR_TOKEN.

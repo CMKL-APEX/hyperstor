@@ -2110,6 +2110,7 @@ async fn with_login(
                 serde_json::json!({
                     "user": p.user, "roles": p.roles, "method": p.method, "csrf": p.csrf,
                     "directory": directory, "build": build(),
+                    "display_name": p.display_name,
                 }),
             )
         }

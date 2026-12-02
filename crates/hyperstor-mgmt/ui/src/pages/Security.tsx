@@ -4,7 +4,7 @@
 // only that realm's grants, which its security administrators set too.
 import { useState } from "react";
 import { Modal, TokenReveal, useSession } from "@glidex/ui-kit";
-import { ROLES, ca, people, tokens, type Me, type Methods, type Person } from "../api";
+import { ROLES, ca, people, personName, tokens, type Me, type Methods, type Person } from "../api";
 import { ActionDialog, Button, Card, Cli, ErrorText, Field, Pill, Table, fmtTime, input, td, useCan, usePoll, useRealm } from "../ui";
 
 function People() {
@@ -23,8 +23,18 @@ function People() {
         {(list.data ?? []).map((p) => (
           <tr key={p.name} data-testid={`person-${p.name}`}>
             <td className={td}>
-              {p.name}
-              {p.name === me.name && " (you)"}
+              {p.display_name ? (
+                <>
+                  {p.display_name}
+                  {p.name === me.name && " (you)"}
+                  <div className="font-mono text-xs text-slate-500">{p.name}</div>
+                </>
+              ) : (
+                <>
+                  {p.name}
+                  {p.name === me.name && " (you)"}
+                </>
+              )}
             </td>
             <td className={td}>{p.roles.length ? p.roles.join(", ") : <span className="text-slate-500">none</span>}</td>
             <td className={td}>{fmtTime(p.created)}</td>
@@ -56,7 +66,7 @@ function People() {
       </p>
       {edit && (
         <ActionDialog
-          title={`${edit.name}'s roles`}
+          title={`${personName(edit)}'s roles`}
           submit="Save"
           run={() =>
             people.setRoles(
@@ -110,7 +120,7 @@ function People() {
       )}
       {del && (
         <ActionDialog
-          title={`Delete ${del.name}`}
+          title={`Delete ${personName(del)}`}
           submit="Delete"
           kind="danger"
           run={() => people.remove(del.name)}

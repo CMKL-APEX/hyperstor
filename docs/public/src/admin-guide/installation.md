@@ -575,7 +575,9 @@ come from its feed.
   reach mgmt by, which may be a proxy's. Step-up asks the directory for a
   fresh login; logging out ends the login at the directory too.
 - **Their account** here is their id at the directory and its realm,
-  `<id>@<realm>`, made at their first login.
+  `<id>@<realm>`, made at their first login. The Security page's People
+  list shows their name at the directory beside it, as the directory's
+  feed gives it, updated when they next sign in or call mgmt.
 - **Their roles** come from the directory's links: a tenant's
   `tenant-admin` is `storage-admin` and `security-admin` in the tenant,
   its `tenant-auditor` `viewer`; a project's `owner` and `editor` are
