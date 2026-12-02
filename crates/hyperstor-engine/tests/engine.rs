@@ -1631,3 +1631,104 @@ fn a_small_index_cache_evicts_and_checkpoints_and_loses_nothing() {
     sh.check_tree_space().unwrap();
     check(&sh);
 }
+
+/// A run longer than the tree's page reserve covers in checksum-table
+/// pages (about 2 GiB) converts: the reserve is topped up within a run,
+/// not only between runs (HS22 X4d, prism2's device 2).
+#[test]
+#[ignore = "takes 5 GiB of memory: cargo test --release -- --ignored"]
+fn a_run_of_gigabytes_converts_to_the_tree() {
+    let blocks = 1_300_000u64; // 5.0 GiB
+    let d = dev(blocks);
+    format(&d, &cfg(1, None)).unwrap();
+    let mut sh = open(&d).unwrap().1.pop().unwrap();
+    let k = key("long");
+    let mib = 256u64;
+    let n = 1_150_000 / mib; // 4.4 GiB in 1 MiB writes, one long run
+    for i in 0..n {
+        one(
+            &mut sh,
+            k.clone(),
+            vec![Op::Write {
+                off: i * mib * BLOCK as u64,
+                data: block((i % 251) as u8, mib as usize).into(),
+                crcs: None,
+            }],
+        )
+        .unwrap();
+    }
+    sh.checkpoint().unwrap();
+    drop(sh);
+    let (_, mut shards) = convert_to_tree(&d).unwrap();
+    let sh = shards.pop().unwrap();
+    assert!(sh.has_meta_tree());
+    for i in [0, n / 2, n - 1] {
+        let r = sh.read(&k, i * mib * BLOCK as u64, BLOCK as u64).unwrap();
+        assert_eq!(r[0], (i % 251) as u8, "MiB {i}");
+    }
+    drop(sh);
+    let sh = reopen(&d);
+    let r = sh
+        .read(&k, (n - 1) * mib * BLOCK as u64, BLOCK as u64)
+        .unwrap();
+    assert_eq!(r[0], ((n - 1) % 251) as u8);
+}
+
+/// Many objects with fragmented maps, shaped like a pilot NVMe device
+/// (about 10 runs an object), convert; prints the time it takes, to
+/// estimate a node's downtime (`HS_CONVERT_OBJECTS`, 20,000 by default).
+#[test]
+#[ignore = "takes minutes and GiB of memory: cargo test --release -- --ignored --nocapture"]
+fn many_fragmented_objects_convert_to_the_tree() {
+    let objects: u64 = std::env::var("HS_CONVERT_OBJECTS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(20_000);
+    let per = 10u64;
+    let d = dev(objects * per * 2 + 300_000);
+    format(&d, &cfg(1, None)).unwrap();
+    let mut sh = open(&d).unwrap().1.pop().unwrap();
+    let t = std::time::Instant::now();
+    for o in 0..objects {
+        // Every other block of the object: ten separate runs.
+        let lists: Vec<OpList> = (0..per)
+            .map(|b| OpList {
+                key: key(&format!("o{o}")),
+                ops: vec![Op::Write {
+                    off: 2 * b * BLOCK as u64,
+                    data: block((o % 251) as u8, 1).into(),
+                    crcs: None,
+                }],
+            })
+            .collect();
+        for r in sh.commit(lists).unwrap() {
+            r.unwrap();
+        }
+    }
+    sh.checkpoint().unwrap();
+    eprintln!(
+        "{objects} objects, {} runs written in {:?}",
+        objects * per,
+        t.elapsed()
+    );
+    drop(sh);
+    let t = std::time::Instant::now();
+    let (_, mut shards) = convert_to_tree(&d).unwrap();
+    eprintln!("converted in {:?}", t.elapsed());
+    let sh = shards.pop().unwrap();
+    assert!(sh.has_meta_tree());
+    for o in [0, objects / 2, objects - 1] {
+        let r = sh
+            .read(
+                &key(&format!("o{o}")),
+                2 * (per - 1) * BLOCK as u64,
+                BLOCK as u64,
+            )
+            .unwrap();
+        assert_eq!(r[0], (o % 251) as u8, "object {o}");
+    }
+    drop(sh);
+    let t = std::time::Instant::now();
+    let _ = reopen(&d);
+    eprintln!("opened again in {:?}", t.elapsed());
+}

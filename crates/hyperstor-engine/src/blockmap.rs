@@ -153,6 +153,29 @@ impl BlockMap {
         }
     }
 
+    /// [`BlockMap::lookup`] of each block of `[lb, lb + n)`, in order; a
+    /// tree's in one walk (HS22).
+    pub fn lookup_range(&self, lb: u64, n: u64) -> Vec<Loc> {
+        match self {
+            BlockMap::Tree(t) => t
+                .cell()
+                .run(|m| m.locate(t.number, lb, lb + n).map(Some))
+                .map(|v| {
+                    v.into_iter()
+                        .map(|l| match l {
+                            TreeLoc::Mapped { physical, crc } => Loc::Mapped {
+                                pblock: physical,
+                                crc,
+                            },
+                            _ => Loc::Hole,
+                        })
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![Loc::Hole; n as usize]),
+            _ => (lb..lb + n).map(|b| self.lookup(b)).collect(),
+        }
+    }
+
     /// True if every block of `[lb, lb + n)` is mapped.
     pub fn all_mapped(&self, lb: u64, n: u64) -> bool {
         match self {
@@ -170,10 +193,9 @@ impl BlockMap {
             BlockMap::Dense(v, _) => {
                 (lb..lb + n).all(|b| v.get(b as usize).is_some_and(|s| unpack(*s, 0).is_some()))
             }
-            BlockMap::Tree(t) => {
-                let mapped: u64 = tree_runs(t, lb, lb + n).iter().map(|r| r.2).sum();
-                mapped == n
-            }
+            // Nothing maps past a tree's last block.
+            BlockMap::Tree(_) if lb.saturating_add(n) > END => false,
+            BlockMap::Tree(t) => t.cell().run(|m| m.all_mapped(t.number, lb, lb + n)),
         }
     }
 
@@ -457,6 +479,26 @@ impl BlockMap {
         }
     }
 
+    /// Maps `[lb, lb + crcs.len())` to `pblock..`, whatever it mapped
+    /// before, and returns the extents it held: [`BlockMap::unmap`] then
+    /// [`BlockMap::map`], in one edit of a tree's leaves (HS22), where
+    /// one block over a block can be changed in place.
+    pub fn replace(&mut self, lb: u64, pblock: u64, crcs: &[u32]) -> Vec<(u64, u64)> {
+        match self {
+            BlockMap::Tree(t) => {
+                if crcs.is_empty() {
+                    return Vec::new();
+                }
+                t.cell().run(|m| m.map(t.number, lb, pblock, crcs))
+            }
+            _ => {
+                let freed = self.unmap(lb, crcs.len() as u64);
+                self.map(lb, pblock, crcs);
+                freed
+            }
+        }
+    }
+
     /// Updates the checksums of mapped blocks `[lb, lb + crcs.len())` and
     /// returns their physical block numbers, in order.
     pub fn set_crcs(&mut self, lb: u64, crcs: &[u32]) -> Vec<u64> {
@@ -480,14 +522,14 @@ impl BlockMap {
                 }
             }
             BlockMap::Tree(t) => {
-                // Mapped again in place: the same blocks, the new checksums.
+                // The same blocks, the new checksums, changed where they
+                // are kept (HS22: no leaf rebuilt).
                 for (i, &c) in crcs.iter().enumerate() {
                     let b = lb + i as u64;
-                    let Loc::Mapped { pblock, .. } = BlockMap::Tree(t.clone()).lookup(b) else {
-                        panic!("mapped block");
-                    };
-                    t.cell()
-                        .run(|m| m.map(t.number, b, pblock, &[c]).map(|_| ()));
+                    let pblock = t
+                        .cell()
+                        .run(|m| m.set_crc(t.number, b, c))
+                        .expect("mapped block");
                     out.push(pblock);
                 }
             }
@@ -509,7 +551,9 @@ impl BlockMap {
                 let (&last_lb, last) = m.iter().next_back().unwrap();
                 let span = last_lb + last.len();
                 let blocks: u64 = m.values().map(Run::len).sum();
-                let runs_cost = m.len() as u64 * policy.run_overhead + 4 * blocks;
+                let runs_cost = (m.len() as u64)
+                    .saturating_mul(policy.run_overhead)
+                    .saturating_add(4 * blocks);
                 let fit =
                     span <= MAX_DENSE_SPAN && m.values().all(|r| fits(r.pblock, r.len(), base));
                 if fit && runs_cost > 8 * span {
@@ -522,11 +566,13 @@ impl BlockMap {
                     return;
                 }
                 let span = v.len() as u64;
-                if span > 0 && changed * 8 < span {
+                if span > 0 && changed.saturating_mul(8) < span {
                     return;
                 }
                 let (runs, blocks) = dense_runs(v);
-                let runs_cost = runs * policy.run_overhead + 4 * blocks;
+                let runs_cost = runs
+                    .saturating_mul(policy.run_overhead)
+                    .saturating_add(4 * blocks);
                 // Back to runs below 60% of the dense cost (a contiguous
                 // chunk is about 51%: runs keep 4 bytes of checksum per
                 // block too); dense again above 100%.

@@ -3406,3 +3406,61 @@ blocks in 950 runs) were asked with `hsctl device upgrade --device D
    (D274), while the ask (`>4`) is in the replicated map, so a follower
    shows `>4` until the conversion and blank after. The leader shows 4.
    Fixed by #497 (I485): a follower asks the leader for the formats.
+
+## 2026-12-02: The on-device index after X4d's write-path fixes (#486)
+
+Same host, drive, file and command as the morning's comparison (8 GiB of
+data in a 16 GiB file), with the fixes of I486, and the same build for
+both layouts. Also on memory (`hyperstor-bench mem`, `HS_BENCH_OBJECTS=200`,
+2 s a test), where only the CPU counts.
+
+### On the drive
+
+| Test | Runs | Tree before | Tree now | Now against runs |
+|---|---|---|---|---|
+| 1 MiB writes, new extents, QD1 | 2,215 | 2,005 | 2,044 | −8% |
+| 4 KiB overwrites, batch 1 | 5,624 | 3,986 | 5,007 | −11% |
+| 4 KiB overwrites, batch 8 | 33,740 | 16,272 | 27,284 | −19% |
+| 4 KiB overwrites, batch 32 | 72,502 | 21,922 | 52,537 | −28% |
+| 4 KiB overwrites, batch 128 | 99,623 | 23,880 | 68,081 | −32% |
+| 64 KiB overwrites, batch 1 | 4,757 | 4,027 | 4,483 | −6% |
+| 64 KiB overwrites, batch 32 | 14,287 | 10,512 | 15,239 | +7% |
+| 4 KiB random reads, QD1 | 19,793 | 18,956 | 18,914 | −4% |
+| 128 KiB random reads, QD1 | 6,842 | 5,321 | 6,372 | −7% |
+| 1 MiB random reads, QD1 | 1,589 | 1,083 | 1,743 | +10% |
+
+Tree: process memory +136 MiB (38 MiB of it dirty index pages; runs
++62 MiB), checkpoint after the suite 50 ms (runs 11), open 434 ms (341).
+With a 1 MiB cache, 4 KiB reads still take 153 µs against 52, and
+overwrites 3–11× fewer: an index larger than its cache costs a read
+per miss (#502).
+
+### On memory
+
+| Test | Runs | Tree before | Tree now |
+|---|---|---|---|
+| 4 KiB overwrites, batch 1 | 149,394 | 21,415 | 96,894 |
+| 4 KiB overwrites, batch 128 | 188,460 | 9,416 | 195,868 |
+| 64 KiB overwrites, batch 1 / 32 | 71,618 / 68,711 | 6,922 / 15,498 | 12,165 / 34,134 |
+| 4 KiB random reads | 777,444 | 372,842 | 391,576 |
+| 128 KiB random reads | 59,583 | 19,483 | 51,547 |
+| 1 MiB random reads | 7,268 | 2,489 | 6,744 |
+
+1. **Batched small writes went from a quarter of runs' rate to two
+   thirds or more on the drive, and to par on memory.** Each write used
+   to rebuild its leaf twice (unmap, then map), and the object's record
+   in the metadata tree once more; now a block over a block is patched
+   in place and the record too.
+2. **What remains on the drive is the copy-on-write tree's own writing**:
+   on memory batch 128 is at par, so the 32% on the drive is the index
+   pages each round writes (D444) and the checkpoints they bring.
+   Bε-style buffering (D416, #502) is the lever for it; FDP placement
+   (G75, #501) for what it costs the drive.
+3. **Large reads are at par or better**: one walk of the leaves for the
+   whole range, and checksums a table page at a time.
+4. **64 KiB overwrites into fragmented leaves still cost CPU** (on
+   memory a sixth of runs' rate): each still decodes and codes its whole
+   leaf, which a packed leaf makes long. On the drive it is within 6%.
+5. Crash tests: 2,000 runs each of the three tree-device tests, 36,000
+   crashes recovered and checked; the tree and metadata trees' model
+   tests, 200 seeds.

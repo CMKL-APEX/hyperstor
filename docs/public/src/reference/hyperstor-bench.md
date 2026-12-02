@@ -27,7 +27,7 @@ The usage line lists the most common modes; all of them:
 | Environment variable | Default | Meaning |
 |---|---|---|
 | `HS_BENCH_SECS` | 3 | Seconds per test |
-| `HS_BENCH_ONLY` | every test | `remote`: only the tests named, as in its output after the address (`1 MiB reads, QD4`), separated by `;` |
+| `HS_BENCH_ONLY` | every test | `remote`: only the tests named, as in its output after the address (`1 MiB reads, QD4`), separated by `;`. `engine` and `mem`: only the tests whose names start with one of these (`64 KiB overwrites`), after the fill |
 | `HS_DEFER_MAX` | | Override the size up to which the engine defers overwrites through its log, in bytes (`engine` and `mem`) |
 | `HS_BENCH_INDEX` | runs | `engine` and `mem`: `tree` formats with the on-device index |
 | `HS_INDEX_CACHE_MIB` | 256 | `engine` and `mem`, with `HS_BENCH_INDEX=tree`: the index's page cache, in MiB |
