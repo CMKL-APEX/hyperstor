@@ -116,10 +116,15 @@ pub const DEFER_MAX: usize = 64 * 1024;
 /// length is bounded before it is.
 pub const MAX_READ: u64 = 8 << 30;
 /// Objects with at least this many key–value entries and attributes keep
-/// their digest until they change ([`Shard::digest`]).
+/// their digest until they change ([`Shard::digest`]), as do objects whose
+/// block map is in the tree: hashing it reads a checksum-table page per
+/// block written out of order, from the device once the table outgrows
+/// the page cache (I490).
 pub const DIGEST_CACHE_MIN: usize = 1024;
 /// At most this many digests are kept; past it the cache starts again.
-const DIGEST_CACHE_MAX: usize = 4096;
+/// About 150 bytes each: 40 MB at most, for every object of a pilot
+/// device (155,000).
+const DIGEST_CACHE_MAX: usize = 1 << 18;
 /// Pending in-place writes above this many blocks are applied before the
 /// next commit, to bound memory.
 const PENDING_LIMIT: usize = 16 * 1024;
@@ -3770,7 +3775,7 @@ impl Shard {
         // Every list that leaves an object gives it a revision of its own,
         // so a large object's digest is kept until its revision changes.
         // Revision 0 (an object from before revisions) is never trusted.
-        let cache = o.revision != 0 && o.kv.len() + o.attrs.len() >= DIGEST_CACHE_MIN;
+        let cache = Self::digest_kept(o);
         if cache
             && let Some((rev, d)) = self.digests.borrow().get(key)
             && *rev == o.revision
@@ -3786,6 +3791,14 @@ impl Shard {
             c.insert(key.clone(), (o.revision, d));
         }
         Some(d)
+    }
+
+    /// Whether an object's digest is kept until its revision changes.
+    /// Revision 0 (an object from before revisions) is never trusted.
+    fn digest_kept(o: &Object) -> bool {
+        o.revision != 0
+            && (o.kv.len() + o.attrs.len() >= DIGEST_CACHE_MIN
+                || matches!(o.blocks, crate::index::BlockMap::Tree(_)))
     }
 
     fn digest_of(o: &Object) -> u64 {
@@ -3822,6 +3835,7 @@ impl Shard {
     pub fn digest_begin(&self, key: &ObjKey) -> Option<DigestPart> {
         let o = self.index.objects.get(key)?;
         if o.revision == 0 || o.kv.len() + o.attrs.len() < DIGEST_CACHE_MIN {
+            // Kept still, if its block map is in the tree.
             return self.digest(key).map(DigestPart::Done);
         }
         if let Some((rev, d)) = self.digests.borrow().get(key)

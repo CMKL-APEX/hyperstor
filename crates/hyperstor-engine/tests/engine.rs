@@ -1787,3 +1787,72 @@ fn an_object_with_many_keys_converts_to_the_tree() {
     let sh = reopen(&d);
     assert_eq!(sh.kv_get(&big, b"w").expect("kept"), &[8; 6 << 20][..]);
 }
+
+/// Digests of objects in the tree are kept until the object changes
+/// (I490), and agree with the same object's digest on a device without
+/// the tree after every kind of change.
+#[test]
+fn digests_in_the_tree_are_kept_and_follow_every_change() {
+    let mk = |features: Features| {
+        let d = dev(20_000);
+        format(
+            &d,
+            &DeviceConfig {
+                device_id: 7,
+                cluster_id: 9,
+                shards: 1,
+                log_blocks: None,
+                features,
+            },
+        )
+        .unwrap();
+        let sh = open(&d).unwrap().1.pop().unwrap();
+        (d, sh)
+    };
+    let (_, mut runs) = mk(Features::default());
+    let (td, mut tree) = mk(Features::with_tree());
+    let k = key("vol");
+    let steps: Vec<Vec<Op>> = vec![
+        vec![Op::Write {
+            off: 0,
+            data: block(1, 8).into(),
+            crcs: None,
+        }],
+        // Out of order, one block at a time.
+        vec![Op::Write {
+            off: 5 * BLOCK as u64,
+            data: block(2, 1).into(),
+            crcs: None,
+        }],
+        vec![Op::Write {
+            off: 2 * BLOCK as u64,
+            data: block(3, 1).into(),
+            crcs: None,
+        }],
+        vec![Op::Zero {
+            off: 3 * BLOCK as u64,
+            len: BLOCK as u64,
+        }],
+        vec![Op::Truncate(6 * BLOCK as u64)],
+        vec![Op::SetAttr(b"a".to_vec(), b"1".to_vec())],
+        vec![Op::KvPut(b"k".to_vec(), b"v".to_vec())],
+        vec![Op::Write {
+            off: 5 * BLOCK as u64,
+            data: block(4, 1).into(),
+            crcs: None,
+        }],
+    ];
+    let mut seen = std::collections::HashSet::new();
+    for (i, ops) in steps.into_iter().enumerate() {
+        one(&mut runs, k.clone(), ops.clone()).unwrap();
+        one(&mut tree, k.clone(), ops).unwrap();
+        let d = tree.digest(&k).unwrap();
+        assert_eq!(d, runs.digest(&k).unwrap(), "step {i}");
+        assert_eq!(tree.digest(&k), Some(d), "kept, step {i}");
+        assert!(seen.insert(d), "step {i} changed the digest");
+    }
+    let d = tree.digest(&k);
+    tree.checkpoint().unwrap();
+    drop(tree);
+    assert_eq!(reopen(&td).digest(&k), d, "the same after reopening");
+}
