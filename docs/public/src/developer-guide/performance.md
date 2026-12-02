@@ -73,6 +73,30 @@ taking 50,000 writes a second:
   default.
 - Opening a shard (replaying its log) takes as long as before.
 
+### The on-device index (host A)
+
+Block maps and object metadata on the device (`format-device --index
+tree`), against block maps in memory, on the same drive; 8 GiB of data in
+a 16 GiB file, after the write-path fixes of #486 (X4d):
+
+```sh
+HS_BENCH_SECS=5 HS_BENCH_OBJECTS=2048 [HS_BENCH_INDEX=tree [HS_INDEX_CACHE_MIB=1]] \
+  hyperstor-bench engine /path/dev.img 16
+```
+
+| Test | Block maps in memory | On-device index |
+|---|---|---|
+| 4 KiB overwrites, one at a time | 5,624 /s | 5,007 /s (−11 %) |
+| 4 KiB overwrites, batch 32 | 72,502 /s | 52,537 /s (−28 %) |
+| 4 KiB overwrites, batch 128 | 99,623 /s | 68,081 /s (−32 %) |
+| 64 KiB overwrites, batch 32 | 14,287 /s | 15,239 /s |
+| 4 KiB read, QD1 | 19,793 /s, p50 50 µs | 18,914 /s, p50 52 µs |
+| 1 MiB read, QD1 | 1,589 /s | 1,743 /s |
+
+The index's own page writes are what remains on batched small writes (at
+par on a memory device). With an index larger than its cache, each miss
+is a read from the drive: 4 KiB reads take 153 µs with a 1 MiB cache.
+
 ## A replicated cluster on one host (host B)
 
 Three storage nodes, one reactor each, three copies, in one process:
@@ -189,6 +213,28 @@ through the client for now. What it costs, and what a VM disk through
 | A lost TCP ping waited 200 ms for a retransmission and delayed the pings behind it | Pings over UDP |
 | Carrying a lease identity on every request costs nothing measurable | Per-volume fencing on shared connections, instead of a client per volume |
 
+## Profiling
+
+`perf` needs frame pointers to attribute time to callers: release
+builds unwind poorly with DWARF, and the reports take minutes. Build the
+bench into a target directory of its own (outside the checkout) and
+record one test at a time:
+
+```sh
+CARGO_TARGET_DIR=/tmp/hs-fp RUSTFLAGS="-C force-frame-pointers=yes" \
+  cargo build --release -p hyperstor-bench
+HS_BENCH_ONLY="64 KiB overwrites" HS_BENCH_INDEX=tree HS_BENCH_SECS=4 \
+  sudo -E perf record -F 499 -g -o perf.data /tmp/hs-fp/release/hyperstor-bench mem
+sudo perf report -i perf.data --children --sort symbol --stdio -g none --percent-limit 2
+```
+
+`hyperstor-bench mem` takes the drive out, so what is left is CPU;
+`HS_BENCH_ONLY` runs only the engine tests named after the fill (by the
+start of their names). Compare builds by copying each binary aside and
+running them alternately on the same host. Where `perf_event_paranoid`
+is above 1, `perf` needs `sudo`. To try an allocator without a rebuild,
+preload it (`LD_PRELOAD=…/libtcmalloc_minimal.so.4`).
+
 ## Regressions caught
 
 Every change that touches the I/O path is measured against `main`,
@@ -200,6 +246,7 @@ alternating the two builds twice.
 | Placement rebuilt the domain list for every PG | 47 µs per PG | 2.2 µs per PG |
 | A timer per write | −3 % write throughput | The coarse ticker |
 | Paged checkpoints first made every logged operation 80 bytes instead of 56 | Log reads and replay 12–17 % slower | Back to 56 bytes |
+| The on-device index rebuilt a whole leaf twice per write (unmap, then map), its record leaf once more, and decoded a leaf per block read | Batched 4 KiB overwrites at a quarter of the in-memory maps' rate, 1 MiB reads −32 % | One edit, patched in place; lookups on the page (#486) |
 
 ## Not measured yet
 

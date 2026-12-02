@@ -40,15 +40,53 @@ pub struct Item {
     pub what: What,
 }
 
+/// A run's checksums: one held inline, more on the heap. A packed leaf
+/// decodes to hundreds of single-block runs, and a heap allocation each
+/// was most of what reading one cost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Crcs {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl Crcs {
+    pub fn from_slice(c: &[u32]) -> Self {
+        match c {
+            [one] => Crcs::One(*one),
+            _ => Crcs::Many(c.to_vec()),
+        }
+    }
+
+    /// Appends `more`.
+    pub fn extend(&mut self, more: &[u32]) {
+        match self {
+            Crcs::Many(v) => v.extend_from_slice(more),
+            Crcs::One(c) => {
+                let mut v = Vec::with_capacity(1 + more.len());
+                v.push(*c);
+                v.extend_from_slice(more);
+                *self = Crcs::Many(v);
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for Crcs {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        match self {
+            Crcs::One(c) => std::slice::from_ref(c),
+            Crcs::Many(v) => v,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum What {
     /// Mapped to `[physical, physical + count)`. `crcs` are known when the
     /// run came from a packed entry or a write, `None` when only the
     /// checksum table has them.
-    Mapped {
-        physical: u64,
-        crcs: Option<Vec<u32>>,
-    },
+    Mapped { physical: u64, crcs: Option<Crcs> },
     /// Reads as zeros.
     Zeros,
 }
@@ -68,7 +106,7 @@ impl Item {
                 physical: physical + off,
                 crcs: crcs
                     .as_ref()
-                    .map(|c| c[off as usize..(off + n) as usize].to_vec()),
+                    .map(|c| Crcs::from_slice(&c[off as usize..(off + n) as usize])),
             },
             What::Zeros => What::Zeros,
         };
@@ -114,13 +152,23 @@ pub fn merge(items: &mut Vec<Item>) {
             if let (What::Mapped { crcs: Some(a), .. }, What::Mapped { crcs: Some(b), .. }) =
                 (&mut last.what, it.what)
             {
-                a.extend(b);
+                a.extend(&b);
             }
             continue;
         }
         out.push(it);
     }
     *items = out;
+}
+
+/// [`merge`] of `items` (merged but for the `n` items inserted at `i`):
+/// only those and their neighbours can join.
+pub fn merge_around(items: &mut Vec<Item>, i: usize, n: usize) {
+    let lo = i.saturating_sub(1);
+    let hi = (i + n + 1).min(items.len());
+    let mut part: Vec<Item> = items.drain(lo..hi).collect();
+    merge(&mut part);
+    items.splice(lo..lo, part);
 }
 
 /// How `items` (sorted, merged) are coded: for each maximal stretch of
@@ -169,9 +217,13 @@ fn plan(items: &[Item]) -> Vec<(usize, usize, bool)> {
 
 /// The bytes `items` (sorted, merged) take in a leaf's payload.
 pub fn size(items: &[Item]) -> usize {
+    planned_size(items, &plan(items))
+}
+
+fn planned_size(items: &[Item], plan: &[(usize, usize, bool)]) -> usize {
     let mut n = 0;
     let mut object = None;
-    for (first, len, packed) in plan(items) {
+    for &(first, len, packed) in plan {
         if object != Some(items[first].object) {
             n += 10;
             object = Some(items[first].object);
@@ -202,6 +254,32 @@ pub fn write(
     items: &[Item],
     crc: &mut dyn FnMut(u64) -> Result<u32, EngineError>,
 ) -> Result<(), EngineError> {
+    write_planned(page, generation, items, &plan(items), crc)
+}
+
+/// [`write()`], if `items` (sorted, merged) fit a leaf: `false`, and the
+/// page untouched, where they don't. Plans the coding once for both.
+pub fn write_if_fits(
+    page: &mut [u8],
+    generation: u32,
+    items: &[Item],
+    crc: &mut dyn FnMut(u64) -> Result<u32, EngineError>,
+) -> Result<bool, EngineError> {
+    let p = plan(items);
+    if planned_size(items, &p) > PAYLOAD {
+        return Ok(false);
+    }
+    write_planned(page, generation, items, &p, crc)?;
+    Ok(true)
+}
+
+fn write_planned(
+    page: &mut [u8],
+    generation: u32,
+    items: &[Item],
+    plan: &[(usize, usize, bool)],
+    crc: &mut dyn FnMut(u64) -> Result<u32, EngineError>,
+) -> Result<(), EngineError> {
     assert_eq!(page.len(), PAGE);
     page.fill(0);
     let mut at = HEADER;
@@ -216,7 +294,7 @@ pub fn write(
         page[*at..*at + 8].copy_from_slice(&v.to_le_bytes());
         *at += 8;
     };
-    for (first, len, packed) in plan(items) {
+    for &(first, len, packed) in plan {
         let it = &items[first];
         if object != Some(it.object) {
             object = Some(it.object);
@@ -270,6 +348,174 @@ pub fn write(
     assert!(at <= PAGE, "the leaf overflowed: {at} bytes");
     Header::new(Kind::MapLeaf, 0, groups, generation).put(page);
     Ok(())
+}
+
+/// What a leaf says of one block, read from the page without decoding it
+/// ([`read`] builds every item; a lookup needs one entry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found {
+    Hole,
+    Zeros,
+    /// In a range entry of `count` blocks whose first physical block is
+    /// at `phys_at` on the page: its checksum is in the table.
+    Range {
+        physical: u64,
+        count: u64,
+        phys_at: usize,
+    },
+    /// In a packed entry whose blocks count from `base`, with its
+    /// checksum; its offset from the base is at `crc_at - 4` on the page.
+    Packed {
+        physical: u64,
+        crc: u32,
+        crc_at: usize,
+        base: u64,
+    },
+}
+
+/// Block `block` of `object` in a leaf page whose header says `groups`
+/// groups.
+pub fn find(
+    page: &[u8],
+    groups: u16,
+    object: u64,
+    block: u64,
+    pno: u64,
+) -> Result<Found, EngineError> {
+    let bad = || EngineError::Corrupt(format!("index leaf {pno}: entries overrun the page"));
+    let u32_at = |at: usize| -> Result<u32, EngineError> {
+        Ok(u32::from_le_bytes(
+            page.get(at..at + 4).ok_or_else(bad)?.try_into().unwrap(),
+        ))
+    };
+    let u64_at = |at: usize| -> Result<u64, EngineError> {
+        Ok(u64::from_le_bytes(
+            page.get(at..at + 8).ok_or_else(bad)?.try_into().unwrap(),
+        ))
+    };
+    let mut at = HEADER;
+    for _ in 0..groups {
+        let obj = u64_at(at)?;
+        let n = u16::from_le_bytes(
+            page.get(at + 8..at + 10)
+                .ok_or_else(bad)?
+                .try_into()
+                .unwrap(),
+        );
+        at += 10;
+        if obj > object {
+            break;
+        }
+        for _ in 0..n {
+            let first = u32_at(at)? as u64;
+            let ct = u32_at(at + 4)?;
+            let (tag, count) = (ct >> 30, (ct & ((1 << 30) - 1)) as u64);
+            let len = match tag {
+                TAG_RANGE => 16,
+                TAG_ZEROS => 8,
+                TAG_PACKED => 16 + 8 * count as usize,
+                _ => {
+                    return Err(EngineError::Corrupt(format!(
+                        "index leaf {pno}: unknown entry tag {tag}"
+                    )));
+                }
+            };
+            if obj == object {
+                if first > block {
+                    return Ok(Found::Hole);
+                }
+                if block < first + count {
+                    let k = block - first;
+                    return Ok(match tag {
+                        TAG_RANGE => Found::Range {
+                            physical: u64_at(at + 8)? + k,
+                            count,
+                            phys_at: at + 8,
+                        },
+                        TAG_ZEROS => Found::Zeros,
+                        _ => {
+                            let base = u64_at(at + 8)?;
+                            let e = at + 16 + 8 * k as usize;
+                            Found::Packed {
+                                physical: base + u32_at(e)? as u64,
+                                crc: u32_at(e + 4)?,
+                                crc_at: e + 4,
+                                base,
+                            }
+                        }
+                    });
+                }
+            }
+            at += len;
+        }
+        if obj == object {
+            break;
+        }
+    }
+    Ok(Found::Hole)
+}
+
+/// The first block at or after `lo` (and below `hi`) of `object` that a
+/// leaf page doesn't map, read from the page without decoding it: `hi`
+/// when it maps all of `[lo, hi)`, or the end of what it holds.
+pub fn covered(
+    page: &[u8],
+    groups: u16,
+    object: u64,
+    lo: u64,
+    hi: u64,
+    pno: u64,
+) -> Result<u64, EngineError> {
+    let bad = || EngineError::Corrupt(format!("index leaf {pno}: entries overrun the page"));
+    let u32_at = |at: usize| -> Result<u32, EngineError> {
+        Ok(u32::from_le_bytes(
+            page.get(at..at + 4).ok_or_else(bad)?.try_into().unwrap(),
+        ))
+    };
+    let mut cur = lo;
+    let mut at = HEADER;
+    for _ in 0..groups {
+        let obj = u64::from_le_bytes(page.get(at..at + 8).ok_or_else(bad)?.try_into().unwrap());
+        let n = u16::from_le_bytes(
+            page.get(at + 8..at + 10)
+                .ok_or_else(bad)?
+                .try_into()
+                .unwrap(),
+        );
+        at += 10;
+        if obj > object {
+            break;
+        }
+        for _ in 0..n {
+            let first = u32_at(at)? as u64;
+            let ct = u32_at(at + 4)?;
+            let (tag, count) = (ct >> 30, (ct & ((1 << 30) - 1)) as u64);
+            at += match tag {
+                TAG_RANGE => 16,
+                TAG_ZEROS => 8,
+                TAG_PACKED => 16 + 8 * count as usize,
+                _ => {
+                    return Err(EngineError::Corrupt(format!(
+                        "index leaf {pno}: unknown entry tag {tag}"
+                    )));
+                }
+            };
+            if obj != object || first + count <= cur {
+                continue;
+            }
+            if first > cur || tag == TAG_ZEROS {
+                return Ok(cur);
+            }
+            cur = first + count;
+            if cur >= hi {
+                return Ok(hi);
+            }
+        }
+        if obj == object {
+            break;
+        }
+    }
+    Ok(cur)
 }
 
 /// The items of a leaf page whose header says `groups` groups. Packed
@@ -326,7 +572,7 @@ pub fn read(page: &[u8], groups: u16, pno: u64) -> Result<Vec<Item>, EngineError
                             count: 1,
                             what: What::Mapped {
                                 physical: base + off,
-                                crcs: Some(vec![c]),
+                                crcs: Some(Crcs::One(c)),
                             },
                         });
                     }
