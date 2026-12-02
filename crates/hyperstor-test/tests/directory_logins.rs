@@ -260,7 +260,7 @@ fn people_sign_in_through_a_directory() {
     assert_eq!(me["user"], "u1@acme");
     assert_eq!(me["method"], "directory-mfa");
     assert_eq!(me["directory"], issuer.as_str());
-    // Her name there, as the directory's feed gives it (I486).
+    // Her name there, as the directory's feed gives it (I488).
     assert_eq!(me["display_name"], "Ann");
     assert_eq!(
         roles(&me),
@@ -333,7 +333,7 @@ fn people_sign_in_through_a_directory() {
         (code == 200).then_some(())
     });
     assert!(roles(&whoami(&c, &ann_s).1).contains(&"viewer".to_string()));
-    // The People page names her by her directory's name (I486); a local
+    // The People page names her by her directory's name (I488); a local
     // account has none.
     let (code, _, b) = c.as_session(&admin, "GET", "/auth/users", "");
     assert_eq!(code, 200, "{b}");

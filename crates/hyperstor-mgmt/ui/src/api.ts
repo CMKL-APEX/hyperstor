@@ -255,7 +255,7 @@ export interface Me extends WhoAmIBase {
   build: Build | null;
   /** The issuer of the glidex directory they signed in through, if any. */
   directory: string | null;
-  /** Their name at that directory (I486), if any. */
+  /** Their name at that directory (I488), if any. */
   displayName: string | null;
 }
 
@@ -312,7 +312,7 @@ export interface Person {
   roles: string[];
   created: number;
   disabled: boolean;
-  /** A directory's person's name there (I486); absent for anyone else. */
+  /** A directory's person's name there (I488); absent for anyone else. */
   display_name?: string;
 }
 

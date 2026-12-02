@@ -6,7 +6,7 @@
 //! | Row | Holds |
 //! |---|---|
 //! | `user/<name>` | roles, created, disabled; for a directory's person, the directory and their id there |
-//! | `name/<name>` | a directory's person's display name there, as its feed last gave it (I486) |
+//! | `name/<name>` | a directory's person's display name there, as its feed last gave it (I488) |
 //! | `sess/<sha-256 of the id>` | user, created, last seen, logged in at, CSRF value; for a login through a directory, its chain |
 //! | `tok/<sha-256 of the token>` | id, name, user, created, expires |
 //! | `claim` | the first-boot claim code's SHA-256 and expiry |
@@ -55,7 +55,7 @@ pub struct User {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub subject: String,
     /// A directory's person's name there, as its feed last gave it
-    /// (I486): kept in a `name/` row of its own, not in this one, and
+    /// (I488): kept in a `name/` row of its own, not in this one, and
     /// filled in by [`People::users`].
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub display_name: String,
@@ -110,7 +110,7 @@ pub struct Principal {
     /// Who they are at a glidex directory, for a login or token from one:
     /// their roles there come from its feed ([`crate::directory`]).
     pub directory: Option<DirLogin>,
-    /// Their name at that directory (I486); empty for anyone else.
+    /// Their name at that directory (I488); empty for anyone else.
     pub display_name: String,
 }
 
@@ -380,12 +380,12 @@ pub struct People {
     /// Logins begun with an identity provider: when the rows were last
     /// swept, and about how many are pending since.
     logins: Mutex<(Option<Instant>, usize)>,
-    /// The display names this mgmt last wrote, by user (I486), so a
+    /// The display names this mgmt last wrote, by user (I488), so a
     /// request writes one only when it changed.
     names: Mutex<HashMap<String, String>>,
 }
 
-/// Directory people's display names (I486), `name/<user>`: apart from
+/// Directory people's display names (I488), `name/<user>`: apart from
 /// `user/`, so writing one can't undo a change to their roles.
 const NAME: &str = "name/";
 
@@ -425,7 +425,7 @@ impl People {
         }
     }
 
-    /// Everyone, with directory people's display names (I486).
+    /// Everyone, with directory people's display names (I488).
     pub async fn users(&self) -> Result<Vec<User>, Error> {
         let mut names: HashMap<String, String> = HashMap::new();
         for (k, v) in self.rows.list(NAME).await? {
@@ -449,7 +449,7 @@ impl People {
             .collect()
     }
 
-    /// Notes `name`'s display name at their directory (I486), if it
+    /// Notes `name`'s display name at their directory (I488), if it
     /// changed since this mgmt last wrote it: an empty one is not noted.
     pub async fn note_name(&self, name: &str, display: &str) -> Result<(), Error> {
         let display = display.trim();
@@ -1138,7 +1138,7 @@ mod tests {
     /// An identity provider's person is their verified email, tied to the
     /// subject: a changed email keeps the account; an unverified or missing
     /// email gets none; deleting the user unties them.
-    /// I486: a directory person's display name is listed with them, kept
+    /// I488: a directory person's display name is listed with them, kept
     /// apart from their roles (a role change and a new name both stay),
     /// and gone with them; a local person has none.
     #[test]

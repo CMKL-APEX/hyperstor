@@ -145,7 +145,7 @@ impl Allocator {
             .range(first..end)
             .filter_map(|(&s, &n)| {
                 let (a, b) = (s.max(start), (s + n).min(end));
-                (a < b).then_some((a, b - a))
+                (a < b).then(|| (a, b - a))
             })
             .collect()
     }

@@ -1848,6 +1848,7 @@ tests = [
     "hyperstor_map::port_tests::devices_to_convert_to_the_tree_travel_only_while_asked",
     "hyperstor_meta::tests::devices_convert_to_the_tree_until_they_report_format_4",
     "cluster::devices_convert_to_the_tree_at_their_nodes_next_start",
+    "hyperstor_engine::tree::map::tests::single_block_rewrites_change_leaves_in_place",
 ]
 
 [[milestone]]
@@ -2380,7 +2381,7 @@ tests = [
 
 [[milestone.item]]
 what = "Logins through a directory (browser, access and API tokens, hsctl auth login), roles from the feed's links and for the operator tenant's members, partitions past max_staleness; their names at the directory on the People page"
-spec = ["19-administration.md §23.12", "D307", "D308", "D309", "I387", "I388", "I389", "I390", "I391", "I392", "I393", "I394", "I486"]
+spec = ["19-administration.md §23.12", "D307", "D308", "D309", "I387", "I388", "I389", "I390", "I391", "I392", "I393", "I394", "I488"]
 status = "done"
 tests = [
     "hyperstor_meta::trust::tests::a_person_s_grants_come_from_their_links_and_teams",

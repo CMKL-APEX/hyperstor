@@ -341,7 +341,7 @@ impl Directories {
         if u.disabled {
             return Err(people::Error::Unauthenticated);
         }
-        // Who they are, for the People page (I486): not worth refusing
+        // Who they are, for the People page (I488): not worth refusing
         // the request for.
         if let Err(e) = people.note_name(&u.name, &r.display_name).await {
             eprintln!("hyperstor-mgmt: {}'s display name not noted: {e}", u.name);

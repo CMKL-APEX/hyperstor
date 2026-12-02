@@ -205,10 +205,59 @@ fn write_inner(buf: &mut [u8], level: u8, generation: u32, entries: &[(Vec<u8>, 
 }
 
 /// The entry of `entries` whose range holds `key`.
-fn find(entries: &[(Vec<u8>, u64)], key: &[u8]) -> usize {
-    entries
-        .partition_point(|(k, _)| k.as_slice() <= key)
-        .saturating_sub(1)
+/// Entry `i`'s key on a slotted page (leaf or inner), read in place.
+fn slot_key(p: &[u8], i: usize, pno: u64) -> Result<(usize, &[u8]), EngineError> {
+    let at = u16_at(p, HEADER + 2 * i);
+    let bad = || EngineError::Corrupt(format!("metadata page {pno}: entries overrun the page"));
+    if at + 2 > PAGE {
+        return Err(bad());
+    }
+    let kl = u16_at(p, at);
+    Ok((at, p.get(at + 2..at + 2 + kl).ok_or_else(bad)?))
+}
+
+/// The inner entry whose range holds `key`, searched on the page: its
+/// index, child and the next entry's key (the end of its range).
+fn inner_search(
+    p: &[u8],
+    count: usize,
+    key: &[u8],
+    pno: u64,
+) -> Result<(usize, u64, Option<Vec<u8>>), EngineError> {
+    // The first entry whose key is above `key`, less one.
+    let (mut lo, mut hi) = (0, count);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if slot_key(p, mid, pno)?.1 <= key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let idx = lo.saturating_sub(1);
+    let (at, k) = slot_key(p, idx, pno)?;
+    let child = u64_at(p, at + 2 + k.len());
+    let next = if idx + 1 < count {
+        Some(slot_key(p, idx + 1, pno)?.1.to_vec())
+    } else {
+        None
+    };
+    Ok((idx, child, next))
+}
+
+/// Where `key`'s entry starts on a leaf page, if it has one.
+fn leaf_search(p: &[u8], count: usize, key: &[u8], pno: u64) -> Result<Option<usize>, EngineError> {
+    let (mut lo, mut hi) = (0, count);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let (at, k) = slot_key(p, mid, pno)?;
+        match k.cmp(key) {
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Equal => return Ok(Some(at)),
+        }
+    }
+    Ok(None)
 }
 
 /// Cuts `items` into pieces each at most a page's payload by `size`.
@@ -259,16 +308,77 @@ impl MetaTree {
         let mut path = Vec::with_capacity(self.height as usize);
         let (mut pno, mut hi) = (self.root, None);
         for level in (1..=self.height).rev() {
-            let p = self.cow.copy_of(pno)?;
-            let entries = read_inner(&p, pno, level)?;
-            let idx = find(&entries, key);
-            if idx + 1 < entries.len() {
-                hi = Some(entries[idx + 1].0.clone());
+            // Searched on the page: nothing copied or decoded.
+            let f = self.cow.read(pno)?;
+            let p = self.cow.pool.page(f);
+            let h = page::parse(p, pno)?;
+            if h.kind != Kind::SlottedInner || h.level != level || h.count == 0 {
+                return Err(EngineError::Corrupt(format!(
+                    "metadata page {pno}: a {:?} at level {} with {} entries where an inner node of level {level} belongs",
+                    h.kind, h.level, h.count
+                )));
+            }
+            let (idx, child, next) = inner_search(p, h.count as usize, key, pno)?;
+            if next.is_some() {
+                hi = next;
             }
             path.push(Step { pno, idx });
-            pno = entries[idx].1;
+            pno = child;
         }
         Ok((path, pno, hi))
+    }
+
+    /// Points the entry `path.last()` names at `child` instead, in place,
+    /// for a page copied this interval; up to the root as pages above
+    /// are copied in turn.
+    fn repoint(&mut self, path: &[Step], child: u64) -> Result<(), EngineError> {
+        let Some((step, up)) = path.split_last() else {
+            self.root = child;
+            return Ok(());
+        };
+        let generation = self.cow.generation;
+        let (pno, f) = self.cow.writable(step.pno)?;
+        let pg = self.cow.pool.page_mut(f);
+        let (at, k) = slot_key(pg, step.idx, pno)?;
+        let c = at + 2 + k.len();
+        pg[c..c + 8].copy_from_slice(&child.to_le_bytes());
+        pg[12..16].copy_from_slice(&generation.to_le_bytes());
+        if pno != step.pno {
+            self.repoint(up, pno)?;
+        }
+        Ok(())
+    }
+
+    /// Replaces an inline value of the same length in place, the leaf's
+    /// entries and layout unchanged: what rewriting an object's record
+    /// (size, revision) on every write is. `false` where it can't.
+    fn put_in_place(&mut self, key: &[u8], value: &[u8]) -> Result<bool, EngineError> {
+        if self.root == 0 {
+            return Ok(false);
+        }
+        let (path, leaf, _) = self.descend(key)?;
+        let f = self.cow.read(leaf)?;
+        let p = self.cow.pool.page(f);
+        let h = page::parse(p, leaf)?;
+        if h.kind != Kind::MetaLeaf {
+            return Ok(false);
+        }
+        let Some(at) = leaf_search(p, h.count as usize, key, leaf)? else {
+            return Ok(false);
+        };
+        let t = at + 2 + key.len();
+        if p.get(t) != Some(&0) || t + 3 + value.len() > PAGE || u16_at(p, t + 1) != value.len() {
+            return Ok(false);
+        }
+        let generation = self.cow.generation;
+        let (pno, nf) = self.cow.writable(leaf)?;
+        let pg = self.cow.pool.page_mut(nf);
+        pg[t + 3..t + 3 + value.len()].copy_from_slice(value);
+        pg[12..16].copy_from_slice(&generation.to_le_bytes());
+        if pno != leaf {
+            self.repoint(&path, pno)?;
+        }
+        Ok(true)
     }
 
     fn leaf(&mut self, pno: u64) -> Result<Vec<Entry>, EngineError> {
@@ -356,6 +466,27 @@ impl MetaTree {
             return Ok(None);
         }
         let (_, leaf, _) = self.descend(key)?;
+        // An inline value is read from the page as it is.
+        {
+            let f = self.cow.read(leaf)?;
+            let p = self.cow.pool.page(f);
+            let h = page::parse(p, leaf)?;
+            if h.kind == Kind::MetaLeaf {
+                let Some(at) = leaf_search(p, h.count as usize, key, leaf)? else {
+                    return Ok(None);
+                };
+                let t = at + 2 + key.len();
+                if p.get(t) == Some(&0) {
+                    let vl = u16_at(p, t + 1);
+                    let v = p.get(t + 3..t + 3 + vl).ok_or_else(|| {
+                        EngineError::Corrupt(format!(
+                            "metadata leaf {leaf}: entries overrun the page"
+                        ))
+                    })?;
+                    return Ok(Some(v.to_vec()));
+                }
+            }
+        }
         let entries = self.leaf(leaf)?;
         match entries.binary_search_by(|e| e.key.as_slice().cmp(key)) {
             Ok(i) => Ok(Some(self.value(&entries[i].val.clone())?)),
@@ -370,6 +501,12 @@ impl MetaTree {
                 "a metadata key of {} bytes, over {MAX_KEY}",
                 key.len()
             )));
+        }
+        if value.len() <= INLINE
+            && key.len() + value.len() <= MAX_KEY
+            && self.put_in_place(key, value)?
+        {
+            return Ok(());
         }
         let val = self.store_value(key, value)?;
         let e = Entry {
@@ -719,11 +856,26 @@ mod tests {
         let mut durable = (MetaRoot::default(), BTreeMap::new());
         let (mut crashes, mut checkpoints) = (0, 0);
         for step in 0..steps {
-            match r(10) {
+            match r(12) {
                 0..=5 => {
                     let (k, v) = (key(&mut r), value(&mut r));
                     t.put(&k, &v).unwrap();
                     model.insert(k, v);
+                }
+                // An existing key, a new value of its length: an object's
+                // record rewritten, in place.
+                10 | 11 => {
+                    if let Some((k, v)) = model.iter().nth(r(model.len().max(1) as u64) as usize) {
+                        let k = k.clone();
+                        let v: Vec<u8> = (0..v.len()).map(|_| r(256) as u8).collect();
+                        t.put(&k, &v).unwrap();
+                        assert_eq!(
+                            t.get(&k).unwrap().as_ref(),
+                            Some(&v),
+                            "seed {seed} step {step}"
+                        );
+                        model.insert(k, v);
+                    }
                 }
                 6 | 7 => {
                     let k = match model.keys().nth(r(model.len().max(1) as u64) as usize) {
@@ -741,7 +893,10 @@ mod tests {
                 }
             }
             if r(20) == 0 {
-                let k = key(&mut r);
+                let k = match model.keys().nth(r(model.len().max(1) as u64) as usize) {
+                    Some(k) if r(2) == 0 => k.clone(),
+                    _ => key(&mut r),
+                };
                 assert_eq!(
                     t.get(&k).unwrap(),
                     model.get(&k).cloned(),
