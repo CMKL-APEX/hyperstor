@@ -2651,6 +2651,63 @@ fn promote_host(root: &Path, s: &mut Settings, has_token: bool, force: bool) {
     );
 }
 
+/// The units to restart first, and those to restart once they answer:
+/// `hyperstor-vhost` takes its volumes back through the map service and
+/// the storage nodes, and Cloud Hypervisor gives a disk up for good after
+/// 60 s without its backend (#525, D448).
+fn restart_order(restart: &[String]) -> (Vec<String>, Vec<String>) {
+    restart
+        .iter()
+        .cloned()
+        .partition(|u| u != "hyperstor-vhost.service")
+}
+
+/// Waits up to `wait_secs` for the map service to answer and to hold this
+/// host's storage nodes up, through the API this host's endpoints use.
+/// Whether they are; a host without a certificate to ask with doesn't
+/// wait.
+fn nodes_answer(root: &Path, s: &Settings, p: &Plan, wait_secs: u64) -> bool {
+    let api = if s.join.is_empty() {
+        p.api.clone()
+    } else {
+        s.join.clone()
+    };
+    let Some(who) = ["admin", "node"]
+        .into_iter()
+        .find(|w| host_tls(root, w).is_some())
+    else {
+        return false;
+    };
+    if api.is_empty() {
+        return false;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+    loop {
+        let status = host_tls(root, who).map(|tls| {
+            api_call(&api, tls, |c| async move {
+                hyperstor_api::ClusterServiceClient::new(c.0, c.1)
+                    .get_status(hyperstor_api::GetStatusRequest::default())
+                    .await
+                    .map(|r| r.into_owned())
+            })
+        });
+        if let Some(Ok(st)) = status
+            && p.nodes
+                .iter()
+                .all(|n| st.nodes.iter().any(|m| m.id == n.n && m.up))
+        {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            eprintln!(
+                "hyperstor-install: the map service or this host's storage nodes don't answer after {wait_secs} s; restarting hyperstor-vhost anyway"
+            );
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
 /// Adds a promoted host's member to the group (D288) once its map service
 /// answers, through the leader, with the administrator's certificate, and
 /// waits up to `wait_secs` for it to be a voter. Whether it is.
@@ -4864,10 +4921,23 @@ fn install(
             fail("systemctl enable --now failed; see journalctl -u hyperstor-meta");
         }
         if !restart.is_empty() {
-            let mut args = vec!["restart"];
-            args.extend(restart.iter().map(String::as_str));
-            if !run("systemctl", &args) {
-                fail("systemctl restart failed");
+            let (first, last) = restart_order(&restart);
+            if !first.is_empty() {
+                let mut args = vec!["restart"];
+                args.extend(first.iter().map(String::as_str));
+                if !run("systemctl", &args) {
+                    fail("systemctl restart failed");
+                }
+            }
+            if !last.is_empty() {
+                if !first.is_empty() {
+                    nodes_answer(root, s, &p, 60);
+                }
+                let mut args = vec!["restart"];
+                args.extend(last.iter().map(String::as_str));
+                if !run("systemctl", &args) {
+                    fail("systemctl restart failed");
+                }
             }
             changed.push(format!("restarted {}", restart.join(" ")));
         }
@@ -7521,5 +7591,27 @@ mod tests {
         );
         assert_eq!(listed_volumes(&answer), vec![a.to_string()]);
         assert!(listed_volumes("").is_empty());
+    }
+
+    /// hyperstor-vhost is restarted last, alone (#525, D448).
+    #[test]
+    fn vhost_restarts_after_the_others() {
+        let units = |v: &[&str]| v.iter().map(|u| u.to_string()).collect::<Vec<_>>();
+        let all = units(&[
+            "hyperstor-meta.service",
+            "hyperstor-vhost.service",
+            "hyperstord@0.service",
+        ]);
+        assert_eq!(
+            restart_order(&all),
+            (
+                units(&["hyperstor-meta.service", "hyperstord@0.service"]),
+                units(&["hyperstor-vhost.service"])
+            )
+        );
+        let alone = units(&["hyperstor-vhost.service"]);
+        assert_eq!(restart_order(&alone), (Vec::new(), alone.clone()));
+        let none = units(&["hyperstord@1.service"]);
+        assert_eq!(restart_order(&none), (none.clone(), Vec::new()));
     }
 }
