@@ -1282,9 +1282,18 @@ impl Shard {
                 number,
                 tree: Some(tree.clone()),
             });
+            // A long run (a VM image written in order) takes a
+            // checksum-table page per 1,020 blocks: mapped in pieces the
+            // reserve covers, topped up between them, or a run of a few
+            // GiB would empty it (prism2's device 2).
+            let piece =
+                (self.tree_reserve() / 4).max(1) as usize * crate::tree::page::CRCS_PER_PAGE;
             for (lb, pb, crcs) in runs {
-                self.top_up_tree_pages()?;
-                tree.get().map(number, lb, pb, &crcs)?;
+                for (i, c) in crcs.chunks(piece).enumerate() {
+                    let off = (i * piece) as u64;
+                    self.top_up_tree_pages()?;
+                    tree.get().map(number, lb + off, pb + off, c)?;
+                }
             }
         }
         self.index.next_number = keys.len() as u64 + 1;
