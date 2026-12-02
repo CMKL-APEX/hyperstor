@@ -341,6 +341,11 @@ impl Directories {
         if u.disabled {
             return Err(people::Error::Unauthenticated);
         }
+        // Who they are, for the People page (I488): not worth refusing
+        // the request for.
+        if let Err(e) = people.note_name(&u.name, &r.display_name).await {
+            eprintln!("hyperstor-mgmt: {}'s display name not noted: {e}", u.name);
+        }
         Ok(Principal {
             user: u.name,
             roles: roles_of(&r, &u.roles),
@@ -348,6 +353,7 @@ impl Directories {
             age_secs,
             csrf,
             directory: Some(login.clone()),
+            display_name: r.display_name.clone(),
         })
     }
 
@@ -426,6 +432,7 @@ impl Directories {
             age_secs: never,
             csrf: None,
             directory: Some(login),
+            display_name: r.display_name.clone(),
         })
     }
 

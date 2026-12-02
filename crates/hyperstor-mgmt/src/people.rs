@@ -6,6 +6,7 @@
 //! | Row | Holds |
 //! |---|---|
 //! | `user/<name>` | roles, created, disabled; for a directory's person, the directory and their id there |
+//! | `name/<name>` | a directory's person's display name there, as its feed last gave it (I488) |
 //! | `sess/<sha-256 of the id>` | user, created, last seen, logged in at, CSRF value; for a login through a directory, its chain |
 //! | `tok/<sha-256 of the token>` | id, name, user, created, expires |
 //! | `claim` | the first-boot claim code's SHA-256 and expiry |
@@ -53,6 +54,11 @@ pub struct User {
     pub directory: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub subject: String,
+    /// A directory's person's name there, as its feed last gave it
+    /// (I488): kept in a `name/` row of its own, not in this one, and
+    /// filled in by [`People::users`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +110,8 @@ pub struct Principal {
     /// Who they are at a glidex directory, for a login or token from one:
     /// their roles there come from its feed ([`crate::directory`]).
     pub directory: Option<DirLogin>,
+    /// Their name at that directory (I488); empty for anyone else.
+    pub display_name: String,
 }
 
 /// A person of a glidex directory, as a session or token names them.
@@ -372,7 +380,14 @@ pub struct People {
     /// Logins begun with an identity provider: when the rows were last
     /// swept, and about how many are pending since.
     logins: Mutex<(Option<Instant>, usize)>,
+    /// The display names this mgmt last wrote, by user (I488), so a
+    /// request writes one only when it changed.
+    names: Mutex<HashMap<String, String>>,
 }
+
+/// Directory people's display names (I488), `name/<user>`: apart from
+/// `user/`, so writing one can't undo a change to their roles.
+const NAME: &str = "name/";
 
 /// Logins begun with an identity provider and not finished that mgmt
 /// keeps at most (each a row in the map service for [`STATE_SECS`]).
@@ -398,6 +413,7 @@ impl People {
             ),
             claimed: Mutex::new(None),
             logins: Mutex::new((None, 0)),
+            names: Mutex::new(HashMap::new()),
         }
     }
 
@@ -409,13 +425,43 @@ impl People {
         }
     }
 
+    /// Everyone, with directory people's display names (I488).
     pub async fn users(&self) -> Result<Vec<User>, Error> {
+        let mut names: HashMap<String, String> = HashMap::new();
+        for (k, v) in self.rows.list(NAME).await? {
+            if let (Some(u), Ok(n)) = (k.strip_prefix(NAME), decode::<String>(&v)) {
+                names.insert(u.to_string(), n);
+            }
+        }
         self.rows
             .list("user/")
             .await?
             .iter()
-            .map(|(_, v)| decode(v))
+            .map(|(_, v)| {
+                let mut u: User = decode(v)?;
+                if !u.directory.is_empty()
+                    && let Some(n) = names.remove(&u.name)
+                {
+                    u.display_name = n;
+                }
+                Ok(u)
+            })
             .collect()
+    }
+
+    /// Notes `name`'s display name at their directory (I488), if it
+    /// changed since this mgmt last wrote it: an empty one is not noted.
+    pub async fn note_name(&self, name: &str, display: &str) -> Result<(), Error> {
+        let display = display.trim();
+        if display.is_empty() || lock(&self.names).get(name).is_some_and(|n| n == display) {
+            return Ok(());
+        }
+        check_name(name)?;
+        self.rows
+            .put(&format!("{NAME}{name}"), encode(&display), false)
+            .await?;
+        lock(&self.names).insert(name.to_string(), display.to_string());
+        Ok(())
     }
 
     /// The user `name` after a password check, made on first login with
@@ -431,6 +477,7 @@ impl People {
             disabled: false,
             directory: String::new(),
             subject: String::new(),
+            display_name: String::new(),
         };
         match self
             .rows
@@ -515,6 +562,7 @@ impl People {
             disabled: false,
             directory: dir.to_string(),
             subject: subject.to_string(),
+            display_name: String::new(),
         };
         match self
             .rows
@@ -557,6 +605,8 @@ impl People {
         if !self.rows.delete(&format!("user/{name}")).await? {
             return Err(Error::NotFound);
         }
+        self.rows.delete(&format!("{NAME}{name}")).await?;
+        lock(&self.names).remove(name);
         for prefix in ["sess/", "tok/", "oidc/"] {
             for (k, v) in self.rows.list(prefix).await? {
                 let owner = match prefix {
@@ -658,6 +708,7 @@ impl People {
             age_secs: rules::age_secs(s.authenticated_at, t),
             csrf: Some(s.csrf),
             directory,
+            display_name: String::new(),
         };
         lock(&self.cache).insert(key, (p.clone(), Instant::now()));
         Ok(p)
@@ -768,6 +819,7 @@ impl People {
             age_secs: NEVER_FRESH,
             csrf: None,
             directory: None,
+            display_name: String::new(),
         };
         lock(&self.cache).insert(key, (p.clone(), Instant::now()));
         Ok(p)
@@ -1086,6 +1138,44 @@ mod tests {
     /// An identity provider's person is their verified email, tied to the
     /// subject: a changed email keeps the account; an unverified or missing
     /// email gets none; deleting the user unties them.
+    /// I488: a directory person's display name is listed with them, kept
+    /// apart from their roles (a role change and a new name both stay),
+    /// and gone with them; a local person has none.
+    #[test]
+    fn directory_people_are_listed_with_their_names() {
+        rt().block_on(async {
+            let p = People::new(Rows::memory());
+            p.logged_in_user("alice").await.unwrap();
+            let u = p
+                .directory_user("u1@local", "trusted-1", "u1")
+                .await
+                .unwrap();
+            p.note_name(&u.name, "Ann Example").await.unwrap();
+            p.set_roles(&u.name, &["viewer".into()]).await.unwrap();
+            p.note_name(&u.name, " Ann B. Example ").await.unwrap();
+            p.note_name(&u.name, "").await.unwrap();
+            let by = |all: Vec<User>, n: &str| all.into_iter().find(|u| u.name == n).unwrap();
+            let listed = by(p.users().await.unwrap(), "u1@local");
+            assert_eq!(listed.display_name, "Ann B. Example");
+            assert_eq!(listed.roles, ["viewer"]);
+            assert_eq!(by(p.users().await.unwrap(), "alice").display_name, "");
+            // Not in the user's own row: roles written from it keep no name.
+            assert_eq!(p.user("u1@local").await.unwrap().unwrap().display_name, "");
+            p.delete_user("u1@local").await.unwrap();
+            assert!(p.rows.list(NAME).await.unwrap().is_empty());
+            // A new mgmt writes the name again after a delete.
+            let u = p
+                .directory_user("u1@local", "trusted-1", "u1")
+                .await
+                .unwrap();
+            p.note_name(&u.name, "Ann B. Example").await.unwrap();
+            assert_eq!(
+                by(p.users().await.unwrap(), "u1@local").display_name,
+                "Ann B. Example"
+            );
+        });
+    }
+
     #[test]
     fn oidc_people_are_their_subject() {
         rt().block_on(async {

@@ -2380,13 +2380,14 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "Logins through a directory (browser, access and API tokens, hsctl auth login), roles from the feed's links and for the operator tenant's members, partitions past max_staleness"
-spec = ["19-administration.md §23.12", "D307", "D308", "D309", "I387", "I388", "I389", "I390", "I391", "I392", "I393", "I394"]
+what = "Logins through a directory (browser, access and API tokens, hsctl auth login), roles from the feed's links and for the operator tenant's members, partitions past max_staleness; their names at the directory on the People page"
+spec = ["19-administration.md §23.12", "D307", "D308", "D309", "I387", "I388", "I389", "I390", "I391", "I392", "I393", "I394", "I488"]
 status = "done"
 tests = [
     "hyperstor_meta::trust::tests::a_person_s_grants_come_from_their_links_and_teams",
     "hyperstor_meta::trust::tests::people_resolve_as_the_last_feed_said_through_failovers",
     "directory_logins::people_sign_in_through_a_directory",
+    "hyperstor_mgmt::people::tests::directory_people_are_listed_with_their_names",
 ]
 
 [[milestone.item]]

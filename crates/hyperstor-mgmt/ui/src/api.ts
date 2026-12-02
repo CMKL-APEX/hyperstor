@@ -255,6 +255,8 @@ export interface Me extends WhoAmIBase {
   build: Build | null;
   /** The issuer of the glidex directory they signed in through, if any. */
   directory: string | null;
+  /** Their name at that directory (I488), if any. */
+  displayName: string | null;
 }
 
 /** The web origin of a directory's issuer, where its pages are (D310). */
@@ -310,6 +312,13 @@ export interface Person {
   roles: string[];
   created: number;
   disabled: boolean;
+  /** A directory's person's name there (I488); absent for anyone else. */
+  display_name?: string;
+}
+
+/** How to name a person: their directory's name for them, or their account. */
+export function personName(p: { name: string; display_name?: string }): string {
+  return p.display_name || p.name;
 }
 
 export interface ApiToken {
@@ -386,6 +395,7 @@ export const auth: AuthApi<Me, Methods> = {
       csrf: string | null;
       build?: Build;
       directory?: string | null;
+      display_name?: string;
     }>(
       "GET",
       "/auth/whoami",
@@ -399,7 +409,8 @@ export const auth: AuthApi<Me, Methods> = {
       csrf: w.csrf,
       build: w.build ?? null,
       directory: w.directory ?? null,
-      user: { display_name: w.user },
+      displayName: w.display_name || null,
+      user: { display_name: w.display_name || w.user },
     };
   },
   login: async (user, password) => {
