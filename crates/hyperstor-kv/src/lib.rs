@@ -5,7 +5,8 @@
 //! is a row and a column; a [`Batch`] changes one row's columns atomically,
 //! with assertions on them (D200). Reads come from a range's primary under
 //! its read lease. A scan across ranges reads each in turn and is not a
-//! snapshot.
+//! snapshot. A transactional table (D426) is read and written only in
+//! transactions ([`txn`], 32-kv-transactions.md §35), whose scans are.
 //!
 //! The store caches the root's entries and the ranges' attributes. Every
 //! write asserts the range's epoch, and every read checks the attributes
@@ -15,6 +16,7 @@
 
 pub mod jobs;
 pub mod keys;
+pub mod txn;
 
 use hyperstor_client::{Client, ClientError};
 use hyperstor_codec::{Dec, DecodeError, Enc};
@@ -59,6 +61,23 @@ pub enum KvError {
     Corrupt(String),
     #[error("gave up after {0} attempts: {1}")]
     Exhausted(usize, String),
+    /// A transactional table is read and written in transactions only
+    /// (D426).
+    #[error("table {0:?} is transactional: use a transaction")]
+    Transactional(String),
+    #[error("table {0:?} isn't transactional")]
+    NotTransactional(String),
+    /// A key is locked by a transaction in flight across ranges, which
+    /// this stage doesn't resolve (32-kv-transactions.md §35.4, K2).
+    #[error("a key is locked by a transaction in flight")]
+    Locked,
+    /// The transaction writes keys in more than one range, which this
+    /// stage doesn't commit (§35.7, K2).
+    #[error("the transaction's keys are in more than one range")]
+    SeveralRanges,
+    /// A value in a transactional table is at most 64 KiB (D429).
+    #[error("a value of {0} bytes; at most {max} in a transactional table", max = txn::MAX_VALUE)]
+    TooLarge(usize),
 }
 
 impl From<DecodeError> for KvError {
@@ -69,6 +88,16 @@ impl From<DecodeError> for KvError {
 
 fn shown(name: &[u8]) -> String {
     String::from_utf8_lossy(name).into_owned()
+}
+
+/// Refuses a transactional table to plain batches and reads (D426): a
+/// write without locks or versions would break isolation, and its keys
+/// aren't a plain read's.
+fn plain(t: &Table) -> Result<(), KvError> {
+    match t.transactional {
+        true => Err(KvError::Transactional(shown(&t.name))),
+        false => Ok(()),
+    }
 }
 
 pub(crate) fn conflict(e: &ClientError) -> bool {
@@ -92,6 +121,8 @@ pub struct Table {
     pub data_pool: u32,
     /// Its user's own record (S3's bucket record), kept with it.
     pub info: Vec<u8>,
+    /// Read and written in transactions only, its keys versioned (D426).
+    pub transactional: bool,
 }
 
 /// The record's format. Later fields are appended, and a reader ignores
@@ -105,7 +136,8 @@ impl Table {
             .u64(self.id)
             .u32(self.index_pool)
             .u32(self.data_pool)
-            .bytes(&self.info);
+            .bytes(&self.info)
+            .bool(self.transactional);
         e.into_vec()
     }
 
@@ -127,6 +159,8 @@ impl Table {
             } else {
                 Vec::new()
             },
+            // Appended for D426: none before it was.
+            transactional: d.remaining() > 0 && d.bool()?,
         })
     }
 }
@@ -682,12 +716,38 @@ impl Store {
         data_pool: u32,
         info: &[u8],
     ) -> Result<Table, KvError> {
+        self.make_table(name, index_pool, data_pool, info, false)
+            .await
+    }
+
+    /// Creates the transactional table `name` (D426): read and written in
+    /// transactions only ([`txn`]).
+    pub async fn create_transactional_table(
+        &self,
+        name: &[u8],
+        index_pool: u32,
+        data_pool: u32,
+        info: &[u8],
+    ) -> Result<Table, KvError> {
+        self.make_table(name, index_pool, data_pool, info, true)
+            .await
+    }
+
+    async fn make_table(
+        &self,
+        name: &[u8],
+        index_pool: u32,
+        data_pool: u32,
+        info: &[u8],
+        transactional: bool,
+    ) -> Result<Table, KvError> {
         let table = Table {
             name: name.to_vec(),
             id: hyperstor_client::random_u64(),
             index_pool,
             data_pool,
             info: info.to_vec(),
+            transactional,
         };
         let first = Range {
             id: random_u128(),
@@ -962,6 +1022,7 @@ impl Store {
     /// Applies `batch` to `row` of table `t` if its assertions hold:
     /// [`KvError::Conflict`] if one doesn't, and nothing changes (D200).
     pub async fn apply(&self, t: &Table, row: &[u8], batch: &Batch) -> Result<(), KvError> {
+        plain(t)?;
         let changes = batch.ops(row);
         for _ in 0..ATTEMPTS {
             let r = self.range_for(t, row, Use::Write).await?;
@@ -1000,22 +1061,22 @@ impl Store {
         from: &[u8],
         to: &[u8],
         limit: u32,
+        read_ts: u64,
     ) -> Result<(Rc<Range>, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>), KvError> {
         for _ in 0..ATTEMPTS {
             let r = self.range_for(t, row, Use::Read).await?;
             let end = r.end_key();
             let to = to.min(end.as_slice()).to_vec();
-            let l = self
-                .client
-                .lookup(
-                    t.index_pool,
-                    NS_KV,
-                    &range_name(r.id),
-                    from,
-                    Some(&to),
-                    limit,
-                )
-                .await?;
+            let name = range_name(r.id);
+            let l = if read_ts == 0 {
+                self.client
+                    .lookup(t.index_pool, NS_KV, &name, from, Some(&to), limit)
+                    .await?
+            } else {
+                self.client
+                    .lookup_read(t.index_pool, NS_KV, &name, from, Some(&to), limit, read_ts)
+                    .await?
+            };
             let Some(l) = l else {
                 self.ranges.borrow_mut().remove(&r.id);
                 continue;
@@ -1039,21 +1100,23 @@ impl Store {
         row: &[u8],
         column: &[u8],
     ) -> Result<Option<Vec<u8>>, KvError> {
+        plain(t)?;
         let k = user_key(row, column);
         let mut to = k.clone();
         to.push(0);
-        let (_, _, kv) = self.read_keys(t, row, &k, &to, 1).await?;
+        let (_, _, kv) = self.read_keys(t, row, &k, &to, 1, 0).await?;
         Ok(kv.into_iter().next().map(|(_, v)| v))
     }
 
     /// Every column of `row`, in order, but the store's [`TALLY`].
     pub async fn row(&self, t: &Table, row: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, KvError> {
+        plain(t)?;
         let start = row_start(row);
         let end = row_end(row);
         let mut from = start.clone();
         let mut out = Vec::new();
         loop {
-            let (_, _, kv) = self.read_keys(t, row, &from, &end, PAGE).await?;
+            let (_, _, kv) = self.read_keys(t, row, &from, &end, PAGE, 0).await?;
             let full = kv.len() == PAGE as usize;
             if let Some((k, _)) = kv.last() {
                 from = k.clone();
@@ -1107,6 +1170,7 @@ impl Store {
 
     /// The rows of table `t` that `scan` selects, in order, each whole.
     pub async fn scan(&self, t: &Table, scan: &Scan<'_>) -> Result<Page, KvError> {
+        plain(t)?;
         let limit = scan.limit.max(1);
         let first = scan.from.max(scan.prefix);
         let mut row = first.to_vec();
@@ -1118,7 +1182,7 @@ impl Store {
         let mut rows: Vec<Row> = Vec::new();
         // Until a row past the limit shows the last one is whole.
         while rows.len() <= limit && from < to {
-            let (r, cut, kv) = self.read_keys(t, &row, &from, &to, PAGE).await?;
+            let (r, cut, kv) = self.read_keys(t, &row, &from, &to, PAGE, 0).await?;
             let full = kv.len() == PAGE as usize;
             for (k, v) in kv {
                 let (kr, column) =

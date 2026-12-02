@@ -27,8 +27,14 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// [`Msg::LeasePromote`] (D351). 6: [`WireOp::ZeroRange`] in a client's
 /// operation lists (D357). 7: [`Msg::Capability`] and [`Code::Denied`]
 /// (D363, D371). 8: [`Msg::StartTls`] (D25, D373). 12:
-/// [`Msg::StartTlsOffer`] and [`Msg::StartTlsEncrypted`] (D406).
-pub const VERSION: u16 = 12;
+/// [`Msg::StartTlsOffer`] and [`Msg::StartTlsEncrypted`] (D406). 13:
+/// transactions (32-kv-transactions.md §35): [`WireOp::AssertKvEmpty`],
+/// [`WireOp::AssertReadsBefore`], a [`Msg::Lookup`] with a read
+/// timestamp, [`Msg::Timestamps`] and [`Code::ReadAfter`] (D431, D446).
+pub const VERSION: u16 = 13;
+/// The first version whose primaries take transactions' operations and
+/// reads, and whose map service hands out timestamps (D428, D431, D446).
+pub const TXN_VERSION: u16 = 13;
 /// The version whose storage nodes refuse by certificate role, and
 /// everything unauthenticated in mode `require` (D377), and key their
 /// pings (D379): what the map service wants of every node before it sets
@@ -168,6 +174,11 @@ pub enum Code {
     /// The pool requires capabilities (D371) and the connection has shown
     /// none that allows the request (D363); `detail` says which.
     Denied = 14,
+    /// A commit's [`WireOp::AssertReadsBefore`] doesn't hold: a read at its
+    /// timestamp or later was served, or the primary doesn't know the reads
+    /// served before it took the PG. `detail` is the primary's token, to
+    /// send with the commit's next timestamp (D446).
+    ReadAfter = 15,
 }
 
 impl Code {
@@ -186,6 +197,7 @@ impl Code {
             12 => Code::Busy,
             13 => Code::Fenced,
             14 => Code::Denied,
+            15 => Code::ReadAfter,
             _ => Code::Invalid,
         }
     }
@@ -319,6 +331,11 @@ pub enum Msg {
         kv_to: Option<Vec<u8>>,
         kv_limit: u32,
         sized: bool,
+        /// A transaction's start timestamp, 0 if none: the primary keeps
+        /// it as the object's read mark and answers once the commits it
+        /// decided on the object are applied (D446). Sent as its own kind,
+        /// `LOOKUP_READ`, only to a primary of [`TXN_VERSION`] or later.
+        read_ts: u64,
     },
     /// Whether the object exists; if it does, the payload is a
     /// [`Looked`] ([`encode_looked`]).
@@ -646,6 +663,16 @@ pub enum Msg {
     /// Answer to `FormatState`: (device, format).
     FormatStateOk {
         formats: Vec<(u32, u8)>,
+    },
+    /// Client to the map service's leader: `count` transaction timestamps
+    /// (32-kv-transactions.md §35.3, D428).
+    Timestamps {
+        count: u32,
+    },
+    /// Answer to `Timestamps`: `first` and the `count − 1` after it, each
+    /// above every timestamp handed out before.
+    TimestampsOk {
+        first: u64,
     },
     /// Primary `device` to map service: the bytes its copy of each PG
     /// holds (D155), for the PGs whose bytes changed since its last
@@ -997,6 +1024,9 @@ mod kind {
     pub const START_TLS_ENCRYPTED: u16 = 107;
     pub const FORMAT_STATE: u16 = 108;
     pub const FORMAT_STATE_OK: u16 = 109;
+    pub const TIMESTAMPS: u16 = 110;
+    pub const TIMESTAMPS_OK: u16 = 111;
+    pub const LOOKUP_READ: u16 = 112;
 }
 
 /// Who may send a message once connections authenticate (D377;
@@ -1065,6 +1095,7 @@ impl Msg {
             | Msg::StuckStateOk { .. }
             | Msg::DriveStateOk { .. }
             | Msg::FormatStateOk { .. }
+            | Msg::TimestampsOk { .. }
             | Msg::PgUsageOk { .. }
             | Msg::PgSpaceOk { .. }
             | Msg::LeaderStateOk { .. }
@@ -1088,6 +1119,7 @@ impl Msg {
             | Msg::LeaseRelease { .. }
             | Msg::LeaseRenew { .. }
             | Msg::Blocklist { .. }
+            | Msg::Timestamps { .. }
             | Msg::CacheRelease { .. }
             | Msg::ReadAt { .. }
             | Msg::Sources { .. }
@@ -1236,6 +1268,7 @@ impl Msg {
             Msg::Exec { .. } => EXEC,
             Msg::ExecOk => EXEC_OK,
             Msg::ReplExec { .. } => REPL_EXEC,
+            Msg::Lookup { read_ts: 1.., .. } => LOOKUP_READ,
             Msg::Lookup { sized: false, .. } => LOOKUP,
             Msg::Lookup { sized: true, .. } => LOOKUP_SIZED,
             Msg::LookupOk { .. } => LOOKUP_OK,
@@ -1299,6 +1332,8 @@ impl Msg {
             Msg::DriveStateOk { .. } => DRIVE_STATE_OK,
             Msg::FormatState => FORMAT_STATE,
             Msg::FormatStateOk { .. } => FORMAT_STATE_OK,
+            Msg::Timestamps { .. } => TIMESTAMPS,
+            Msg::TimestampsOk { .. } => TIMESTAMPS_OK,
             Msg::Noted { .. } => NOTED,
             Msg::PgUsage { .. } => PG_USAGE,
             Msg::PerfReport { .. } => PERF_REPORT,
@@ -1360,6 +1395,7 @@ impl Msg {
                 | Msg::StuckStateOk { .. }
                 | Msg::DriveStateOk { .. }
                 | Msg::FormatStateOk { .. }
+                | Msg::TimestampsOk { .. }
                 | Msg::FetchOk { .. }
                 | Msg::FetchPartOk { .. }
                 | Msg::VersionsOk { .. }
@@ -1410,7 +1446,8 @@ impl Msg {
                 kv_from,
                 kv_to,
                 kv_limit,
-                sized: _,
+                sized,
+                read_ts,
             } => {
                 to.enc(e);
                 key.enc(e);
@@ -1420,6 +1457,9 @@ impl Msg {
                     None => e.bool(false),
                 };
                 e.u32(*kv_limit);
+                if *read_ts != 0 {
+                    e.bool(*sized).u64(*read_ts);
+                }
             }
             Msg::LookupOk { found } => {
                 e.bool(*found);
@@ -1704,6 +1744,12 @@ impl Msg {
                     e.u32(*d).u8(*f);
                 });
             }
+            Msg::Timestamps { count } => {
+                e.u32(*count);
+            }
+            Msg::TimestampsOk { first } => {
+                e.u64(*first);
+            }
             Msg::PgUsage { device, full, pgs } => {
                 e.u32(*device).bool(*full).seq(pgs, |e, (p, g, b)| {
                     e.u32(*p).u32(*g).u64(*b);
@@ -1911,18 +1957,39 @@ impl Msg {
                 seq: d.u64()?,
                 key: WireKey::dec(&mut d)?,
             },
-            LOOKUP | LOOKUP_SIZED => Msg::Lookup {
-                to: Target::dec(&mut d)?,
-                key: WireKey::dec(&mut d)?,
-                kv_from: d.bytes()?.to_vec(),
-                kv_to: if d.bool()? {
+            LOOKUP | LOOKUP_SIZED | LOOKUP_READ => {
+                let (to, key) = (Target::dec(&mut d)?, WireKey::dec(&mut d)?);
+                let kv_from = d.bytes()?.to_vec();
+                let kv_to = if d.bool()? {
                     Some(d.bytes()?.to_vec())
                 } else {
                     None
-                },
-                kv_limit: d.u32()?,
-                sized: kind == LOOKUP_SIZED,
-            },
+                };
+                let kv_limit = d.u32()?;
+                let (sized, read_ts) = if kind == LOOKUP_READ {
+                    let sized = d.bool()?;
+                    match d.u64()? {
+                        0 => {
+                            return Err(FrameError::Decode(DecodeError::Invalid {
+                                field: "read timestamp",
+                                value: 0,
+                            }));
+                        }
+                        ts => (sized, ts),
+                    }
+                } else {
+                    (kind == LOOKUP_SIZED, 0)
+                };
+                Msg::Lookup {
+                    to,
+                    key,
+                    kv_from,
+                    kv_to,
+                    kv_limit,
+                    sized,
+                    read_ts,
+                }
+            }
             LOOKUP_OK => Msg::LookupOk { found: d.bool()? },
             PUSH_OBJECT => Msg::PushObject {
                 to: Target::dec(&mut d)?,
@@ -2114,6 +2181,8 @@ impl Msg {
             FORMAT_STATE_OK => Msg::FormatStateOk {
                 formats: d.seq(5, |d| Ok((d.u32()?, d.u8()?)))?,
             },
+            TIMESTAMPS => Msg::Timestamps { count: d.u32()? },
+            TIMESTAMPS_OK => Msg::TimestampsOk { first: d.u64()? },
             NOTED => Msg::Noted {
                 map_epoch: d.u64()?,
             },
@@ -2450,6 +2519,27 @@ pub enum WireOp {
         len: u64,
         fill: bool,
     },
+    /// No key of the object's key–value table is in `[from, to)` (D431;
+    /// 32-kv-transactions.md §35.2): decided by the primary, as
+    /// [`WireOp::AssertKv`] is. Sent only to a primary of [`TXN_VERSION`]
+    /// or later.
+    AssertKvEmpty {
+        from: Vec<u8>,
+        to: Vec<u8>,
+    },
+    /// Every read of the object the primary served in a transaction had a
+    /// start below `ts`, and the primary knows them: from the first
+    /// assertion that carries its `token` on (D446; §35.4). Decided by the
+    /// primary; sent only to one of [`TXN_VERSION`] or later.
+    AssertReadsBefore {
+        ts: u64,
+        token: u64,
+    },
+    /// The object's read marks become unknown (D446): it takes in another
+    /// range's rows, whose reads that range's primary served. Decided by
+    /// the primary, never sent to replicas; a primary from before
+    /// [`TXN_VERSION`] served no such reads, so it is left out for one.
+    ForgetReads,
 }
 
 impl WireOp {
@@ -2469,6 +2559,16 @@ impl WireOp {
                 | WireOp::AssertAbsent
                 | WireOp::AssertAttr { .. }
                 | WireOp::AssertKv { .. }
+                | WireOp::AssertKvEmpty { .. }
+                | WireOp::AssertReadsBefore { .. }
+        )
+    }
+
+    /// Whether only a build of [`TXN_VERSION`] or later decodes it.
+    pub fn is_transactional(&self) -> bool {
+        matches!(
+            self,
+            WireOp::AssertKvEmpty { .. } | WireOp::AssertReadsBefore { .. } | WireOp::ForgetReads
         )
     }
 }
@@ -2539,6 +2639,15 @@ pub fn encode_ops(ops: &[WireOp]) -> Vec<u8> {
             WireOp::ZeroRange { off, len, fill } => {
                 e.u8(17).u64(*off).u64(*len).bool(*fill);
             }
+            WireOp::AssertKvEmpty { from, to } => {
+                e.u8(18).bytes(from).bytes(to);
+            }
+            WireOp::AssertReadsBefore { ts, token } => {
+                e.u8(19).u64(*ts).u64(*token);
+            }
+            WireOp::ForgetReads => {
+                e.u8(20);
+            }
         }
     }
     e.into_vec()
@@ -2599,6 +2708,15 @@ pub fn decode_ops(b: &[u8]) -> Result<Vec<WireOp>, DecodeError> {
                 len: d.u64()?,
                 fill: d.bool()?,
             },
+            18 => WireOp::AssertKvEmpty {
+                from: bytes(&mut d)?,
+                to: bytes(&mut d)?,
+            },
+            19 => WireOp::AssertReadsBefore {
+                ts: d.u64()?,
+                token: d.u64()?,
+            },
+            20 => WireOp::ForgetReads,
             k => {
                 return Err(DecodeError::Invalid {
                     field: "operation",
@@ -3001,6 +3119,7 @@ mod tests {
                 kv_to: Some(b"z".to_vec()),
                 kv_limit: 10,
                 sized: false,
+                read_ts: 0,
             },
             Msg::Lookup {
                 to,
@@ -3013,6 +3132,20 @@ mod tests {
                 kv_to: None,
                 kv_limit: 0,
                 sized: true,
+                read_ts: 0,
+            },
+            Msg::Lookup {
+                to,
+                key: WireKey {
+                    ns: 4,
+                    name: b"r".to_vec(),
+                    version: 0,
+                },
+                kv_from: b"a".to_vec(),
+                kv_to: None,
+                kv_limit: 7,
+                sized: true,
+                read_ts: 1 << 52,
             },
             Msg::LookupOk { found: true },
             Msg::PushObject {
@@ -3215,6 +3348,8 @@ mod tests {
             Msg::FormatStateOk {
                 formats: vec![(2, 2), (3, 4)],
             },
+            Msg::Timestamps { count: 32 },
+            Msg::TimestampsOk { first: 1 << 52 },
             Msg::PgUsage {
                 device: 2000,
                 full: true,
@@ -3475,6 +3610,15 @@ mod tests {
                 key: b"k".to_vec(),
                 value: None,
             },
+            WireOp::AssertKvEmpty {
+                from: b"r\0\x01a".to_vec(),
+                to: b"r\0\x01b".to_vec(),
+            },
+            WireOp::AssertReadsBefore {
+                ts: 1 << 52,
+                token: u64::MAX,
+            },
+            WireOp::ForgetReads,
             WireOp::WriteCrcs {
                 off: 8192,
                 data: vec![2; 8192],

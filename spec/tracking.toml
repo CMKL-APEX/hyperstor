@@ -1083,9 +1083,18 @@ id = "HS11b"
 title = "Key-value transactions"
 
 [[milestone.item]]
-what = "K1: transactional tables, AssertKvEmpty, the leader's timestamp oracle, single-range transactions"
-spec = ["32-kv-transactions.md §35.2", "32-kv-transactions.md §35.3", "D426", "D428", "D429", "D431"]
-status = "planned"
+what = "K1: transactional tables (plain batches and reads refused on them), versions per key by commit timestamp, AssertKvEmpty, the leader's timestamp oracle (reserved through Raft, a new leader above the last reservation, clients batching and waiting through elections), transactions that read a snapshot with their own writes, scan across ranges at one timestamp, lock what they read, and commit in one operation on one range, with the primary's read marks (AssertReadsBefore, ForgetReads at a merge)"
+spec = ["32-kv-transactions.md §35.2", "32-kv-transactions.md §35.3", "32-kv-transactions.md §35.4", "D426", "D428", "D429", "D431", "D446", "I495"]
+status = "done"
+tests = [
+    "cluster::kv_transactions_are_snapshot_isolated_in_one_range",
+    "meta_group::transaction_timestamps_rise_across_leaders",
+    "hyperstor_kv::txn::tests::keys_sort_by_row_column_then_newest_first",
+    "hyperstor_kv::txn::tests::a_snapshot_reads_the_newest_version_at_or_before_it",
+    "hyperstor_meta::oracle::tests::timestamps_rise_within_a_reservation_and_past_the_last_lead",
+    "hyperstor_daemon::read_marks::tests::a_commit_needs_the_token_then_a_timestamp_above_every_read",
+    "hyperstor_proto::tests::operation_lists_objects_and_lookups_round_trip",
+]
 
 [[milestone.item]]
 what = "K2: transactions across ranges: prewrite, primary commit, resolving locks, time-to-live, locks on reads; Jepsen-style histories checked for snapshot isolation under faults"

@@ -47,6 +47,15 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   version 12, answered `StartTlsEncrypted` when either side's map says
   the address is encrypted: the handshake's session then stays, in
   kernel TLS (30-data-path-tls.md §33.11).
+- **Transactions** (version 13, D428, D431, D446, I495;
+  32-kv-transactions.md §35). `Timestamps { count }` to the map service's
+  leader, answered `TimestampsOk { first }`. `Lookup` with a read
+  timestamp (its own kind) marks the range object read at it. In
+  operation lists, `AssertKvEmpty { from, to }`, `AssertReadsBefore { ts,
+  token }` (refused with `ReadAfter`, code 15, and the token) and
+  `ForgetReads`, all decided by the primary and never sent to replicas.
+  Sent only to a peer of version 13; `ForgetReads` is left out for an
+  older primary, which served no timestamped reads.
 - **Capabilities** (version 7, D363, D371, I442). `Capability { sealed }`,
   after `Hello` and `Host`: a sealed capability the connection keeps,
   answered `Noted`, or `Error` with `Denied` (code 14) and why it doesn't

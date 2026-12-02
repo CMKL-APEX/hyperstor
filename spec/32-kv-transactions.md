@@ -7,9 +7,11 @@ the outline of 08-engine.md §7.5 (D35). Part of the hyperstor design;
 sections keep their numbers across documents, so `§N` in one document is
 the same section everywhere (see [README.md](README.md)).
 
-Status: **design.** D425–D432 are settled with the owner (05-decision-log.md
-points 385–389; D425–D428 on 2026-11-28, D429–D432, taken while
-drafting, as written on 2026-12-02). Host checks G73–G74 are to run. Nothing is built.
+Status: **design; K1 built.** D425–D432 are settled with the owner
+(05-decision-log.md points 385–389; D425–D428 on 2026-11-28, D429–D432,
+taken while drafting, as written on 2026-12-02), and D446 (reads the
+primary tracks, §35.4; point 390, 2026-12-02). Host checks G73–G74 are
+to run.
 
 ## 35. Key–value transactions
 
@@ -46,9 +48,9 @@ A transactional table's range holds, for each user key (row and column,
 
 | Key | Value | What |
 |---|---|---|
-| `v` + row + column + slot 0 | the lock: primary key, start timestamp, time-to-live, kind (`put`, `delete`, `lock`), the value, and on the primary the other keys | a transaction in flight |
-| `v` + row + column + slot `!ts` | start timestamp, kind, the value | a version committed at `ts` |
-| `v` + row + column + slot `!ts` | start timestamp, `rollback` | a transaction undone (its start `ts`) |
+| `r` + row + column + slot 0 | the lock: primary key, start timestamp, time-to-live, kind (`put`, `delete`, `lock`), the value, and on the primary the other keys | a transaction in flight |
+| `r` + row + column + slot `!ts` | start timestamp, kind, the value | a version committed at `ts` |
+| `r` + row + column + slot `!ts` | start timestamp, `rollback` | a transaction undone (its start `ts`) |
 
 - **Slots** (D429). A key's lock and versions sit together, after its
   encoded row and column (both encoded as rows are, §28.2), by a slot:
@@ -56,7 +58,8 @@ A transactional table's range holds, for each user key (row and column,
   big-endian) for each version, newest first. Why: one `Lookup` from slot
   0 returns the lock, if any, then the newest versions; a split, which
   falls only between rows (D200), never parts a key from its lock or
-  versions.
+  versions. The first byte is `r`, as every user key's (§28.2), so
+  splits, merges and the range's bounds take them as they are (I495).
 - **The value travels in the lock** (D429). A commit, or a reader rolling
   a key forward, makes the version from the lock alone: one operation
   that asserts the lock (`AssertKv`), deletes it and puts the version.
@@ -80,8 +83,17 @@ A transactional table's range holds, for each user key (row and column,
 - **The map service's leader hands them out** (D428, confirming D35's
   oracle). It serves them from memory in increasing order and writes a
   high-water mark through Raft that reserves the next three seconds'
-  worth, so a new leader starts above anything handed out. One Raft write
-  per three seconds, whatever the rate.
+  worth, so a new leader starts above anything handed out. It renews the
+  mark when less than a second is left: about one Raft write every two
+  seconds while timestamps are asked for, whatever the rate, and none
+  while they aren't (I495).
+- **A timestamp is microseconds since the Unix epoch**, or one more than
+  the last handed out where the leader's clock is behind it (I495). Why:
+  the safe point is "ten minutes ago" (§35.6); order never rests on the
+  clock.
+- **A new leader writes a barrier first**, then reads the last mark:
+  the barrier commits only after every entry of the terms before, so the
+  mark it reads is the last any leader wrote (I495).
 - **Clients batch.** A client asks the leader for timestamps on the map
   service connection it already holds, at most one request in flight,
   and hands the answer to every transaction that waited for one. A
@@ -103,10 +115,11 @@ A transactional table's range holds, for each user key (row and column,
 3. **Write and lock:** puts, deletes and `lock(key)` are kept in the
    client until commit.
 4. **Commit, one range:** take a commit timestamp `c`, then one operation
-   on the range: for each key, assert no lock and no version after `s`
-   (`AssertKvEmpty`), and put its version at `c` (a `lock` key gets a
-   version of kind `lock`, which conflicts as a write would). Committed
-   when it applies.
+   on the range: assert that no read at `c` or later was served
+   (`AssertReadsBefore`, below), and for each key assert no lock and no
+   version after `s` (`AssertKvEmpty`), and put its version at `c` (a
+   `lock` key gets a version of kind `lock`, which conflicts as a write
+   would). Committed when it applies.
 5. **Commit, several ranges** (D427): choose a primary key (the first
    written). **Prewrite** every key, the primary first: per range, one
    operation that asserts no lock and no version after `s` and puts the
@@ -118,6 +131,38 @@ A transactional table's range holds, for each user key (row and column,
    the client removes the locks it put (writing `rollback` versions) and
    the transaction fails with `Conflict`. Callers retry from the start,
    as with one-row batches.
+
+**Reads the primary tracks** (D446). Without a lock, nothing stops a
+reader at `s > c` from reading the range after `c` was taken and before
+the commit's operation lands: its snapshot would miss a write it should
+see. So:
+
+- A read in a transaction carries its start timestamp. The range's
+  primary keeps, in memory, the highest it served for each range object
+  (the object's *read mark*), and answers such a read only once any
+  commit it already decided on that object is applied.
+- **`AssertReadsBefore(c, token)`** holds if `c` is above the object's
+  read mark and the primary knows its marks. Decided by the primary
+  (I6), it never reaches the engine or the replicas.
+- A primary knows an object's marks from the first such assertion that
+  carries the object's *token*, a random number it draws when it starts
+  to track the object (it restarted, or the PG's epoch changed); before
+  that, reads the previous primary served are unknown to it. It refuses
+  an assertion that fails, with `ReadAfter` and the token. The client
+  then takes a new `c`, which is above every read served before the
+  refusal, and sends the commit again with that token.
+- **A merge forgets** (I495): the step that extends the left range over
+  its neighbour's rows (§28.5) carries `ForgetReads`, which makes the
+  left range's marks unknown, under a new token: the neighbour's reads
+  are not among them. A range a split makes is a new object, unknown
+  already. A primary from before `ForgetReads` served no reads in
+  transactions, so it is left out for one.
+- Why: as TiKV's one-phase commit (its `max_ts`) and CockroachDB's
+  timestamp cache. It keeps D35's one operation, and async commit (K4)
+  needs the same marks. Two phases for one range would have closed the
+  gap too, at one more round trip per write. A commit whose `c` a read
+  overtakes costs one more timestamp and operation; G73 measures how
+  often.
 
 **Resolving a lock** another transaction left on a key, as a reader or a
 writer meets it:
@@ -170,7 +215,7 @@ so a split between prewrite and commit costs one more hop.
 
 | Stage | What | Shows it |
 |---|---|---|
-| K1 | Transactional tables, `AssertKvEmpty`, the oracle, single-range transactions | A model of snapshot isolation over one range |
+| K1 | Transactional tables, `AssertKvEmpty`, the oracle, single-range transactions with the primary's read marks (D446) | A model of snapshot isolation over one range |
 | K2 | Several ranges: prewrite, primary commit, resolution, time-to-live, `lock` | Jepsen-style histories checked for snapshot isolation under node and client faults (17-milestones.md HS11b) |
 | K3 | Old versions: the safe point, collection, snapshots' timestamps | A model with collection running; bytes kept flat under steady churn (G74) |
 | K4 | Async commit, if G73 calls for it | The same histories |

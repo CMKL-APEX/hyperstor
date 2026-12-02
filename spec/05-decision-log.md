@@ -2094,3 +2094,13 @@ could be drafted. Asked with options; the recommendations were taken.
 | 387 | Commit across ranges: two phases now, async commit later if measured (recommended); async commit from the start | Two phases now | D427 |
 | 388 | Timestamps: the leader's oracle, as D35 (recommended); hybrid logical clocks | The leader's oracle | D428 |
 | 389 | D429–D432, taken while drafting 32-kv-transactions.md (2026-12-02): settle as written (recommended); change any | Settled as written | D429–D432 |
+
+## Key–value transactions, K1 (2026-12-02)
+
+Found while building K1: a one-operation commit takes its timestamp `c`
+before its operation lands, so a reader at `s > c` in between misses it.
+Asked with options.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 390 | One-range commits: the range's primary tracks reads' timestamps and a commit asserts none at or after its own (recommended); two phases for every transaction; discuss first | The primary tracks reads | D446 |
