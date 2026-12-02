@@ -229,6 +229,16 @@ reconnects by itself; give QEMU's chardev `reconnect=1` (QEMU 9.2 and
 later: `reconnect-ms=1000`). A volume another node took while the
 service was down is left to it.
 
+A restart first listens on every volume's socket again, within a second
+of starting. A hypervisor's connection then waits there until its volume
+is taken back, and the volumes are taken back together. This matters for
+Cloud Hypervisor, which gives a disk up for good if it can't connect for
+60 s. Restart the service only once the map service and the local
+storage node answer, so the volumes can be taken back promptly. A volume
+still held under this host's label (`vhost:<host>`) by an earlier lease
+is waited out and taken back; it is dropped only if that lease is still
+renewed after 12 s.
+
 The state file is in the runtime directory: a reboot clears it, and with
 it the VMs that used the volumes. To stop the service for good, detach
 its volumes first (`ctl detach`); a stopped service's volumes stay held.
