@@ -27,8 +27,12 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// [`Msg::LeasePromote`] (D351). 6: [`WireOp::ZeroRange`] in a client's
 /// operation lists (D357). 7: [`Msg::Capability`] and [`Code::Denied`]
 /// (D363, D371). 8: [`Msg::StartTls`] (D25, D373). 12:
-/// [`Msg::StartTlsOffer`] and [`Msg::StartTlsEncrypted`] (D406).
-pub const VERSION: u16 = 12;
+/// [`Msg::StartTlsOffer`] and [`Msg::StartTlsEncrypted`] (D406). 13:
+/// [`Msg::StartRdma`] (13-protocol.md §13.2).
+pub const VERSION: u16 = 13;
+/// The first version that decodes [`Msg::StartRdma`], and may move a
+/// session to RDMA (13-protocol.md §13.2).
+pub const RDMA_VERSION: u16 = 13;
 /// The version whose storage nodes refuse by certificate role, and
 /// everything unauthenticated in mode `require` (D377), and key their
 /// pings (D379): what the map service wants of every node before it sets
@@ -425,6 +429,34 @@ pub enum Msg {
         encrypt: bool,
     },
     StartTlsEncrypted,
+    /// Caller to a storage node, once the session is set up (`Hello`, and
+    /// TLS where the cluster has it) and before any request, when the
+    /// node's `HelloOk` answered [`RDMA_VERSION`] or more: move this
+    /// session's frames to an RDMA queue pair (13-protocol.md §13.2).
+    /// The caller has made its queue pair and says how to reach it: its
+    /// number, its first packet number, the port's LID and GID, how many
+    /// chunks with bytes the answerer may have outstanding, and the
+    /// largest chunk it takes. Answered `StartRdmaOk` with the answerer's
+    /// own, after which frames both ways go by the queue pairs and the
+    /// connection stays open, idle; or `Error` with [`Code::Invalid`],
+    /// after which they go on as before. The caller sends nothing else
+    /// until it has the answer.
+    StartRdma {
+        qpn: u32,
+        psn: u32,
+        lid: u16,
+        gid: u128,
+        window: u32,
+        chunk: u32,
+    },
+    StartRdmaOk {
+        qpn: u32,
+        psn: u32,
+        lid: u16,
+        gid: u128,
+        window: u32,
+        chunk: u32,
+    },
     /// Client to storage node, after `Hello` and `Host`, when the node's
     /// `HelloOk` answered [`CAPABILITY_VERSION`] or more: a sealed
     /// capability (`hyperstor_pki::seal`; 29-hsfs.md §32.6, D363) for the
@@ -997,6 +1029,8 @@ mod kind {
     pub const START_TLS_ENCRYPTED: u16 = 107;
     pub const FORMAT_STATE: u16 = 108;
     pub const FORMAT_STATE_OK: u16 = 109;
+    pub const START_RDMA: u16 = 110;
+    pub const START_RDMA_OK: u16 = 111;
 }
 
 /// Who may send a message once connections authenticate (D377;
@@ -1037,6 +1071,8 @@ impl Msg {
             Msg::Hello { .. } | Msg::Ping | Msg::StartTls | Msg::StartTlsOffer { .. } => {
                 Sender::Any
             }
+            // Asked once the session is set up: by whoever may ask more.
+            Msg::StartRdma { .. } => Sender::Client,
             // Answers.
             Msg::HelloOk { .. }
             | Msg::Pong
@@ -1052,6 +1088,7 @@ impl Msg {
             | Msg::PeerDownOk
             | Msg::StartTlsOk
             | Msg::StartTlsEncrypted
+            | Msg::StartRdmaOk { .. }
             | Msg::PushOk
             | Msg::DigestsOk
             | Msg::HoldsOk
@@ -1265,6 +1302,8 @@ impl Msg {
             Msg::StartTlsOk => START_TLS_OK,
             Msg::StartTlsOffer { .. } => START_TLS_OFFER,
             Msg::StartTlsEncrypted => START_TLS_ENCRYPTED,
+            Msg::StartRdma { .. } => START_RDMA,
+            Msg::StartRdmaOk { .. } => START_RDMA_OK,
             Msg::NodeHost { .. } => NODE_HOST,
             Msg::Unauthenticated { .. } => UNAUTHENTICATED,
             Msg::Lease { .. } => LEASE,
@@ -1457,6 +1496,29 @@ impl Msg {
             Msg::StartTls | Msg::StartTlsOk | Msg::StartTlsEncrypted => {}
             Msg::StartTlsOffer { encrypt } => {
                 e.bool(*encrypt);
+            }
+            Msg::StartRdma {
+                qpn,
+                psn,
+                lid,
+                gid,
+                window,
+                chunk,
+            }
+            | Msg::StartRdmaOk {
+                qpn,
+                psn,
+                lid,
+                gid,
+                window,
+                chunk,
+            } => {
+                e.u32(*qpn)
+                    .u32(*psn)
+                    .u16(*lid)
+                    .u128(*gid)
+                    .u32(*window)
+                    .u32(*chunk);
             }
             Msg::NodeHost { node, name } => {
                 e.u32(*node).str(name);
@@ -1969,6 +2031,22 @@ impl Msg {
             START_TLS_OK => Msg::StartTlsOk,
             START_TLS_OFFER => Msg::StartTlsOffer { encrypt: d.bool()? },
             START_TLS_ENCRYPTED => Msg::StartTlsEncrypted,
+            START_RDMA => Msg::StartRdma {
+                qpn: d.u32()?,
+                psn: d.u32()?,
+                lid: d.u16()?,
+                gid: d.u128()?,
+                window: d.u32()?,
+                chunk: d.u32()?,
+            },
+            START_RDMA_OK => Msg::StartRdmaOk {
+                qpn: d.u32()?,
+                psn: d.u32()?,
+                lid: d.u16()?,
+                gid: d.u128()?,
+                window: d.u32()?,
+                chunk: d.u32()?,
+            },
             CAPABILITY => Msg::Capability {
                 sealed: d.bytes()?.to_vec(),
             },
@@ -2920,6 +2998,22 @@ mod tests {
             Msg::StartTlsOffer { encrypt: true },
             Msg::StartTlsOffer { encrypt: false },
             Msg::StartTlsEncrypted,
+            Msg::StartRdma {
+                qpn: 0x1234,
+                psn: 0xab_cdef,
+                lid: 44,
+                gid: 0xfe80_0000_0000_0000_0102_0304_0506_0708,
+                window: 96,
+                chunk: 16896,
+            },
+            Msg::StartRdmaOk {
+                qpn: 9,
+                psn: 1,
+                lid: 23,
+                gid: 7,
+                window: 96,
+                chunk: 16896,
+            },
             Msg::NodeHost {
                 node: 2,
                 name: "storage-2".into(),

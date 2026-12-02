@@ -167,7 +167,7 @@ covered by tests that run on every change.
 | Feature | Status |
 |---|---|
 | One transport layer: a `Transport` trait in the reactor, with TCP (io_uring sockets) behind it first | Done |
-| A verbs module on rdma-core (devices, protection domains, completion queues polled by the reactor, RC queue pairs), in a small FFI module | Planned |
+| A verbs module on rdma-core (devices, protection domains, completion queues polled by the reactor, RC queue pairs), in a small FFI module | Done |
 | Connection setup over the authenticated TCP session: queue pair numbers, GIDs and credits exchanged, the session kept for a clean close and a dead peer | Planned |
 | A shared receive queue per reactor, and flow control by credits returned in every reply | Planned |
 | Payloads: inline SENDs for small messages, headers from registered buffers, data by RDMA reads and writes that only the server starts; no server rkey leaves the server | Planned |

@@ -967,8 +967,14 @@ tests = [
 
 [[milestone.item]]
 what = "A verbs module on rdma-core (devices, protection domains, completion queues polled by the reactor, RC queue pairs), in a small FFI module"
-spec = ["13-protocol.md §13.2", "D30"]
-status = "planned"
+spec = ["13-protocol.md §13.2", "D30", "I490"]
+status = "done"
+tests = [
+    "hyperstor_rpc::verbs::tests::chunks_are_put_back_into_their_frame",
+    "hyperstor_rpc::verbs::tests::chunks_that_are_no_frame_are_refused",
+    "hyperstor_rpc::verbs::tests::a_frame_takes_the_chunks_its_bytes_need",
+    "hyperstor_rpc::transport::tests::verbs_carry_frames_whole_and_in_order",
+]
 
 [[milestone.item]]
 what = "Connection setup over the authenticated TCP session: queue pair numbers, GIDs and credits exchanged, the session kept for a clean close and a dead peer"

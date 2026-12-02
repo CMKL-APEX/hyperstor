@@ -717,10 +717,16 @@ mod tests {
                 encrypt: false,
             };
             for _ in 0..2 {
-                let (conn, _) =
-                    crate::Conn::open_capped(addr, Duration::from_secs(5), &hello, Some(&tls), 11)
-                        .await
-                        .unwrap();
+                let (conn, _) = crate::Conn::open_capped(
+                    addr,
+                    Duration::from_secs(5),
+                    &hello,
+                    Some(&tls),
+                    11,
+                    false,
+                )
+                .await
+                .unwrap();
                 assert!(!conn.encrypted());
                 conn.kill();
             }
