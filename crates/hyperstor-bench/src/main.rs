@@ -125,6 +125,13 @@ fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
         cache.map_or(String::new(), |c| format!(" cache {} MiB", c >> 20))
     );
     let rss0 = rss_bytes();
+    // HS_BENCH_ONLY="4 KiB overwrites, batch 1;64 KiB" runs only the
+    // tests whose names start with one of these (the fill always runs).
+    let only = std::env::var("HS_BENCH_ONLY").ok();
+    let want = |name: &str| {
+        only.as_deref()
+            .is_none_or(|o| o.split(';').any(|p| name.starts_with(p)))
+    };
     format(
         &dev,
         &DeviceConfig {
@@ -190,6 +197,9 @@ fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
     let filled = ops * 256; // blocks written
     let objs = (filled / OBJ_BLOCKS).max(1);
     for batch in [1usize, 8, 32, 128] {
+        if !want(&format!("4 KiB overwrites, batch {batch}")) {
+            continue;
+        }
         let data = vec![0xa5u8; BLOCK];
         let mut lat = Lat(Vec::new());
         let t = Instant::now();
@@ -223,6 +233,9 @@ fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
     }
     sh.apply_deferred().unwrap();
     for batch in [1usize, 32] {
+        if !want(&format!("64 KiB overwrites, batch {batch}")) {
+            continue;
+        }
         let data = vec![0x3cu8; 16 * BLOCK];
         let mut lat = Lat(Vec::new());
         let t = Instant::now();
@@ -252,6 +265,9 @@ fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
         );
     }
     for (name, len) in [("4 KiB", 1u64), ("128 KiB", 32), ("1 MiB", 256)] {
+        if !want(&format!("{name} random reads")) {
+            continue;
+        }
         let mut lat = Lat(Vec::new());
         let t = Instant::now();
         let mut ops = 0u64;

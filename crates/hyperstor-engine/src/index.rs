@@ -51,6 +51,11 @@ impl Object {
         self.blocks.lookup(lb)
     }
 
+    /// [`Object::lookup`] of each block of `[lb, lb + n)`.
+    pub fn lookup_range(&self, lb: u64, n: u64) -> Vec<Loc> {
+        self.blocks.lookup_range(lb, n)
+    }
+
     /// True if every block of `[lb, lb + n)` is mapped.
     pub fn all_mapped(&self, lb: u64, n: u64) -> bool {
         self.blocks.all_mapped(lb, n)
@@ -312,7 +317,7 @@ impl Index {
                     // this mapping, the blocks it maps aren't freed (that
                     // would cancel their pending writes).
                     let (lo, hi) = (*pblock, pblock + crcs.len() as u64);
-                    let mut freed = o.unmap(*lb, crcs.len() as u64);
+                    let mut freed = o.blocks.replace(*lb, *pblock, crcs);
                     if freed.iter().any(|&(s, n)| s < hi && lo < s + n) {
                         freed = freed
                             .into_iter()
@@ -325,7 +330,6 @@ impl Index {
                             .collect();
                     }
                     fx.free(freed);
-                    o.blocks.map(*lb, *pblock, crcs);
                     o.blocks.rebalance(&policy, base, crcs.len() as u64);
                 }
                 ROp::Deferred(w) => {

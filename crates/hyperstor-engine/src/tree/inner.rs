@@ -37,6 +37,12 @@ pub fn write(page: &mut [u8], level: u8, generation: u32, entries: &[(Key, u64)]
     }
 }
 
+/// Points entry `i` of an inner node at `child`, in place.
+pub fn set_child(page: &mut [u8], i: usize, child: u64) {
+    let at = HEADER + i * ENTRY + 16;
+    page[at..at + 8].copy_from_slice(&child.to_le_bytes());
+}
+
 /// Entry `i` of an inner node.
 pub fn entry(page: &[u8], i: usize) -> (Key, u64) {
     let at = HEADER + i * ENTRY;

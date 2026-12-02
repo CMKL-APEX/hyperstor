@@ -11,11 +11,15 @@
 
 use super::cow::{Cow, PageAlloc};
 use super::inner::{self, CAPACITY, Key};
-use super::mapleaf::{self, Item, MAX_BLOCK, MAX_COUNT, What};
+use super::mapleaf::{self, Found, Item, MAX_BLOCK, MAX_COUNT, What};
 use super::page::{self, Kind, PAGE};
 use super::radix::Radix;
 use crate::{BlockDev, EngineError};
 use std::sync::Arc;
+
+/// Writes [`MapTree::remap_in_place`] took, for tests.
+#[cfg(test)]
+static IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// What a checkpoint leaves to be recorded: enough to open the tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -137,32 +141,232 @@ impl MapTree {
         mapleaf::read(pg, h.count, pno)
     }
 
-    /// Where block `block` of object `object` is.
+    /// Where block `block` of object `object` is: read from its leaf's
+    /// page, nothing decoded.
     pub fn lookup(&mut self, object: u64, block: u64) -> Result<Loc, EngineError> {
         if self.root == 0 {
             return Ok(Loc::Hole);
         }
         let (_, leaf, _) = self.descend(Key { object, block })?;
-        let items = self.read_leaf(leaf)?;
-        let i = items.partition_point(|x| (x.object, x.block) <= (object, block));
-        let Some(it) = i.checked_sub(1).map(|i| &items[i]) else {
-            return Ok(Loc::Hole);
-        };
-        if it.object != object || it.end() <= block {
-            return Ok(Loc::Hole);
+        let f = self.cow.read(leaf)?;
+        let pg = self.cow.pool.page(f);
+        let h = page::parse(pg, leaf)?;
+        if h.kind != Kind::MapLeaf {
+            return Err(EngineError::Corrupt(format!(
+                "index page {leaf}: a {:?} where a leaf belongs",
+                h.kind
+            )));
         }
-        Ok(match &it.what {
-            What::Zeros => Loc::Zeros,
-            What::Mapped { physical, crcs } => {
-                let off = block - it.block;
-                let p = physical + off;
-                let crc = match crcs {
-                    Some(c) => c[off as usize],
-                    None => self.crcs.get(&mut self.cow, p)?,
-                };
-                Loc::Mapped { physical: p, crc }
-            }
+        Ok(match mapleaf::find(pg, h.count, object, block, leaf)? {
+            Found::Hole => Loc::Hole,
+            Found::Zeros => Loc::Zeros,
+            Found::Packed { physical, crc, .. } => Loc::Mapped { physical, crc },
+            Found::Range { physical, .. } => Loc::Mapped {
+                physical,
+                crc: self.crcs.get(&mut self.cow, physical)?,
+            },
         })
+    }
+
+    /// Gives mapped block `block` of `object` a new checksum, in the same
+    /// place (a write applied in place, D22): in the table, and for a
+    /// block of a packed entry in its leaf too, nothing decoded where
+    /// [`MapTree::map`] would rebuild the leaf. Returns the physical
+    /// block, or `None` where the block isn't mapped.
+    pub fn set_crc(
+        &mut self,
+        object: u64,
+        block: u64,
+        crc: u32,
+    ) -> Result<Option<u64>, EngineError> {
+        if self.root == 0 {
+            return Ok(None);
+        }
+        let (path, leaf, _) = self.descend(Key { object, block })?;
+        let f = self.cow.read(leaf)?;
+        let pg = self.cow.pool.page(f);
+        let h = page::parse(pg, leaf)?;
+        if h.kind != Kind::MapLeaf {
+            return Err(EngineError::Corrupt(format!(
+                "index page {leaf}: a {:?} where a leaf belongs",
+                h.kind
+            )));
+        }
+        match mapleaf::find(pg, h.count, object, block, leaf)? {
+            Found::Range { physical, .. } => {
+                self.crcs.set(&mut self.cow, physical, &[crc])?;
+                Ok(Some(physical))
+            }
+            Found::Packed {
+                physical, crc_at, ..
+            } => {
+                // The table keeps every mapped block's checksum: a leaf
+                // written again may code this block in a range.
+                self.crcs.set(&mut self.cow, physical, &[crc])?;
+                self.patch_leaf(&path, leaf, &[(crc_at, &crc.to_le_bytes())])?;
+                Ok(Some(physical))
+            }
+            Found::Zeros | Found::Hole => Ok(None),
+        }
+    }
+
+    /// Points the entry `path.last()` names at `child`, a copy of the
+    /// page it named, in place; up the path as the pages above are
+    /// copied in turn. Where [`MapTree::replace`] would code every inner
+    /// node up to the root again.
+    fn repoint(&mut self, path: &[Step], child: u64) -> Result<(), EngineError> {
+        let Some((step, up)) = path.split_last() else {
+            self.root = child;
+            return Ok(());
+        };
+        let generation = self.cow.generation;
+        let (pno, f) = self.cow.writable(step.pno)?;
+        let pg = self.cow.pool.page_mut(f);
+        inner::set_child(pg, step.idx, child);
+        pg[12..16].copy_from_slice(&generation.to_le_bytes());
+        if pno != step.pno {
+            self.repoint(up, pno)?;
+        }
+        Ok(())
+    }
+
+    /// Writes `patches` (offset, bytes) into leaf `leaf` under `path`,
+    /// in place: the same entries, the same size, so nothing is decoded
+    /// or coded again. Copies the leaf first if the last checkpoint
+    /// names it, and points its parent at the copy.
+    fn patch_leaf(
+        &mut self,
+        path: &[Step],
+        leaf: u64,
+        patches: &[(usize, &[u8])],
+    ) -> Result<(), EngineError> {
+        let generation = self.cow.generation;
+        let (pno, nf) = self.cow.writable(leaf)?;
+        let pg = self.cow.pool.page_mut(nf);
+        for (at, bytes) in patches {
+            pg[*at..*at + bytes.len()].copy_from_slice(bytes);
+        }
+        pg[12..16].copy_from_slice(&generation.to_le_bytes());
+        if pno != leaf {
+            // Copied this interval: its parent names the copy.
+            self.repoint(path, pno)?;
+        }
+        Ok(())
+    }
+
+    /// [`MapTree::map`] of one block that is a whole entry's worth of its
+    /// leaf to change in place: a block of a packed entry whose new place
+    /// is within its base's 32-bit reach, or a range of one block. What a
+    /// random 4 KiB write to a fragmented object is. `None` where it
+    /// isn't, for the general path.
+    fn remap_in_place(
+        &mut self,
+        object: u64,
+        block: u64,
+        physical: u64,
+        crc: u32,
+    ) -> Result<Option<u64>, EngineError> {
+        if self.root == 0 {
+            return Ok(None);
+        }
+        let (path, leaf, _) = self.descend(Key { object, block })?;
+        let f = self.cow.read(leaf)?;
+        let pg = self.cow.pool.page(f);
+        let h = page::parse(pg, leaf)?;
+        if h.kind != Kind::MapLeaf {
+            return Ok(None);
+        }
+        let old = match mapleaf::find(pg, h.count, object, block, leaf)? {
+            Found::Packed {
+                physical: old,
+                crc_at,
+                base,
+                ..
+            } if physical >= base && physical - base <= u32::MAX as u64 => {
+                let off = ((physical - base) as u32).to_le_bytes();
+                let c = crc.to_le_bytes();
+                self.patch_leaf(&path, leaf, &[(crc_at - 4, &off), (crc_at, &c)])?;
+                old
+            }
+            Found::Range {
+                physical: old,
+                count: 1,
+                phys_at,
+            } => {
+                self.patch_leaf(&path, leaf, &[(phys_at, &physical.to_le_bytes())])?;
+                old
+            }
+            _ => return Ok(None),
+        };
+        #[cfg(test)]
+        IN_PLACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Some(old))
+    }
+
+    /// Whether every block of `[lo, hi)` of `object` is mapped (zeros are
+    /// not), read from its leaves' pages without decoding them.
+    pub fn all_mapped(&mut self, object: u64, lo: u64, hi: u64) -> Result<bool, EngineError> {
+        if lo >= hi {
+            return Ok(true);
+        }
+        if self.root == 0 {
+            return Ok(false);
+        }
+        let mut cur = lo;
+        loop {
+            let (_, leaf, next) = self.descend(Key { object, block: cur })?;
+            let f = self.cow.read(leaf)?;
+            let pg = self.cow.pool.page(f);
+            let h = page::parse(pg, leaf)?;
+            if h.kind != Kind::MapLeaf {
+                return Err(EngineError::Corrupt(format!(
+                    "index page {leaf}: a {:?} where a leaf belongs",
+                    h.kind
+                )));
+            }
+            let to = mapleaf::covered(pg, h.count, object, cur, hi, leaf)?;
+            if to >= hi {
+                return Ok(true);
+            }
+            // An item cut at the leaf's end goes on in the next leaf.
+            match next {
+                Some(k) if k.object == object && k.block == to && to > cur => cur = to,
+                _ => return Ok(false),
+            }
+        }
+    }
+
+    /// Where each block of `[lo, hi)` of `object` is, in order: one walk
+    /// of the leaves and one descent of the checksum table per page of
+    /// it, where [`MapTree::lookup`] per block walks again each time.
+    pub fn locate(&mut self, object: u64, lo: u64, hi: u64) -> Result<Vec<Loc>, EngineError> {
+        let mut out = vec![Loc::Hole; hi.saturating_sub(lo) as usize];
+        let mut crcs = Vec::new();
+        for it in self.items_in(object, lo, hi)? {
+            let at = (it.block - lo) as usize;
+            let slots = &mut out[at..at + it.count as usize];
+            match &it.what {
+                What::Zeros => slots.fill(Loc::Zeros),
+                What::Mapped { physical, crcs: c } => {
+                    let c: &[u32] = match c {
+                        Some(c) => c,
+                        None => {
+                            crcs.clear();
+                            self.crcs
+                                .get_run(&mut self.cow, *physical, it.count, &mut crcs)?;
+                            &crcs
+                        }
+                    };
+                    for (k, s) in slots.iter_mut().enumerate() {
+                        *s = Loc::Mapped {
+                            physical: physical + k as u64,
+                            crc: c[k],
+                        };
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Maps blocks `[block, block + crcs.len())` of `object` to physical
@@ -179,13 +383,22 @@ impl MapTree {
             return Ok(Vec::new());
         }
         self.crcs.set(&mut self.cow, physical, crcs)?;
+        if crcs.len() == 1
+            && let Some(old) = self.remap_in_place(object, block, physical, crcs[0])?
+        {
+            // The bitmap: the old block freed, the new one used, as
+            // edit and the general path below leave them.
+            self.used.set_bits(&mut self.cow, old, 1, false)?;
+            self.used.set_bits(&mut self.cow, physical, 1, true)?;
+            return Ok(vec![(old, 1)]);
+        }
         let freed = self.edit(
             object,
             block,
             crcs.len() as u64,
             Some(What::Mapped {
                 physical,
-                crcs: Some(crcs.to_vec()),
+                crcs: Some(mapleaf::Crcs::from_slice(crcs)),
             }),
         )?;
         self.used
@@ -359,7 +572,21 @@ impl MapTree {
             };
             let mut items = self.read_leaf(leaf)?;
             let mut kept = Vec::with_capacity(items.len() + 2);
+            // The new run goes where it sorts, so the leaf stays in
+            // order with nothing sorted, and only its neighbours can
+            // merge with it.
+            let mut new = whole.as_ref().map(|w| chunked(w.slice(start, end)));
+            let mut at = None;
+            let mut place = |kept: &mut Vec<Item>, new: &mut Option<Vec<Item>>| {
+                if let Some(n) = new.take() {
+                    at = Some((kept.len(), n.len()));
+                    kept.extend(n);
+                }
+            };
             for it in items.drain(..) {
+                if (it.object, it.block) >= (object, end) {
+                    place(&mut kept, &mut new);
+                }
                 if it.object != object || it.end() <= start || it.block >= end {
                     kept.push(it);
                     continue;
@@ -371,15 +598,22 @@ impl MapTree {
                 if let What::Mapped { physical, .. } = it.what {
                     freed.push((physical + a - it.block, b - a));
                 }
+                place(&mut kept, &mut new);
                 if it.end() > end {
                     kept.push(it.slice(end, it.end()));
                 }
             }
-            if let Some(w) = &whole {
-                kept.extend(chunked(w.slice(start, end)));
+            place(&mut kept, &mut new);
+            match at {
+                Some((i, n)) => mapleaf::merge_around(&mut kept, i, n),
+                // Only removed: the runs either side may now meet.
+                None => mapleaf::merge(&mut kept),
             }
-            kept.sort_by_key(|x| (x.object, x.block));
-            mapleaf::merge(&mut kept);
+            debug_assert!(
+                kept.windows(2)
+                    .all(|w| (w[0].object, w[0].end()) <= (w[1].object, w[1].block)),
+                "leaf items out of order"
+            );
             self.store_leaf(&path, leaf, kept)?;
             start = end;
         }
@@ -403,6 +637,17 @@ impl MapTree {
         if items.is_empty() {
             self.cow.drop_page(leaf);
             return self.replace(path, Vec::new());
+        }
+        // Still one leaf, the common case: written where it was (or its
+        // copy), the parent pointed at it if copied; no inner node coded
+        // again. Its first key can't fall below its entry's.
+        if let Some(buf) = self.leaf_page_if_fits(&items)? {
+            let (pno, f) = self.cow.writable(leaf)?;
+            self.cow.pool.page_mut(f).copy_from_slice(&buf);
+            if pno != leaf {
+                self.repoint(path, pno)?;
+            }
+            return Ok(());
         }
         let chunks = split(items);
         let mut children = Vec::with_capacity(chunks.len());
@@ -438,6 +683,15 @@ impl MapTree {
             ));
         }
         self.replace(&[], children)
+    }
+
+    /// `items` coded as a leaf page, if they fit one: planned once.
+    fn leaf_page_if_fits(&mut self, items: &[Item]) -> Result<Option<Vec<u8>>, EngineError> {
+        let mut buf = vec![0u8; PAGE];
+        let generation = self.cow.generation;
+        let (crcs, cow) = (&self.crcs, &mut self.cow);
+        let mut crc = |p: u64| crcs.get(cow, p);
+        Ok(mapleaf::write_if_fits(&mut buf, generation, items, &mut crc)?.then_some(buf))
     }
 
     fn write_leaf(&mut self, pno: u64, items: &[Item]) -> Result<(), EngineError> {
@@ -830,6 +1084,56 @@ mod tests {
                     "seed {seed} step {step}: ({o}, {b})"
                 );
             }
+            // A new checksum in place (a deferred write applied), and a
+            // range located in one walk, against the model.
+            {
+                let (o, b) = (r(objects), r(span + 50));
+                let c = r(1 << 32) as u32;
+                let got = t.set_crc(o, b, c).unwrap();
+                match model.get_mut(&(o, b)) {
+                    Some(M::Mapped(p, crc)) => {
+                        assert_eq!(got, Some(*p), "seed {seed} step {step}: set_crc ({o}, {b})");
+                        *crc = c;
+                    }
+                    _ => assert_eq!(got, None, "seed {seed} step {step}: set_crc ({o}, {b})"),
+                }
+                let (o, lo) = (r(objects), r(span + 50));
+                let hi = lo + 1 + r(300);
+                let want: Vec<Loc> = (lo..hi)
+                    .map(|b| match model.get(&(o, b)) {
+                        None => Loc::Hole,
+                        Some(M::Zero) => Loc::Zeros,
+                        Some(M::Mapped(p, c)) => Loc::Mapped {
+                            physical: *p,
+                            crc: *c,
+                        },
+                    })
+                    .collect();
+                let all = (lo..hi).all(|b| matches!(model.get(&(o, b)), Some(M::Mapped(..))));
+                assert_eq!(
+                    t.all_mapped(o, lo, hi).unwrap(),
+                    all,
+                    "seed {seed} step {step}: all_mapped ({o}, {lo}..{hi})"
+                );
+                let short = lo + 1 + r(4);
+                let all = (lo..short).all(|b| matches!(model.get(&(o, b)), Some(M::Mapped(..))));
+                assert_eq!(
+                    t.all_mapped(o, lo, short).unwrap(),
+                    all,
+                    "seed {seed} step {step}"
+                );
+                let got = t.locate(o, lo, hi).unwrap();
+                if let Some(i) = (0..want.len()).find(|&i| got.get(i) != Some(&want[i])) {
+                    panic!(
+                        "seed {seed} step {step}: locate ({o}, {lo}..{hi}) at block {}: {:?}, the model {:?} ({} against {} blocks)",
+                        lo + i as u64,
+                        got.get(i),
+                        want[i],
+                        got.len(),
+                        want.len()
+                    );
+                }
+            }
             match r(200) {
                 0..=3 => {
                     let root = t.checkpoint().unwrap();
@@ -898,6 +1202,102 @@ mod tests {
             checkpoints > 50 && crashes > 30 && torn > 10,
             "{checkpoints} {crashes} {torn}"
         );
+    }
+
+    /// Single-block writes over a fragmented object take the in-place
+    /// path (packed entries and one-block ranges); what they free, the
+    /// bitmap and a reopen agree with a model.
+    #[test]
+    fn single_block_rewrites_change_leaves_in_place() {
+        let dev: Arc<dyn BlockDev> = Arc::new(MemDev::new(PAGES.end * PAGE as u64));
+        let free = Rc::new(RefCell::new(PAGES.collect::<BTreeSet<u64>>()));
+        let mut t = MapTree::create(dev.clone(), 7, Box::new(Alloc(free.clone())), 4096, 1 << 24);
+        let mut r = rng(11);
+        let n = 4000u64;
+        let mut model: BTreeMap<u64, (u64, u32)> = BTreeMap::new();
+        // Scattered single blocks (packed), and a few long runs.
+        for b in 0..n {
+            let p = 1_000_000 + (b * 7919) % 3_000_000;
+            t.map(3, b, p, &[b as u32]).unwrap();
+            model.insert(b, (p, b as u32));
+        }
+        let root = t.checkpoint().unwrap();
+        t.durable();
+        let _ = root;
+        let before = IN_PLACE.load(std::sync::atomic::Ordering::Relaxed);
+        let (mut next, mut low) = (5_000_000u64, 10u64);
+        for step in 0..20_000u64 {
+            let b = r(n);
+            // Mostly within reach of the entry's base; now and then a
+            // block below it, which takes the general path.
+            let p = if r(8) == 0 {
+                low += 1;
+                low
+            } else {
+                next += 1;
+                next
+            };
+            let c = r(1 << 32) as u32;
+            let freed = t.map(3, b, p, &[c]).unwrap();
+            let (old, _) = model.insert(b, (p, c)).unwrap();
+            assert_eq!(freed, vec![(old, 1)], "step {step}: block {b}");
+            if step % 997 == 0 {
+                let root = t.checkpoint().unwrap();
+                t.durable();
+                drop(t);
+                t = MapTree::open(dev.clone(), 7, Box::new(Alloc(free.clone())), 4096, root);
+            }
+        }
+        let in_place = IN_PLACE.load(std::sync::atomic::Ordering::Relaxed) - before;
+        assert!(in_place > 15_000, "{in_place} of 20,000 writes in place");
+        for (&b, &(p, c)) in &model {
+            assert_eq!(
+                t.lookup(3, b).unwrap(),
+                Loc::Mapped {
+                    physical: p,
+                    crc: c
+                },
+                "block {b}"
+            );
+        }
+        assert_eq!(
+            t.locate(3, 0, n).unwrap(),
+            model
+                .values()
+                .map(|&(p, c)| Loc::Mapped {
+                    physical: p,
+                    crc: c
+                })
+                .collect::<Vec<_>>()
+        );
+        let bits: BTreeSet<u64> = t
+            .used_runs()
+            .unwrap()
+            .into_iter()
+            .flat_map(|(p, n)| p..p + n)
+            .collect();
+        assert_eq!(bits, model.values().map(|v| v.0).collect());
+        // Every item written again the long way reads the same: the
+        // table agrees with what the leaves carry.
+        let items = t.items(3).unwrap();
+        let blocks: u64 = items.iter().map(|i| i.count).sum();
+        assert_eq!(blocks, n);
+        t.zero(3, n, 1).unwrap();
+        t.unmap(3, n, 1).unwrap();
+        for (&b, &(p, c)) in model.iter().step_by(37) {
+            t.unmap(3, b, 1).unwrap();
+            t.map(3, b, p, &[c]).unwrap();
+        }
+        for (&b, &(p, c)) in &model {
+            assert_eq!(
+                t.lookup(3, b).unwrap(),
+                Loc::Mapped {
+                    physical: p,
+                    crc: c
+                },
+                "block {b} after rewrites"
+            );
+        }
     }
 
     #[test]
