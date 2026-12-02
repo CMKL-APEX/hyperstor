@@ -7,9 +7,9 @@ the outline of 08-engine.md §7.5 (D35). Part of the hyperstor design;
 sections keep their numbers across documents, so `§N` in one document is
 the same section everywhere (see [README.md](README.md)).
 
-Status: **design.** D425–D428 are settled with the owner (05-decision-log.md
-points 385–388, 2026-11-28); D429–D432 were taken while drafting and are
-open for review. Host checks G73–G74 are to run. Nothing is built.
+Status: **design.** D425–D432 are settled with the owner (05-decision-log.md
+points 385–389; D425–D428 on 2026-11-28, D429–D432, taken while
+drafting, as written on 2026-12-02). Host checks G73–G74 are to run. Nothing is built.
 
 ## 35. Key–value transactions
 
