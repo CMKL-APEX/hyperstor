@@ -16,7 +16,7 @@ covered by tests that run on every change.
 | HS4: Snapshots, clones and the host read cache | In progress |
 | HS5: NVMe over TCP | Planned |
 | HS5b: Lower CPU cost per operation | In progress |
-| HS6: RDMA over RoCEv2 and InfiniBand | Planned |
+| HS6: RDMA over RoCEv2 and InfiniBand | In progress |
 | HS6b: NVMe over RDMA | Planned |
 | HS7: Erasure-coded pools | Planned |
 | HS8: GPU-direct storage on bare metal | Planned |
@@ -166,7 +166,7 @@ covered by tests that run on every change.
 
 | Feature | Status |
 |---|---|
-| One transport layer: a `Transport` trait in the reactor, with TCP (io_uring sockets) behind it first | Planned |
+| One transport layer: a `Transport` trait in the reactor, with TCP (io_uring sockets) behind it first | Done |
 | A verbs module on rdma-core (devices, protection domains, completion queues polled by the reactor, RC queue pairs), in a small FFI module | Planned |
 | Connection setup over the authenticated TCP session: queue pair numbers, GIDs and credits exchanged, the session kept for a clean close and a dead peer | Planned |
 | A shared receive queue per reactor, and flow control by credits returned in every reply | Planned |

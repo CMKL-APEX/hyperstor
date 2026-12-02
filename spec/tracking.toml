@@ -958,8 +958,12 @@ title = "RDMA over RoCEv2 and InfiniBand"
 
 [[milestone.item]]
 what = "One transport layer: a `Transport` trait in the reactor, with TCP (io_uring sockets) behind it first"
-spec = ["13-protocol.md §13.2", "D30"]
-status = "planned"
+spec = ["13-protocol.md §13.2", "D30", "I489"]
+status = "done"
+tests = [
+    "hyperstor_rpc::transport::tests::tcp_carries_frames_whole_and_in_order",
+    "hyperstor_rpc::transport::tests::a_shut_down_session_fails_its_reads_and_ends_its_writer",
+]
 
 [[milestone.item]]
 what = "A verbs module on rdma-core (devices, protection domains, completion queues polled by the reactor, RC queue pairs), in a small FFI module"

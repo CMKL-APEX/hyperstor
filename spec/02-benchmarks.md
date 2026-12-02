@@ -3464,3 +3464,36 @@ per miss (#502).
 5. Crash tests: 2,000 runs each of the three tree-device tests, 36,000
    crashes recovered and checked; the tree and metadata trees' model
    tests, 200 seeds.
+
+## 2026-12-01: The transport layer in front of TCP (HS6, I489)
+
+Question: does putting the session's frames behind a transport
+(`hyperstor_rpc::transport`, I489) cost anything on TCP? It should not:
+the TCP transport is the same writer and the same readers, reached
+through an enum.
+
+`HS_BENCH_SECS=3 hyperstor-bench cluster mem 1` (three nodes and the
+client in one process, over loopback) on the prism2 guest (a Cloud
+Hypervisor guest, 12 vCPUs of an AMD EPYC 7742, kernel 6.8), `main` at
+`29a7643b` against the branch, eight rounds alternating (three with
+`main` first, five with the branch first). Medians; the change is the
+median of the eight per-round ratios, with their range.
+
+| Test | `main`: ops/s, mean µs, CPU µs/op | Branch | Change in ops/s, per round | Range over rounds |
+|---|---|---|---|---|
+| 4 KiB random writes, QD1 | 6204, 152, 202 | 6206, 158, 210 | +0.9% | −15% to +9% |
+| 4 KiB random writes, QD32 | 26336, 919, 137 | 22667, 1006, 158 | −1.2% | −31% to +6% |
+| 4 KiB random reads, QD1 | 12050, 82, 79 | 12638, 78, 76 | +0.3% | −8% to +11% |
+| 4 KiB random reads, QD32 | 43762, 462, 52 | 46457, 450, 51 | +5.0% | −9% to +23% |
+| 1 MiB writes, QD4 | 975, 3946, 2844 | 914, 4249, 3054 | −4.6% | −10% to +6% |
+| 1 MiB reads, QD1 | 1161, 848, 1104 | 1124, 884, 1148 | +1.1% | −7% to +6% |
+| 1 MiB reads, QD2 | 1720, 1085, 1088 | 1658, 1139, 1111 | −0.9% | −12% to +6% |
+| 1 MiB reads, QD4 | 2588, 1414, 1069 | 2444, 1533, 1103 | −0.3% | −14% to +11% |
+
+- **No difference that this guest can show.** The per-round changes
+  have both signs in every test, and their medians lie between −4.6%
+  and +5.0%.
+- **The guest itself moved more than that:** `main` alone ranged from
+  11,596 to 18,787 ops/s on 4 KiB reads at QD1 over the eight rounds,
+  and from 5,348 to 8,172 on writes. The numbers want confirming on
+  bare metal, where a difference of a percent would show.

@@ -12,6 +12,7 @@
 
 pub mod ktls;
 pub mod tls;
+pub mod transport;
 
 /// A data-path peer's identity, from its certificate.
 pub use hyperstor_pki::Identity;
@@ -31,6 +32,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 use thiserror::Error;
+pub use transport::{Link, Transport};
 
 /// How long a connect may take before it fails.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -151,7 +153,8 @@ type Queued = Option<(
 )>;
 
 struct Inner {
-    sock: Rc<TcpStream>,
+    /// What carries the session's frames since its preamble.
+    link: Link,
     out: Sender<Frame>,
     pending: RefCell<HashMap<u64, OneSender<Result<Reply, RpcError>>>>,
     next: Cell<u64>,
@@ -709,10 +712,10 @@ impl Conn {
 
     /// Starts the connection's tasks on a connected socket.
     fn run_on(s: TcpStream, addr: SocketAddr) -> Conn {
-        let s = Rc::new(s);
+        let link = Link::tcp(Rc::new(s));
         let (tx, rx) = channel();
         let inner = Rc::new(Inner {
-            sock: s.clone(),
+            link: link.clone(),
             out: tx,
             pending: RefCell::new(HashMap::new()),
             next: Cell::new(1),
@@ -721,12 +724,12 @@ impl Conn {
             peer: RefCell::new(None),
             encrypted: Cell::new(false),
         });
-        spawn(writer(s.clone(), rx));
+        let out = link.clone();
+        spawn(async move { out.write_from(rx).await });
         let rd = inner.clone();
-        let counter = counter_of(&s);
         spawn(async move {
             let err = loop {
-                match read_frame_counted(&s, counter.as_deref()).await {
+                match link.read_frame().await {
                     Ok((h, msg, payload)) => {
                         if let Some(tx) = rd.pending.borrow_mut().remove(&h.req) {
                             let _ = tx.send(Ok((msg, payload)));
@@ -736,7 +739,7 @@ impl Conn {
                 }
             };
             rd.dead.set(true);
-            let _ = s.shutdown();
+            link.shutdown();
             for (_, tx) in rd.pending.borrow_mut().drain() {
                 let _ = tx.send(Err(err.clone()));
             }
@@ -768,7 +771,7 @@ impl Conn {
     /// fails every outstanding call and the next caller connects afresh.
     pub fn kill(&self) {
         self.inner.dead.set(true);
-        let _ = self.inner.sock.shutdown();
+        self.inner.link.shutdown();
     }
 
     /// Queues a request; its number and the receiver of its answer, or

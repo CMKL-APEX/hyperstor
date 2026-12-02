@@ -36,7 +36,7 @@ mod shard_cell;
 pub mod space;
 use shard_cell::ReadKind;
 
-use hyperstor_client::rpc::{CALL_TIMEOUT, Conn, Frame, counter_of, read_request, writer};
+use hyperstor_client::rpc::{CALL_TIMEOUT, Conn, Frame, Link, Transport};
 use hyperstor_client::volume::{
     DELEGATES_ATTR, Holder, LEASE_ATTR, decode_delegates, decode_holder, encode_delegates,
     encode_holder, header_deleting, header_project, header_tenant, header_version,
@@ -2527,8 +2527,13 @@ impl ShardState {
 
     async fn serve(self: Rc<Self>, s: TcpStream) {
         let s = Rc::new(s);
+        // What carries the session's frames (13-protocol.md §13.2): the
+        // connection itself. `s` stays the session's connection, for its
+        // handshakes, its addresses and its end.
+        let link = Link::tcp(s.clone());
         let (tx, rx) = channel::<Frame>();
-        spawn(writer(s.clone(), rx));
+        let out = link.clone();
+        spawn(async move { out.write_from(rx).await });
         // The client instance named at `Hello`; 0 for peers, which don't
         // send one and are never blocklisted.
         let mut instance = 0;
@@ -2548,10 +2553,9 @@ impl ShardState {
         let mut counted = false;
         // Counted and logged once it is refused something (D377).
         let mut refused = false;
-        let counter = counter_of(&s);
         loop {
-            let Ok((h, msg, payload)) = read_request(&s, counter.as_deref()).await else {
-                let _ = s.shutdown();
+            let Ok((h, msg, payload)) = link.read_request().await else {
+                link.shutdown();
                 return;
             };
             // An older build can't decode a kind it doesn't know, and
