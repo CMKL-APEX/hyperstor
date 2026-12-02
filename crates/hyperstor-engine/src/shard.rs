@@ -1800,6 +1800,23 @@ impl Shard {
         out
     }
 
+    /// Index pages read from the device and written to it so far, by the
+    /// trees' caches: for benchmarks.
+    pub fn index_page_io(&self) -> (u64, u64) {
+        let mut out = (0, 0);
+        for st in [
+            self.tree.as_ref().map(|t| t.get().cache().0),
+            self.meta.as_ref().map(|m| m.get().cache().0),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            out.0 += st.reads;
+            out.1 += st.writes;
+        }
+        out
+    }
+
     /// The trees' staged pages are written: their cache may evict them.
     fn trees_written(&mut self) {
         if let Some(t) = &self.tree {
