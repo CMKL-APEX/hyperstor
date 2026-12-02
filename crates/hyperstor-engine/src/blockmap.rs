@@ -286,16 +286,29 @@ impl BlockMap {
             }
             BlockMap::Tree(t) => {
                 let items = t.cell().run(|m| m.items_in(t.number, 0, END));
+                // A range's checksums in one call: per block, each was a
+                // descent of the table (I491), which held the pilot's
+                // reactor for seconds answering digests.
+                let mut table = Vec::new();
                 for it in items {
                     let TreeWhat::Mapped { physical, crcs } = &it.what else {
                         continue;
                     };
+                    let crcs: &[u32] = match crcs {
+                        Some(c) => c,
+                        None => {
+                            table.clear();
+                            let (p, n) = (*physical, it.count);
+                            let mut got = std::mem::take(&mut table);
+                            t.cell().run(|m| m.table_crcs(p, n, &mut got));
+                            table = got;
+                            // An error leaves fewer: zeros, as `run` gives.
+                            table.resize(n as usize, 0);
+                            &table
+                        }
+                    };
                     for k in 0..it.count {
-                        let c = match crcs {
-                            Some(c) => c[k as usize],
-                            None => t.cell().run(|m| m.table_crc(physical + k)),
-                        };
-                        push(it.block + k, physical + k, c);
+                        push(it.block + k, physical + k, crcs[k as usize]);
                     }
                 }
             }

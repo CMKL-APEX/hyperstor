@@ -1856,3 +1856,39 @@ fn digests_in_the_tree_are_kept_and_follow_every_change() {
     drop(tree);
     assert_eq!(reopen(&td).digest(&k), d, "the same after reopening");
 }
+
+/// An object's runs read from the tree, checksums and all, are the runs
+/// it had before converting, for objects written out of order across
+/// table pages (I491: a range's checksums are read a page at a time).
+#[test]
+fn runs_read_from_the_tree_match_the_runs_before_converting() {
+    let (d, mut sh) = fresh(200_000, None);
+    let objects = 200u64;
+    // Interleaved writes of 1–40 blocks: runs that cross table pages
+    // (1,020 checksums a page) at every offset.
+    for r in 0..12u64 {
+        let lists: Vec<OpList> = (0..objects)
+            .map(|o| OpList {
+                key: key(&format!("o{o}")),
+                ops: vec![Op::Write {
+                    off: r * 64 * BLOCK as u64,
+                    data: block(((o + r) % 251) as u8, (1 + (o * 7 + r) % 40) as usize).into(),
+                    crcs: None,
+                }],
+            })
+            .collect();
+        for x in sh.commit(lists).unwrap() {
+            x.unwrap();
+        }
+    }
+    sh.checkpoint().unwrap();
+    let before: Vec<_> = (0..objects)
+        .map(|o| sh.digest(&key(&format!("o{o}"))).unwrap())
+        .collect();
+    drop(sh);
+    let (_, mut shards) = convert_to_tree(&d).unwrap();
+    let sh = shards.pop().unwrap();
+    for (o, b) in before.iter().enumerate() {
+        assert_eq!(sh.digest(&key(&format!("o{o}"))), Some(*b), "object {o}");
+    }
+}

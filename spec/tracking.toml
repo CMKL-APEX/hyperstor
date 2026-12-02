@@ -1851,6 +1851,7 @@ tests = [
     "hyperstor_engine::tree::map::tests::single_block_rewrites_change_leaves_in_place",
     "engine::an_object_with_many_keys_converts_to_the_tree",
     "engine::digests_in_the_tree_are_kept_and_follow_every_change",
+    "engine::runs_read_from_the_tree_match_the_runs_before_converting",
 ]
 
 [[milestone]]
