@@ -3964,12 +3964,17 @@ impl Shard {
         out
     }
 
-    /// Every object key in one PG, in order.
+    /// Every object key in one PG, in order: a range of the index, as keys
+    /// sort by pool and PG first (`Vol` is the least namespace). A filter
+    /// of every object was a tenth of a reactor answering digests on the
+    /// pilot (I491).
     pub fn list_pg(&self, pool: u32, pg: u32) -> Vec<ObjKey> {
+        let from = ObjKey::new(pool, pg, crate::types::Namespace::Vol, Vec::new(), 0);
         self.index
             .objects
-            .keys()
-            .filter(|k| k.pool == pool && k.pg == pg)
+            .range(from..)
+            .map(|(k, _)| k)
+            .take_while(|k| k.pool == pool && k.pg == pg)
             .cloned()
             .collect()
     }
@@ -4498,6 +4503,10 @@ mod tests {
             .collect();
         assert!(sh.commit(lists).unwrap().iter().all(|r| r.is_ok()));
         assert_eq!(sh.held_pgs(), [(0, 5), (1, 2), (1, u32::MAX), (2, 0)]);
+        assert_eq!(sh.list_pg(1, 2), keys[1..4]);
+        assert_eq!(sh.list_pg(1, u32::MAX), keys[4..5]);
+        assert_eq!(sh.list_pg(0, 5), keys[0..1]);
+        assert!(sh.list_pg(1, 3).is_empty());
         let deletes = sh
             .list_pg(1, 2)
             .into_iter()

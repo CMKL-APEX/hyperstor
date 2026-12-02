@@ -491,6 +491,12 @@ impl MapTree {
         self.crcs.get(&mut self.cow, p)
     }
 
+    /// The checksums the table holds for physical blocks `[p, p + n)`,
+    /// appended to `out`: one descent per table page, not per block.
+    pub fn table_crcs(&mut self, p: u64, n: u64, out: &mut Vec<u32>) -> Result<(), EngineError> {
+        self.crcs.get_run(&mut self.cow, p, n, out)
+    }
+
     /// Every item in the tree, in key order: for the walk at open (until
     /// D412's bitmap pages replace it) and orphan sweeps.
     pub fn all_items(&mut self) -> Result<Vec<Item>, EngineError> {
