@@ -47,6 +47,9 @@
 use std::time::Duration;
 
 fn main() {
+    // The map service's sessions are control traffic, which stays on TCP
+    // (D206; 13-protocol.md §13.2): it never moves one to RDMA.
+    hyperstor_rpc::verbs::set_enabled(false);
     // openraft's warnings and errors (I259).
     hyperstor_meta::raft_log::init();
     let args: Vec<String> = std::env::args().collect();

@@ -910,7 +910,7 @@ impl Client {
             .get_with(addr, |addr| async move {
                 // `Hello`, then TLS where this client has an identity and
                 // the peer starts it (D373).
-                let (c, _) = Conn::open(addr, connect_limit, &hello, tls.as_ref()).await?;
+                let (c, _) = Conn::open_data(addr, connect_limit, &hello, tls.as_ref()).await?;
                 // Whoever answered must be who the map says is there
                 // (D377).
                 expected_peer(&map, addr, &c)?;

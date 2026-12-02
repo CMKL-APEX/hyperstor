@@ -47,6 +47,17 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   version 12, answered `StartTlsEncrypted` when either side's map says
   the address is encrypted: the handshake's session then stays, in
   kernel TLS (30-data-path-tls.md §33.11).
+- **Sessions moved to RDMA** (version 13, I491). `StartRdma`, once the
+  session is set up (`Hello`, and TLS where the cluster has it) and
+  before any request, to a storage node of version 13: the caller's
+  queue pair number, first packet number, LID and GID, the chunks it
+  lets the answerer have outstanding, and the largest chunk it takes.
+  Answered `StartRdmaOk` with the answerer's own, after which frames
+  both ways go by the queue pairs (§13.2) and the connection stays
+  open, idle; or `Error`, after which they go on as before. A session
+  that stays encrypted isn't moved: a queue pair's bytes aren't
+  encrypted (D405). The map service answers `Error` and never asks:
+  control traffic stays on TCP (D206).
 - **Capabilities** (version 7, D363, D371, I442). `Capability { sealed }`,
   after `Hello` and `Host`: a sealed capability the connection keeps,
   answered `Noted`, or `Error` with `Denied` (code 14) and why it doesn't

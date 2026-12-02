@@ -168,8 +168,8 @@ covered by tests that run on every change.
 |---|---|
 | One transport layer: a `Transport` trait in the reactor, with TCP (io_uring sockets) behind it first | Done |
 | A verbs module on rdma-core (devices, protection domains, completion queues polled by the reactor, RC queue pairs), in a small FFI module | Done |
-| Connection setup over the authenticated TCP session: queue pair numbers, GIDs and credits exchanged, the session kept for a clean close and a dead peer | Planned |
-| A shared receive queue per reactor, and flow control by credits returned in every reply | Planned |
+| Connection setup over the authenticated TCP session: queue pair numbers, GIDs and credits exchanged, the session kept for a clean close and a dead peer | Done |
+| A shared receive queue per reactor, and flow control by credits returned in every reply | In progress |
 | Payloads: inline SENDs for small messages, headers from registered buffers, data by RDMA reads and writes that only the server starts; no server rkey leaves the server | Planned |
 | Transports per network in the map (`tcp`, `roce`, `ib`), RDMA to a peer when both have it on a common network, TCP otherwise | Planned |
 | A traffic class per network set on every queue pair: DSCP and PFC priority on RoCE, a service level on InfiniBand | Planned |
