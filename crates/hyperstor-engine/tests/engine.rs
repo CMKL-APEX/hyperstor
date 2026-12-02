@@ -1732,3 +1732,58 @@ fn many_fragmented_objects_convert_to_the_tree() {
     let _ = reopen(&d);
     eprintln!("opened again in {:?}", t.elapsed());
 }
+
+/// An object whose keys and values take thousands of metadata pages (a
+/// bucket's index, say), and one value of several MiB, convert: the
+/// tree's page reserve is topped up as they go in, not once an object
+/// (prism2's device 2's second attempt).
+#[test]
+fn an_object_with_many_keys_converts_to_the_tree() {
+    let (d, mut sh) = fresh(200_000, None);
+    let k = key("index");
+    let n = 60_000u32;
+    for start in (0..n).step_by(1000) {
+        let ops = (start..start + 1000)
+            .map(|i| {
+                Op::KvPut(
+                    format!("entry-{i:08}").into_bytes(),
+                    vec![(i % 251) as u8; 100],
+                )
+            })
+            .collect();
+        one(&mut sh, k.clone(), ops).unwrap();
+    }
+    let big = key("big");
+    one(
+        &mut sh,
+        big.clone(),
+        vec![Op::KvPut(b"v".to_vec(), vec![7; 6 << 20])],
+    )
+    .unwrap();
+    sh.checkpoint().unwrap();
+    drop(sh);
+    let (_, mut shards) = convert_to_tree(&d).unwrap();
+    let sh = shards.pop().unwrap();
+    assert!(sh.has_meta_tree());
+    drop(sh);
+    let sh = reopen(&d);
+    for i in [0, n / 2, n - 1] {
+        let v = sh
+            .kv_get(&k, format!("entry-{i:08}").as_bytes())
+            .expect("kept");
+        assert_eq!(v, &[(i % 251) as u8; 100][..], "entry {i}");
+    }
+    assert_eq!(sh.kv_get(&big, b"v").expect("kept").len(), 6 << 20);
+    // And on the tree, a round that writes as much.
+    let mut sh = sh;
+    one(
+        &mut sh,
+        big.clone(),
+        vec![Op::KvPut(b"w".to_vec(), vec![8; 6 << 20])],
+    )
+    .unwrap();
+    sh.checkpoint().unwrap();
+    drop(sh);
+    let sh = reopen(&d);
+    assert_eq!(sh.kv_get(&big, b"w").expect("kept"), &[8; 6 << 20][..]);
+}

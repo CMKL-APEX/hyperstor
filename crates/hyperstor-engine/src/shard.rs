@@ -56,6 +56,10 @@ pub const INDEX_CACHE: u64 = 256 << 20;
 /// Pages a shard with a tree keeps ready for a round's changes.
 const TREE_RESERVE: u64 = 1024;
 
+/// Bytes of an object's keys and values a conversion writes into the
+/// metadata tree between top-ups of the reserve.
+const META_PIECE: u64 = 256 << 10;
+
 /// The tree's pages come from the shard's reserve ([`Shard::top_up_tree_pages`]),
 /// and go back to it when a checkpoint frees them.
 struct TreePages(std::rc::Rc<std::cell::RefCell<Vec<u64>>>);
@@ -690,6 +694,8 @@ pub struct Shard {
     next_revision: u64,
     ckpt: Option<Ckpt>,
     poisoned: bool,
+    /// How far a conversion to the tree got, for the log when it fails.
+    converted: (&'static str, u64, u64),
     /// A round begun by [`Shard::commit_begin`] waits for its writes.
     in_flight: bool,
     /// Physical extents allocated in the current commit round. A write is
@@ -1036,6 +1042,7 @@ impl Shard {
             digests: Default::default(),
             ckpt: sup.ckpt.clone(),
             poisoned: false,
+            converted: ("", 0, 0),
             in_flight: false,
             round_fresh: BTreeMap::new(),
             defer_max: DEFER_MAX,
@@ -1275,6 +1282,7 @@ impl Shard {
         let keys: Vec<ObjKey> = self.index.objects.keys().cloned().collect();
         for (i, k) in keys.iter().enumerate() {
             let number = i as u64 + 1;
+            self.converted = ("block maps", i as u64, keys.len() as u64);
             self.top_up_tree_pages()?;
             let o = self.index.objects.get_mut(k).expect("listed");
             let runs = o.blocks.runs();
@@ -1323,13 +1331,35 @@ impl Shard {
             Default::default(),
         ));
         self.meta = Some(m.clone());
-        self.index.meta = Some(m);
+        self.index.meta = Some(m.clone());
         let keys: Vec<ObjKey> = self.index.objects.keys().cloned().collect();
-        for k in &keys {
-            self.top_up_tree_pages()?;
-            self.index.meta_rewrite(k);
-            self.tree_error()?;
+        for (i, k) in keys.iter().enumerate() {
+            self.converted = ("metadata", i as u64, keys.len() as u64);
+            // An object's entries (a bucket's index, or a value of a few
+            // MiB) can take more pages than the reserve holds: they go in
+            // in pieces, the reserve topped up for each (prism2's device
+            // 2's second attempt).
+            let entries = self.index.meta_entries(k);
+            let mut at = 0;
+            while at < entries.len() {
+                let mut end = at;
+                let mut bytes = 0u64;
+                while end < entries.len() && (end == at || bytes < META_PIECE) {
+                    bytes += (entries[end].0.len() + entries[end].1.len()) as u64;
+                    end += 1;
+                }
+                self.top_up_tree_pages_for(bytes)?;
+                m.run(|t| {
+                    for (key, v) in &entries[at..end] {
+                        t.put(key, v)?;
+                    }
+                    Ok(())
+                });
+                self.tree_error()?;
+                at = end;
+            }
         }
+        self.converted = ("checkpoint", 0, 0);
         self.checkpoint()
     }
 
@@ -1344,6 +1374,12 @@ impl Shard {
         }
         self.region.blocks -= 1;
         true
+    }
+
+    /// How far the last conversion to the tree got: the step (block
+    /// maps, metadata or the checkpoint), and objects done of how many.
+    pub fn conversion_progress(&self) -> (&'static str, u64, u64) {
+        self.converted
     }
 
     /// Whether the shard is in the second format (D266, D267, D270).
@@ -1592,8 +1628,57 @@ impl Shard {
             return Ok(());
         }
         let want = self.tree_reserve();
+        if (self.tree_pages.borrow().len() as u64) < want / 2 {
+            self.tree_pages_at_least(want)?;
+        }
+        Ok(())
+    }
+
+    /// Tops the reserve up for changes of about `bytes` of keys and
+    /// values: two pages for each page of them (leaves split half full,
+    /// and their copies), and the reserve's half besides, for the paths
+    /// above them.
+    fn top_up_tree_pages_for(&mut self, bytes: u64) -> Result<(), EngineError> {
+        self.top_up_tree_pages()?;
+        if self.tree.is_none() && self.meta.is_none() {
+            return Ok(());
+        }
+        let pages = 2 * bytes.div_ceil(crate::tree::page::PAGE as u64);
+        self.tree_pages_at_least(pages + self.tree_reserve() / 2)
+    }
+
+    /// About how many bytes `list` writes into the trees, to size the
+    /// reserve: the keys and values it sets, those of an object it takes
+    /// over, and the checksums of the blocks it writes (eight bytes a
+    /// block: the checksum table, and a packed leaf's copy).
+    fn tree_bytes(&self, list: &OpList) -> u64 {
+        if self.tree.is_none() && self.meta.is_none() {
+            return 0;
+        }
+        let entries = |k: &ObjKey| -> u64 {
+            self.index.objects.get(k).map_or(0, |o| {
+                o.attrs
+                    .iter()
+                    .chain(&o.kv)
+                    .map(|(a, v)| (a.len() + v.len()) as u64)
+                    .sum()
+            })
+        };
+        list.ops
+            .iter()
+            .map(|op| match op {
+                Op::SetAttr(k, v) | Op::KvPut(k, v) => (k.len() + v.len()) as u64,
+                Op::Write { data, .. } => 8 * (data.len() as u64).div_ceil(BLOCK as u64),
+                Op::Take(src) => entries(src),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// Fills the reserve to `want` pages, if it holds fewer.
+    fn tree_pages_at_least(&mut self, want: u64) -> Result<(), EngineError> {
         let have = self.tree_pages.borrow().len() as u64;
-        if have >= want / 2 {
+        if have >= want {
             return Ok(());
         }
         let runs = self.alloc.alloc(want - have).ok_or(EngineError::NoSpace)?;
@@ -2339,6 +2424,9 @@ impl Shard {
             if count > 0 && payload.len() + est > budget {
                 break;
             }
+            // The trees' pages this list may take: a value of a few MiB
+            // takes more than the reserve holds between rounds.
+            self.top_up_tree_pages_for(self.tree_bytes(list))?;
             let list = lists.pop_front().unwrap();
             let mut others = Vec::new();
             match self.plan(list, &mut fx, &mut writes, &mut others) {
