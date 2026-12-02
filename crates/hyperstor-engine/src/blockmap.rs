@@ -509,7 +509,9 @@ impl BlockMap {
                 let (&last_lb, last) = m.iter().next_back().unwrap();
                 let span = last_lb + last.len();
                 let blocks: u64 = m.values().map(Run::len).sum();
-                let runs_cost = m.len() as u64 * policy.run_overhead + 4 * blocks;
+                let runs_cost = (m.len() as u64)
+                    .saturating_mul(policy.run_overhead)
+                    .saturating_add(4 * blocks);
                 let fit =
                     span <= MAX_DENSE_SPAN && m.values().all(|r| fits(r.pblock, r.len(), base));
                 if fit && runs_cost > 8 * span {
@@ -522,11 +524,13 @@ impl BlockMap {
                     return;
                 }
                 let span = v.len() as u64;
-                if span > 0 && changed * 8 < span {
+                if span > 0 && changed.saturating_mul(8) < span {
                     return;
                 }
                 let (runs, blocks) = dense_runs(v);
-                let runs_cost = runs * policy.run_overhead + 4 * blocks;
+                let runs_cost = runs
+                    .saturating_mul(policy.run_overhead)
+                    .saturating_add(4 * blocks);
                 // Back to runs below 60% of the dense cost (a contiguous
                 // chunk is about 51%: runs keep 4 bytes of checksum per
                 // block too); dense again above 100%.
