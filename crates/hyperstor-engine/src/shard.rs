@@ -2557,25 +2557,32 @@ impl Shard {
                     let crcs = crcs.unwrap_or_else(|| data.chunks(BLOCK).map(crc32c).collect());
                     // Never under a read in flight, which may have
                     // planned the old data from the device (D190).
+                    let mut deferred_pbs: Vec<u64> = Vec::new();
                     let deferred = data.len() < self.defer_max
                         && self.reads.is_empty()
                         && self.index.objects.get(&key).is_some_and(|o| {
-                            o.all_mapped(lb, n)
-                                && (0..n).all(|i| match o.lookup(lb + i) {
-                                    Loc::Mapped { pblock, .. } => {
-                                        !in_ranges(&self.round_fresh, pblock)
-                                    }
-                                    Loc::Hole => false,
-                                })
+                            // One lookup of the range: a tree's walks its
+                            // leaves once (HS22).
+                            let locs = o.lookup_range(lb, n);
+                            let ok = locs.iter().all(|l| match l {
+                                Loc::Mapped { pblock, .. } => {
+                                    !in_ranges(&self.round_fresh, *pblock)
+                                }
+                                Loc::Hole => false,
+                            });
+                            if ok {
+                                deferred_pbs = locs
+                                    .iter()
+                                    .map(|l| match l {
+                                        Loc::Mapped { pblock, .. } => *pblock,
+                                        Loc::Hole => unreachable!("checked above"),
+                                    })
+                                    .collect();
+                            }
+                            ok
                         });
                     if deferred {
-                        let o = self.index.objects.get(&key).expect("checked above");
-                        let pbs = (0..n)
-                            .map(|i| match o.lookup(lb + i) {
-                                Loc::Mapped { pblock, .. } => pblock,
-                                Loc::Hole => unreachable!("checked above"),
-                            })
-                            .collect();
+                        let pbs = std::mem::take(&mut deferred_pbs);
                         step(
                             &mut self.index,
                             fx,
@@ -3499,10 +3506,14 @@ impl Shard {
             return Err(EngineError::TooLong(len));
         }
         let o = self.index.objects.get(key).ok_or(EngineError::NotFound)?;
-        Ok(self.plan_read(off, len, |lb| match o.lookup(lb) {
-            Loc::Mapped { pblock, crc } => Some((pblock, crc)),
-            Loc::Hole => None,
-        }))
+        let lb0 = off / BLOCK as u64;
+        let locs = o.lookup_range(lb0, len / BLOCK as u64);
+        Ok(
+            self.plan_read(off, len, |lb| match locs[(lb - lb0) as usize] {
+                Loc::Mapped { pblock, crc } => Some((pblock, crc)),
+                Loc::Hole => None,
+            }),
+        )
     }
 
     /// A read planned by [`Shard::read_begin`] or

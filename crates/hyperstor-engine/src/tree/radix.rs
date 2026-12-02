@@ -78,6 +78,37 @@ impl Radix {
         ))
     }
 
+    /// Checksum slots `[first, first + n)`, appended to `out`: one
+    /// descent per table page, not per slot.
+    pub fn get_run(
+        &self,
+        cow: &mut Cow,
+        first: u64,
+        n: u64,
+        out: &mut Vec<u32>,
+    ) -> Result<(), EngineError> {
+        let per = CRCS_PER_PAGE as u64;
+        let mut at = first;
+        let end = first + n;
+        while at < end {
+            let leaf = at / per;
+            let to = ((leaf + 1) * per).min(end);
+            match self.leaf_page(cow, leaf)? {
+                None => out.extend(std::iter::repeat_n(0, (to - at) as usize)),
+                Some(pno) => {
+                    let f = cow.read(pno)?;
+                    let pg = cow.pool.page(f);
+                    for i in at..to {
+                        let o = HEADER + 4 * (i % per) as usize;
+                        out.push(u32::from_le_bytes(pg[o..o + 4].try_into().unwrap()));
+                    }
+                }
+            }
+            at = to;
+        }
+        Ok(())
+    }
+
     /// Sets checksum slots `first..` to `values`.
     pub fn set(&mut self, cow: &mut Cow, first: u64, values: &[u32]) -> Result<(), EngineError> {
         let mut i = 0;

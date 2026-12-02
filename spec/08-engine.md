@@ -338,6 +338,13 @@ device is formatted with the cluster's id; a superblock without one
   it delays reads and writes meanwhile; and whether
   `fallocate(PUNCH_HOLE)` on the block device sends a deallocate or a
   write-zeroes (§6.2).
+- **G75. Flexible Data Placement for the log, index pages and data**
+  (D105, G23; #501). On each pilot NVMe drive: whether it reports FDP
+  (configurations, reclaim unit size, placement handles). On one that
+  does, a day of mixed VM writes with the log, the on-device index's
+  pages and data extents each under its own placement handle, against
+  one handle for all: device write amplification from the drive's FDP
+  statistics, and p99 read and commit latency.
 - The engine reports used, free and allocated-per-lineage bytes to the
   daemon, which reports them to the metadata service with its heartbeat.
 - **A full shard stays up** (as built, I162). Room for a whole checkpoint
