@@ -541,10 +541,23 @@ fn storage_nodes_replicate_over_endpoints_from_the_cluster_file() {
     let want: std::collections::BTreeSet<u16> = (0..3).map(|n| base + 8 + n).collect();
     let seen = established_on([127, 0, 0, 2]);
     // D340: hsctl on network `fast` reaches every node at its
-    // endpoint there, the primaries of the PGs it writes.
-    let (code, out, used) = ctl_sockets(&["io-test", "--mib", "64", "--networks", "fast"]);
-    assert_eq!(code, Some(0), "{out}");
-    assert!(out.contains("on network fast"), "{out}");
+    // endpoint there, the primaries of the PGs it writes. Not always in
+    // one run: an endpoint two peers find silent on a loaded host is down
+    // for a while, and hsctl rightly takes its device's address (D210);
+    // and a run's 16 chunks may have no primary on some node. So runs
+    // until every endpoint was seen, for up to a minute.
+    let mut used = std::collections::BTreeSet::new();
+    let t0 = std::time::Instant::now();
+    loop {
+        let (code, out, got) = ctl_sockets(&["io-test", "--mib", "64", "--networks", "fast"]);
+        assert_eq!(code, Some(0), "{out}");
+        assert!(out.contains("on network fast"), "{out}");
+        used.extend(got);
+        if want.is_subset(&used) || t0.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
     // A network the cluster doesn't have: warned, the addresses used.
     let (code, out, _) = ctl_sockets(&["io-test", "--mib", "1", "--networks", "ib"]);
     assert_eq!(code, Some(0), "{out}");
@@ -554,9 +567,15 @@ fn storage_nodes_replicate_over_endpoints_from_the_cluster_file() {
         let _ = p.wait();
     }
     assert!(want.is_subset(&seen), "{want:?} not all in {seen:?}");
+    let downs: Vec<String> = std::fs::read_to_string(s.path("meta.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("endpoint "))
+        .map(String::from)
+        .collect();
     assert!(
         want.is_subset(&used),
-        "hsctl's endpoints {used:?}, not all of {want:?}"
+        "hsctl's endpoints {used:?}, not all of {want:?}; the map service's endpoints: {downs:#?}"
     );
 }
 
