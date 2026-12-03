@@ -40,9 +40,9 @@ pub struct Root {
     /// encoded with the root; the shard's superblock says it.
     pub inline: bool,
     /// Whether each inner entry records the checksum its child was sealed
-    /// with (D452), so a page read in place of the one its parent names
-    /// is refused. Not encoded with the root yet: the prototype's switch
-    /// ([`inner::CHILD_CRCS`]) says it.
+    /// with (format 6, D452), so a page read in place of the one its
+    /// parent names is refused. Not encoded with the root; the shard's
+    /// superblock says it.
     pub child_crcs: bool,
     /// The checksum the top page was sealed with, where known: checked
     /// when it is read from the device (D452).
