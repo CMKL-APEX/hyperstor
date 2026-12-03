@@ -313,6 +313,29 @@ test("a pool's scrub is shown, changed and started", async ({ page }) => {
   await expect(page.getByTestId("pg-scrub")).toContainText("deep");
 });
 
+test("a PG's objects are listed copy by copy", async ({ page }) => {
+  await logIn(page, "ann");
+  // A picked PG: its objects on request (#535), with the command.
+  await page.goto(`${url()}/pools?pool=1&pg=0`);
+  const panel = page.getByTestId("pg-objects");
+  await expect(panel.getByText("hsctl pg objects --pool 1 --pg 0")).toBeVisible();
+  await panel.getByRole("button", { name: "List objects" }).click();
+  await expect(page.getByTestId("pg-objects-summary")).toContainText(/PG 1\.0 at map epoch \d+: \d+ object\(s\), copies agree/);
+  await expect(panel.getByRole("columnheader", { name: /Device \d+ \(primary\)/ })).toBeVisible();
+  // Only those that differ: none here.
+  await page.getByTestId("pg-objects-differing").check();
+  await expect(panel.getByText("hsctl pg objects --pool 1 --pg 0 --differing")).toBeVisible();
+  await panel.getByRole("button", { name: "List again" }).click();
+  await expect(panel.getByText("No copies differ.")).toBeVisible();
+  // The audit log names who listed them.
+  await page.getByRole("link", { name: "Audit" }).click();
+  await page.getByLabel("Operation").fill("ListPgObjects");
+  await expect(async () => {
+    await page.getByRole("button", { name: "Show" }).click();
+    await expect(page.getByTestId("audit-record").first()).toContainText("PG 1.0", { timeout: 1000 });
+  }).toPass({ timeout: 20_000 });
+});
+
 test("the trash restores and purges", async ({ page }) => {
   await logIn(page, "ann");
   await page.getByRole("link", { name: "Trash" }).click();

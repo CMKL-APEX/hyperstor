@@ -407,7 +407,7 @@ commit round, is in (I482, D444); X4c, converting through the cluster
 with `hsctl device upgrade --index tree`, is in (I483, D445); format 5,
 checksums in the leaves and the conversion from format 4, is in (I496,
 D449, D450 and D451); format 6, child checksums (D452), is drafted
-and measured on a prototype of the block-map tree (I502). Designed, not built; the measurements behind
+and measured on a prototype of the block-map tree (I503). Designed, not built; the measurements behind
 each choice are in 02-benchmarks.md (2026-11-27 and 2026-11-28) and
 05-decision-log.md points 368–373.
 

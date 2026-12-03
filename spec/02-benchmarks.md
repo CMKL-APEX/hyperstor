@@ -3573,7 +3573,7 @@ CPU alone), format 5 against format 4: 4 KiB overwrites at batch 1
    budget stays.
 
 
-## 2026-12-03: Child checksums in the index's inner nodes (D452, I502)
+## 2026-12-03: Child checksums in the index's inner nodes (D452, I503)
 
 Question: what does making the index a Merkle tree cost, each inner
 entry carrying its child's checksum (28 bytes instead of 24, 145
@@ -3583,7 +3583,7 @@ leaves up?
 
 Host: one AMD EPYC 7742 (ext4 on md RAID of data-center NVMe, shared
 with other sessions). The prototype covers the block-map tree only
-(I502); format 5 with and without it, alternating, two runs each:
+(I503); format 5 with and without it, alternating, two runs each:
 
 ```sh
 HS_BENCH_SECS=2 HS_BENCH_INDEX=tree [HS_BENCH_CHILD_CRCS=1] hyperstor-bench mem
