@@ -326,6 +326,11 @@ struct Vring {
     taken: usize,
     /// Taking no more requests: a `GET_VRING_BASE` waits for those taken.
     stopping: bool,
+    /// The generation whose start ran the in-flight recovery (D145). A
+    /// ring started again in the same generation, after a move's park
+    /// (D292), keeps its place and runs nothing again: the requests it
+    /// has taken are still running (#531).
+    recovered: Option<u64>,
     /// Its available index is out of step with where requests are taken
     /// from ([`out_of_step`]): the ring stays stopped until the front end
     /// sets it up again, rather than spin its reactor.
@@ -467,6 +472,7 @@ impl State {
                 counter: 0,
                 taken: 0,
                 stopping: false,
+                recovered: None,
                 broken: false,
                 used_gpa: 0,
                 log_used: None,
@@ -590,8 +596,11 @@ fn start(shared: &Shared, index: usize) {
     // Requests a previous process took and never answered (D145): the
     // ring goes on after them, and they run again first.
     let mut again = Vec::new();
-    if let Some(inf) = s.inflight.clone() {
+    if let Some(inf) = s.inflight.clone()
+        && s.vrings[index].recovered != Some(s.vrings[index].generation)
+    {
         let v = &mut s.vrings[index];
+        v.recovered = Some(v.generation);
         let used = v
             .queue
             .used_idx(&*mem, std::sync::atomic::Ordering::Acquire)
@@ -1353,7 +1362,11 @@ impl VhostUserBackendReqHandlerMut for Handler {
 
     fn set_vring_base(&mut self, index: u32, base: u32) -> VResult<()> {
         let mut s = self.shared();
-        let q = &mut s.vring(index)?.queue;
+        let v = s.vring(index)?;
+        // The frontend places the ring: the in-flight buffer places it
+        // again at its next start.
+        v.recovered = None;
+        let q = &mut v.queue;
         q.set_next_avail(base as u16);
         q.set_next_used(base as u16);
         Ok(())
@@ -1479,6 +1492,9 @@ impl VhostUserBackendReqHandlerMut for Handler {
             queue_size: inflight.queue_size,
         };
         s.inflight = Some(Arc::new(inf));
+        for v in &mut s.vrings {
+            v.recovered = None;
+        }
         Ok((answer, file))
     }
 
@@ -1498,6 +1514,9 @@ impl VhostUserBackendReqHandlerMut for Handler {
         )
         .map_err(|_| VError::InvalidParam)?;
         s.inflight = Some(Arc::new(inf));
+        for v in &mut s.vrings {
+            v.recovered = None;
+        }
         Ok(())
     }
 

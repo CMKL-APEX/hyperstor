@@ -764,6 +764,75 @@ fn an_unbound_guests_disk_follows_its_pages() {
     svc.stop();
 }
 
+/// #531: a move whose requests in flight outlast the park's wait (5 s)
+/// leaves the disk where it is and starts its ring again, without running
+/// those requests a second time from the in-flight buffer: each is
+/// answered once. A second answer is a used entry for a head the guest no
+/// longer has out, which Linux reports as "id N is not a head" and stops
+/// the disk for. Needs two NUMA nodes.
+#[test]
+fn a_move_that_waits_too_long_answers_each_request_once() {
+    let nodes = nodes();
+    let (Some(first), Some(last)) = (nodes.first(), nodes.last()) else {
+        return;
+    };
+    if first.0 == last.0 {
+        eprintln!("one NUMA node: nothing to move between");
+        return;
+    }
+    let mut c = Cluster::all_in_one("vhost-park", 3);
+    let a = volume(&c, "16M");
+    let cpus = format!("{},{}", last.1, first.1);
+    let svc = Service::start(&c, "vhost-park", &["--cpus", &cpus, "--hold-outage", "120"]);
+    let sa = PathBuf::from(svc.attach(&a, "attach")["ok"]["socket"].as_str().unwrap());
+    // Its memory on the last node, its disk on the first node's reactor.
+    pin(last.1);
+    let mut g = Guest::connect_touched(&sa, true);
+    assert!(
+        g.inflight.is_some(),
+        "the service offers in-flight tracking"
+    );
+    g.wait = std::time::Duration::from_secs(60);
+    let reactor = || {
+        let r = svc.ctl(serde_json::json!({"id": 1, "op": "list"}));
+        r["ok"]["disks"][0]["reactor"].as_u64().unwrap()
+    };
+    assert_eq!(reactor(), 1, "unbound: the least loaded");
+    // Its first requests, writes, are held while the storage nodes are
+    // away, as they restart in a roll. Their pages (64, past the 32 a
+    // move needs to see, D292), read as each was taken, ask for a move,
+    // which waits for them past its 5 s and gives up.
+    let data: Vec<Vec<u8>> = (0..4).map(|k| pattern(10 + k, 64 << 10)).collect();
+    let writes: Vec<(u64, &[u8])> = data
+        .iter()
+        .enumerate()
+        .map(|(k, d)| ((k as u64) << 16, &d[..]))
+        .collect();
+    for n in 0..3 {
+        c.kill_node(n);
+    }
+    let statuses = std::thread::scope(|s| {
+        let w = s.spawn(|| g.write_together(&writes));
+        std::thread::sleep(std::time::Duration::from_secs(9));
+        for n in 0..3 {
+            c.start_node(n);
+        }
+        w.join().unwrap()
+    });
+    assert_eq!(statuses, vec![S_OK; 4]);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert_eq!(g.used_idx(), g.avail_idx(), "each write answered once");
+    assert_eq!(reactor(), 1, "the move gave up");
+    for (k, d) in data.iter().enumerate() {
+        assert!(g.read((k as u64) << 16, d.len() as u32) == *d, "write {k}");
+    }
+    // The ring goes on.
+    g.write(0, &pattern(4, 4096));
+    assert!(g.read(0, 4096) == pattern(4, 4096));
+    drop(g);
+    svc.stop();
+}
+
 /// D183: a write refused for space (a device past full, D27) is held and
 /// tried again every second; space freed in time lets it finish, and past
 /// `--hold-full` the guest sees `IOERR`. An overwrite of written blocks

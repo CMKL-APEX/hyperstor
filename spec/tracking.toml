@@ -641,11 +641,12 @@ tests = [
 
 [[milestone.item]]
 what = "Reactors per NUMA node: a disk on its guest's node's reactor, its connection and lease moved there"
-spec = ["11-frontends.md §11.1", "D290", "D291", "D292", "G59", "I350", "I357", "I358"]
+spec = ["11-frontends.md §11.1", "D290", "D291", "D292", "G59", "I350", "I357", "I358", "I501"]
 status = "partial"
 tests = [
     "vhost::each_disk_runs_on_its_guests_reactor",
     "vhost::an_unbound_guests_disk_follows_its_pages",
+    "vhost::a_move_that_waits_too_long_answers_each_request_once",
     "hyperstor_vhost::numa::tests::pages_touched_are_found_on_their_node",
     "hyperstor_vhost::numa::tests::the_node_most_pages_are_on_wins",
     "hyperstor_vhost::numa::tests::a_memfds_binding_is_seen_through_another_mapping",
