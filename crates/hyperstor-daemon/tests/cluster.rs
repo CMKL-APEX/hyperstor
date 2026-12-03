@@ -1142,7 +1142,7 @@ fn devices_convert_to_the_tree_at_their_nodes_next_start() {
     let t = std::time::Instant::now();
     loop {
         let (f, asked) = (formats(&c), tree_asked(&c));
-        if f.values().all(|&f| f == 4) && asked.is_empty() {
+        if f.values().all(|&f| f == 5) && asked.is_empty() {
             break;
         }
         assert!(

@@ -1579,9 +1579,11 @@ impl ShardState {
                  the copy, and the fresh checkpoint wrote both again (D269)"
             );
         }
-        // 1, 2 (v0.0.8's), 3 (block maps in the tree, X2's layout) or 4 (the
-        // on-device index's final layout).
+        // 1, 2 (v0.0.8's), 3 (block maps in the tree, X2's layout), 4 (both
+        // trees, ranges' checksums in a table) or 5 (the on-device index's
+        // final layout, checksums in the leaves, D449).
         let format = match (shard.has_meta_tree(), shard.has_tree(), shard.is_v2()) {
+            (true, _, _) if shard.has_leaf_crcs() => 5,
             (true, _, _) => 4,
             (false, true, _) => 3,
             (false, false, true) => 2,

@@ -113,21 +113,20 @@ fn env_u64(name: &str) -> Option<u64> {
 }
 
 fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
-    // HS_BENCH_INDEX=tree formats with the on-device index (HS22),
-    // HS_INDEX_CACHE_MIB caps its page cache, HS_BENCH_OBJECTS sets how
-    // many 4 MiB objects the fill may write (64 by default).
-    let tree = std::env::var("HS_BENCH_INDEX").is_ok_and(|v| v == "tree");
+    // HS_BENCH_INDEX=tree formats with the on-device index (HS22, format
+    // 5: checksums in the leaves, D449), tree4 with format 4's (ranges'
+    // checksums in a table, D434); HS_INDEX_CACHE_MIB caps its page
+    // cache, HS_BENCH_OBJECTS sets how many 4 MiB objects the fill may
+    // write (64 by default).
+    let index = std::env::var("HS_BENCH_INDEX").unwrap_or_default();
+    let tree4 = index == "tree4";
+    let tree = index == "tree" || tree4;
     let cache = env_u64("HS_INDEX_CACHE_MIB").map(|m| m << 20);
     let objects = env_u64("HS_BENCH_OBJECTS").unwrap_or(OBJECTS);
-    // HS_BENCH_INLINE_CRCS=1: the prototype of checksums in the leaves
-    // (I490's option B), instead of the table by physical block.
-    let inline = tree && std::env::var("HS_BENCH_INLINE_CRCS").is_ok_and(|v| v == "1");
-    hyperstor_engine::tree::mapleaf::INLINE_CRCS
-        .store(inline, std::sync::atomic::Ordering::Relaxed);
     let label = &format!(
         "{label}, {}{}",
-        if inline {
-            "tree, checksums in leaves"
+        if tree4 {
+            "tree (format 4)"
         } else if tree {
             "tree"
         } else {
@@ -150,7 +149,11 @@ fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
             cluster_id: 1,
             shards: 1,
             log_blocks: None,
-            features: if tree {
+            features: if tree4 {
+                let mut f = Features::with_tree();
+                f.incompat &= !hyperstor_engine::INCOMPAT_LEAF_CRCS;
+                f
+            } else if tree {
                 Features::with_tree()
             } else {
                 Features::current()

@@ -8,14 +8,17 @@
 //! | Entry | Bytes |
 //! |---|---|
 //! | range | block u32, count and tag u32, physical block u64 (16) |
+//! | range with checksums | as a range, then a CRC32C u32 per block (16 + 4 a block, at most [`MAX_INLINE_RANGE`] blocks) |
 //! | packed | block u32, count and tag u32, base u64, then per block an offset u32 from the base and its CRC32C u32 (16 + 8 a block) |
 //! | zeros | block u32, count and tag u32 (8) |
 //!
 //! The tag is the count's top two bits. A stretch of logically adjacent
 //! runs goes packed when that is smaller than a range each, as on a VM
-//! disk after random overwrites. Range blocks' checksums are in the
-//! shard's checksum table, by physical block (D434); packed entries also
-//! carry theirs, so reading a fragmented stretch needs no table page.
+//! disk after random overwrites. In a tree that keeps its checksums in
+//! its leaves (format 5, D449, D450) a mapped range is a range with
+//! checksums; in a format-4 tree, ranges' checksums are in the shard's
+//! checksum table, by physical block (D434), and only packed entries
+//! carry theirs.
 
 use super::page::{HEADER, Header, Kind, PAGE, PAYLOAD};
 use crate::EngineError;
@@ -30,6 +33,17 @@ pub const MAX_PACKED: usize = 256;
 const TAG_RANGE: u32 = 0;
 const TAG_PACKED: u32 = 1;
 const TAG_ZEROS: u32 = 2;
+const TAG_RANGE_CRCS: u32 = 3;
+
+/// Blocks a range with checksums holds at most (D450): two always fit a
+/// leaf with their groups' headers.
+pub const MAX_INLINE_RANGE: u64 = 496;
+
+/// The longest item a tree keeps: one entry's worth, so that any item
+/// fits a leaf.
+pub fn item_cap(inline: bool) -> u64 {
+    if inline { MAX_INLINE_RANGE } else { MAX_COUNT }
+}
 
 /// A run of an object's logical blocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,18 +154,14 @@ impl Item {
     }
 }
 
-/// Merges runs that follow each other on both sides, in place.
-pub fn merge(items: &mut Vec<Item>) {
+/// Merges runs that follow each other on both sides, in place, up to
+/// `cap` blocks an item ([`item_cap`]).
+pub fn merge(items: &mut Vec<Item>, cap: u64) {
     let mut out: Vec<Item> = Vec::with_capacity(items.len());
     for it in items.drain(..) {
         if let Some(last) = out.last_mut()
             && last.joins(&it)
-            && last.count + it.count
-                <= if inline_crcs() {
-                    MAX_PACKED as u64
-                } else {
-                    MAX_COUNT
-                }
+            && last.count + it.count <= cap
         {
             last.count += it.count;
             if let (What::Mapped { crcs: Some(a), .. }, What::Mapped { crcs: Some(b), .. }) =
@@ -168,11 +178,11 @@ pub fn merge(items: &mut Vec<Item>) {
 
 /// [`merge`] of `items` (merged but for the `n` items inserted at `i`):
 /// only those and their neighbours can join.
-pub fn merge_around(items: &mut Vec<Item>, i: usize, n: usize) {
+pub fn merge_around(items: &mut Vec<Item>, i: usize, n: usize, cap: u64) {
     let lo = i.saturating_sub(1);
     let hi = (i + n + 1).min(items.len());
     let mut part: Vec<Item> = items.drain(lo..hi).collect();
-    merge(&mut part);
+    merge(&mut part, cap);
     items.splice(lo..lo, part);
 }
 
@@ -180,21 +190,7 @@ pub fn merge_around(items: &mut Vec<Item>, i: usize, n: usize) {
 /// one object's logically adjacent mapped runs, ranges or packed
 /// entries, whichever is smaller. Returns the entries as
 /// (first item, items) groups with a flag for packed.
-/// A prototype of keeping every checksum in the leaves (I490's option B),
-/// for benchmarks only: every mapped stretch is coded as packed entries,
-/// and the checksum table is neither written nor read. Set before a
-/// device is formatted, never on a device written without it: its
-/// ranges' checksums would read as 0. Not a format: a device written
-/// with it is only for the benchmark that wrote it.
-pub static INLINE_CRCS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether [`INLINE_CRCS`] is set.
-pub fn inline_crcs() -> bool {
-    INLINE_CRCS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-fn plan(items: &[Item]) -> Vec<(usize, usize, bool)> {
-    let inline = inline_crcs();
+fn plan(items: &[Item], inline: bool) -> Vec<(usize, usize, bool)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < items.len() {
@@ -212,7 +208,10 @@ fn plan(items: &[Item]) -> Vec<(usize, usize, bool)> {
             j += 1;
         }
         let blocks: u64 = items[i..j].iter().map(|x| x.count).sum();
-        let ranges = 16 * (j - i) as u64;
+        let ranges: u64 = items[i..j]
+            .iter()
+            .map(|x| range_bytes(x.count, inline))
+            .sum();
         let packed = 16 * blocks.div_ceil(MAX_PACKED as u64) + 8 * blocks;
         // Offsets from a base are 32-bit: a stretch spread wider stays
         // ranges.
@@ -222,7 +221,7 @@ fn plan(items: &[Item]) -> Vec<(usize, usize, bool)> {
         };
         let lo = items[i..j].iter().map(|x| phys(x).0).min().unwrap();
         let hi = items[i..j].iter().map(|x| phys(x).1).max().unwrap();
-        if (packed < ranges || inline) && hi - lo <= u32::MAX as u64 {
+        if packed < ranges && hi - lo <= u32::MAX as u64 {
             out.push((i, j - i, true));
         } else {
             for k in i..j {
@@ -234,12 +233,23 @@ fn plan(items: &[Item]) -> Vec<(usize, usize, bool)> {
     out
 }
 
-/// The bytes `items` (sorted, merged) take in a leaf's payload.
-pub fn size(items: &[Item]) -> usize {
-    planned_size(items, &plan(items))
+/// The bytes a mapped run of `count` blocks takes coded as ranges: one
+/// entry, or with checksums one per [`MAX_INLINE_RANGE`] blocks.
+fn range_bytes(count: u64, inline: bool) -> u64 {
+    if inline {
+        16 * count.div_ceil(MAX_INLINE_RANGE) + 4 * count
+    } else {
+        16
+    }
 }
 
-fn planned_size(items: &[Item], plan: &[(usize, usize, bool)]) -> usize {
+/// The bytes `items` (sorted, merged) take in a leaf's payload, coded
+/// with checksums in the leaf if `inline`.
+pub fn size(items: &[Item], inline: bool) -> usize {
+    planned_size(items, &plan(items, inline), inline)
+}
+
+fn planned_size(items: &[Item], plan: &[(usize, usize, bool)], inline: bool) -> usize {
     let mut n = 0;
     let mut object = None;
     for &(first, len, packed) in plan {
@@ -253,27 +263,29 @@ fn planned_size(items: &[Item], plan: &[(usize, usize, bool)]) -> usize {
         } else if items[first].what == What::Zeros {
             8
         } else {
-            16
+            range_bytes(items[first].count, inline) as usize
         };
     }
     n
 }
 
 /// Whether `items` fit one leaf.
-pub fn fits(items: &[Item]) -> bool {
-    size(items) <= PAYLOAD
+pub fn fits(items: &[Item], inline: bool) -> bool {
+    size(items, inline) <= PAYLOAD
 }
 
-/// Writes a leaf holding `items` (sorted, merged, fitting) into `page`.
+/// Writes a leaf holding `items` (sorted, merged, fitting) into `page`,
+/// with every mapped block's checksum in it if `inline` (format 5).
 /// `crc` gives a mapped block's checksum where an item doesn't carry it
-/// and the block goes into a packed entry.
+/// and the leaf does.
 pub fn write(
     page: &mut [u8],
     generation: u32,
     items: &[Item],
+    inline: bool,
     crc: &mut dyn FnMut(u64) -> Result<u32, EngineError>,
 ) -> Result<(), EngineError> {
-    write_planned(page, generation, items, &plan(items), crc)
+    write_planned(page, generation, items, &plan(items, inline), inline, crc)
 }
 
 /// [`write()`], if `items` (sorted, merged) fit a leaf: `false`, and the
@@ -282,13 +294,14 @@ pub fn write_if_fits(
     page: &mut [u8],
     generation: u32,
     items: &[Item],
+    inline: bool,
     crc: &mut dyn FnMut(u64) -> Result<u32, EngineError>,
 ) -> Result<bool, EngineError> {
-    let p = plan(items);
-    if planned_size(items, &p) > PAYLOAD {
+    let p = plan(items, inline);
+    if planned_size(items, &p, inline) > PAYLOAD {
         return Ok(false);
     }
-    write_planned(page, generation, items, &p, crc)?;
+    write_planned(page, generation, items, &p, inline, crc)?;
     Ok(true)
 }
 
@@ -297,6 +310,7 @@ fn write_planned(
     generation: u32,
     items: &[Item],
     plan: &[(usize, usize, bool)],
+    inline: bool,
     crc: &mut dyn FnMut(u64) -> Result<u32, EngineError>,
 ) -> Result<(), EngineError> {
     assert_eq!(page.len(), PAGE);
@@ -352,15 +366,41 @@ fn write_planned(
                 entries += 1;
             }
         } else {
-            put32(page, &mut at, it.block as u32);
             match &it.what {
+                What::Mapped { physical, crcs } if inline => {
+                    let mut lb = it.block;
+                    let mut pb = *physical;
+                    let mut k = 0usize;
+                    while lb < it.end() {
+                        let n = (it.end() - lb).min(MAX_INLINE_RANGE);
+                        put32(page, &mut at, lb as u32);
+                        put32(page, &mut at, n as u32 | (TAG_RANGE_CRCS << 30));
+                        put64(page, &mut at, pb);
+                        for i in 0..n {
+                            let c = match crcs {
+                                Some(c) => c[k],
+                                None => crc(pb + i)?,
+                            };
+                            put32(page, &mut at, c);
+                            k += 1;
+                        }
+                        lb += n;
+                        pb += n;
+                        entries += 1;
+                    }
+                }
                 What::Mapped { physical, .. } => {
+                    put32(page, &mut at, it.block as u32);
                     put32(page, &mut at, it.count as u32 | (TAG_RANGE << 30));
                     put64(page, &mut at, *physical);
+                    entries += 1;
                 }
-                What::Zeros => put32(page, &mut at, it.count as u32 | (TAG_ZEROS << 30)),
+                What::Zeros => {
+                    put32(page, &mut at, it.block as u32);
+                    put32(page, &mut at, it.count as u32 | (TAG_ZEROS << 30));
+                    entries += 1;
+                }
             }
-            entries += 1;
         }
         page[count_at..count_at + 2].copy_from_slice(&entries.to_le_bytes());
     }
@@ -376,11 +416,14 @@ pub enum Found {
     Hole,
     Zeros,
     /// In a range entry of `count` blocks whose first physical block is
-    /// at `phys_at` on the page: its checksum is in the table.
+    /// at `phys_at` on the page. Its checksum is at `crc_at` on the page
+    /// in a range with checksums (format 5), else in the table.
     Range {
         physical: u64,
         count: u64,
         phys_at: usize,
+        crc: Option<u32>,
+        crc_at: Option<usize>,
     },
     /// In a packed entry whose blocks count from `base`, with its
     /// checksum; its offset from the base is at `crc_at - 4` on the page.
@@ -433,6 +476,7 @@ pub fn find(
                 TAG_RANGE => 16,
                 TAG_ZEROS => 8,
                 TAG_PACKED => 16 + 8 * count as usize,
+                TAG_RANGE_CRCS => 16 + 4 * count as usize,
                 _ => {
                     return Err(EngineError::Corrupt(format!(
                         "index leaf {pno}: unknown entry tag {tag}"
@@ -450,7 +494,19 @@ pub fn find(
                             physical: u64_at(at + 8)? + k,
                             count,
                             phys_at: at + 8,
+                            crc: None,
+                            crc_at: None,
                         },
+                        TAG_RANGE_CRCS => {
+                            let c = at + 16 + 4 * k as usize;
+                            Found::Range {
+                                physical: u64_at(at + 8)? + k,
+                                count,
+                                phys_at: at + 8,
+                                crc: Some(u32_at(c)?),
+                                crc_at: Some(c),
+                            }
+                        }
                         TAG_ZEROS => Found::Zeros,
                         _ => {
                             let base = u64_at(at + 8)?;
@@ -513,6 +569,7 @@ pub fn covered(
                 TAG_RANGE => 16,
                 TAG_ZEROS => 8,
                 TAG_PACKED => 16 + 8 * count as usize,
+                TAG_RANGE_CRCS => 16 + 4 * count as usize,
                 _ => {
                     return Err(EngineError::Corrupt(format!(
                         "index leaf {pno}: unknown entry tag {tag}"
@@ -539,7 +596,7 @@ pub fn covered(
 
 /// The items of a leaf page whose header says `groups` groups. Packed
 /// entries come back as one item per run, with their checksums.
-pub fn read(page: &[u8], groups: u16, pno: u64) -> Result<Vec<Item>, EngineError> {
+pub fn read(page: &[u8], groups: u16, pno: u64, cap: u64) -> Result<Vec<Item>, EngineError> {
     let bad = || EngineError::Corrupt(format!("index leaf {pno}: entries overrun the page"));
     let mut at = HEADER;
     let take = |at: &mut usize, n: usize| -> Result<&[u8], EngineError> {
@@ -580,6 +637,25 @@ pub fn read(page: &[u8], groups: u16, pno: u64) -> Result<Vec<Item>, EngineError
                     count,
                     what: What::Zeros,
                 }),
+                TAG_RANGE_CRCS => {
+                    let physical = u64_at(&mut at)?;
+                    let raw = take(&mut at, 4 * count as usize)?;
+                    let c: Vec<u32> = raw
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|b| u32::from_le_bytes(*b))
+                        .collect();
+                    items.push(Item {
+                        object,
+                        block,
+                        count,
+                        what: What::Mapped {
+                            physical,
+                            crcs: Some(Crcs::from_slice(&c)),
+                        },
+                    });
+                }
                 TAG_PACKED => {
                     let base = u64_at(&mut at)?;
                     for k in 0..count {
@@ -612,7 +688,7 @@ pub fn read(page: &[u8], groups: u16, pno: u64) -> Result<Vec<Item>, EngineError
             "index leaf {pno}: entries out of order"
         )));
     }
-    merge(&mut items);
+    merge(&mut items, cap);
     Ok(items)
 }
 
@@ -634,13 +710,17 @@ mod tests {
     }
 
     fn round_trip(items: &[Item]) -> Vec<Item> {
+        coded(items, false)
+    }
+
+    fn coded(items: &[Item], inline: bool) -> Vec<Item> {
         let mut p = vec![0u8; PAGE];
         let mut table = |pb: u64| Ok(pb as u32 ^ 0xdead);
-        write(&mut p, 3, items, &mut table).unwrap();
+        write(&mut p, 3, items, inline, &mut table).unwrap();
         seal(&mut p, 12, 7);
         let h = check(&p, 12, 7).unwrap();
         assert_eq!(h.kind, Kind::MapLeaf);
-        read(&p, h.count, 12).unwrap()
+        read(&p, h.count, 12, item_cap(inline)).unwrap()
     }
 
     #[test]
@@ -655,9 +735,9 @@ mod tests {
             },
             mapped(2, 7, 3, 900),
         ];
-        merge(&mut items);
+        merge(&mut items, MAX_COUNT);
         assert_eq!(round_trip(&items), items);
-        assert_eq!(size(&items), 10 + 16 + 8 + 10 + 16);
+        assert_eq!(size(&items, false), 10 + 16 + 8 + 10 + 16);
     }
 
     #[test]
@@ -665,7 +745,7 @@ mod tests {
         // 40 single blocks scattered: 40 ranges would take 640 bytes,
         // packed 16 + 320.
         let items: Vec<Item> = (0..40).map(|i| mapped(9, i, 1, 10_000 + 37 * i)).collect();
-        assert_eq!(size(&items), 10 + 16 + 8 * 40);
+        assert_eq!(size(&items, false), 10 + 16 + 8 * 40);
         let back = round_trip(&items);
         assert_eq!(back.len(), 40);
         for (a, b) in items.iter().zip(&back) {
@@ -690,10 +770,104 @@ mod tests {
         let items: Vec<Item> = (0..per as u64)
             .map(|i| mapped(1, 10 * i, 2, 100 * i))
             .collect();
-        assert!(fits(&items));
+        assert!(fits(&items, false));
         assert_eq!(round_trip(&items), items);
         let mut more = items.clone();
         more.push(mapped(1, 10 * per as u64, 2, 100 * per as u64));
-        assert!(!fits(&more));
+        assert!(!fits(&more, false));
+    }
+
+    fn with_crcs(object: u64, block: u64, count: u64, physical: u64) -> Item {
+        let c: Vec<u32> = (0..count).map(|k| (physical + k) as u32 ^ 0xbeef).collect();
+        Item {
+            object,
+            block,
+            count,
+            what: What::Mapped {
+                physical,
+                crcs: Some(Crcs::from_slice(&c)),
+            },
+        }
+    }
+
+    #[test]
+    fn ranges_carry_their_checksums_in_format_5() {
+        // A run longer than one entry, a zeros run and a short range: the
+        // checksums come back with each, none from the table.
+        let mut items = vec![
+            with_crcs(1, 0, 600, 5000),
+            Item {
+                object: 1,
+                block: 2000,
+                count: 8,
+                what: What::Zeros,
+            },
+            with_crcs(2, 7, 3, 900),
+        ];
+        merge(&mut items, MAX_COUNT);
+        let n = |c: u64| 16 * c.div_ceil(MAX_INLINE_RANGE) as usize + 4 * c as usize;
+        assert_eq!(size(&items, true), 10 + n(600) + 8 + 10 + n(3));
+        let back = coded(&items, true);
+        // Read back as one item per entry (496 blocks at most).
+        let mut whole = back.clone();
+        merge(&mut whole, MAX_COUNT);
+        assert_eq!(whole, items);
+        assert!(back.iter().all(|x| x.count <= MAX_INLINE_RANGE));
+        // A lookup finds the checksum on the page.
+        let mut p = vec![0u8; PAGE];
+        write(&mut p, 3, &items, true, &mut |_| unreachable!("no table")).unwrap();
+        seal(&mut p, 12, 7);
+        let h = check(&p, 12, 7).unwrap();
+        for b in [0u64, 495, 496, 599] {
+            match find(&p, h.count, 1, b, 12).unwrap() {
+                Found::Range {
+                    physical,
+                    crc,
+                    crc_at: Some(at),
+                    ..
+                } => {
+                    assert_eq!(physical, 5000 + b);
+                    assert_eq!(crc, Some((5000 + b) as u32 ^ 0xbeef));
+                    assert_eq!(&p[at..at + 4], &crc.unwrap().to_le_bytes());
+                }
+                f => panic!("block {b}: {f:?}"),
+            }
+        }
+        assert_eq!(covered(&p, h.count, 1, 0, 600, 12).unwrap(), 600);
+        // A format-4 range's checksum comes from the table instead.
+        let ranges = vec![mapped(1, 0, 4, 70)];
+        let back = coded(&ranges, true);
+        let What::Mapped { crcs, .. } = &back[0].what else {
+            panic!()
+        };
+        assert_eq!(
+            crcs.as_deref(),
+            Some(&[70 ^ 0xdead, 71 ^ 0xdead, 72 ^ 0xdead, 73 ^ 0xdead][..])
+        );
+    }
+
+    #[test]
+    fn two_longest_ranges_with_checksums_fit_a_leaf() {
+        let items = vec![
+            with_crcs(1, 0, MAX_INLINE_RANGE, 10),
+            with_crcs(2, 0, MAX_INLINE_RANGE, 10_000),
+        ];
+        assert!(fits(&items, true));
+        assert_eq!(coded(&items, true), items);
+    }
+
+    #[test]
+    fn fragmented_stretches_stay_packed_in_format_5() {
+        // Single scattered blocks: packed (8 a block) beats ranges with
+        // checksums (20 a block); runs of 8 the other way.
+        let singles: Vec<Item> = (0..40)
+            .map(|i| with_crcs(9, i, 1, 10_000 + 37 * i))
+            .collect();
+        assert_eq!(size(&singles, true), 10 + 16 + 8 * 40);
+        let eights: Vec<Item> = (0..10)
+            .map(|i| with_crcs(9, 8 * i, 8, 10_000 + 100 * i))
+            .collect();
+        assert_eq!(size(&eights, true), 10 + 10 * (16 + 32));
+        assert_eq!(coded(&eights, true), eights);
     }
 }
