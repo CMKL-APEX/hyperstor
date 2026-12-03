@@ -247,6 +247,12 @@ still held under this host's label (`vhost:<host>`) by an earlier lease
 is waited out and taken back; it is dropped only if that lease is still
 renewed after 12 s.
 
+A stopping service refuses new connections on the volumes' sockets
+before it exits, so a hypervisor that reconnects at once is refused and
+tries again until the next start listens. (Before this, Cloud Hypervisor
+could connect to the exiting service, be cut off in the middle of
+setting the disk up, and give the disk up until the VM restarted.)
+
 The state file is in the runtime directory: a reboot clears it, and with
 it the VMs that used the volumes. To stop the service for good, detach
 its volumes first (`ctl detach`); a stopped service's volumes stay held.
