@@ -233,9 +233,54 @@ struct Service {
     opts: Options,
     client: Rc<Client>,
     disks: RefCell<BTreeMap<u128, Served>>,
+    /// Volumes a restart is still taking back (I507): kept in the state
+    /// file and listed, their sockets listening, until taken or given up.
+    pending: RefCell<BTreeMap<u128, Pending>>,
     reactors: Reactors,
     /// Connections each reactor serves, for placing the next (D292).
     load: RefCell<Vec<usize>>,
+}
+
+/// A volume a restart is still taking back (I507), as the state file
+/// names it; `cancel` is set by a forced detach.
+struct Pending {
+    serial: String,
+    lease: u64,
+    label: String,
+    poll: bool,
+    owner: Owner,
+    cancel: Rc<Cell<bool>>,
+}
+
+/// How long a start waits for its volumes to be taken back before it
+/// answers on its control socket; the rest go on in the background (I507).
+const TAKE_BACK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How often a take-back that failed for a passing reason is tried again.
+const TAKE_BACK_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether a take-back that failed may succeed if tried again (I507): the
+/// cluster can't serve the volume yet (no map leader, a node without its
+/// map lease, no primary, a connection lost), as against a volume gone or
+/// held by someone else.
+fn passing(e: &ClientError) -> bool {
+    use hyperstor_proto::Code;
+    match e {
+        ClientError::Rpc(_)
+        | ClientError::NoPrimary(..)
+        | ClientError::Exhausted(..)
+        | ClientError::OldPeer { .. } => true,
+        ClientError::Server { code, .. } => matches!(
+            code,
+            Code::Unavailable
+                | Code::StaleMap
+                | Code::NotPrimary
+                | Code::NotLeader
+                | Code::Busy
+                | Code::Io
+        ),
+        _ => false,
+    }
 }
 
 /// A disk on the reactor this runs on, around its attached volume.
@@ -334,9 +379,12 @@ pub fn serve(
             opts,
             client,
             disks: RefCell::new(BTreeMap::new()),
+            pending: RefCell::new(BTreeMap::new()),
             reactors,
             load: RefCell::new(vec![0; n]),
         });
+        // Take-backs still trying when the control socket answers.
+        let mut background = Vec::new();
         // Before glidex can ask: the volumes the last instance had.
         if let Some(prev) = previous {
             // A file from before D355: D144's owner, the first allowed user
@@ -364,11 +412,26 @@ pub fn serve(
                     (volume, serial, old, label, poll, owner, early)
                 })
                 .collect();
+            for (volume, serial, old, label, poll, owner, _) in &disks {
+                svc.pending.borrow_mut().insert(
+                    *volume,
+                    Pending {
+                        serial: serial.clone(),
+                        lease: *old,
+                        label: label.clone(),
+                        poll: *poll,
+                        owner: *owner,
+                        cancel: Rc::new(Cell::new(false)),
+                    },
+                );
+            }
             // Together: one slow volume doesn't hold the others back.
+            let left = Rc::new(Cell::new(disks.len()));
             let tasks: Vec<_> = disks
                 .into_iter()
                 .map(|(volume, serial, old, label, poll, owner, early)| {
                     let svc = svc.clone();
+                    let left = left.clone();
                     hyperstor_reactor::spawn(async move {
                         let r = svc
                             .reclaim(volume, serial, old, &label, poll, owner, early)
@@ -380,20 +443,39 @@ pub fn serve(
                             Err(e) => {
                                 eprintln!("hyperstor-vhost: volume {volume:032x}: dropped: {e}");
                                 // Its hypervisor's connection is cut off with
-                                // the listener; the socket goes too.
-                                let _ = std::fs::remove_file(disk_path(&svc.opts.dir, volume));
+                                // the listener; the socket goes too, unless
+                                // a new attach (after a forced detach) has
+                                // bound it again.
+                                if !svc.disks.borrow().contains_key(&volume) {
+                                    let _ = std::fs::remove_file(disk_path(&svc.opts.dir, volume));
+                                }
                             }
                         }
+                        svc.pending.borrow_mut().remove(&volume);
+                        svc.save_state();
+                        left.set(left.get() - 1);
                     })
                 })
                 .collect();
-            for t in tasks {
-                t.await;
+            // The control socket answers once they are all taken back, or
+            // after TAKE_BACK_WAIT: those the cluster can't serve yet are
+            // tried again in the background (I507), listed meanwhile.
+            let t0 = std::time::Instant::now();
+            while left.get() > 0 && t0.elapsed() < TAKE_BACK_WAIT {
+                hyperstor_reactor::time::sleep(std::time::Duration::from_millis(50)).await;
             }
+            if left.get() > 0 {
+                eprintln!(
+                    "hyperstor-vhost: {} volume(s) not taken back yet; trying again in the background",
+                    left.get()
+                );
+            }
+            background = tasks;
         }
         svc.save_state();
         ready(&path);
         let _accept = hyperstor_reactor::spawn(accept_control(svc.clone(), listener));
+        let _background = background;
         let _ = rx.recv().await;
         svc.refuse_connections();
         // The volumes stay attached for the next start (D143): their
@@ -782,6 +864,24 @@ impl Service {
             })
             .collect();
         let mut out = Vec::new();
+        // Those still being taken back (I507), not served yet.
+        for (volume, p) in self.pending.borrow().iter() {
+            if self.disks.borrow().contains_key(volume) {
+                continue;
+            }
+            out.push(control::Listed {
+                volume: *volume,
+                socket: disk_path(&self.opts.dir, *volume),
+                size: 0,
+                connected: false,
+                lost: false,
+                reactor: 0,
+                node: None,
+                poll: p.poll,
+                delegate: false,
+                taking_back: true,
+            });
+        }
         for (volume, socket, connected, home, poll, delegate) in disks {
             // A reactor that doesn't answer (one held by a ring, I497)
             // doesn't hold the list: its disks show as lost.
@@ -811,6 +911,7 @@ impl Service {
                 node: self.reactors.all[home].node,
                 poll,
                 delegate,
+                taking_back: false,
             });
         }
         out
@@ -843,6 +944,24 @@ impl Service {
                     let (serial, label) = (d.serial.clone(), d.label.clone());
                     (*v, serial, d.lease, label, d.poll, Some(d.owner))
                 })
+                // Those still being taken back, as the last instance had
+                // them, so a restart meanwhile doesn't forget them.
+                .chain(
+                    self.pending
+                        .borrow()
+                        .iter()
+                        .filter(|(v, _)| !self.disks.borrow().contains_key(v))
+                        .map(|(v, p)| {
+                            (
+                                *v,
+                                p.serial.clone(),
+                                p.lease,
+                                p.label.clone(),
+                                p.poll,
+                                Some(p.owner),
+                            )
+                        }),
+                )
                 .collect(),
         };
         let path = state_path(&self.opts.dir);
@@ -873,18 +992,44 @@ impl Service {
         use hyperstor_client::volume::Take;
         let ours =
             |held: &str| held == hyperstor_client::cut_label(label) && label.starts_with("vhost:");
-        let att = match self.client.attach_as(volume, Take::Attach, label).await {
-            Ok(a) => a,
-            Err(ClientError::LeaseHeld {
-                holder,
-                label: held,
-                ..
-            }) if holder == old || ours(&held) => self
-                .client
-                .attach_as(volume, Take::TakeOver, label)
-                .await
-                .map_err(|e| e.to_string())?,
-            Err(e) => return Err(e.to_string()),
+        // Tried again while the cluster can't serve the volume yet, for as
+        // long as an outage's I/O is held (D354): the socket listens all
+        // the while, so the hypervisor's connection waits in its backlog
+        // rather than failing (I507). Gone, or held by someone else: given
+        // up at once. A forced detach cancels it.
+        let cancel = self.pending.borrow().get(&volume).map(|p| p.cancel.clone());
+        let until = std::time::Instant::now() + self.opts.hold_outage;
+        let mut tries = 0u32;
+        let att = loop {
+            let r = match self.client.attach_as(volume, Take::Attach, label).await {
+                Err(ClientError::LeaseHeld {
+                    holder,
+                    label: held,
+                    ..
+                }) if holder == old || ours(&held) => {
+                    self.client.attach_as(volume, Take::TakeOver, label).await
+                }
+                r => r,
+            };
+            match r {
+                Ok(a) => break a,
+                Err(e) if passing(&e) && std::time::Instant::now() < until => {
+                    tries += 1;
+                    // The first, then about once a minute.
+                    if tries == 1 || tries.is_multiple_of(12) {
+                        eprintln!(
+                            "hyperstor-vhost: volume {volume:032x}: not taken back yet ({e}); \
+                             trying again every {} s",
+                            TAKE_BACK_RETRY.as_secs()
+                        );
+                    }
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+            hyperstor_reactor::time::sleep(TAKE_BACK_RETRY).await;
+            if cancel.as_ref().is_some_and(|c| c.get()) {
+                return Err("detached while being taken back".into());
+            }
         };
         self.open_disk(volume, serial, att, poll, owner, early)
             .await
@@ -905,6 +1050,19 @@ impl Service {
         poll: bool,
         owner: Owner,
     ) -> Result<control::Value, Refused> {
+        // Still being taken back after a restart (I507): its socket is
+        // the one the state file named; ask again once it is.
+        if let Some(p) = self.pending.borrow().get(&volume) {
+            if p.owner != owner {
+                return Err(Refused::Other("denied", for_another(volume)));
+            }
+            return Err(Refused::Other(
+                "busy",
+                format!(
+                    "volume {volume:032x} is being taken back after a restart; ask again shortly"
+                ),
+            ));
+        }
         let found = self
             .disks
             .borrow()
@@ -1041,6 +1199,23 @@ impl Service {
     /// pull a running VM's disk. One that hangs up within [`HANGUP_GRACE`]
     /// is let go.
     async fn detach(&self, volume: u128, force: bool) -> Result<(), (&'static str, String)> {
+        // Still being taken back (I507): its hypervisor may be waiting on
+        // the socket, so only with force; that ends the take-back, which
+        // then closes the socket.
+        if let Some(cancel) = self.pending.borrow().get(&volume).map(|p| p.cancel.clone()) {
+            if !force {
+                return Err((
+                    "busy",
+                    format!(
+                        "volume {volume:032x} is being taken back after a restart; its hypervisor may be waiting: detach with force to give it up"
+                    ),
+                ));
+            }
+            cancel.set(true);
+            self.pending.borrow_mut().remove(&volume);
+            self.save_state();
+            return Ok(());
+        }
         if !force && self.still_connected(volume).await {
             return Err((
                 "busy",

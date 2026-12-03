@@ -242,7 +242,20 @@ is taken back, and the volumes are taken back together. This matters for
 Cloud Hypervisor, which gives a disk up for good if it can't connect for
 60 s. Restart the service only once the map service and the local
 storage node answer, so the volumes can be taken back promptly;
-`hyperstor-install` restarts it last, after they answer (D448). A volume
+`hyperstor-install` restarts it last, once this host's storage nodes have
+been heard by the map service's leader, so holding their map leases, for
+5 s running (it waits up to 120 s, then restarts it anyway; D448).
+
+A volume the cluster can't serve yet is tried again every 5 s, for as
+long as `--hold-outage` holds a guest's I/O through an outage (an hour by
+default): no map service leader, a storage node without its map lease,
+no primary for the volume's PG, a lost connection. Its socket listens all
+the while, so the hypervisor's connection waits there rather than
+failing. The control socket answers after at most 30 s; until a volume
+is taken back, `list` shows it with `"taking_back": true`, `attach`
+answers `busy`, and `detach` needs `--force`, which gives it up. The
+state file keeps it, so another restart meanwhile takes it back too. A
+volume deleted, or held by another client, is dropped at once. A volume
 still held under this host's label (`vhost:<host>`) by an earlier lease
 is waited out and taken back; it is dropped only if that lease is still
 renewed after 12 s.
