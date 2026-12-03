@@ -134,6 +134,9 @@ members, as long as there are at least `min_size` of them. Below
   every block of the PG, checking its CRC (08-engine.md §7.2), at most
   the pool's deep rate per device (64 MiB/s by default; D224), and reports an object that fails as damaged,
   which never counts toward a majority; the majority's copy replaces it.
+  Where no majority decides, damaged copies are repaired from the sound
+  ones when every other copy is sound and they agree, as in a pool of
+  two copies with one damaged (I500).
   When the majority outvotes the primary's own copy, the primary fetches
   a majority member's copy first (I104). PGs left with unresolved
   objects are reported to the map service and shown in cluster health
