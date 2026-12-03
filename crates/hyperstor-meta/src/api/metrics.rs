@@ -30,9 +30,14 @@ fn label(s: &str) -> String {
         .replace('\n', "\\n")
 }
 
-/// The text Prometheus reads: whether this member leads, and each
-/// scrubbed pool's oldest light and deep scrub and its PGs overdue.
-pub(super) fn render(pools: &[pb::PoolScrub], leader: bool) -> String {
+/// The text Prometheus reads: whether this member leads, its Raft term
+/// and elections (I508), and each scrubbed pool's oldest light and deep
+/// scrub and its PGs overdue.
+pub(super) fn render(
+    pools: &[pb::PoolScrub],
+    leader: bool,
+    raft: Option<&crate::replica::Progress>,
+) -> String {
     let mut o = String::new();
     let _ = writeln!(
         o,
@@ -41,6 +46,26 @@ pub(super) fn render(pools: &[pb::PoolScrub], leader: bool) -> String {
          hyperstor_meta_leader {}",
         u8::from(leader)
     );
+    if let Some(r) = raft {
+        let e = &r.elections;
+        let _ = writeln!(
+            o,
+            "# HELP hyperstor_meta_raft_term The map service's Raft term, as this member knows it.\n\
+             # TYPE hyperstor_meta_raft_term gauge\n\
+             hyperstor_meta_raft_term {}\n\
+             # HELP hyperstor_meta_leader_changes_total Changes of leader this member saw since it started, to another or to none.\n\
+             # TYPE hyperstor_meta_leader_changes_total counter\n\
+             hyperstor_meta_leader_changes_total {}\n\
+             # HELP hyperstor_meta_elections_total Elections this member would have called since it started, having heard no leader: called with a majority agreeing, or held back by a majority still hearing one.\n\
+             # TYPE hyperstor_meta_elections_total counter\n\
+             hyperstor_meta_elections_total{{result=\"called\"}} {}\n\
+             hyperstor_meta_elections_total{{result=\"held_back\"}} {}\n\
+             # HELP hyperstor_meta_election_asks_refused_total Other members' asks to call an election this member refused, hearing a leader.\n\
+             # TYPE hyperstor_meta_election_asks_refused_total counter\n\
+             hyperstor_meta_election_asks_refused_total {}",
+            r.term, e.leader_changes, e.called, e.held_back, e.refused
+        );
+    }
     let _ = writeln!(
         o,
         "# HELP hyperstor_pool_scrub_oldest_seconds Seconds since the pool's PG scrubbed longest ago was last scrubbed, light (a deep scrub counts) or deep.\n\
@@ -121,7 +146,21 @@ impl Api {
             .filter(|p| p.kind != crate::PoolKind::Cache)
             .map(|p| pool_scrub(&map, p, &records, now))
             .collect();
-        text(http::StatusCode::OK, render(&pools, self.leads().await))
+        let raft = self.raft_progress().await;
+        text(
+            http::StatusCode::OK,
+            render(&pools, self.leads().await, raft.as_ref()),
+        )
+    }
+
+    /// This member's Raft progress and elections, if its Raft side answers.
+    async fn raft_progress(&self) -> Option<crate::replica::Progress> {
+        let (reply, rx) = oneshot();
+        self.member_ops()
+            .ok()?
+            .send(crate::replica::MemberOp::List(reply))
+            .ok()?;
+        rx.recv().await.map(|m| m.raft)
     }
 }
 
@@ -213,7 +252,26 @@ mod tests {
             overdue: 3,
             ..Default::default()
         }];
-        let t = render(&pools, true);
+        let raft = crate::replica::Progress {
+            term: 41_237,
+            elections: crate::replica::Elections {
+                called: 2,
+                held_back: 5,
+                refused: 7,
+                leader_changes: 3,
+            },
+            ..Default::default()
+        };
+        let t = render(&pools, true, Some(&raft));
+        for want in [
+            "hyperstor_meta_raft_term 41237\n",
+            "hyperstor_meta_leader_changes_total 3\n",
+            "hyperstor_meta_elections_total{result=\"called\"} 2\n",
+            "hyperstor_meta_elections_total{result=\"held_back\"} 5\n",
+            "hyperstor_meta_election_asks_refused_total 7\n",
+        ] {
+            assert!(t.contains(want), "{want} in {t}");
+        }
         assert!(t.contains("hyperstor_meta_leader 1\n"), "{t}");
         assert!(
             t.contains(
@@ -228,6 +286,8 @@ mod tests {
             t.lines()
                 .all(|l| l.starts_with('#') || l.starts_with("hyperstor_"))
         );
-        assert!(render(&[], false).contains("hyperstor_meta_leader 0\n"));
+        let alone = render(&[], false, None);
+        assert!(alone.contains("hyperstor_meta_leader 0\n"));
+        assert!(!alone.contains("raft_term"), "{alone}");
     }
 }

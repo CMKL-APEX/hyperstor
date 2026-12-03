@@ -888,6 +888,10 @@ behind the leader:
 | Metric | Meaning |
 |---|---|
 | `hyperstor_meta_leader` | 1 on the member that leads, 0 on the others |
+| `hyperstor_meta_raft_term` | The map service's Raft term, as this member knows it; it goes up with each election |
+| `hyperstor_meta_leader_changes_total` | Changes of leader this member saw since it started, to another member or to none |
+| `hyperstor_meta_elections_total{result}` | Elections this member would have called since it started, having heard no leader: `called` when a majority agreed, `held_back` when a majority still heard one |
+| `hyperstor_meta_election_asks_refused_total` | Other members' asks to call an election this member refused, still hearing a leader |
 | `hyperstor_pool_scrub_oldest_seconds{pool,name,kind}` | Seconds since the pool's PG scrubbed longest ago was last scrubbed: `light` (a deep scrub counts) or `deep` |
 | `hyperstor_pool_scrub_overdue_pgs{pool,name}` | PGs overdue: no scrub in twice the pool's interval, or no deep scrub in twice the deep interval |
 
@@ -901,6 +905,8 @@ maximum over the members:
 - alert: HyperstorMapServiceLeaderless
   expr: max(hyperstor_meta_leader) == 0
   for: 5m
+- alert: HyperstorMapServiceElections
+  expr: max(delta(hyperstor_meta_raft_term[1h])) > 3
 ```
 
 ## Prometheus and Grafana
