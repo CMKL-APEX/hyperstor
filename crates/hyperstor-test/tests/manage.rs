@@ -811,7 +811,7 @@ fn installed_devices_report_the_new_format() {
         let a = c.ctl(&["audit", "list", "--op", "UpgradeDevices"]).ok();
         a.has("every device").then_some(())
     });
-    // HS22 X4c (D445, D450): to the on-device index (format 5), devices
+    // HS22 X4c (D445, D451): to the on-device index (format 5), devices
     // are asked; `nodes` and `status` show it; an unknown index is
     // refused, as is --index with another command.
     let up = c

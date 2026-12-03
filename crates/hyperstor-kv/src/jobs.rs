@@ -649,6 +649,9 @@ pub async fn merge(
     };
     let mut ops = vec![absorbing.epoch_assertion()];
     ops.extend(extended.set_ops());
+    // Its primary didn't serve the right range's reads: a transaction's
+    // commit here must take a timestamp past them (D446).
+    ops.push(WireOp::ForgetReads);
     if !steps.take() || !went(exec(cl, pool, l.id, &ops).await)? {
         return Ok(false);
     }

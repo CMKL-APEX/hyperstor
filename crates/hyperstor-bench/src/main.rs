@@ -114,7 +114,7 @@ fn env_u64(name: &str) -> Option<u64> {
 
 fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
     // HS_BENCH_INDEX=tree formats with the on-device index (HS22, format
-    // 5: checksums in the leaves, D446), tree4 with format 4's (ranges'
+    // 5: checksums in the leaves, D449), tree4 with format 4's (ranges'
     // checksums in a table, D434); HS_INDEX_CACHE_MIB caps its page
     // cache, HS_BENCH_OBJECTS sets how many 4 MiB objects the fill may
     // write (64 by default).

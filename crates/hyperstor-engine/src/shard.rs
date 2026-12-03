@@ -78,7 +78,7 @@ const SUPER_MAGIC3: u64 = 0x4853_5348_5244_3033; // "HSSHRD03"
 /// D439): the superblock also names that tree's root.
 const SUPER_MAGIC4: u64 = 0x4853_5348_5244_3034; // "HSSHRD04"
 /// A shard whose block-map tree's leaves carry every mapped block's
-/// checksum, with no checksum table (format 5, D446, D449); it has a
+/// checksum, with no checksum table (format 5, D449, D450); it has a
 /// metadata tree too.
 const SUPER_MAGIC5: u64 = 0x4853_5348_5244_3035; // "HSSHRD05"
 const LOG_MAGIC: u32 = 0x4853_4c47; // "HSLG"
@@ -940,7 +940,7 @@ impl Shard {
     /// Formats an empty shard, with its block maps in a tree when `tree`
     /// (HS22, D436; second format only), its metadata in one when `meta`
     /// and the tree's checksums in its leaves when `inline` (format 5,
-    /// D446; with both trees).
+    /// D449; with both trees).
     #[allow(clippy::too_many_arguments)]
     pub fn format_with(
         dev: Arc<dyn BlockDev>,
@@ -1263,8 +1263,8 @@ impl Shard {
     /// tree, and a full checkpoint names the tree. Until that checkpoint's
     /// superblock is written, the shard opens as it was: the tree's pages
     /// are in free space. The tree keeps its checksums in its leaves
-    /// (format 5, D446); a shard of format 3 or 4 gets a new block-map
-    /// tree built from its old one (D450), whose pages and checksum
+    /// (format 5, D449); a shard of format 3 or 4 gets a new block-map
+    /// tree built from its old one (D451), whose pages and checksum
     /// table are freed once the new one is named.
     pub fn convert_to_tree(&mut self) -> Result<(), EngineError> {
         self.check()?;
@@ -1360,7 +1360,7 @@ impl Shard {
         self.fill_meta()
     }
 
-    /// A new block-map tree whose leaves carry the checksums (D450), with
+    /// A new block-map tree whose leaves carry the checksums (D451), with
     /// every object's runs and the checksums the old tree's table holds,
     /// object numbers kept; the index then refers to it. Returns the old
     /// tree's pages, for the caller to free once a checkpoint names the
@@ -1419,7 +1419,7 @@ impl Shard {
     }
 
     /// Whether the shard's block-map tree keeps its checksums in its
-    /// leaves (format 5, D446).
+    /// leaves (format 5, D449).
     pub fn has_leaf_crcs(&self) -> bool {
         self.tree.as_ref().is_some_and(|t| t.get().inline())
     }

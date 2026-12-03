@@ -2095,6 +2095,16 @@ could be drafted. Asked with options; the recommendations were taken.
 | 388 | Timestamps: the leader's oracle, as D35 (recommended); hybrid logical clocks | The leader's oracle | D428 |
 | 389 | D429–D432, taken while drafting 32-kv-transactions.md (2026-12-02): settle as written (recommended); change any | Settled as written | D429–D432 |
 
+## Key–value transactions, K1 (2026-12-02)
+
+Found while building K1: a one-operation commit takes its timestamp `c`
+before its operation lands, so a reader at `s > c` in between misses it.
+Asked with options.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 390 | One-range commits: the range's primary tracks reads' timestamps and a commit asserts none at or after its own (recommended); two phases for every transaction; discuss first | The primary tracks reads | D446 |
+
 ## The on-device index: where a range's checksums live (2026-12-03)
 
 After the pilot's first NVMe conversion, digests from the checksum table
@@ -2105,5 +2115,4 @@ B, keep each range's checksums in its leaf.
 
 | # | Point | Answer | Result |
 |---|---|---|---|
-| 390 | A or B: B (recommended) — with the index eight times its cache, a tenth of the pages for digests, 2.5× the 1 MiB reads and up to 2.2× the batched small writes; even with the index cached, digests 1.5× faster; A keeps the format and spends RAM | B | D446; D449 and D450 drafted for review |
-
+| 391 | A or B: B (recommended) — with the index eight times its cache, a tenth of the pages for digests, 2.5× the 1 MiB reads and up to 2.2× the batched small writes; even with the index cached, digests 1.5× faster; A keeps the format and spends RAM | B | D449; D450 and D451 drafted for review |

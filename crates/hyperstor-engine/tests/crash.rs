@@ -306,7 +306,7 @@ thread_local! {
     /// in paged checkpoints.
     static X2_LAYOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Runs format devices of format 4: both trees, ranges' checksums in
-    /// the table (D434), before D446.
+    /// the table (D434), before D449.
     static FORMAT_4: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The block-map policy each open applies (the dense-map test forces
     /// dense maps for every object with more than one run).
@@ -670,7 +670,7 @@ fn a_device_converted_to_the_tree_while_power_fails_keeps_every_change() {
     assert!(done > 50 && crashed > 50, "conversions were exercised");
 }
 
-/// D450: format-4 devices (ranges' checksums in the table) converted to
+/// D451: format-4 devices (ranges' checksums in the table) converted to
 /// format 5 during recovery, power lost at random points: every change
 /// survives either way.
 #[test]

@@ -1953,7 +1953,7 @@ fn same_writes(shards: &mut [&mut Shard], objects: u64, writes: u64) {
     }
 }
 
-/// Format 5 keeps a range's checksums in its leaf (D446): objects written
+/// Format 5 keeps a range's checksums in its leaf (D449): objects written
 /// at random read back and digest as on a device without the tree and as
 /// on format 4, before and after reopening; its tree has no table pages.
 #[test]
@@ -1982,7 +1982,7 @@ fn format_5_reads_and_digests_as_runs_and_format_4() {
     check(&five);
 }
 
-/// A format-4 device converts to format 5 (D450): a new block-map tree
+/// A format-4 device converts to format 5 (D451): a new block-map tree
 /// built from the old one, with the table's checksums, object numbers
 /// and metadata kept; the old tree's pages are free again; the data reads
 /// and digests as before, after reopening too; converting again changes

@@ -245,6 +245,8 @@ pub struct Client {
     members: RefCell<Vec<SocketAddr>>,
     /// The member believed to lead, an index into `members`.
     leader: std::cell::Cell<usize>,
+    /// Transactions waiting for timestamps (D428).
+    stamps: Rc<RefCell<Stamps>>,
     /// Each member's recent answers: one that doesn't answer is skipped
     /// for a while (#421).
     member_health: RefCell<HashMap<SocketAddr, MemberHealth>>,
@@ -499,6 +501,43 @@ pub fn cut_label(label: &str) -> String {
 /// Panics if the kernel gives none: a value left at zero would be a
 /// nonce every caller shares. `getrandom` without flags fails only when
 /// interrupted before the pool is ready, which is tried again.
+/// How long [`Client::timestamp`] waits through an election.
+pub const TIMESTAMP_WAIT: Duration = Duration::from_secs(10);
+
+/// Callers waiting for timestamps ([`Client::timestamp`]).
+#[derive(Default)]
+struct Stamps {
+    /// Whether a caller is asking the leader now.
+    asking: bool,
+    waiting: Vec<hyperstor_reactor::chan::OneSender<Stamp>>,
+}
+
+/// What a caller waiting for a timestamp is told.
+enum Stamp {
+    Got(u64),
+    Failed(ClientError),
+    /// Ask the leader: the caller that was asking is done.
+    Ask,
+}
+
+/// The caller asking for timestamps: when it is done, or dropped, the
+/// next caller waiting asks.
+struct Asking(Rc<RefCell<Stamps>>);
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        let mut s = self.0.borrow_mut();
+        s.asking = false;
+        while !s.waiting.is_empty() {
+            let next = s.waiting.remove(0);
+            if next.send(Stamp::Ask).is_ok() {
+                s.asking = true;
+                return;
+            }
+        }
+    }
+}
+
 pub fn random_u64() -> u64 {
     let mut b = [0u8; 8];
     let mut have = 0;
@@ -568,6 +607,7 @@ impl Client {
         let c = Rc::new(Client {
             members: RefCell::new(members),
             leader: std::cell::Cell::new(0),
+            stamps: Rc::default(),
             member_health: RefCell::new(HashMap::new()),
             map: RefCell::new(Rc::new(ClusterMap::default())),
             conns: Default::default(),
@@ -842,6 +882,73 @@ impl Client {
             }
         }
         Err(last.expect("at least one try"))
+    }
+
+    /// A transaction timestamp from the map service's leader (D428;
+    /// 32-kv-transactions.md §35.3), above every one handed out before.
+    /// Callers at once share requests: one is in flight at a time, and it
+    /// asks for one timestamp for each caller waiting when it is sent.
+    pub async fn timestamp(&self) -> Result<u64, ClientError> {
+        loop {
+            let waiting = {
+                let mut s = self.stamps.borrow_mut();
+                if s.asking {
+                    let (tx, rx) = hyperstor_reactor::chan::oneshot();
+                    s.waiting.push(tx);
+                    Some(rx)
+                } else {
+                    s.asking = true;
+                    None
+                }
+            };
+            if let Some(rx) = waiting {
+                match rx.recv().await {
+                    Some(Stamp::Got(t)) => return Ok(t),
+                    Some(Stamp::Failed(e)) => return Err(e),
+                    // Asking is handed to this caller.
+                    Some(Stamp::Ask) => {}
+                    // The asker was dropped before it answered: again.
+                    None => continue,
+                }
+            }
+            // Whatever happens next, the next waiter asks after this one.
+            let _asking = Asking(self.stamps.clone());
+            let batch = std::mem::take(&mut self.stamps.borrow_mut().waiting);
+            let count = u32::try_from(batch.len() + 1).unwrap_or(u32::MAX);
+            let t = std::time::Instant::now();
+            let r = loop {
+                let r = match self.call_meta(&Msg::Timestamps { count }).await {
+                    Ok((Msg::TimestampsOk { first }, _)) => Ok(first),
+                    Ok((Msg::Error { code, detail, .. }, _)) => {
+                        Err(ClientError::Server { code, detail })
+                    }
+                    Ok((m, _)) => Err(ClientError::Rpc(RpcError::Protocol(format!(
+                        "unexpected {m:?}"
+                    )))),
+                    Err(e) => Err(e),
+                };
+                // An election, or a leader still reserving: transactions
+                // pause for it (§35.3).
+                let pause = matches!(
+                    &r,
+                    Err(ClientError::Server {
+                        code: Code::NotLeader | Code::Unavailable,
+                        ..
+                    } | ClientError::Rpc(_))
+                );
+                if !pause || t.elapsed() >= TIMESTAMP_WAIT {
+                    break r;
+                }
+                sleep(Duration::from_millis(50)).await;
+            };
+            for (i, tx) in batch.into_iter().enumerate() {
+                let _ = tx.send(match &r {
+                    Ok(first) => Stamp::Got(first + 1 + i as u64),
+                    Err(e) => Stamp::Failed(e.clone()),
+                });
+            }
+            return r;
+        }
     }
 
     /// Send leader-only requests to `leader` from now on: a member that
@@ -1519,9 +1626,22 @@ impl Client {
         ops: &[hyperstor_proto::WireOp],
     ) -> Result<(), ClientError> {
         let send = async |ops: &[hyperstor_proto::WireOp]| {
+            // Only a primary that decodes them is sent transactions' ops.
+            let version = if ops.iter().any(|o| o.is_transactional()) {
+                hyperstor_proto::TXN_VERSION
+            } else {
+                0
+            };
             let payload = hyperstor_proto::encode_ops(ops);
             let (msg, _) = self
-                .to_primary(pool, route, 0, &payload, &|to, key| Msg::Exec { to, key })
+                .send_primary(
+                    pool,
+                    route,
+                    0,
+                    version,
+                    Payload::Copy(&payload),
+                    &|to, key| Msg::Exec { to, key },
+                )
                 .await?;
             match msg {
                 Msg::ExecOk => Ok(()),
@@ -1533,6 +1653,20 @@ impl Client {
         let crcs =
             |o: &hyperstor_proto::WireOp| matches!(o, hyperstor_proto::WireOp::WriteCrcs { .. });
         match send(ops).await {
+            // A primary from before transactions served none of their
+            // reads: it has no marks to forget (D446).
+            Err(ClientError::OldPeer { .. })
+                if ops.iter().all(|o| {
+                    !o.is_transactional() || *o == hyperstor_proto::WireOp::ForgetReads
+                }) =>
+            {
+                let without: Vec<_> = ops
+                    .iter()
+                    .filter(|o| **o != hyperstor_proto::WireOp::ForgetReads)
+                    .cloned()
+                    .collect();
+                send(&without).await
+            }
             // A primary from before D279 can't decode checksummed writes:
             // once more as plain writes, which it checks as before.
             Err(ClientError::Server {
@@ -1568,8 +1702,37 @@ impl Client {
         kv_to: Option<&[u8]>,
         kv_limit: u32,
     ) -> Result<Option<hyperstor_proto::Looked>, ClientError> {
-        self.lookup_at(pool, ns, name, kv_from, kv_to, kv_limit, false)
+        self.lookup_at(pool, ns, name, kv_from, kv_to, kv_limit, false, 0)
             .await
+    }
+
+    /// [`Self::lookup`] for a transaction that started at `read_ts`: the
+    /// primary keeps it as the object's read mark, so no commit with an
+    /// older timestamp applies after it, and answers once the commits it
+    /// decided before it are applied (D446). Only a primary of
+    /// [`hyperstor_proto::TXN_VERSION`] or later is asked.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn lookup_read(
+        &self,
+        pool: u32,
+        ns: u8,
+        name: &[u8],
+        kv_from: &[u8],
+        kv_to: Option<&[u8]>,
+        kv_limit: u32,
+        read_ts: u64,
+    ) -> Result<Option<hyperstor_proto::Looked>, ClientError> {
+        self.lookup_at(
+            pool,
+            ns,
+            name,
+            kv_from,
+            kv_to,
+            kv_limit,
+            false,
+            read_ts.max(1),
+        )
+        .await
     }
 
     /// [`Self::lookup`], with the key–value table's size in bytes
@@ -1584,7 +1747,7 @@ impl Client {
         kv_to: Option<&[u8]>,
         kv_limit: u32,
     ) -> Result<Option<hyperstor_proto::Looked>, ClientError> {
-        self.lookup_at(pool, ns, name, kv_from, kv_to, kv_limit, true)
+        self.lookup_at(pool, ns, name, kv_from, kv_to, kv_limit, true, 0)
             .await
     }
 
@@ -1598,9 +1761,15 @@ impl Client {
         kv_to: Option<&[u8]>,
         kv_limit: u32,
         sized: bool,
+        read_ts: u64,
     ) -> Result<Option<hyperstor_proto::Looked>, ClientError> {
+        let version = if read_ts != 0 {
+            hyperstor_proto::TXN_VERSION
+        } else {
+            0
+        };
         let (msg, payload) = self
-            .to_primary(pool, Route::Object { ns, name }, 0, &[], &|to, key| {
+            .to_primary_from(pool, Route::Object { ns, name }, 0, version, &|to, key| {
                 Msg::Lookup {
                     to,
                     key,
@@ -1608,6 +1777,7 @@ impl Client {
                     kv_to: kv_to.map(|t| t.to_vec()),
                     kv_limit,
                     sized,
+                    read_ts,
                 }
             })
             .await?;

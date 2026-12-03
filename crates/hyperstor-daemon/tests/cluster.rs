@@ -2903,6 +2903,304 @@ async fn kv_take_up(cl: &Client, pool: u32, ids: &[u128]) {
     panic!("stopped jobs are still there");
 }
 
+/// Transactions over one range (32-kv-transactions.md §35, stage K1):
+/// clients at once read, scan, lock and write a few keys, and every
+/// transaction is checked against a model of snapshot isolation: it read
+/// what the transactions committed before its start left, and two that
+/// committed and wrote a key in common didn't overlap. A commit with a
+/// timestamp below a read the primary served is refused, and so is one to
+/// a range that took in another's rows, until it takes a new timestamp
+/// (D446).
+#[test]
+fn kv_transactions_are_snapshot_isolated_in_one_range() {
+    use hyperstor_client::ClientError;
+    use hyperstor_kv::jobs::{self, Steps};
+    use hyperstor_kv::{Batch, KvError, NS_KV, Scan, Store, range_name};
+    use hyperstor_proto::{Code, WireOp as W};
+    use std::collections::{BTreeMap, BTreeSet};
+    const STORE: u64 = 13;
+    const KEYS: u32 = 6;
+    const WORKERS: u64 = 4;
+    const TXNS: usize = 40;
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    let key = |k: u32| format!("k{k}").into_bytes();
+
+    /// One transaction, as its client saw it.
+    #[derive(Debug, Default)]
+    struct Rec {
+        start: u64,
+        reads: Vec<(u32, Option<Vec<u8>>)>,
+        scan: Option<BTreeMap<u32, Vec<u8>>>,
+        /// `None`: deleted.
+        writes: BTreeMap<u32, Option<Vec<u8>>>,
+        locks: BTreeSet<u32>,
+        commit: Option<u64>,
+    }
+
+    std::thread::spawn(move || {
+        block_on(async move {
+            let a = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            let t = a
+                .create_transactional_table(b"tx", POOL, POOL, b"")
+                .await
+                .unwrap();
+            let plain = a.create_table(b"plain", POOL, POOL).await.unwrap();
+            assert!(a.table(b"tx").await.unwrap().unwrap().transactional);
+            // Each kind of table is used only as itself.
+            let tx = || KvError::Transactional("tx".into());
+            assert_eq!(
+                a.apply(&t, b"r", Batch::new().put(b"c", b"v")).await,
+                Err(tx())
+            );
+            assert_eq!(a.get(&t, b"r", b"c").await, Err(tx()));
+            let mut x = a.begin().await.unwrap();
+            assert_eq!(
+                x.put(&plain, b"r", b"c", b"v"),
+                Err(KvError::NotTransactional("plain".into()))
+            );
+            let big = vec![0; hyperstor_kv::txn::MAX_VALUE + 1];
+            assert_eq!(
+                x.put(&t, b"r", b"c", &big),
+                Err(KvError::TooLarge(big.len()))
+            );
+            // Its own writes, seen by others once committed, and only by
+            // those that start after.
+            x.put(&t, b"r", b"c", b"v1").unwrap();
+            assert_eq!(x.get(&t, b"r", b"c").await.unwrap(), Some(b"v1".to_vec()));
+            let before = a.begin().await.unwrap();
+            let c1 = x.commit().await.unwrap();
+            assert!(c1 > before.start());
+            assert_eq!(before.get(&t, b"r", b"c").await.unwrap(), None);
+            let after = a.begin().await.unwrap();
+            assert_eq!(
+                after.get(&t, b"r", b"c").await.unwrap(),
+                Some(b"v1".to_vec())
+            );
+            // The first to commit a key wins; a read-only one commits at
+            // its start.
+            let mut p = a.begin().await.unwrap();
+            let mut q = a.begin().await.unwrap();
+            p.put(&t, b"r", b"c", b"p").unwrap();
+            q.delete(&t, b"r", b"c").unwrap();
+            p.commit().await.unwrap();
+            assert_eq!(q.commit().await, Err(KvError::Conflict));
+            let at = after.start();
+            assert_eq!(after.commit().await, Ok(at));
+            // A lock on a key only read conflicts as a write would.
+            let mut l = a.begin().await.unwrap();
+            let mut w = a.begin().await.unwrap();
+            assert_eq!(l.get(&t, b"r", b"c").await.unwrap(), Some(b"p".to_vec()));
+            l.lock(&t, b"r", b"c").unwrap();
+            l.put(&t, b"r", b"d", b"l").unwrap();
+            w.put(&t, b"r", b"c", b"w").unwrap();
+            w.commit().await.unwrap();
+            assert_eq!(l.commit().await, Err(KvError::Conflict));
+            let row = a.begin().await.unwrap().row(&t, b"r").await.unwrap();
+            assert_eq!(row, [(b"c".to_vec(), b"w".to_vec())]);
+
+            // The read marks (D446), on the table's one range.
+            let cl = a.client().clone();
+            let range = range_name(kv_routes(&cl, STORE, &t).await[0].1);
+            let assert = |ts: u64, token: u64| {
+                let (cl, range) = (cl.clone(), range.clone());
+                async move {
+                    let ops = [W::AssertReadsBefore { ts, token }];
+                    match cl.exec(POOL, NS_KV, &range, &ops).await {
+                        Ok(()) => Ok(()),
+                        Err(ClientError::Server {
+                            code: Code::ReadAfter,
+                            detail,
+                        }) => Err(detail.parse::<u64>().unwrap()),
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+            };
+            let stale = cl.timestamp().await.unwrap();
+            let reader = a.begin().await.unwrap();
+            reader.get(&t, b"r", b"c").await.unwrap();
+            // Known from the commits above: refused for the read alone.
+            let token = assert(stale, 0).await.unwrap_err();
+            assert_eq!(assert(stale, token).await, Err(token));
+            assert_eq!(assert(cl.timestamp().await.unwrap(), 0).await, Ok(()));
+
+            // Clients at once, each its own transactions on six keys.
+            let workers: Vec<_> = (0..WORKERS)
+                .map(|w| {
+                    spawn(async move {
+                        let s = Store::open(Client::connect(meta, 10 + w).await.unwrap(), STORE);
+                        let t = s.table(b"tx").await.unwrap().unwrap();
+                        let mut rng = SmallRng::seed_from_u64(w);
+                        let mut recs = Vec::new();
+                        for i in 0..TXNS {
+                            let mut x = s.begin().await.unwrap();
+                            let mut rec = Rec {
+                                start: x.start(),
+                                ..Rec::default()
+                            };
+                            for _ in 0..rng.random_range(1..=3) {
+                                let k = rng.random_range(0..KEYS);
+                                rec.reads.push((k, x.get(&t, &key(k), b"v").await.unwrap()));
+                            }
+                            if rng.random_ratio(1, 4) {
+                                let scan = Scan {
+                                    prefix: b"k",
+                                    limit: 100,
+                                    ..Scan::default()
+                                };
+                                let page = x.scan(&t, &scan).await.unwrap();
+                                assert_eq!(page.more, None);
+                                rec.scan = Some(
+                                    page.rows
+                                        .into_iter()
+                                        .map(|r| {
+                                            let k = String::from_utf8(r.row).unwrap();
+                                            (k[1..].parse().unwrap(), r.columns[0].1.clone())
+                                        })
+                                        .collect(),
+                                );
+                            }
+                            let pause = rng.random_range(0..3);
+                            hyperstor_reactor::time::sleep(std::time::Duration::from_millis(pause))
+                                .await;
+                            for _ in 0..rng.random_range(0..=2) {
+                                let k = rng.random_range(0..KEYS);
+                                if rng.random_ratio(1, 5) {
+                                    x.delete(&t, &key(k), b"v").unwrap();
+                                    rec.writes.insert(k, None);
+                                } else {
+                                    let v = format!("{w}.{i}").into_bytes();
+                                    x.put(&t, &key(k), b"v", &v).unwrap();
+                                    rec.writes.insert(k, Some(v));
+                                }
+                            }
+                            if rng.random_ratio(1, 3) {
+                                let k = rec.reads[0].0;
+                                x.lock(&t, &key(k), b"v").unwrap();
+                                rec.locks.insert(k);
+                            }
+                            rec.commit = match x.commit().await {
+                                Ok(c) => Some(c),
+                                Err(KvError::Conflict) => None,
+                                Err(e) => panic!("{e}"),
+                            };
+                            recs.push(rec);
+                        }
+                        recs
+                    })
+                })
+                .collect();
+            let mut recs = Vec::new();
+            for w in workers {
+                recs.extend(w.await);
+            }
+            // The model: the committed, by commit timestamp.
+            let mut done: Vec<&Rec> = recs.iter().filter(|r| r.commit.is_some()).collect();
+            done.sort_by_key(|r| r.commit);
+            let state_at = |s: u64| {
+                let mut m: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+                for r in done.iter().take_while(|r| r.commit.unwrap() < s) {
+                    for (k, v) in &r.writes {
+                        match v {
+                            Some(v) => m.insert(*k, v.clone()),
+                            None => m.remove(k),
+                        };
+                    }
+                }
+                m
+            };
+            for r in &recs {
+                let m = state_at(r.start);
+                for (k, v) in &r.reads {
+                    assert_eq!(m.get(k), v.as_ref(), "{r:?} read k{k}");
+                }
+                if let Some(scan) = &r.scan {
+                    assert_eq!(&m, scan, "{r:?} scanned");
+                }
+            }
+            for (i, x) in done.iter().enumerate() {
+                let xk: BTreeSet<u32> = x.writes.keys().chain(&x.locks).copied().collect();
+                for y in &done[i + 1..] {
+                    let yk: BTreeSet<u32> = y.writes.keys().chain(&y.locks).copied().collect();
+                    if xk.is_disjoint(&yk) || (x.writes.is_empty() && y.writes.is_empty()) {
+                        continue;
+                    }
+                    assert!(
+                        x.commit.unwrap() < y.start,
+                        "overlapping writers: {x:?} {y:?}"
+                    );
+                }
+            }
+            let (ok, all) = (done.len(), recs.len());
+            assert!(ok > 0 && ok < all, "{ok} of {all} committed");
+            let last = a.begin().await.unwrap();
+            let scan = Scan {
+                prefix: b"k",
+                limit: 100,
+                ..Scan::default()
+            };
+            let got: BTreeMap<u32, Vec<u8>> = last
+                .scan(&t, &scan)
+                .await
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| {
+                    let k = String::from_utf8(r.row).unwrap();
+                    (k[1..].parse().unwrap(), r.columns[0].1.clone())
+                })
+                .collect();
+            assert_eq!(got, state_at(u64::MAX));
+
+            // Two ranges: a transaction across them waits for K2.
+            let first = kv_routes(&cl, STORE, &t).await[0].1;
+            split_by_hand(
+                &cl,
+                STORE,
+                &t,
+                first,
+                b"k3",
+                true,
+                std::time::Duration::ZERO,
+            )
+            .await;
+            let mut x = a.begin().await.unwrap();
+            x.put(&t, &key(1), b"v", b"x").unwrap();
+            x.put(&t, &key(4), b"v", b"x").unwrap();
+            assert_eq!(x.commit().await, Err(KvError::SeveralRanges));
+            let reader = a.begin().await.unwrap();
+            assert_eq!(reader.scan(&t, &scan).await.unwrap().rows.len(), got.len());
+            // A merge: the left range's marks are forgotten, and a
+            // transaction there takes a new timestamp.
+            assert_eq!(assert(cl.timestamp().await.unwrap(), 0).await, Ok(()));
+            let routes = kv_routes(&cl, STORE, &t).await;
+            let (l, _) = jobs::read(&cl, POOL, routes[0].1).await.unwrap().unwrap();
+            let (n, _) = jobs::read(&cl, POOL, routes[1].1).await.unwrap().unwrap();
+            assert_eq!(
+                jobs::merge(&cl, POOL, &l, &n, &Steps::all()).await,
+                Ok(true)
+            );
+            assert!(assert(cl.timestamp().await.unwrap(), 0).await.is_err());
+            let mut x = a.begin().await.unwrap();
+            x.put(&t, &key(1), b"v", b"merged").unwrap();
+            x.put(&t, &key(4), b"v", b"merged").unwrap();
+            x.commit().await.unwrap();
+            let y = a.begin().await.unwrap();
+            assert_eq!(
+                y.get(&t, &key(4), b"v").await.unwrap(),
+                Some(b"merged".to_vec())
+            );
+            assert_eq!(
+                reader.get(&t, &key(4), b"v").await.unwrap(),
+                got.get(&4).cloned()
+            );
+        })
+    })
+    .join()
+    .unwrap();
+    drop(c);
+}
+
 /// Splits range `id` of table `t` at row `at` by hand, as a range's
 /// primary will (25-kv-ranges.md §28.4), waiting `hold` with the upper
 /// half frozen; returns the new range. With `root`, the root names it;

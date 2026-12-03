@@ -36,7 +36,7 @@ pub struct Root {
     /// The generation the next pages are written with.
     pub generation: u32,
     /// Whether leaves carry every mapped block's checksum (format 5,
-    /// D446): the checksum table is then empty and never read. Not
+    /// D449): the checksum table is then empty and never read. Not
     /// encoded with the root; the shard's superblock says it.
     pub inline: bool,
 }
@@ -104,7 +104,7 @@ impl MapTree {
         }
     }
 
-    /// Whether leaves carry the checksums (format 5, D446).
+    /// Whether leaves carry the checksums (format 5, D449).
     pub fn inline(&self) -> bool {
         self.inline
     }
@@ -1078,7 +1078,7 @@ mod tests {
         }
     }
 
-    /// The same with every checksum in the leaves (format 5, D446): no
+    /// The same with every checksum in the leaves (format 5, D449): no
     /// table page is ever written.
     #[test]
     fn a_tree_with_checksums_in_its_leaves_matches_a_model_across_crashes() {
