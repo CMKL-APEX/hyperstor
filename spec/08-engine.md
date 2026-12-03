@@ -406,8 +406,9 @@ budget, is in (I481, D442); X4b, the trees' pages written with a
 commit round, is in (I482, D444); X4c, converting through the cluster
 with `hsctl device upgrade --index tree`, is in (I483, D445); format 5,
 checksums in the leaves and the conversion from format 4, is in (I496,
-D449, D450 and D451); format 6, child checksums (D452), is drafted
-and measured on a prototype of the block-map tree (I503). Designed, not built; the measurements behind
+D449, D450 and D451); format 6, child checksums in every link, with deep
+scrub of the index and the conversion from formats 3 to 5, is in (I503,
+D452). Designed, not built; the measurements behind
 each choice are in 02-benchmarks.md (2026-11-27 and 2026-11-28) and
 05-decision-log.md points 368–373.
 
@@ -466,12 +467,22 @@ each choice are in 02-benchmarks.md (2026-11-27 and 2026-11-28) and
     (copy-on-write), so the walk visits changed pages only. Nothing is
     hashed twice: the pool writes a page as sealed unless it changed
     after.
-  - **Scrub:** deep scrub's read of the index (D269) walks from the
-    roots and checks each page against its parent as well.
-  - **Conversion:** format 5 writes every inner, radix and overflow
-    page again in one checkpoint, leaves untouched; format 4 goes
-    straight to 6 through D451's rebuild; the pilot's format-4 devices
-    wait for it rather than converting to 5 first.
+  - **Overflow pages** are written once, last first, so each is sealed
+    as it is written and its checksum goes into the page before it and
+    the leaf's entry (tag 2).
+  - **Scrub:** once per the shortest deep scrub period of the device's
+    pools, deep scrub lists every index page with the checksum its
+    parent records, then reads each from the device, past the cache,
+    one at a time spread over the period. A page that fails is looked up
+    again (the trees may have moved on) and read again; damage that
+    remains fails the shard (D268), whose data the other copies rebuild.
+    Before format 6, a tree shard's index pages weren't scrubbed at all:
+    D269's read covers paged checkpoints only.
+  - **Conversion:** formats 3, 4 and 5 convert as 4 converted to 5
+    (D451): new trees built from the old ones in free space, named by
+    one checkpoint, after which the old ones' pages are freed; until
+    then the shard opens as it was. The pilot's format-4 devices wait
+    for format 6 rather than converting to 5 first.
 - **Buffer pool** (D411, D442: 256 MiB a device by default, `hyperstord
   --index-cache-mib`). Pages are cached in frames found through a
   page table (page number to frame); inner nodes stay resident and

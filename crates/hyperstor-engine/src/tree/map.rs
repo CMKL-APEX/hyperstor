@@ -90,7 +90,7 @@ impl MapTree {
             frames,
             Root {
                 crcs: Radix::new(blocks),
-                used: Radix::bitmap(blocks),
+                used: Radix::bitmap(blocks, false),
                 ..Default::default()
             },
         )
@@ -119,6 +119,11 @@ impl MapTree {
     /// Whether leaves carry the checksums (format 5, D449).
     pub fn inline(&self) -> bool {
         self.inline
+    }
+
+    /// Whether links carry their pages' checksums (format 6, D452).
+    pub fn child_crcs(&self) -> bool {
+        self.child_crcs
     }
 
     pub fn pool_stats(&self) -> super::pool::PoolStats {
@@ -908,6 +913,9 @@ impl MapTree {
     /// (copy-on-write), so the walk follows changed pages only; a page
     /// left as it was keeps the checksum its parent already records.
     fn seal_tree(&mut self) {
+        // The bitmap's and the table's pages are in the same pool.
+        self.used.seal(&mut self.cow);
+        self.crcs.seal(&mut self.cow);
         if !self.child_crcs || self.root == 0 || !self.cow.is_fresh(self.root) {
             return;
         }
@@ -990,26 +998,44 @@ impl MapTree {
 
     /// Every page the tree and its checksum table use.
     pub fn pages(&mut self) -> Result<Vec<u64>, EngineError> {
+        Ok(self.links()?.into_iter().map(|(p, _)| p).collect())
+    }
+
+    /// Every page the tree, its table and its bitmap use, each with the
+    /// checksum its parent (or the root) records for it where links keep
+    /// them (D452): what deep scrub checks each page on the device
+    /// against. Inner pages are read, checked; leaves only named.
+    pub fn links(&mut self) -> Result<Vec<(u64, Option<u32>)>, EngineError> {
         let mut out = Vec::new();
+        let crcs = self.child_crcs;
         let mut stack = if self.root == 0 {
             Vec::new()
         } else {
-            vec![(self.root, self.height)]
+            vec![(self.root, self.root_crc.filter(|_| crcs), self.height)]
         };
-        while let Some((pno, level)) = stack.pop() {
-            out.push(pno);
+        while let Some((pno, want, level)) = stack.pop() {
+            out.push((pno, want));
             if level == 0 {
                 continue;
             }
-            let p = self.cow.copy_of(pno)?;
+            let p = self.cow.copy_sealed(pno, want)?;
             let h = page::parse(&p, pno)?;
             for i in 0..h.count as usize {
-                stack.push((inner::entry(&p, i, self.child_crcs).1, level - 1));
+                let child = inner::entry(&p, i, crcs).1;
+                stack.push((child, crcs.then(|| inner::crc(&p, i)), level - 1));
             }
         }
-        self.crcs.pages(&mut self.cow, &mut out)?;
-        self.used.pages(&mut self.cow, &mut out)?;
+        self.crcs.links(&mut self.cow, &mut out)?;
+        self.used.links(&mut self.cow, &mut out)?;
         Ok(out)
+    }
+
+    /// Page `pno` as it is on the device, checked against its own checksum
+    /// and `want`, the one its parent records (D452): deep scrub's read,
+    /// past the cache. A page changed since the last checkpoint isn't
+    /// there yet, and passes.
+    pub fn check_on_device(&mut self, pno: u64, want: Option<u32>) -> Result<(), EngineError> {
+        self.cow.check_on_device(pno, want)
     }
 }
 
@@ -1204,7 +1230,7 @@ mod tests {
             };
             let mut t = open(Root {
                 crcs: Radix::new(1 << 24),
-                used: Radix::bitmap(1 << 24),
+                used: Radix::bitmap(1 << 24, child_crcs),
                 inline: true,
                 child_crcs,
                 ..Default::default()
@@ -1285,7 +1311,7 @@ mod tests {
             4096,
             Root {
                 crcs: Radix::new(1 << 20),
-                used: Radix::bitmap(1 << 20),
+                used: Radix::bitmap(1 << 20, child_crcs),
                 inline,
                 child_crcs,
                 ..Default::default()

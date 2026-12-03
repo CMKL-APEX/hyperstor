@@ -3660,3 +3660,46 @@ first. Median ops/s of 4 KiB overwrites at batch 8:
    page its caller looks up again next; a descent that returns the
    leaf's frame removes it, for format 6.
 
+
+### Format 6 as built (D452, I503)
+
+The same host and suite with every tree's links carrying checksums
+(block-map and metadata trees, the bitmap, overflow chains), against
+format 5, both pinned to 8 cores of one NUMA node (`taskset -c
+40-47`), alternating: `HS_BENCH_INDEX=tree5` and `tree` (format 6).
+Memory, five runs each, medians in ops/s:
+
+| Test | Format 5 | Format 6 |
+|---|---|---|
+| 4 KiB overwrites, batch 1 | 161,866 | 160,840 (−0.6%) |
+| 4 KiB overwrites, batch 8 | 233,441 | 229,867 (−1.5%) |
+| 4 KiB overwrites, batch 32 / 128 | 230,730 / 227,601 | 230,634 / 227,255 |
+| 64 KiB overwrites, batch 1 / 32 | 42,351 / 49,516 | 42,275 / 49,235 |
+| 4 KiB / 1 MiB random reads, QD1 | 355,803 / 6,957 | 353,816 / 6,979 |
+| Digest of an object | 27,446 | 27,498 |
+| Opening, ms | 20–22 | 19–21 |
+
+The file, two runs each, medians, and index pages read / written per
+operation where they differ from 0:
+
+| Test | Format 5, 4 MiB cache | Format 6, 4 MiB | Format 5, 256 MiB | Format 6, 256 MiB |
+|---|---|---|---|---|
+| 4 KiB overwrites, batch 1 | 2,730 (0.85 / 1.50) | 2,763 (0.85 / 1.58) | 5,830 | 5,820 |
+| 4 KiB overwrites, batch 32 | 5,007 (0.84 / 1.51) | 4,996 (0.84 / 1.53) | 33,369 | 33,116 |
+| 4 KiB overwrites, batch 128 | 5,177 (0.84 / 1.36) | 5,162 (0.84 / 1.40) | 63,179 | 62,690 |
+| 64 KiB overwrites, batch 32 | 3,836 | 3,791 | 8,453 (8,408, 8,498) | 8,202 (8,571, 7,833) |
+| 4 KiB random reads, QD1 | 2,860 (0.83) | 2,842 (0.83) | 4,990 | 4,998 |
+| 128 KiB random reads, QD1 | 1,729 | 1,692 | 2,268 | 2,274 |
+| 1 MiB random reads, QD1 | 947 | 939 | 863 | 864 |
+| Digest of an object | 2,413 | 2,492 | 11,200 | 11,288 |
+| Checkpoint at the end, ms | 2 | 3–6 | 117–118 | 119–120 |
+| Opening, ms | 490–542 | 485–516 | 617–629 | 595–605 |
+
+1. **Every test is within 1–3% of format 5**, either way; the largest
+   gap in favour of format 5, 64 KiB writes at batch 32 with the index
+   cached, is within its own runs' spread (7,833–8,571).
+2. **Small writes write 1–5% more index pages** with the index 8× its
+   cache (1.58 against 1.50 at batch 1): fewer entries a node.
+3. **Reads read the same pages**, and opening, which reads the bitmap
+   to build free space, takes as long: its pages are checked against
+   their parents' records with no hashing beyond each page's own.

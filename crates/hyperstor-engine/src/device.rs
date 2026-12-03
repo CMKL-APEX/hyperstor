@@ -23,8 +23,11 @@ const FORMAT_V2: u32 = 2;
 /// flag here.
 const KNOWN_COMPAT: u64 = COMPAT_BACKUP_SUPER;
 const KNOWN_RO_COMPAT: u64 = 0;
-const KNOWN_INCOMPAT: u64 =
-    INCOMPAT_SHARD_V2 | INCOMPAT_TREE_INDEX | INCOMPAT_META_TREE | INCOMPAT_LEAF_CRCS;
+const KNOWN_INCOMPAT: u64 = INCOMPAT_SHARD_V2
+    | INCOMPAT_TREE_INDEX
+    | INCOMPAT_META_TREE
+    | INCOMPAT_LEAF_CRCS
+    | INCOMPAT_CHILD_CRCS;
 /// The second shard format (v0.0.8): chained log records (D266), superblock
 /// mirrors at the end of each log ring (D267) and dense block maps relative
 /// to each shard's data start (D270). New devices are formatted with it; an
@@ -43,8 +46,14 @@ pub const INCOMPAT_META_TREE: u64 = 1 << 2;
 /// [`INCOMPAT_META_TREE`]. Each shard's superblock says whether it has
 /// switched yet, so a conversion cut short opens shard by shard.
 pub const INCOMPAT_LEAF_CRCS: u64 = 1 << 3;
-/// The flags of the on-device index's final layout (format 5).
-const TREE_FLAGS: u64 = INCOMPAT_TREE_INDEX | INCOMPAT_META_TREE | INCOMPAT_LEAF_CRCS;
+/// Every link to an index page carries the checksum the page was sealed
+/// with, and each shard superblock its trees' top pages' (format 6, D452),
+/// with [`INCOMPAT_LEAF_CRCS`]. Each shard's superblock says whether it
+/// has switched yet, as for format 5.
+pub const INCOMPAT_CHILD_CRCS: u64 = 1 << 4;
+/// The flags of the on-device index's final layout (format 6).
+const TREE_FLAGS: u64 =
+    INCOMPAT_TREE_INDEX | INCOMPAT_META_TREE | INCOMPAT_LEAF_CRCS | INCOMPAT_CHILD_CRCS;
 /// A third copy of the superblock in the device's last block (D271), read
 /// when both at its start fail: they sit in its first 8 KiB, which a
 /// partition table or a mistaken `dd` overwrites. Older builds ignore it,
@@ -103,8 +112,15 @@ impl Features {
         self.incompat & INCOMPAT_LEAF_CRCS != 0
     }
 
+    /// Whether the device's trees keep their children's checksums in every
+    /// link (format 6, D452).
+    pub fn child_crcs(&self) -> bool {
+        self.incompat & INCOMPAT_CHILD_CRCS != 0
+    }
+
     /// The current features with the on-device index (HS22, opt-in): block
-    /// maps and metadata in trees, checksums in the leaves (format 5).
+    /// maps and metadata in trees, checksums in the leaves, and children's
+    /// checksums in every link (format 6).
     pub fn with_tree() -> Self {
         let mut f = Features::current();
         f.incompat |= TREE_FLAGS;
@@ -296,6 +312,7 @@ pub fn format(dev: &Arc<dyn BlockDev>, cfg: &DeviceConfig) -> Result<DeviceInfo,
             info.features.tree(),
             info.features.meta_tree(),
             info.features.leaf_crcs(),
+            info.features.child_crcs(),
         )?;
     }
     let sb = info.encode();

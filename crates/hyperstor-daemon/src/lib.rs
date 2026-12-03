@@ -1614,9 +1614,11 @@ impl ShardState {
             );
         }
         // 1, 2 (v0.0.8's), 3 (block maps in the tree, X2's layout), 4 (both
-        // trees, ranges' checksums in a table) or 5 (the on-device index's
-        // final layout, checksums in the leaves, D449).
+        // trees, ranges' checksums in a table), 5 (checksums in the leaves,
+        // D449) or 6 (the on-device index's final layout, its links with
+        // their pages' checksums, D452).
         let format = match (shard.has_meta_tree(), shard.has_tree(), shard.is_v2()) {
+            (true, _, _) if shard.has_child_crcs() => 6,
             (true, _, _) if shard.has_leaf_crcs() => 5,
             (true, _, _) => 4,
             (false, true, _) => 3,
@@ -6710,26 +6712,44 @@ impl ShardState {
         }
     }
 
-    /// Reads this device's checkpoint pages, then its directory, once per
-    /// the shortest deep scrub period of the pools (D269): one page at a
-    /// time, spread over the period, so a pass costs about one read of the
-    /// index. A damaged one is rewritten at once by a checkpoint, so a
-    /// restart never meets it. `every`: the test hook of
+    /// Reads this device's checkpoint pages, its index's pages, then its
+    /// checkpoint directory, once per the shortest deep scrub period of
+    /// the pools (D269, D452): one page at a time, spread over the period,
+    /// so a pass costs about one read of the index. A damaged checkpoint
+    /// page is rewritten at once by a checkpoint, so a restart never meets
+    /// it; a damaged index page, or one that isn't the page its parent
+    /// names, fails the shard (D268). `every`: the test hook of
     /// `NodeConfig::scrub_interval`.
     async fn checkpoint_scrub(self: Rc<Self>, every: Duration) {
         let mut i = 0usize;
+        // The index's pages in this pass, listed as it starts.
+        let mut index = 0usize;
         loop {
             let Some(period) = checkpoint_scrub_period(&self.map(), every) else {
                 sleep(SCRUB_RECHECK).await;
                 continue;
             };
+            if i == 0 {
+                match self.shard.get_mut().await.index_scrub_start() {
+                    Ok(n) => index = n,
+                    Err(e) => {
+                        eprintln!(
+                            "hyperstord: device {}: checkpoint scrub stopped: {e}",
+                            self.me
+                        );
+                        return;
+                    }
+                }
+            }
             let pages = self.shard.get().await.stats().checkpoint_pages as usize;
-            sleep(period / (pages as u32).saturating_add(1)).await;
+            sleep(period / ((pages + index) as u32).saturating_add(1)).await;
             let r = {
                 let mut sh = self.shard.get_mut().await;
                 if i < pages {
                     sh.scrub_checkpoint_page(i)
                         .map(|d| d.then(|| format!("page {i}")))
+                } else if i < pages + index {
+                    sh.scrub_index_page(i - pages).map(|()| None)
                 } else {
                     sh.scrub_checkpoint_directory()
                         .map(|d| d.then(|| "directory".to_string()))
@@ -6750,7 +6770,7 @@ impl ShardState {
                     return;
                 }
             }
-            i = if i < pages { i + 1 } else { 0 };
+            i = if i < pages + index { i + 1 } else { 0 };
         }
     }
 

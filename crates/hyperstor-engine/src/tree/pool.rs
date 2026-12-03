@@ -189,6 +189,31 @@ impl Pool {
         Ok(FrameId(f))
     }
 
+    /// Reads page `pno` from the device, past the cache, and checks it
+    /// against its own checksum and `want`, the one its parent records
+    /// (D452): deep scrub's read. A page changed and not yet written isn't
+    /// on the device yet, and passes.
+    pub fn check_on_device(&mut self, pno: u64, want: Option<u32>) -> Result<(), EngineError> {
+        if let Some(&f) = self.table.get(&pno) {
+            let fr = &self.frames[f];
+            if fr.dirty || fr.writing {
+                return Ok(());
+            }
+        }
+        let mut buf = AlignedBuf::zeroed(PAGE);
+        self.dev
+            .read(pno * PAGE as u64, &mut buf[..PAGE])
+            .map_err(EngineError::from)?;
+        page::check(&buf[..PAGE], pno, self.seed)?;
+        match want {
+            Some(w) if page::sealed_with(&buf[..PAGE]) != w => Err(EngineError::Corrupt(format!(
+                "index page {pno}: not the page its parent names (sealed {:08x}, named {w:08x})",
+                page::sealed_with(&buf[..PAGE])
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     /// A new, zeroed page `pno`, dirty: a copy-on-write tree writes each
     /// changed page to a new place. `pno` must not be cached.
     pub fn create(&mut self, pno: u64) -> Result<FrameId, EngineError> {

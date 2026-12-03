@@ -1084,7 +1084,7 @@ fn devices_convert_at_their_nodes_next_start() {
 
 /// HS22 X4c (D445): devices convert to the on-device index only when asked,
 /// each at its node's next start, in a rolling restart that keeps serving;
-/// what they held reads back the same, and they report format 4.
+/// what they held reads back the same, and they report format 6 (D452).
 #[test]
 fn devices_convert_to_the_tree_at_their_nodes_next_start() {
     let mut c = Cluster::start(4, 1);
@@ -1142,7 +1142,7 @@ fn devices_convert_to_the_tree_at_their_nodes_next_start() {
     let t = std::time::Instant::now();
     loop {
         let (f, asked) = (formats(&c), tree_asked(&c));
-        if f.values().all(|&f| f == 5) && asked.is_empty() {
+        if f.values().all(|&f| f == 6) && asked.is_empty() {
             break;
         }
         assert!(

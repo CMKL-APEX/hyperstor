@@ -240,7 +240,7 @@ pub fn nodes_text(s: &pb::GetStatusResponse) -> String {
                 "{}{}",
                 d.format.map(|f| f.to_string()).unwrap_or_default(),
                 if d.tree_asked {
-                    ">5"
+                    ">6"
                 } else if d.upgrade_asked {
                     ">2"
                 } else {
@@ -291,7 +291,7 @@ pub fn nodes_text(s: &pb::GetStatusResponse) -> String {
     if tree_asked {
         let _ = writeln!(
             o,
-            ">5 converts to the on-device index at its node's next start (hsctl device upgrade --index tree)"
+            ">6 converts to the on-device index at its node's next start (hsctl device upgrade --index tree)"
         );
     }
     o

@@ -61,6 +61,23 @@ impl Cow {
         self.pool.get_sealed(pno, want)
     }
 
+    /// Bytes of page `pno`, copied, refused if read from the device and
+    /// not sealed with `want` (D452).
+    pub fn copy_sealed(&mut self, pno: u64, want: Option<u32>) -> Result<Vec<u8>, EngineError> {
+        let f = self.pool.get_sealed(pno, want)?;
+        Ok(self.pool.page(f)[..PAGE].to_vec())
+    }
+
+    /// Page `pno` on the device checked against `want` (D452,
+    /// [`Pool::check_on_device`]); a page written since the last
+    /// checkpoint isn't there yet, and passes.
+    pub fn check_on_device(&mut self, pno: u64, want: Option<u32>) -> Result<(), EngineError> {
+        if self.fresh.contains(&pno) {
+            return Ok(());
+        }
+        self.pool.check_on_device(pno, want)
+    }
+
     /// Whether page `pno` was written since the last checkpoint: changed,
     /// so sealed again at the next one.
     pub fn is_fresh(&self, pno: u64) -> bool {

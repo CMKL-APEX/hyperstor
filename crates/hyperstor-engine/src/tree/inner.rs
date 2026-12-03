@@ -5,14 +5,6 @@
 //! sorted; entry `i` covers keys from its own up to the next entry's.
 
 use super::page::{HEADER, Header, Kind, PAGE, PAYLOAD};
-use std::sync::atomic::AtomicBool;
-
-/// Whether shards give their block-map trees child checksums (D452):
-/// the benchmark's prototype switch (`HS_BENCH_CHILD_CRCS`), read when a
-/// shard opens its tree. No device records it yet, so it is only for
-/// devices formatted with it set, as I492's prototype was.
-pub static CHILD_CRCS: AtomicBool = AtomicBool::new(false);
-
 /// A block-map tree's key: an object's number in its shard, and a
 /// logical block of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]

@@ -1896,8 +1896,16 @@ fn runs_read_from_the_tree_match_the_runs_before_converting() {
 /// The features of a format-4 device: both trees, ranges' checksums in
 /// the table (D434).
 fn format_4() -> Features {
-    let mut f = Features::with_tree();
+    let mut f = format_5();
     f.incompat &= !INCOMPAT_LEAF_CRCS;
+    f
+}
+
+/// The features of a format-5 device: checksums in the leaves (D449),
+/// none in the links between pages (D452).
+fn format_5() -> Features {
+    let mut f = Features::with_tree();
+    f.incompat &= !INCOMPAT_CHILD_CRCS;
     f
 }
 
@@ -1953,16 +1961,19 @@ fn same_writes(shards: &mut [&mut Shard], objects: u64, writes: u64) {
     }
 }
 
-/// Format 5 keeps a range's checksums in its leaf (D449): objects written
-/// at random read back and digest as on a device without the tree and as
-/// on format 4, before and after reopening; its tree has no table pages.
+/// Format 5 keeps a range's checksums in its leaf (D449), and format 6
+/// also every link's page's checksum (D452): objects written at random
+/// read back and digest as on a device without the tree and as on format
+/// 4, before and after reopening; their trees have no table pages.
 #[test]
 fn format_5_reads_and_digests_as_runs_and_format_4() {
     let (_, mut runs) = dev_with(100_000, Features::current());
     let (_, mut four) = dev_with(100_000, format_4());
-    let (d5, mut five) = dev_with(100_000, Features::with_tree());
+    let (d5, mut five) = dev_with(100_000, format_5());
+    let (d6, mut six) = dev_with(100_000, Features::with_tree());
     assert!(five.has_leaf_crcs() && !four.has_leaf_crcs());
-    same_writes(&mut [&mut runs, &mut four, &mut five], 40, 3000);
+    assert!(six.has_child_crcs() && !five.has_child_crcs());
+    same_writes(&mut [&mut runs, &mut four, &mut five, &mut six], 40, 3000);
     let check = |five: &Shard| {
         for o in 0..40 {
             let k = key(&format!("o{o}"));
@@ -1974,12 +1985,138 @@ fn format_5_reads_and_digests_as_runs_and_format_4() {
         }
         five.check_tree_space().unwrap();
     };
-    check(&five);
+    for (d, mut sh, six) in [(d5, five, false), (d6, six, true)] {
+        check(&sh);
+        sh.checkpoint().unwrap();
+        drop(sh);
+        let sh = reopen(&d);
+        assert!(sh.has_leaf_crcs());
+        assert_eq!(sh.has_child_crcs(), six);
+        check(&sh);
+    }
+}
+
+/// A format-5 device converts to format 6 (D452): new trees whose links
+/// carry their pages' checksums, built from the old ones with object
+/// numbers, metadata and a value in overflow pages kept; the old trees'
+/// pages are free again; the data reads and digests as before, after
+/// reopening too; converting again changes nothing; deep scrub then reads
+/// every page of the new trees and finds them all as their parents name
+/// them.
+#[test]
+fn a_format_5_device_converts_to_format_6() {
+    let (_, mut runs) = dev_with(100_000, Features::current());
+    let (d, mut five) = dev_with(100_000, format_5());
+    same_writes(&mut [&mut runs, &mut five], 40, 2000);
+    let big: Vec<u8> = (0..20_000u32).map(|i| (i * 7) as u8).collect();
+    for sh in [&mut runs, &mut five] {
+        one(
+            sh,
+            key("o3"),
+            vec![
+                Op::KvPut(b"k".to_vec(), b"v".to_vec()),
+                Op::KvPut(b"big".to_vec(), big.clone()),
+                Op::SetAttr(b"a".to_vec(), b"1".to_vec()),
+            ],
+        )
+        .unwrap();
+    }
     five.checkpoint().unwrap();
+    let free5 = five.stats().free_blocks;
     drop(five);
-    let five = reopen(&d5);
-    assert!(five.has_leaf_crcs());
-    check(&five);
+    let (info, mut shards) = convert_to_tree(&d).unwrap();
+    assert!(info.features.child_crcs());
+    let six = shards.pop().unwrap();
+    assert!(six.has_child_crcs() && six.has_leaf_crcs());
+    let check = |six: &Shard| {
+        for o in 0..40 {
+            let k = key(&format!("o{o}"));
+            assert_eq!(six.digest(&k), runs.digest(&k), "object {o}");
+            let a = runs.read(&k, 0, 1024 * BLOCK as u64).unwrap();
+            let b = six.read(&k, 0, 1024 * BLOCK as u64).unwrap();
+            assert!(a[..] == b[..], "object {o} reads the same");
+        }
+        assert_eq!(six.kv_get(&key("o3"), b"k"), Some(&b"v"[..]));
+        assert_eq!(six.kv_get(&key("o3"), b"big"), Some(&big[..]));
+        six.check_tree_space().unwrap();
+    };
+    check(&six);
+    // The old trees went back to free space: the new ones are about as
+    // large (a few more inner pages for 4 bytes a link).
+    let free6 = six.stats().free_blocks;
+    assert!(free6 + 400 >= free5, "free {free5} before, {free6} after");
+    drop(six);
+    let mut six = reopen(&d);
+    assert!(six.has_child_crcs());
+    check(&six);
+    let (_, mut again) = {
+        drop(six);
+        convert_to_tree(&d).unwrap()
+    };
+    six = again.pop().unwrap();
+    check(&six);
+    let n = six.index_scrub_start().unwrap();
+    assert!(n > 10, "{n} index pages");
+    assert!(six.index_scrub_list().iter().all(|l| l.1.is_some()));
+    for i in 0..n {
+        six.scrub_index_page(i).unwrap();
+    }
+    assert_eq!(six.stats().index_damage, 0);
+}
+
+/// Deep scrub of the index (D452): an index page whose last write was
+/// lost leaves an older page of the same shard in its place, sealed for
+/// that place. On format 5 deep scrub passes it, as reads would; on format
+/// 6 the checksum its parent records refuses it, and the shard fails
+/// (D268) rather than read stale mappings.
+#[test]
+fn deep_scrub_finds_a_stale_index_page_only_with_child_checksums() {
+    for (features, six) in [(format_5(), false), (Features::with_tree(), true)] {
+        let (d, mut sh) = dev_with(100_000, features);
+        same_writes(&mut [&mut sh], 40, 1500);
+        sh.checkpoint().unwrap();
+        sh.index_scrub_start().unwrap();
+        let image = |pno: u64| {
+            let mut b = vec![0u8; BLOCK];
+            d.read(pno * BLOCK as u64, &mut b).unwrap();
+            b
+        };
+        let before: std::collections::BTreeMap<u64, Vec<u8>> = sh
+            .index_scrub_list()
+            .iter()
+            .map(|l| (l.0, image(l.0)))
+            .collect();
+        // More writes, so copy-on-write puts new pages where old ones were.
+        same_writes(&mut [&mut sh], 40, 1500);
+        sh.checkpoint().unwrap();
+        let n = sh.index_scrub_start().unwrap();
+        let list = sh.index_scrub_list().to_vec();
+        let (i, pno) = list
+            .iter()
+            .enumerate()
+            .find_map(|(i, l)| {
+                before
+                    .get(&l.0)
+                    .is_some_and(|b| *b != image(l.0))
+                    .then_some((i, l.0))
+            })
+            .expect("a page written again in place of an older one");
+        // Its last write was lost: the older page is still there.
+        d.write(pno * BLOCK as u64, &before[&pno]).unwrap();
+        let r: Result<Vec<()>, _> = (0..n).map(|j| sh.scrub_index_page(j)).collect();
+        if six {
+            let e = r.expect_err("format 6 refuses the stale page");
+            assert!(
+                e.to_string().contains("not the page its parent names"),
+                "page {i}: {e}"
+            );
+            assert_eq!(sh.stats().index_damage, 1);
+            assert!(sh.checkpoint().is_err(), "the shard has failed");
+        } else {
+            r.expect("format 5 can't tell the stale page from the right one");
+            assert_eq!(sh.stats().index_damage, 0);
+        }
+    }
 }
 
 /// A format-4 device converts to format 5 (D451): a new block-map tree
@@ -2007,9 +2144,9 @@ fn a_format_4_device_converts_to_format_5() {
     let free4 = four.stats().free_blocks;
     drop(four);
     let (info, mut shards) = convert_to_tree(&d).unwrap();
-    assert!(info.features.leaf_crcs());
+    assert!(info.features.leaf_crcs() && info.features.child_crcs());
     let five = shards.pop().unwrap();
-    assert!(five.has_leaf_crcs() && five.has_meta_tree());
+    assert!(five.has_leaf_crcs() && five.has_meta_tree() && five.has_child_crcs());
     let check = |five: &Shard| {
         for o in 0..40 {
             let k = key(&format!("o{o}"));

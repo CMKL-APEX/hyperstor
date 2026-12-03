@@ -81,6 +81,10 @@ const SUPER_MAGIC4: u64 = 0x4853_5348_5244_3034; // "HSSHRD04"
 /// checksum, with no checksum table (format 5, D449, D450); it has a
 /// metadata tree too.
 const SUPER_MAGIC5: u64 = 0x4853_5348_5244_3035; // "HSSHRD05"
+/// A format-5 shard whose trees' links carry the checksums of the pages
+/// they name (format 6, D452): the superblock also carries each tree's top
+/// page's checksum.
+const SUPER_MAGIC6: u64 = 0x4853_5348_5244_3036; // "HSSHRD06"
 const LOG_MAGIC: u32 = 0x4853_4c47; // "HSLG"
 /// A checkpoint of one blob of objects (I33), read from devices written
 /// before paged checkpoints.
@@ -196,7 +200,11 @@ struct Ckpt {
 impl Super {
     fn encode(&self) -> AlignedBuf {
         let mut e = Enc::with_capacity(BLOCK);
+        let six = self
+            .tree
+            .is_some_and(|t| t.meta.is_some() && t.root.inline && t.root.child_crcs);
         e.u64(match (self.v2, self.tree.is_some()) {
+            (_, true) if six => SUPER_MAGIC6,
             (_, true) if self.tree.is_some_and(|t| t.meta.is_some() && t.root.inline) => {
                 SUPER_MAGIC5
             }
@@ -222,8 +230,15 @@ impl Super {
                 .u8(t.root.used.levels)
                 .u32(t.root.generation)
                 .u64(t.next_number);
+            if six {
+                e.u32(t.root.crc.unwrap_or(0))
+                    .u32(t.root.used.crc.unwrap_or(0));
+            }
             if let Some(m) = &t.meta {
                 e.u64(m.tree).u8(m.height).u32(m.generation);
+                if six {
+                    e.u32(m.crc.unwrap_or(0));
+                }
             }
         }
         match &self.ckpt {
@@ -256,12 +271,13 @@ impl Super {
     fn decode(buf: &[u8]) -> Option<Self> {
         let mut d = Dec::new(buf);
         let parse = |d: &mut Dec<'_>| -> Result<Super, DecodeError> {
-            let (v2, has_tree, has_meta, inline) = match d.u64()? {
-                SUPER_MAGIC => (false, false, false, false),
-                SUPER_MAGIC2 => (true, false, false, false),
-                SUPER_MAGIC3 => (true, true, false, false),
-                SUPER_MAGIC4 => (true, true, true, false),
-                SUPER_MAGIC5 => (true, true, true, true),
+            let (v2, has_tree, has_meta, inline, six) = match d.u64()? {
+                SUPER_MAGIC => (false, false, false, false, false),
+                SUPER_MAGIC2 => (true, false, false, false, false),
+                SUPER_MAGIC3 => (true, true, false, false, false),
+                SUPER_MAGIC4 => (true, true, true, false, false),
+                SUPER_MAGIC5 => (true, true, true, true, false),
+                SUPER_MAGIC6 => (true, true, true, true, true),
                 _ => return Err(DecodeError::Magic(0)),
             };
             let seq = d.u64()?;
@@ -278,14 +294,17 @@ impl Super {
                         crcs: crate::tree::radix::Radix {
                             root: d.u64()?,
                             levels: d.u8()?,
+                            ..Default::default()
                         },
                         used: crate::tree::radix::Radix {
                             root: d.u64()?,
                             levels: d.u8()?,
+                            crcs: six,
+                            crc: None,
                         },
                         generation: d.u32()?,
                         inline,
-                        child_crcs: false,
+                        child_crcs: six,
                         crc: None,
                     },
                     next_number: d.u64()?,
@@ -294,12 +313,22 @@ impl Super {
             } else {
                 None
             };
+            let tree = match tree {
+                Some(mut t) if six => {
+                    t.root.crc = Some(d.u32()?);
+                    t.root.used.crc = Some(d.u32()?);
+                    Some(t)
+                }
+                t => t,
+            };
             let tree = match (tree, has_meta) {
                 (Some(mut t), true) => {
                     t.meta = Some(crate::tree::meta::MetaRoot {
                         tree: d.u64()?,
                         height: d.u8()?,
                         generation: d.u32()?,
+                        child_crcs: six,
+                        crc: if six { Some(d.u32()?) } else { None },
                     });
                     Some(t)
                 }
@@ -560,6 +589,8 @@ pub struct ShardStats {
     /// Damaged checkpoint pages and directories found by scrub since
     /// opened, each rewritten by a checkpoint (D269).
     pub checkpoint_damage: u64,
+    /// Index pages deep scrub found damaged, failing the shard (D452).
+    pub index_damage: u64,
     /// Freed blocks waiting for a discard, and blocks discarded since
     /// opened (D275).
     pub discard_queued_blocks: u64,
@@ -748,8 +779,14 @@ pub struct Shard {
     ckpt_written: u64,
     /// Opening read the checkpoint directory's second copy (D269).
     directory_copy_read: bool,
+    /// Deep scrub's list of the index's pages, each with the checksum its
+    /// parent records and whether it is the metadata tree's (D452): made
+    /// at the start of a pass.
+    index_scrub: Vec<(u64, Option<u32>, bool)>,
     /// Damaged checkpoint pages and directories scrub found (D269).
     checkpoint_damage: u64,
+    /// Index pages deep scrub found damaged (D452).
+    index_damage: u64,
     /// Freed blocks to discard (D275); `None`: off.
     discards: Option<Discards>,
     /// Blocks discarded since opened.
@@ -936,13 +973,16 @@ impl Shard {
         shard: u32,
         v2: bool,
     ) -> Result<(), EngineError> {
-        Self::format_with(dev, region, device_id, shard, v2, false, false, false)
+        Self::format_with(
+            dev, region, device_id, shard, v2, false, false, false, false,
+        )
     }
 
     /// Formats an empty shard, with its block maps in a tree when `tree`
-    /// (HS22, D436; second format only), its metadata in one when `meta`
-    /// and the tree's checksums in its leaves when `inline` (format 5,
-    /// D449; with both trees).
+    /// (HS22, D436; second format only), its metadata in one when `meta`,
+    /// the tree's checksums in its leaves when `inline` (format 5, D449;
+    /// with both trees) and its links with their pages' checksums when
+    /// `child_crcs` (format 6, D452; with format 5).
     #[allow(clippy::too_many_arguments)]
     pub fn format_with(
         dev: Arc<dyn BlockDev>,
@@ -953,19 +993,25 @@ impl Shard {
         tree: bool,
         meta: bool,
         inline: bool,
+        child_crcs: bool,
     ) -> Result<(), EngineError> {
         assert!(v2 || !tree, "the tree needs the second shard format");
         assert!(tree || !meta, "the metadata tree needs the block-map tree");
         assert!(meta || !inline, "format 5 has both trees");
+        assert!(inline || !child_crcs, "format 6 is format 5's layout");
         let tree = tree.then(|| TreeRec {
             root: crate::tree::map::Root {
                 crcs: crate::tree::radix::Radix::new(region.start + region.blocks),
-                used: crate::tree::radix::Radix::bitmap(region.start + region.blocks),
+                used: crate::tree::radix::Radix::bitmap(region.start + region.blocks, child_crcs),
                 inline,
+                child_crcs,
                 ..Default::default()
             },
             next_number: 1,
-            meta: meta.then(crate::tree::meta::MetaRoot::default),
+            meta: meta.then(|| crate::tree::meta::MetaRoot {
+                child_crcs,
+                ..Default::default()
+            }),
         });
         let s = Super {
             seq: 1,
@@ -1083,7 +1129,9 @@ impl Shard {
             opened_lsn: 0,
             ckpt_written: 0,
             directory_copy_read: false,
+            index_scrub: Vec::new(),
             checkpoint_damage: 0,
+            index_damage: 0,
             discards: None,
             discarded: 0,
             checkpoint_slices: 0,
@@ -1265,12 +1313,13 @@ impl Shard {
     /// tree, and a full checkpoint names the tree. Until that checkpoint's
     /// superblock is written, the shard opens as it was: the tree's pages
     /// are in free space. The tree keeps its checksums in its leaves
-    /// (format 5, D449); a shard of format 3 or 4 gets a new block-map
-    /// tree built from its old one (D451), whose pages and checksum
-    /// table are freed once the new one is named.
+    /// (format 5, D449) and its links their pages' checksums (format 6,
+    /// D452); a shard of format 3, 4 or 5 gets a new block-map tree built
+    /// from its old one (D451), and one of format 5 a new metadata tree
+    /// too, whose old pages are freed once the new ones are named.
     pub fn convert_to_tree(&mut self) -> Result<(), EngineError> {
         self.check()?;
-        if self.meta.is_some() && self.has_leaf_crcs() {
+        if self.meta.is_some() && self.has_child_crcs() {
             return Ok(());
         }
         if !self.v2 {
@@ -1294,22 +1343,18 @@ impl Shard {
 
     fn fill_tree(&mut self) -> Result<(), EngineError> {
         if self.tree.is_some() {
-            // Block maps are in a tree already (X2, format 3 or 4): in a
-            // new one whose leaves carry the checksums, then metadata if
-            // it isn't in its tree yet.
-            let old = if self.has_leaf_crcs() {
-                Vec::new()
-            } else {
-                self.rebuild_tree()?
-            };
-            if self.meta.is_none() {
-                self.fill_meta()?;
-            } else {
-                self.converted = ("checkpoint", 0, 0);
-                self.checkpoint()?;
+            // Block maps are in a tree already (X2, format 3, 4 or 5): in
+            // a new one whose leaves carry the checksums and whose links
+            // carry their pages' (D452), then metadata in a new tree whose
+            // links do too.
+            let mut old = self.rebuild_tree()?;
+            if let Some(m) = self.meta.clone() {
+                old.extend(m.get().pages()?);
+                old.extend(m.get().held_pages());
             }
-            // The new tree is named: the old one's pages, its table's and
-            // bitmap's are free.
+            self.fill_meta()?;
+            // The new trees are named: the old ones' pages, the table's
+            // and the bitmap's are free.
             for p in old {
                 self.alloc.free(p, 1);
             }
@@ -1319,8 +1364,9 @@ impl Shard {
         self.attach_tree(TreeRec {
             root: crate::tree::map::Root {
                 crcs: crate::tree::radix::Radix::new(end),
-                used: crate::tree::radix::Radix::bitmap(end),
+                used: crate::tree::radix::Radix::bitmap(end, true),
                 inline: true,
+                child_crcs: true,
                 ..Default::default()
             },
             next_number: 1,
@@ -1362,7 +1408,8 @@ impl Shard {
         self.fill_meta()
     }
 
-    /// A new block-map tree whose leaves carry the checksums (D451), with
+    /// A new block-map tree whose leaves carry the checksums (D451) and
+    /// whose links carry their pages' (D452), with
     /// every object's runs and the checksums the old tree's table holds,
     /// object numbers kept; the index then refers to it. Returns the old
     /// tree's pages, for the caller to free once a checkpoint names the
@@ -1383,8 +1430,9 @@ impl Shard {
             frames,
             crate::tree::map::Root {
                 crcs: crate::tree::radix::Radix::new(end),
-                used: crate::tree::radix::Radix::bitmap(end),
+                used: crate::tree::radix::Radix::bitmap(end, true),
                 inline: true,
+                child_crcs: true,
                 ..Default::default()
             },
         ));
@@ -1426,6 +1474,16 @@ impl Shard {
         self.tree.as_ref().is_some_and(|t| t.get().inline())
     }
 
+    /// Whether the shard's trees' links carry the checksums of the pages
+    /// they name (format 6, D452).
+    pub fn has_child_crcs(&self) -> bool {
+        self.tree.as_ref().is_some_and(|t| t.get().child_crcs())
+            && self
+                .meta
+                .as_ref()
+                .is_some_and(|m| m.get().root().child_crcs)
+    }
+
     /// Writes every object's metadata into a new metadata tree (X3), then
     /// a checkpoint that names it and drops the checkpoint's pages.
     fn fill_meta(&mut self) -> Result<(), EngineError> {
@@ -1440,7 +1498,10 @@ impl Shard {
             seed,
             Box::new(TreePages(self.tree_pages.clone())),
             meta_frames,
-            Default::default(),
+            crate::tree::meta::MetaRoot {
+                child_crcs: true,
+                ..Default::default()
+            },
         ));
         self.meta = Some(m.clone());
         self.index.meta = Some(m.clone());
@@ -1654,17 +1715,12 @@ impl Shard {
             &self.shard.to_le_bytes(),
         );
         let (frames, meta_frames) = self.cache_frames();
-        let mut root = rec.root;
-        // D452's prototype: child checksums only where the benchmark asks
-        // for them, on a format-5 tree it formatted so.
-        root.child_crcs = root.inline
-            && crate::tree::inner::CHILD_CRCS.load(std::sync::atomic::Ordering::Relaxed);
         let tree = crate::tree::map::MapTree::open(
             self.dev.clone(),
             seed,
             Box::new(TreePages(self.tree_pages.clone())),
             frames,
-            root,
+            rec.root,
         );
         let cell = crate::tree::TreeCell::new(tree);
         self.index.attach(cell.clone(), rec.next_number);
@@ -3225,6 +3281,70 @@ impl Shard {
         Ok(true)
     }
 
+    /// The pass's list of index pages (D452): each page, the checksum its
+    /// parent records, and whether it is the metadata tree's. For tests
+    /// and diagnostics.
+    pub fn index_scrub_list(&self) -> &[(u64, Option<u32>, bool)] {
+        &self.index_scrub
+    }
+
+    /// How many index pages deep scrub reads in a pass (D452): every page
+    /// of the trees, listed now, at the start of a pass, with the checksum
+    /// its parent records. 0 for a shard without trees.
+    pub fn index_scrub_start(&mut self) -> Result<usize, EngineError> {
+        self.check()?;
+        self.index_scrub = self.index_links()?;
+        Ok(self.index_scrub.len())
+    }
+
+    fn index_links(&mut self) -> Result<Vec<(u64, Option<u32>, bool)>, EngineError> {
+        let mut out = Vec::new();
+        if let Some(t) = &self.tree {
+            out.extend(t.get().links()?.into_iter().map(|(p, w)| (p, w, false)));
+        }
+        if let Some(m) = &self.meta {
+            out.extend(m.get().links()?.into_iter().map(|(p, w)| (p, w, true)));
+        }
+        Ok(out)
+    }
+
+    /// Reads page `i` of the pass [`Shard::index_scrub_start`] listed from
+    /// the device, past the cache, and checks it against its own checksum
+    /// and the one its parent records (D452). One that fails is looked up
+    /// again (the trees may have moved on since the list was made) and
+    /// read again; damage that remains fails the shard (D268), whose data
+    /// is rebuilt from the other copies, rather than wait for a read to
+    /// meet it. Past the list, nothing is read. The caller holds the shard
+    /// between commit rounds.
+    pub fn scrub_index_page(&mut self, i: usize) -> Result<(), EngineError> {
+        self.check()?;
+        let Some(&(pno, want, meta)) = self.index_scrub.get(i) else {
+            return Ok(());
+        };
+        if self.check_index_page(pno, want, meta).is_ok() {
+            return Ok(());
+        }
+        // Still named so? Changed since the list, it is checked next pass.
+        let now = self.index_links()?;
+        let Some(&(_, want, meta)) = now.iter().find(|l| l.0 == pno) else {
+            return Ok(());
+        };
+        if let Err(e) = self.check_index_page(pno, want, meta) {
+            self.index_damage += 1;
+            self.poisoned = true;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn check_index_page(&self, pno: u64, want: Option<u32>, meta: bool) -> Result<(), EngineError> {
+        match (meta, &self.tree, &self.meta) {
+            (false, Some(t), _) => t.get().check_on_device(pno, want),
+            (true, _, Some(m)) => m.get().check_on_device(pno, want),
+            _ => Ok(()),
+        }
+    }
+
     /// Reads both copies of the last checkpoint's directory (D269). If one
     /// is damaged, or the checkpoint is from before copies, a checkpoint
     /// is written at once, with both; returns whether one was damaged.
@@ -4169,6 +4289,7 @@ impl Shard {
             log_blocks_written: self.tail_lsn - self.opened_lsn,
             checkpoint_bytes_written: self.ckpt_written,
             checkpoint_damage: self.checkpoint_damage,
+            index_damage: self.index_damage,
             discard_queued_blocks: self.discards.as_ref().map_or(0, |d| {
                 [&d.next, &d.sealing, &d.ready]
                     .iter()
