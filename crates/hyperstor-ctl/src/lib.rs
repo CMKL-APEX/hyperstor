@@ -481,6 +481,78 @@ pub fn pg_scrubs_text(pool: u32, r: &pb::ListPgScrubsResponse, now: u64) -> Stri
     o
 }
 
+/// `hsctl pg objects` (#535): the members, then a row per object with
+/// each member's copy, `*` before a row whose copies differ; a volume
+/// chunk shows its volume and byte offset.
+pub fn pg_objects_text(pool: u32, pg: u32, r: &pb::ListPgObjectsResponse) -> String {
+    let mut o = String::new();
+    let devices: Vec<String> = r.devices.iter().map(|d| d.to_string()).collect();
+    let _ = writeln!(
+        o,
+        "PG {pool}.{pg}, map epoch {}: devices {} (primary first); {} object(s), {} differing",
+        r.map_epoch,
+        devices.join(", "),
+        r.objects,
+        r.differing
+    );
+    for e in &r.errors {
+        let _ = writeln!(o, "device {} didn't answer: {}", e.device, e.message);
+    }
+    for row in &r.rows {
+        let what = match row.chunk.as_option() {
+            Some(c) => {
+                let vols: Vec<String> = c
+                    .volumes
+                    .iter()
+                    .map(|v| {
+                        if v.name.is_empty() {
+                            v.id.clone()
+                        } else {
+                            format!("{} ({})", v.name, v.id)
+                        }
+                    })
+                    .collect();
+                format!(
+                    "volume {} chunk {} at {}",
+                    if vols.is_empty() {
+                        format!("lineage {}", c.lineage)
+                    } else {
+                        vols.join(", ")
+                    },
+                    c.chunk,
+                    c.offset
+                )
+            }
+            None => format!("namespace {} name {}", row.namespace, row.name),
+        };
+        let _ = writeln!(
+            o,
+            "{} {what}, version {}",
+            if row.differ { "*" } else { " " },
+            row.version
+        );
+        for c in &row.copies {
+            let state = match c.state.as_known() {
+                Some(pb::CopyState::COPY_STATE_PRESENT) => format!("digest {}", c.digest),
+                Some(pb::CopyState::COPY_STATE_MISSING) => "missing".into(),
+                Some(pb::CopyState::COPY_STATE_DAMAGED) => "damaged".into(),
+                _ => "unknown".into(),
+            };
+            let blocks = c.blocks.map_or(String::new(), |b| format!(", {b} blocks"));
+            let _ = writeln!(o, "    device {}: {state}{blocks}", c.device);
+        }
+    }
+    if (r.rows.len() as u32) < r.matched {
+        let _ = writeln!(
+            o,
+            "{} of {} rows shown; --offset and --limit show others",
+            r.rows.len(),
+            r.matched
+        );
+    }
+    o
+}
+
 /// `hsctl pg-grid`: a character per PG, 64 to a line, each line
 /// led by its first PG (D154); with usage (D155), a second grid of digits,
 /// 0 for the emptiest level to 9 for the fullest.
@@ -1055,6 +1127,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("ClusterService.AddDevice", "device add"),
     ("ClusterService.RemoveDevice", "device remove"),
     ("ClusterService.PromotePgs", "pg promote"),
+    ("ClusterService.ListPgObjects", "pg objects"),
     ("ClusterService.SetDeviceClass", "device class"),
     ("ClusterService.UpgradeDevices", "device upgrade"),
     ("ClusterService.SetEndpoints", "device endpoints"),
@@ -2879,6 +2952,73 @@ mod tests {
             stale.is_empty(),
             "COMMANDS names RPCs the protos lack: {stale:?}"
         );
+    }
+
+    #[test]
+    fn pg_objects_read_plainly() {
+        let copy = |device: u32, state: pb::CopyState, digest: &str| pb::ObjectCopy {
+            device,
+            state: state.into(),
+            digest: digest.into(),
+            blocks: Some(1024),
+            ..Default::default()
+        };
+        let r = pb::ListPgObjectsResponse {
+            map_epoch: 42,
+            devices: vec![3001, 1002],
+            objects: 2,
+            differing: 1,
+            matched: 2,
+            rows: vec![
+                pb::PgObject {
+                    namespace: 1,
+                    name: "00".repeat(24),
+                    version: 1,
+                    chunk: pb::VolumeChunk {
+                        lineage: "ab".repeat(16),
+                        chunk: 3,
+                        offset: 12 << 20,
+                        volumes: vec![pb::ChunkVolume {
+                            id: "ab".repeat(16),
+                            name: "db-disk".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }
+                    .into(),
+                    copies: vec![
+                        copy(3001, pb::CopyState::COPY_STATE_PRESENT, "00000000000000aa"),
+                        copy(1002, pb::CopyState::COPY_STATE_DAMAGED, ""),
+                    ],
+                    differ: true,
+                    ..Default::default()
+                },
+                pb::PgObject {
+                    namespace: 2,
+                    name: "6b6579".into(),
+                    version: 0,
+                    copies: vec![
+                        copy(3001, pb::CopyState::COPY_STATE_PRESENT, "01"),
+                        copy(1002, pb::CopyState::COPY_STATE_UNSPECIFIED, ""),
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let t = pg_objects_text(3, 188, &r);
+        assert!(t.starts_with("PG 3.188, map epoch 42: devices 3001, 1002 (primary first); 2 object(s), 1 differing\n"), "{t}");
+        assert!(
+            t.contains(&format!(
+                "* volume db-disk ({}) chunk 3 at 12582912, version 1\n",
+                "ab".repeat(16)
+            )),
+            "{t}"
+        );
+        assert!(t.contains("    device 3001: digest 00000000000000aa, 1024 blocks\n    device 1002: damaged, 1024 blocks\n"), "{t}");
+        assert!(t.contains("  namespace 2 name 6b6579, version 0\n"), "{t}");
+        assert!(t.contains("    device 1002: unknown, 1024 blocks\n"), "{t}");
+        assert!(!t.contains("rows shown"), "{t}");
     }
 
     #[test]

@@ -56,7 +56,7 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   `ForgetReads`, all decided by the primary and never sent to replicas.
   Sent only to a peer of version 13; `ForgetReads` is left out for an
   older primary, which served no timestamped reads.
-- **Sessions moved to RDMA** (version 14, I504). `StartRdma`, once the
+- **Sessions moved to RDMA** (version 14, I505). `StartRdma`, once the
   session is set up (`Hello`, and TLS where the cluster has it) and
   before any request, to a storage node of version 14: the caller's
   queue pair number, first packet number, LID and GID, the chunks it

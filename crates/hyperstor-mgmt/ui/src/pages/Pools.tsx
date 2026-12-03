@@ -10,6 +10,7 @@ import { useSearchParams } from "react-router-dom";
 import { cluster } from "../api";
 import type { Device, Pool, Volume } from "../gen/hyperstor/v1/cluster_pb";
 import { PgGrid, type GridView } from "../PgGrid";
+import { PgObjects } from "../PgObjects";
 import { PgScrubDetail, ScrubCard, usePgScrubs } from "../Scrub";
 import { fmtRate } from "../perf";
 import { ActionDialog, Button, Card, Cli, ErrorText, Field, Space, Table, input, td, useCan, usePoll } from "../ui";
@@ -507,6 +508,17 @@ export default function Pools() {
                 ))}
               </Table>
             </div>
+          )}
+          {pg != null && !all && can("operate", true) && (
+            <PgObjects
+              key={`${pool}.${pg}`}
+              pool={pool}
+              pg={pg}
+              inconsistent={(() => {
+                const g = scrubs.data?.pgs.find((x) => x.pg === pg);
+                return !!(g?.light?.unresolved || g?.deep?.unresolved);
+              })()}
+            />
           )}
           <ErrorText error={pgs.error} />
           {(pg != null || all) && (

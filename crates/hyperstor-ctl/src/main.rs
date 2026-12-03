@@ -246,7 +246,7 @@ use hyperstor_ctl::*;
 mod login;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] status|nodes|pools|pgs|pg-grid|pg promote|perf|top-volumes|advise|volumes|space|create-volume|delete-volume|io-test|out|in|weight|full-ratios|device add|device remove|device class|device endpoints|device upgrade|port list|port role|port lending|network list|network set|network remove|claim list|claim port|claim renew|claim release|pool create|pool set|pool copies|pool add-device|pool remove-device|pool delete|drain|token create|token list|token revoke|op list|op get|op watch|op cancel|cert list|cert revoke|cert show|cert renew|sealing-key list|sealing-key rotate|data-tls status|data-tls set|map backup|member list|member add|member remove|snapshot list|snapshot create|snapshot delete|snapshot group|snapshot group-delete|clone-volume|rollback-volume|flatten-volume|copy-volume|move-volume|expand-volume|write-volume|read-volume|enroll|trash list|trash restore|trash purge|trash settings|audit list|audit settings|scrub status|scrub pgs|scrub start|scrub set|s3 key create|s3 key list|s3 key revoke|s3 placement set|s3 placement list|s3 placement delete|s3 bucket list|s3 bucket show|s3 bucket delete|realm create|realm list|realm delete|realm tenant|realm pool|realm host|realm client|realm client-tokens|tenant create|tenant list|tenant rename|tenant delete|project create|project list|project rename|project delete|project move|dataset list|dataset get|dataset set|dataset inherit|admission offer|admission list|admission revoke|admission directories|admission end|admission staleness|admission pending|admission approve|admission reject|admission directory|cluster set-operator|auth login [--wait SECS] [--pool P] [--pg N] [--mib N] [--networks NAME[,NAME...]|none] [--device D] [--weight W|auto] [--nearfull PCT] [--backfillfull PCT] [--full PCT] [--node N] [--address A] [--class C] [--endpoints NET=ADDR[,NET=ADDR...]|none] [--classes C,C...|any] [--kind K] [--copies N] [--min N] [--pgs N] [--autoscale on|off] [--cache-grace SECS] [--capabilities on|off] [--chunk B] [--domain D] [--size S] [--name N] [--id ID] [--force] [--role R] [--ttl SECS] [--holder H] [--host H] [--client C] [--exclusive] [--all] [--lending off|idle|always|default] [--mode off|allow|require] [--encrypt on|off] [--match subnet CIDR|ib PREFIX] [--trusted] [--dry-run] [--serial S] [--file F] [--out FILE] [--raft ADDR] [--map ADDR[,ADDR...]] [--epoch E] [--ids ID,ID...] [--group G] [--new-id ID] [--grace SECS] [--on-full keep|purge] [--since AGO] [--principal P] [--op OP] [--limit N] [--retention-days N] [--offset O] [--sparse] [--index runs|tree] [--usage] [--overdue] [--deep] [--heat read|write] [--hours N] [--deep-every N] [--hole-repair repair|report] [--deep-rate MIB] [--reason TEXT] [--tenant N] [--project N] [--directory-project ID] [--to N] [--realm R[,R...]|any] [--description TEXT] [--data-pool NAME] [--index-pool NAME] [--directory ISSUER] [--url URL] [--pin SHA256] [--ui URL] [--days N] [--minutes N] [--admit open|approval] [--cap POOL=BYTES[,POOL=BYTES...]|none] [--directory-pin SHA256] [--dataset D] [--property P[=V]]... [--under TENANT[/PROJECT]]";
+const USAGE: &str = "usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] status|nodes|pools|pgs|pg-grid|pg promote|pg objects|perf|top-volumes|advise|volumes|space|create-volume|delete-volume|io-test|out|in|weight|full-ratios|device add|device remove|device class|device endpoints|device upgrade|port list|port role|port lending|network list|network set|network remove|claim list|claim port|claim renew|claim release|pool create|pool set|pool copies|pool add-device|pool remove-device|pool delete|drain|token create|token list|token revoke|op list|op get|op watch|op cancel|cert list|cert revoke|cert show|cert renew|sealing-key list|sealing-key rotate|data-tls status|data-tls set|map backup|member list|member add|member remove|snapshot list|snapshot create|snapshot delete|snapshot group|snapshot group-delete|clone-volume|rollback-volume|flatten-volume|copy-volume|move-volume|expand-volume|write-volume|read-volume|enroll|trash list|trash restore|trash purge|trash settings|audit list|audit settings|scrub status|scrub pgs|scrub start|scrub set|s3 key create|s3 key list|s3 key revoke|s3 placement set|s3 placement list|s3 placement delete|s3 bucket list|s3 bucket show|s3 bucket delete|realm create|realm list|realm delete|realm tenant|realm pool|realm host|realm client|realm client-tokens|tenant create|tenant list|tenant rename|tenant delete|project create|project list|project rename|project delete|project move|dataset list|dataset get|dataset set|dataset inherit|admission offer|admission list|admission revoke|admission directories|admission end|admission staleness|admission pending|admission approve|admission reject|admission directory|cluster set-operator|auth login [--wait SECS] [--pool P] [--pg N] [--mib N] [--networks NAME[,NAME...]|none] [--device D] [--weight W|auto] [--nearfull PCT] [--backfillfull PCT] [--full PCT] [--node N] [--address A] [--class C] [--endpoints NET=ADDR[,NET=ADDR...]|none] [--classes C,C...|any] [--kind K] [--copies N] [--min N] [--pgs N] [--autoscale on|off] [--cache-grace SECS] [--capabilities on|off] [--chunk B] [--domain D] [--size S] [--name N] [--id ID] [--force] [--role R] [--ttl SECS] [--holder H] [--host H] [--client C] [--exclusive] [--all] [--lending off|idle|always|default] [--mode off|allow|require] [--encrypt on|off] [--match subnet CIDR|ib PREFIX] [--trusted] [--dry-run] [--serial S] [--file F] [--out FILE] [--raft ADDR] [--map ADDR[,ADDR...]] [--epoch E] [--ids ID,ID...] [--group G] [--new-id ID] [--grace SECS] [--on-full keep|purge] [--since AGO] [--principal P] [--op OP] [--limit N] [--retention-days N] [--offset O] [--sparse] [--index runs|tree] [--usage] [--overdue] [--differing] [--deep] [--heat read|write] [--hours N] [--deep-every N] [--hole-repair repair|report] [--deep-rate MIB] [--reason TEXT] [--tenant N] [--project N] [--directory-project ID] [--to N] [--realm R[,R...]|any] [--description TEXT] [--data-pool NAME] [--index-pool NAME] [--directory ISSUER] [--url URL] [--pin SHA256] [--ui URL] [--days N] [--minutes N] [--admit open|approval] [--cap POOL=BYTES[,POOL=BYTES...]|none] [--directory-pin SHA256] [--dataset D] [--property P[=V]]... [--under TENANT[/PROJECT]]";
 
 /// Prints with `ok` on success; a refusal the caller can act on (not
 /// found, invalid, claimed) as a message and exit 1. Not being allowed
@@ -431,6 +431,8 @@ struct Args {
     usage: bool,
     /// `scrub pgs`: only PGs overdue.
     overdue: bool,
+    /// `pg objects`: only objects whose copies differ.
+    differing: bool,
     /// `pg-grid --heat`: writes (true) or reads.
     heat: Option<bool>,
     /// `weight`: the weight to set, or `None` for `auto` (D158).
@@ -632,6 +634,7 @@ fn main() {
         sparse: false,
         usage: false,
         overdue: false,
+        differing: false,
         pg_list: Vec::new(),
         deep: false,
         heat: None,
@@ -769,6 +772,7 @@ fn main() {
             "--dry-run" => a.dry_run = true,
             "--usage" => a.usage = true,
             "--overdue" => a.overdue = true,
+            "--differing" => a.differing = true,
             "--heat" => match it.next().map(String::as_str) {
                 Some("read") => a.heat = Some(false),
                 Some("write") => a.heat = Some(true),
@@ -949,7 +953,7 @@ fn main() {
                     "sealing-key" => matches!(sub, Some("list" | "rotate")),
                     "data-tls" => matches!(sub, Some("status" | "set")),
                     "dataset" => matches!(sub, Some("list" | "get" | "set" | "inherit")),
-                    "pg" => matches!(sub, Some("promote")),
+                    "pg" => matches!(sub, Some("promote" | "objects")),
                     "member" => matches!(sub, Some("list" | "add" | "remove")),
                     "snapshot" => matches!(
                         sub,
@@ -1109,6 +1113,11 @@ fn main() {
         Some(0) => usage(),
         Some(secs) => TIMEOUT
             .set(Duration::from_secs(secs.into()))
+            .expect("set once"),
+        // The members are asked as it waits: a minute, or the hour a deep
+        // read of a large PG may take (#535).
+        None if cmd == "pg objects" => TIMEOUT
+            .set(Duration::from_secs(if a.deep { 3600 } else { 60 }))
             .expect("set once"),
         None => {}
     }
@@ -1355,7 +1364,8 @@ fn main() {
     );
     // The data path's commands: --map instead of the API, if given.
     let data_path = matches!(cmd.as_str(), "write-volume" | "read-volume");
-    if ((a.offset != 0) && !data_path) || (a.sparse && cmd != "write-volume") {
+    if ((a.offset != 0) && !data_path && cmd != "pg objects") || (a.sparse && cmd != "write-volume")
+    {
         usage();
     }
     // A trashed snapshot, or the volume when there's no epoch.
@@ -1371,12 +1381,15 @@ fn main() {
     if (needs_epoch != a.epoch.is_some() && !may_epoch)
         || ((a.grace.is_some() || a.on_full.is_some()) && cmd != "trash settings")
         || ((a.since.is_some() || a.principal.is_some() || a.op.is_some()) && cmd != "audit list")
-        || (a.limit.is_some() && !matches!(cmd.as_str(), "audit list" | "top-volumes"))
+        || (a.limit.is_some()
+            && !matches!(cmd.as_str(), "audit list" | "top-volumes" | "pg objects"))
         || (a.heat.is_some() && cmd != "pg-grid")
         || (a.heat.is_some() && a.usage)
         || (a.overdue && cmd != "scrub pgs")
+        || (a.differing && cmd != "pg objects")
+        || (cmd == "pg objects" && (a.pool.is_none() || a.pg.is_none()))
         || (cmd == "scrub pgs" && a.pool.is_none())
-        || (a.deep && cmd != "scrub start")
+        || (a.deep && !matches!(cmd.as_str(), "scrub start" | "pg objects"))
         || (cmd == "scrub start" && a.pool.is_none())
         || (a.pg_list.len() > 1 && cmd != "scrub start")
         || (a.retention_days.is_some() && cmd != "audit settings")
@@ -3151,6 +3164,40 @@ where
                 t
             });
             Next::Exit(0)
+        }
+        // #535: reads only; admin or mgmt, and audited.
+        "pg objects" => {
+            let (pool, pg) = (
+                a.pool.expect("checked with the arguments"),
+                a.pg.expect("checked with the arguments"),
+            );
+            let r = client
+                .list_pg_objects(pb::ListPgObjectsRequest {
+                    pool,
+                    pg,
+                    differing: a.differing,
+                    deep: a.deep,
+                    offset: u32::try_from(a.offset).unwrap_or(u32::MAX),
+                    limit: a.limit.unwrap_or(0),
+                    ..Default::default()
+                })
+                .await;
+            let r = match r {
+                Ok(r) => r.into_owned(),
+                Err(e)
+                    if matches!(
+                        e.code,
+                        connectrpc::ErrorCode::NotFound | connectrpc::ErrorCode::InvalidArgument
+                    ) =>
+                {
+                    eprintln!("hsctl: {}", e.message.as_deref().unwrap_or("refused"));
+                    return Ok(Next::Exit(1));
+                }
+                Err(e) => return Err(e),
+            };
+            show(a, &r, || hyperstor_ctl::pg_objects_text(pool, pg, &r));
+            // Exit 1 when copies differ, as status does for a warning.
+            Next::Exit(if r.differing > 0 { 1 } else { 0 })
         }
         // D359: gives up what the lost copies acknowledged, so only with
         // --force; --dry-run first says what each member holds.

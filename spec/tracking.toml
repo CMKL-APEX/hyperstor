@@ -570,6 +570,17 @@ tests = [
 ]
 
 [[milestone.item]]
+what = "A PG's objects listed copy by copy: hsctl pg objects, the cluster API and the web UI"
+spec = ["28-scrub.md §31.8", "I502"]
+status = "done"
+tests = [
+    "hyperstor_meta::tests::copies_are_compared_object_by_object",
+    "hyperstor_ctl::tests::pg_objects_read_plainly",
+    "manage::a_pgs_objects_are_listed_copy_by_copy",
+    "browser::a_pg_s_objects_are_listed_copy_by_copy",
+]
+
+[[milestone.item]]
 what = "Promoting a live member of a PG whose copies are lost"
 spec = ["09-replication.md §15", "D359", "I435"]
 status = "done"
@@ -971,7 +982,7 @@ title = "RDMA over RoCEv2 and InfiniBand"
 
 [[milestone.item]]
 what = "One transport layer: a `Transport` trait in the reactor, with TCP (io_uring sockets) behind it first"
-spec = ["13-protocol.md §13.2", "D30", "I502"]
+spec = ["13-protocol.md §13.2", "D30", "I503"]
 status = "done"
 tests = [
     "hyperstor_rpc::transport::tests::tcp_carries_frames_whole_and_in_order",
@@ -980,7 +991,7 @@ tests = [
 
 [[milestone.item]]
 what = "A verbs module on rdma-core (devices, protection domains, completion queues polled by the reactor, RC queue pairs), in a small FFI module"
-spec = ["13-protocol.md §13.2", "D30", "I503"]
+spec = ["13-protocol.md §13.2", "D30", "I504"]
 status = "done"
 tests = [
     "hyperstor_rpc::verbs::tests::chunks_are_put_back_into_their_frame",
@@ -991,7 +1002,7 @@ tests = [
 
 [[milestone.item]]
 what = "Connection setup over the authenticated TCP session: queue pair numbers, GIDs and credits exchanged, the session kept for a clean close and a dead peer"
-spec = ["13-protocol.md §13.2", "D25", "I504"]
+spec = ["13-protocol.md §13.2", "D25", "I505"]
 status = "done"
 tests = [
     "hyperstor_rpc::rdma_tests::a_data_session_moves_to_rdma_when_both_ends_can",
@@ -1001,7 +1012,7 @@ tests = [
 
 [[milestone.item]]
 what = "A shared receive queue per reactor, and flow control by credits returned in every reply"
-spec = ["13-protocol.md §13.2", "I504"]
+spec = ["13-protocol.md §13.2", "I505"]
 status = "partial"
 
 [[milestone.item]]
