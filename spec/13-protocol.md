@@ -56,6 +56,17 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   `ForgetReads`, all decided by the primary and never sent to replicas.
   Sent only to a peer of version 13; `ForgetReads` is left out for an
   older primary, which served no timestamped reads.
+- **Sessions moved to RDMA** (version 14, I505). `StartRdma`, once the
+  session is set up (`Hello`, and TLS where the cluster has it) and
+  before any request, to a storage node of version 14: the caller's
+  queue pair number, first packet number, LID and GID, the chunks it
+  lets the answerer have outstanding, and the largest chunk it takes.
+  Answered `StartRdmaOk` with the answerer's own, after which frames
+  both ways go by the queue pairs (§13.2) and the connection stays
+  open, idle; or `Error`, after which they go on as before. A session
+  that stays encrypted isn't moved: a queue pair's bytes aren't
+  encrypted (D405). The map service answers `Error` and never asks:
+  control traffic stays on TCP (D206).
 - **Capabilities** (version 7, D363, D371, I442). `Capability { sealed }`,
   after `Hello` and `Host`: a sealed capability the connection keeps,
   answered `Noted`, or `Error` with `Denied` (code 14) and why it doesn't

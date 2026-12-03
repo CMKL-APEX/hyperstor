@@ -37,7 +37,7 @@ mod shard_cell;
 pub mod space;
 use shard_cell::ReadKind;
 
-use hyperstor_client::rpc::{CALL_TIMEOUT, Conn, Frame, counter_of, read_request, writer};
+use hyperstor_client::rpc::{CALL_TIMEOUT, Conn, Frame, Link, Transport};
 use hyperstor_client::volume::{
     DELEGATES_ATTR, Holder, LEASE_ATTR, decode_delegates, decode_holder, encode_delegates,
     encode_holder, header_deleting, header_project, header_tenant, header_version,
@@ -2329,7 +2329,7 @@ impl ShardState {
         let c = self
             .peers
             .get_with(addr, |addr| async move {
-                let (c, _) = Conn::open(
+                let (c, _) = Conn::open_data(
                     addr,
                     hyperstor_client::rpc::CONNECT_TIMEOUT,
                     &hello,
@@ -2571,8 +2571,13 @@ impl ShardState {
 
     async fn serve(self: Rc<Self>, s: TcpStream) {
         let s = Rc::new(s);
-        let (tx, rx) = channel::<Frame>();
-        spawn(writer(s.clone(), rx));
+        // What carries the session's frames (13-protocol.md §13.2): the
+        // connection itself. `s` stays the session's connection, for its
+        // handshakes, its addresses and its end.
+        let mut link = Link::tcp(s.clone());
+        let (mut tx, rx) = channel::<Frame>();
+        let out = link.clone();
+        spawn(async move { out.write_from(rx).await });
         // The client instance named at `Hello`; 0 for peers, which don't
         // send one and are never blocklisted.
         let mut instance = 0;
@@ -2592,10 +2597,9 @@ impl ShardState {
         let mut counted = false;
         // Counted and logged once it is refused something (D377).
         let mut refused = false;
-        let counter = counter_of(&s);
         loop {
-            let Ok((h, msg, payload)) = read_request(&s, counter.as_deref()).await else {
-                let _ = s.shutdown();
+            let Ok((h, msg, payload)) = link.read_request().await else {
+                link.shutdown();
                 return;
             };
             // An older build can't decode a kind it doesn't know, and
@@ -2781,6 +2785,53 @@ impl ShardState {
                                 self.me,
                                 s.peer_addr().map_or("?".into(), |a| a.to_string())
                             );
+                            let _ = s.shutdown();
+                            return;
+                        }
+                    }
+                }
+                Msg::StartRdma {
+                    qpn,
+                    psn,
+                    lid,
+                    gid,
+                    window,
+                    chunk,
+                } => {
+                    let theirs = hyperstor_client::rpc::verbs::Params {
+                        qpn,
+                        psn,
+                        lid,
+                        gid,
+                        window,
+                        chunk,
+                    };
+                    let no = err(
+                        Code::Invalid,
+                        &self.map(),
+                        "this node keeps the session on its connection: it has no RDMA there, or the session is encrypted",
+                    );
+                    // A session that stays encrypted stays where it is: a
+                    // queue pair's bytes aren't (D405).
+                    let allowed = !peer.as_ref().is_some_and(|p| p.encrypted);
+                    let answered = hyperstor_client::rpc::answer_start_rdma(
+                        &s, &tx, h.req, theirs, allowed, no,
+                    )
+                    .await;
+                    match answered {
+                        // The session's frames come and go by the queue
+                        // pair from here (13-protocol.md §13.2): replies
+                        // get a new queue and its writer, and the
+                        // connection's writer ends with the old one.
+                        Ok(Some(moved)) => {
+                            let (moved_tx, moved_rx) = channel::<Frame>();
+                            let out = moved.clone();
+                            spawn(async move { out.write_from(moved_rx).await });
+                            tx = moved_tx;
+                            link = moved;
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
                             let _ = s.shutdown();
                             return;
                         }

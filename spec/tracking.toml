@@ -982,23 +982,38 @@ title = "RDMA over RoCEv2 and InfiniBand"
 
 [[milestone.item]]
 what = "One transport layer: a `Transport` trait in the reactor, with TCP (io_uring sockets) behind it first"
-spec = ["13-protocol.md §13.2", "D30"]
-status = "planned"
+spec = ["13-protocol.md §13.2", "D30", "I503"]
+status = "done"
+tests = [
+    "hyperstor_rpc::transport::tests::tcp_carries_frames_whole_and_in_order",
+    "hyperstor_rpc::transport::tests::a_shut_down_session_fails_its_reads_and_ends_its_writer",
+]
 
 [[milestone.item]]
 what = "A verbs module on rdma-core (devices, protection domains, completion queues polled by the reactor, RC queue pairs), in a small FFI module"
-spec = ["13-protocol.md §13.2", "D30"]
-status = "planned"
+spec = ["13-protocol.md §13.2", "D30", "I504"]
+status = "done"
+tests = [
+    "hyperstor_rpc::verbs::tests::chunks_are_put_back_into_their_frame",
+    "hyperstor_rpc::verbs::tests::chunks_that_are_no_frame_are_refused",
+    "hyperstor_rpc::verbs::tests::a_frame_takes_the_chunks_its_bytes_need",
+    "hyperstor_rpc::transport::tests::verbs_carry_frames_whole_and_in_order",
+]
 
 [[milestone.item]]
 what = "Connection setup over the authenticated TCP session: queue pair numbers, GIDs and credits exchanged, the session kept for a clean close and a dead peer"
-spec = ["13-protocol.md §13.2", "D25"]
-status = "planned"
+spec = ["13-protocol.md §13.2", "D25", "I505"]
+status = "done"
+tests = [
+    "hyperstor_rpc::rdma_tests::a_data_session_moves_to_rdma_when_both_ends_can",
+    "hyperstor_rpc::rdma_tests::a_session_stays_on_tcp_when_an_end_cannot_or_will_not_move",
+    "hyperstor_rpc::transport::tests::a_shut_down_verbs_session_fails_its_reads_and_ends_its_writer",
+]
 
 [[milestone.item]]
 what = "A shared receive queue per reactor, and flow control by credits returned in every reply"
-spec = ["13-protocol.md §13.2"]
-status = "planned"
+spec = ["13-protocol.md §13.2", "I505"]
+status = "partial"
 
 [[milestone.item]]
 what = "Payloads: inline SENDs for small messages, headers from registered buffers, data by RDMA reads and writes that only the server starts; no server rkey leaves the server"

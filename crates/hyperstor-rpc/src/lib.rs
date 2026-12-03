@@ -12,6 +12,8 @@
 
 pub mod ktls;
 pub mod tls;
+pub mod transport;
+pub mod verbs;
 
 /// A data-path peer's identity, from its certificate.
 pub use hyperstor_pki::Identity;
@@ -31,6 +33,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 use thiserror::Error;
+pub use transport::{Link, Transport};
 
 /// How long a connect may take before it fails.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -151,7 +154,8 @@ type Queued = Option<(
 )>;
 
 struct Inner {
-    sock: Rc<TcpStream>,
+    /// What carries the session's frames since its preamble.
+    link: Link,
     out: Sender<Frame>,
     pending: RefCell<HashMap<u64, OneSender<Result<Reply, RpcError>>>>,
     next: Cell<u64>,
@@ -320,6 +324,43 @@ pub async fn answer_start_tls(
     }))
 }
 
+/// Answers a `StartRdma` (request `req`, the caller's `theirs`) on a
+/// storage node's served connection `s`, whose replies go through `tx`
+/// to its TCP transport's writer. Where this end can
+/// ([`verbs::prepare`]) and `allowed`: `StartRdmaOk`, then, once it is on
+/// the socket, the session's new transport, which the caller's next
+/// frames come by; whoever calls this starts its writer and sends
+/// nothing more through `tx`. Otherwise `refusal` and None: frames go on
+/// as before.
+///
+/// The caller sends nothing after its request until it has the answer,
+/// and this end's queue pair is connected before the answer leaves, so
+/// the caller's first chunk finds it ready.
+pub async fn answer_start_rdma(
+    s: &Rc<TcpStream>,
+    tx: &Sender<Frame>,
+    req: u64,
+    theirs: verbs::Params,
+    allowed: bool,
+    refusal: Msg,
+) -> Result<Option<Link>, RpcError> {
+    let made = allowed.then(|| verbs::prepare(s, true)).flatten();
+    let connected =
+        made.and_then(|(pending, mine)| Some((verbs::connect(pending, &theirs).ok()?, mine)));
+    let Some((v, mine)) = connected else {
+        let _ = tx.send(Frame::new(req, &refusal, &[]));
+        return Ok(None);
+    };
+    let (flushed, wait) = oneshot();
+    if tx.send(Frame::new(req, &mine.ok(), &[])).is_err()
+        || tx.send(Frame::barrier(flushed)).is_err()
+        || wait.recv().await.is_none()
+    {
+        return Err(RpcError::Closed);
+    }
+    Ok(Some(Link::Verbs(v)))
+}
+
 /// Hands a kept session to kernel TLS (D407).
 fn encrypt_kept(s: &TcpStream, kept: &tls::Kept) -> Result<(), RpcError> {
     use std::os::fd::AsRawFd;
@@ -421,7 +462,7 @@ pub async fn read_request(
 
 /// A payload as read: other frames keep plain vectors, which cost no
 /// allocation of an [`IoBuf`] when they are replies or empty.
-enum Got {
+pub(crate) enum Got {
     Vec(Vec<u8>),
     Aligned(IoBuf),
 }
@@ -562,7 +603,7 @@ impl Conn {
             Ok(r) => r.map_err(|e| RpcError::Io(e.to_string()))?,
             Err(_) => return Err(RpcError::Timeout),
         };
-        Ok(Self::run_on(s, addr))
+        Ok(Self::run_on(Link::tcp(Rc::new(s)), addr))
     }
 
     /// Connects to `addr`, says `hello`, and, with `tls`, starts TLS when
@@ -581,20 +622,35 @@ impl Conn {
         hello: &Msg,
         tls: Option<&CallerTls>,
     ) -> Result<(Conn, Msg), RpcError> {
-        Self::open_capped(addr, limit, hello, tls, u16::MAX).await
+        Self::open_capped(addr, limit, hello, tls, u16::MAX, false).await
+    }
+
+    /// [`Conn::open`] for a session that carries data: once it is set
+    /// up, its frames move to RDMA where both ends can
+    /// ([`verbs::prepare`], 13-protocol.md §13.2) and the answerer agrees;
+    /// otherwise they go on over TCP. A session that stays encrypted
+    /// stays where it is: a queue pair's bytes aren't (D405).
+    pub async fn open_data(
+        addr: SocketAddr,
+        limit: Duration,
+        hello: &Msg,
+        tls: Option<&CallerTls>,
+    ) -> Result<(Conn, Msg), RpcError> {
+        Self::open_capped(addr, limit, hello, tls, u16::MAX, true).await
     }
 
     /// [`Conn::open`] as a caller of protocol `cap` would: its tests
-    /// play callers of older builds.
+    /// play callers of older builds. `rdma`: [`Conn::open_data`].
     async fn open_capped(
         addr: SocketAddr,
         limit: Duration,
         hello: &Msg,
         tls: Option<&CallerTls>,
         cap: u16,
+        rdma: bool,
     ) -> Result<(Conn, Msg), RpcError> {
         let s = match hyperstor_reactor::time::timeout(limit, TcpStream::connect(addr)).await {
-            Ok(r) => r.map_err(|e| RpcError::Io(e.to_string()))?,
+            Ok(r) => Rc::new(r.map_err(|e| RpcError::Io(e.to_string()))?),
             Err(_) => return Err(RpcError::Timeout),
         };
         let counter = counter_of(&s);
@@ -670,14 +726,31 @@ impl Conn {
                     return Err(refused("speaks a protocol from before TLS"));
                 }
             }
-            Ok((version, peer, encrypted, answer))
+            let mut link = None;
+            if rdma
+                && version >= hyperstor_proto::RDMA_VERSION
+                && !encrypted
+                && let Some((pending, mine)) = verbs::prepare(&s, false)
+            {
+                ask(&mine.ask())
+                    .await
+                    .0
+                    .map_err(|e| RpcError::Io(e.to_string()))?;
+                // Anything else is a refusal: the queue pair is dropped
+                // and frames go on as before.
+                let answer = read_frame_counted(&s, counter.as_deref()).await?.1;
+                if let Some(theirs) = verbs::Params::answered(&answer) {
+                    link = Some(Link::Verbs(verbs::connect(pending, &theirs)?));
+                }
+            }
+            Ok((version, peer, encrypted, answer, link))
         };
-        let (version, peer, encrypted, answer) =
+        let (version, peer, encrypted, answer, link) =
             match hyperstor_reactor::time::timeout(CALL_TIMEOUT, preamble).await {
                 Ok(r) => r?,
                 Err(_) => return Err(RpcError::Timeout),
             };
-        let c = Self::run_on(s, addr);
+        let c = Self::run_on(link.unwrap_or_else(|| Link::tcp(s)), addr);
         c.set_version(version);
         *c.inner.peer.borrow_mut() = peer;
         c.inner.encrypted.set(encrypted);
@@ -707,12 +780,11 @@ impl Conn {
             .is_some_and(|p| revoked(&p.serial, &p.who.uri(), p.issued_unix))
     }
 
-    /// Starts the connection's tasks on a connected socket.
-    fn run_on(s: TcpStream, addr: SocketAddr) -> Conn {
-        let s = Rc::new(s);
+    /// Starts the connection's tasks on a session's transport.
+    fn run_on(link: Link, addr: SocketAddr) -> Conn {
         let (tx, rx) = channel();
         let inner = Rc::new(Inner {
-            sock: s.clone(),
+            link: link.clone(),
             out: tx,
             pending: RefCell::new(HashMap::new()),
             next: Cell::new(1),
@@ -721,12 +793,12 @@ impl Conn {
             peer: RefCell::new(None),
             encrypted: Cell::new(false),
         });
-        spawn(writer(s.clone(), rx));
+        let out = link.clone();
+        spawn(async move { out.write_from(rx).await });
         let rd = inner.clone();
-        let counter = counter_of(&s);
         spawn(async move {
             let err = loop {
-                match read_frame_counted(&s, counter.as_deref()).await {
+                match link.read_frame().await {
                     Ok((h, msg, payload)) => {
                         if let Some(tx) = rd.pending.borrow_mut().remove(&h.req) {
                             let _ = tx.send(Ok((msg, payload)));
@@ -736,7 +808,7 @@ impl Conn {
                 }
             };
             rd.dead.set(true);
-            let _ = s.shutdown();
+            link.shutdown();
             for (_, tx) in rd.pending.borrow_mut().drain() {
                 let _ = tx.send(Err(err.clone()));
             }
@@ -746,6 +818,12 @@ impl Conn {
 
     pub fn is_dead(&self) -> bool {
         self.inner.dead.get()
+    }
+
+    /// What carries the session's frames: `tcp` or `ib`, as a network
+    /// lists its transports in the map (13-protocol.md §13.2).
+    pub fn transport(&self) -> &'static str {
+        self.inner.link.name()
     }
 
     /// The protocol version the peer answered in `HelloOk`, which says what
@@ -768,7 +846,7 @@ impl Conn {
     /// fails every outstanding call and the next caller connects afresh.
     pub fn kill(&self) {
         self.inner.dead.set(true);
-        let _ = self.inner.sock.shutdown();
+        self.inner.link.shutdown();
     }
 
     /// Queues a request; its number and the receiver of its answer, or
@@ -1079,6 +1157,137 @@ mod tests {
             let r = Conn::connect(addr).await;
             assert!(r.is_err(), "{:?}", r.as_ref().map(|c| c.addr));
             assert!(t.elapsed() <= CONNECT_TIMEOUT + Duration::from_secs(1));
+        });
+    }
+}
+
+#[cfg(test)]
+mod rdma_tests {
+    use super::*;
+    use hyperstor_reactor::block_on;
+    use hyperstor_reactor::net::TcpListener;
+
+    /// A storage node, as far as a session's start goes: `Hello`,
+    /// `StartRdma` (answered if `agrees`), then pings echoed with their
+    /// payload. Says by which transport each ping came.
+    async fn node(l: TcpListener, agrees: bool, came: Sender<&'static str>) {
+        let s = Rc::new(l.accept().await.unwrap().0);
+        let mut link = Link::tcp(s.clone());
+        let (mut tx, rx) = channel::<Frame>();
+        let out = link.clone();
+        spawn(async move { out.write_from(rx).await });
+        while let Ok((h, msg, payload)) = link.read_request().await {
+            match msg {
+                Msg::Hello { .. } => {
+                    let ok = Msg::HelloOk {
+                        version: hyperstor_proto::VERSION,
+                        node: 1,
+                        map_epoch: 1,
+                    };
+                    tx.send(Frame::new(h.req, &ok, &[])).unwrap();
+                }
+                Msg::StartRdma { .. } => {
+                    let no = Msg::Error {
+                        code: hyperstor_proto::Code::Invalid,
+                        map_epoch: 1,
+                        detail: "no".into(),
+                    };
+                    let theirs = verbs::Params::asked(&msg).unwrap();
+                    let moved = answer_start_rdma(&s, &tx, h.req, theirs, agrees, no).await;
+                    if let Some(moved) = moved.unwrap() {
+                        let (moved_tx, moved_rx) = channel::<Frame>();
+                        let out = moved.clone();
+                        spawn(async move { out.write_from(moved_rx).await });
+                        tx = moved_tx;
+                        link = moved;
+                    }
+                }
+                _ => {
+                    came.send(link.name()).unwrap();
+                    tx.send(Frame::owned(h.req, &Msg::Pong, payload.into_vec()))
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    fn hello() -> Msg {
+        Msg::Hello {
+            min_version: hyperstor_proto::OLDEST_VERSION,
+            max_version: hyperstor_proto::VERSION,
+            id: 5,
+            instance: 6,
+        }
+    }
+
+    /// A session opened for data moves to RDMA when the answerer agrees:
+    /// its calls and their answers, small and of many chunks, then go by
+    /// the queue pairs, and killing it ends the answerer's end too.
+    #[test]
+    fn a_data_session_moves_to_rdma_when_both_ends_can() {
+        block_on(async {
+            let Some((name, port)) = verbs::any_device() else {
+                return eprintln!("skipped: no InfiniBand port that is up on this host");
+            };
+            verbs::set_enabled(true);
+            verbs::use_device(Some((&name, port)));
+            let l = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = l.local_addr().unwrap();
+            let (came, mut by) = channel();
+            let served = spawn(node(l, true, came));
+            let (c, answer) = Conn::open_data(addr, CONNECT_TIMEOUT, &hello(), None)
+                .await
+                .unwrap();
+            assert!(matches!(answer, Msg::HelloOk { .. }));
+            assert_eq!(c.transport(), "ib");
+            let big: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8).collect();
+            for payload in [&b"ping"[..], &big[..], &[][..]] {
+                let (msg, back) = c.call(&Msg::Ping, payload).await.unwrap();
+                assert_eq!(msg, Msg::Pong);
+                assert_eq!(back, payload);
+                assert_eq!(by.recv().await, Some("ib"));
+            }
+            // Many at once: more chunks than the window.
+            let calls: Vec<_> = (0..500)
+                .map(|_| c.start(&Msg::Ping, &big[..5000]))
+                .collect();
+            for call in calls {
+                assert_eq!(call.await.unwrap().1, &big[..5000]);
+            }
+            c.kill();
+            served.await;
+            assert_eq!(c.call(&Msg::Ping, &[]).await, Err(RpcError::Closed));
+        });
+    }
+
+    /// A session whose answerer doesn't agree, or whose caller has no
+    /// RDMA where its connection is, goes on over TCP; so does one that
+    /// wasn't opened for data.
+    #[test]
+    fn a_session_stays_on_tcp_when_an_end_cannot_or_will_not_move() {
+        block_on(async {
+            verbs::set_enabled(true);
+            // On a host with a port the caller asks and is refused; on
+            // one without, it doesn't ask.
+            if let Some((name, port)) = verbs::any_device() {
+                verbs::use_device(Some((&name, port)));
+            }
+            for (agrees, data) in [(false, true), (true, false)] {
+                let l = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                let addr = l.local_addr().unwrap();
+                let (came, mut by) = channel();
+                let served = spawn(node(l, agrees, came));
+                let (c, _) = match data {
+                    true => Conn::open_data(addr, CONNECT_TIMEOUT, &hello(), None).await,
+                    false => Conn::open(addr, CONNECT_TIMEOUT, &hello(), None).await,
+                }
+                .unwrap();
+                assert_eq!(c.transport(), "tcp");
+                assert_eq!(c.call(&Msg::Ping, b"x").await.unwrap().1, b"x");
+                assert_eq!(by.recv().await, Some("tcp"));
+                c.kill();
+                served.await;
+            }
         });
     }
 }
