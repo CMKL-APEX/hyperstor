@@ -6789,8 +6789,9 @@ impl ShardState {
     /// so a pass costs about one read of the index. A damaged checkpoint
     /// page is rewritten at once by a checkpoint, so a restart never meets
     /// it; a damaged index page, or one that isn't the page its parent
-    /// names, fails the shard (D268). `every`: the test hook of
-    /// `NodeConfig::scrub_interval`.
+    /// names, is written over from the cache where the cache holds it
+    /// (D453), and otherwise fails the shard (D268). `every`: the test hook
+    /// of `NodeConfig::scrub_interval`.
     async fn checkpoint_scrub(self: Rc<Self>, every: Duration) {
         let mut i = 0usize;
         // The index's pages in this pass, listed as it starts.
@@ -6818,17 +6819,23 @@ impl ShardState {
                 let mut sh = self.shard.get_mut().await;
                 if i < pages {
                     sh.scrub_checkpoint_page(i)
-                        .map(|d| d.then(|| format!("page {i}")))
+                        .map(|d| d.then(|| format!("checkpoint page {i} (D269)")))
                 } else if i < pages + index {
-                    sh.scrub_index_page(i - pages).map(|()| None)
+                    let j = i - pages;
+                    sh.scrub_index_page(j).map(|d| {
+                        d.then(|| {
+                            let pno = sh.index_scrub_list().get(j).map_or(0, |l| l.0);
+                            format!("index page {pno}, from the cache (D453)")
+                        })
+                    })
                 } else {
                     sh.scrub_checkpoint_directory()
-                        .map(|d| d.then(|| "directory".to_string()))
+                        .map(|d| d.then(|| "checkpoint directory (D269)".to_string()))
                 }
             };
             match r {
                 Ok(Some(what)) => eprintln!(
-                    "hyperstord: device {}: checkpoint {what} was damaged; rewrote it (D269)",
+                    "hyperstord: device {}: {what} was damaged; rewrote it",
                     self.me
                 ),
                 Ok(None) => {}

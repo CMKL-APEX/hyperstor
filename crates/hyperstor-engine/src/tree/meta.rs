@@ -926,6 +926,12 @@ impl MetaTree {
     pub fn check_on_device(&mut self, pno: u64, want: Option<u32>) -> Result<(), EngineError> {
         self.cow.check_on_device(pno, want)
     }
+
+    /// Writes page `pno` back to its place from the cache, if the cache
+    /// holds it as its parent names it (D453); whether it did.
+    pub fn rewrite(&mut self, pno: u64, want: Option<u32>) -> Result<bool, EngineError> {
+        self.cow.rewrite(pno, want)
+    }
 }
 
 #[cfg(test)]

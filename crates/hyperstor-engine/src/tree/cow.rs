@@ -78,6 +78,15 @@ impl Cow {
         self.pool.check_on_device(pno, want)
     }
 
+    /// Page `pno` written back to its place from the cache (D453,
+    /// [`Pool::rewrite`]); whether it was.
+    pub fn rewrite(&mut self, pno: u64, want: Option<u32>) -> Result<bool, EngineError> {
+        if self.fresh.contains(&pno) {
+            return Ok(false);
+        }
+        self.pool.rewrite(pno, want)
+    }
+
     /// Whether page `pno` was written since the last checkpoint: changed,
     /// so sealed again at the next one.
     pub fn is_fresh(&self, pno: u64) -> bool {

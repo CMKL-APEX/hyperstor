@@ -1911,7 +1911,7 @@ tests = [
 
 [[milestone.item]]
 what = "Format 6: every link to an index page carries the page's checksum (a Merkle tree): block-map and metadata trees, the bitmap's radix pages and overflow chains; the device flag and superblock; deep scrub of the index; the conversion from formats 3 to 5"
-spec = ["08-engine.md §7.6", "28-scrub.md §31.2", "D452"]
+spec = ["08-engine.md §7.6", "28-scrub.md §31.2", "D452", "D453"]
 status = "done"
 tests = [
     "hyperstor_engine::tree::inner::tests::a_childs_checksum_changes_in_place_and_leaves_the_rest",

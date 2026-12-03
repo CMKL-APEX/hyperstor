@@ -214,6 +214,31 @@ impl Pool {
         }
     }
 
+    /// Writes page `pno` back to its place from the cache, where the cache
+    /// holds it as last written or read and checked, sealed with `want`
+    /// (D453): what deep scrub does for a page it found damaged on the
+    /// device. The bytes are those its parent's record names, so the tree
+    /// doesn't change. Returns whether it was written; not where the page
+    /// isn't cached, or is changed and not yet written.
+    pub fn rewrite(&mut self, pno: u64, want: Option<u32>) -> Result<bool, EngineError> {
+        let Some(&f) = self.table.get(&pno) else {
+            return Ok(false);
+        };
+        let fr = &self.frames[f];
+        if fr.dirty || fr.writing {
+            return Ok(false);
+        }
+        let pg = &fr.buf[..PAGE];
+        if want.is_some_and(|w| page::sealed_with(pg) != w)
+            || page::check(pg, pno, self.seed).is_err()
+        {
+            return Ok(false);
+        }
+        self.dev.write(pno * PAGE as u64, pg)?;
+        self.dev.flush()?;
+        Ok(true)
+    }
+
     /// A new, zeroed page `pno`, dirty: a copy-on-write tree writes each
     /// changed page to a new place. `pno` must not be cached.
     pub fn create(&mut self, pno: u64) -> Result<FrameId, EngineError> {

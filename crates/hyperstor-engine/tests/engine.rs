@@ -2064,14 +2064,20 @@ fn a_format_5_device_converts_to_format_6() {
     assert_eq!(six.stats().index_damage, 0);
 }
 
-/// Deep scrub of the index (D452): an index page whose last write was
-/// lost leaves an older page of the same shard in its place, sealed for
-/// that place. On format 5 deep scrub passes it, as reads would; on format
-/// 6 the checksum its parent records refuses it, and the shard fails
-/// (D268) rather than read stale mappings.
+/// Deep scrub of the index (D452, D453): an index page whose last write
+/// was lost leaves an older page of the same shard in its place, sealed
+/// for that place. On format 5 deep scrub passes it, as reads would. On
+/// format 6 the checksum its parent records refuses it: where the cache
+/// holds the page as its parent names it, scrub writes it back and the
+/// shard goes on; where it doesn't, the shard fails (D268) rather than
+/// read stale mappings.
 #[test]
 fn deep_scrub_finds_a_stale_index_page_only_with_child_checksums() {
-    for (features, six) in [(format_5(), false), (Features::with_tree(), true)] {
+    for (features, six, cached) in [
+        (format_5(), false, true),
+        (Features::with_tree(), true, true),
+        (Features::with_tree(), true, false),
+    ] {
         let (d, mut sh) = dev_with(100_000, features);
         same_writes(&mut [&mut sh], 40, 1500);
         sh.checkpoint().unwrap();
@@ -2089,32 +2095,56 @@ fn deep_scrub_finds_a_stale_index_page_only_with_child_checksums() {
         // More writes, so copy-on-write puts new pages where old ones were.
         same_writes(&mut [&mut sh], 40, 1500);
         sh.checkpoint().unwrap();
-        let n = sh.index_scrub_start().unwrap();
-        let list = sh.index_scrub_list().to_vec();
-        let (i, pno) = list
+        sh.index_scrub_start().unwrap();
+        // A leaf (named, not read, by the listing), so that without the
+        // cache only scrub's own read meets it.
+        let pno = sh
+            .index_scrub_list()
             .iter()
-            .enumerate()
-            .find_map(|(i, l)| {
+            .map(|l| l.0)
+            .find(|&p| {
                 before
-                    .get(&l.0)
-                    .is_some_and(|b| *b != image(l.0))
-                    .then_some((i, l.0))
+                    .get(&p)
+                    .is_some_and(|b| *b != image(p) && b[2] == 1 && image(p)[2] == 1)
             })
-            .expect("a page written again in place of an older one");
-        // Its last write was lost: the older page is still there.
-        d.write(pno * BLOCK as u64, &before[&pno]).unwrap();
-        let r: Result<Vec<()>, _> = (0..n).map(|j| sh.scrub_index_page(j)).collect();
-        if six {
-            let e = r.expect_err("format 6 refuses the stale page");
-            assert!(
-                e.to_string().contains("not the page its parent names"),
-                "page {i}: {e}"
-            );
-            assert_eq!(sh.stats().index_damage, 1);
-            assert!(sh.checkpoint().is_err(), "the shard has failed");
+            .expect("a leaf written again in place of an older one");
+        let good = image(pno);
+        if !cached {
+            // A restart since: opening reads no block-map leaf, so the
+            // node's memory doesn't hold it.
+            drop(sh);
+            d.write(pno * BLOCK as u64, &before[&pno]).unwrap();
+            sh = reopen(&d);
         } else {
-            r.expect("format 5 can't tell the stale page from the right one");
-            assert_eq!(sh.stats().index_damage, 0);
+            // Its last write was lost: the older page is still there.
+            d.write(pno * BLOCK as u64, &before[&pno]).unwrap();
+        }
+        let n = sh.index_scrub_start().unwrap();
+        let r: Result<Vec<bool>, _> = (0..n).map(|j| sh.scrub_index_page(j)).collect();
+        let st = sh.stats();
+        match (six, cached) {
+            (false, _) => {
+                assert!(!r.unwrap().contains(&true), "format 5 can't tell");
+                assert_eq!(st.index_damage, 0);
+            }
+            (true, true) => {
+                assert_eq!(r.unwrap().iter().filter(|&&x| x).count(), 1);
+                assert_eq!((st.index_damage, st.index_rewritten), (1, 1));
+                assert!(image(pno) == good, "written back as its parent names it");
+                sh.checkpoint().expect("the shard goes on");
+                drop(sh);
+                let sh = reopen(&d);
+                sh.check_tree_space().unwrap();
+            }
+            (true, false) => {
+                let e = r.expect_err("format 6 refuses the stale page");
+                assert!(
+                    e.to_string().contains("not the page its parent names"),
+                    "{e}"
+                );
+                assert_eq!((st.index_damage, st.index_rewritten), (1, 0));
+                assert!(sh.checkpoint().is_err(), "the shard has failed");
+            }
         }
     }
 }

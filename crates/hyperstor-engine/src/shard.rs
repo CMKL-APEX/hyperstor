@@ -589,8 +589,11 @@ pub struct ShardStats {
     /// Damaged checkpoint pages and directories found by scrub since
     /// opened, each rewritten by a checkpoint (D269).
     pub checkpoint_damage: u64,
-    /// Index pages deep scrub found damaged, failing the shard (D452).
+    /// Index pages deep scrub found damaged since opened (D452), and of
+    /// them those written over from the cache (D453); the others failed
+    /// the shard.
     pub index_damage: u64,
+    pub index_rewritten: u64,
     /// Freed blocks waiting for a discard, and blocks discarded since
     /// opened (D275).
     pub discard_queued_blocks: u64,
@@ -785,8 +788,10 @@ pub struct Shard {
     index_scrub: Vec<(u64, Option<u32>, bool)>,
     /// Damaged checkpoint pages and directories scrub found (D269).
     checkpoint_damage: u64,
-    /// Index pages deep scrub found damaged (D452).
+    /// Index pages deep scrub found damaged (D452), and of them those it
+    /// wrote over from the cache (D453).
     index_damage: u64,
+    index_rewritten: u64,
     /// Freed blocks to discard (D275); `None`: off.
     discards: Option<Discards>,
     /// Blocks discarded since opened.
@@ -1132,6 +1137,7 @@ impl Shard {
             index_scrub: Vec::new(),
             checkpoint_damage: 0,
             index_damage: 0,
+            index_rewritten: 0,
             discards: None,
             discarded: 0,
             checkpoint_slices: 0,
@@ -3291,9 +3297,20 @@ impl Shard {
     /// How many index pages deep scrub reads in a pass (D452): every page
     /// of the trees, listed now, at the start of a pass, with the checksum
     /// its parent records. 0 for a shard without trees.
+    /// A page the listing reads that isn't the page its parent names
+    /// wasn't cached (else it wouldn't be read), so it can't be rewritten:
+    /// the shard fails (D268).
     pub fn index_scrub_start(&mut self) -> Result<usize, EngineError> {
         self.check()?;
-        self.index_scrub = self.index_links()?;
+        match self.index_links() {
+            Ok(l) => self.index_scrub = l,
+            Err(e @ EngineError::Corrupt(_)) => {
+                self.index_damage += 1;
+                self.poisoned = true;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        }
         Ok(self.index_scrub.len())
     }
 
@@ -3312,29 +3329,40 @@ impl Shard {
     /// the device, past the cache, and checks it against its own checksum
     /// and the one its parent records (D452). One that fails is looked up
     /// again (the trees may have moved on since the list was made) and
-    /// read again; damage that remains fails the shard (D268), whose data
-    /// is rebuilt from the other copies, rather than wait for a read to
-    /// meet it. Past the list, nothing is read. The caller holds the shard
+    /// read again. Damage that remains is written over from the cache
+    /// where the cache holds the page as its parent names it (D453), and
+    /// returns `true`; otherwise it fails the shard (D268), whose data is
+    /// rebuilt from the other copies, rather than wait for a read to meet
+    /// it. Past the list, nothing is read. The caller holds the shard
     /// between commit rounds.
-    pub fn scrub_index_page(&mut self, i: usize) -> Result<(), EngineError> {
+    pub fn scrub_index_page(&mut self, i: usize) -> Result<bool, EngineError> {
         self.check()?;
         let Some(&(pno, want, meta)) = self.index_scrub.get(i) else {
-            return Ok(());
+            return Ok(false);
         };
         if self.check_index_page(pno, want, meta).is_ok() {
-            return Ok(());
+            return Ok(false);
         }
         // Still named so? Changed since the list, it is checked next pass.
         let now = self.index_links()?;
         let Some(&(_, want, meta)) = now.iter().find(|l| l.0 == pno) else {
-            return Ok(());
+            return Ok(false);
         };
-        if let Err(e) = self.check_index_page(pno, want, meta) {
-            self.index_damage += 1;
-            self.poisoned = true;
-            return Err(e);
+        let Err(e) = self.check_index_page(pno, want, meta) else {
+            return Ok(false);
+        };
+        self.index_damage += 1;
+        let rewritten = match (meta, &self.tree, &self.meta) {
+            (false, Some(t), _) => t.get().rewrite(pno, want),
+            (true, _, Some(m)) => m.get().rewrite(pno, want),
+            _ => Ok(false),
+        };
+        if matches!(rewritten, Ok(true)) && self.check_index_page(pno, want, meta).is_ok() {
+            self.index_rewritten += 1;
+            return Ok(true);
         }
-        Ok(())
+        self.poisoned = true;
+        Err(e)
     }
 
     fn check_index_page(&self, pno: u64, want: Option<u32>, meta: bool) -> Result<(), EngineError> {
@@ -4290,6 +4318,7 @@ impl Shard {
             checkpoint_bytes_written: self.ckpt_written,
             checkpoint_damage: self.checkpoint_damage,
             index_damage: self.index_damage,
+            index_rewritten: self.index_rewritten,
             discard_queued_blocks: self.discards.as_ref().map_or(0, |d| {
                 [&d.next, &d.sealing, &d.ready]
                     .iter()

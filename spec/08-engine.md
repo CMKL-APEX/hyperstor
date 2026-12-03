@@ -474,8 +474,11 @@ each choice are in 02-benchmarks.md (2026-11-27 and 2026-11-28) and
     pools, deep scrub lists every index page with the checksum its
     parent records, then reads each from the device, past the cache,
     one at a time spread over the period. A page that fails is looked up
-    again (the trees may have moved on) and read again; damage that
-    remains fails the shard (D268), whose data the other copies rebuild.
+    again (the trees may have moved on) and read again. Damage that
+    remains is written over from the page cache where it holds the page
+    as its parent names it (D453): the same bytes, in the same place, so
+    the tree doesn't change. Without such a copy, the shard fails (D268)
+    and the other copies rebuild its data.
     Before format 6, a tree shard's index pages weren't scrubbed at all:
     D269's read covers paged checkpoints only.
   - **Conversion:** formats 3, 4 and 5 convert as 4 converted to 5
