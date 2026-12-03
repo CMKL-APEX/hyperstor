@@ -5552,7 +5552,9 @@ fn remove_devices(root: &Path, s: &mut Settings, cluster_file: Option<String>, i
 /// certificate `who` in `pki`: `admin`, or a storage-only host's `node`,
 /// D280) and returns its id: through `api`, else through the leader it
 /// names; an address already registered (a run that stopped before
-/// saving) gives that device back.
+/// saving) gives that device back. A change the map service couldn't
+/// confirm yet (`not_published`, a loaded host) is asked again for up to
+/// 30 s: once it is published, the same request answers with its id.
 fn register_device(
     who: &str,
     api: &str,
@@ -5563,7 +5565,11 @@ fn register_device(
 ) -> u32 {
     let read = |f: &str| fs::read_to_string(pki.join(f)).unwrap_or_default();
     let mut api = api.to_string();
-    for _ in 0..2 {
+    let (mut moves, deadline) = (
+        0,
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+    );
+    loop {
         let tls = hyperstor_pki::client_config(
             &read(&format!("{who}.crt")),
             &read(&format!("{who}.key")),
@@ -5584,35 +5590,69 @@ fn register_device(
             Ok(r) => return r.device,
             Err(e) => e,
         };
-        let number_after = |key: &str| -> Option<u32> {
-            let rest = &text[text.find(key)? + key.len()..];
-            rest.split(|c: char| !c.is_ascii_digit())
-                .next()?
-                .parse()
-                .ok()
-        };
-        if let Some(id) = number_after("is already device ")
-            && id / 1000 == n
-        {
-            return id;
-        }
-        // A follower: the leader's map address, and its API on our port.
-        if let Some(leader) = text
-            .split("the leader is ")
-            .nth(1)
-            .and_then(|r| r.split_whitespace().next())
-            .and_then(|a| {
-                a.trim_end_matches([')', '.', ','])
-                    .parse::<std::net::SocketAddr>()
-                    .ok()
-            })
-        {
-            api = std::net::SocketAddr::new(leader.ip(), api_port).to_string();
-            continue;
+        match add_device_answer(&text, n) {
+            AddDeviceAnswer::Device(id) => return id,
+            AddDeviceAnswer::Leader(leader) => {
+                moves += 1;
+                if moves > 2 {
+                    fail("adding the device: the leader kept moving; run it again");
+                }
+                api = std::net::SocketAddr::new(leader.ip(), api_port).to_string();
+                continue;
+            }
+            AddDeviceAnswer::NotYet if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                continue;
+            }
+            AddDeviceAnswer::NotYet | AddDeviceAnswer::Refused => {}
         }
         fail(&format!("adding the device through {api}: {}", text.trim()));
     }
-    fail("adding the device: the leader kept moving; run it again")
+}
+
+/// What an `AddDevice` error says to do.
+#[derive(Debug, PartialEq)]
+enum AddDeviceAnswer {
+    /// The address is already this device of node `n`: a run that stopped
+    /// before saving, or an earlier try published after all.
+    Device(u32),
+    /// A follower: ask the leader at this map address.
+    Leader(std::net::SocketAddr),
+    /// Not confirmed yet (`not_published`): it may commit a moment later
+    /// (#528).
+    NotYet,
+    Refused,
+}
+
+fn add_device_answer(text: &str, n: u32) -> AddDeviceAnswer {
+    let number_after = |key: &str| -> Option<u32> {
+        let rest = &text[text.find(key)? + key.len()..];
+        rest.split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()
+    };
+    if let Some(id) = number_after("is already device ")
+        && id / 1000 == n
+    {
+        return AddDeviceAnswer::Device(id);
+    }
+    if let Some(leader) = text
+        .split("the leader is ")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(|a| {
+            a.trim_end_matches([')', '.', ','])
+                .parse::<std::net::SocketAddr>()
+                .ok()
+        })
+    {
+        return AddDeviceAnswer::Leader(leader);
+    }
+    if text.contains("(not_published)") {
+        return AddDeviceAnswer::NotYet;
+    }
+    AddDeviceAnswer::Refused
 }
 
 /// `--index runs|tree`: whether a device keeps its block maps in an
@@ -6068,6 +6108,40 @@ fn uninstall(root: &Path, real: bool, s: &Settings) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #528: an `AddDevice` the map service couldn't confirm yet is asked
+    /// again, and the answer to that, the device already there, is taken.
+    #[test]
+    fn an_add_device_not_yet_published_is_asked_again() {
+        assert_eq!(
+            add_device_answer(
+                "the change isn't published yet (map epoch 8): the map service can't commit; \
+                 it is published if this member keeps the lead (not_published)",
+                0
+            ),
+            AddDeviceAnswer::NotYet
+        );
+        assert_eq!(
+            add_device_answer("127.0.0.1:9850 is already device 1's address", 0),
+            AddDeviceAnswer::Device(1)
+        );
+        // Another node's device at that address isn't ours to take.
+        assert_eq!(
+            add_device_answer("127.0.0.1:9850 is already device 2001's address", 0),
+            AddDeviceAnswer::Refused
+        );
+        assert_eq!(
+            add_device_answer(
+                "this map service member isn't the leader; the leader is 127.0.0.1:9849 (not_leader)",
+                0
+            ),
+            AddDeviceAnswer::Leader("127.0.0.1:9849".parse().unwrap())
+        );
+        assert_eq!(
+            add_device_answer("no such node 3", 3),
+            AddDeviceAnswer::Refused
+        );
+    }
 
     /// #416: `check --json` names each check and its level, and the worst
     /// level, as tools read them; none found is `ok`.
