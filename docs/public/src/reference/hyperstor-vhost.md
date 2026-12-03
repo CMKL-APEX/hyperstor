@@ -52,6 +52,13 @@ attached here already answers with its socket; one that was taken
 elsewhere (`lost` in `list`, its I/O failing) is let go and attached
 afresh.
 
+`list` waits at most 2 s for each disk's reactor; a disk whose reactor
+doesn't answer in time is listed as `lost`, and the service logs it. A
+queue whose available index is more than a ring ahead of the device
+(the hypervisor's ring and the device's view out of step) is stopped,
+and the service logs `ring N is out of step`: that disk takes no more
+requests until its VM is restarted, and the other disks are unaffected.
+
 `detach` is refused (`busy`) while a hypervisor is connected to the
 volume's socket, so a running VM keeps its disk whoever asks: stop the
 VM first, or pass `--force` (`"force": true`) to cut it off. A

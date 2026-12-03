@@ -1211,3 +1211,46 @@ fn a_disk_is_handed_to_a_migrations_target() {
     src.stop();
     dst.stop();
 }
+
+/// I497: a ring whose available index jumps more than a ring ahead of the
+/// device (the pilot's, after a restart) is stopped, instead of holding
+/// its reactor in `drain` forever: another disk on the same reactor keeps
+/// serving, and `list` answers.
+#[test]
+fn a_ring_out_of_step_stops_without_holding_its_reactor() {
+    let c = Cluster::all_in_one("vhost-step", 3);
+    let (a, b) = (volume(&c, "16M"), volume(&c, "16M"));
+    // One reactor: both disks on it.
+    let svc = Service::start(&c, "vhost-step", &["--cpus", "0"]);
+    let sa = PathBuf::from(svc.attach(&a, "attach")["ok"]["socket"].as_str().unwrap());
+    let sb = PathBuf::from(svc.attach(&b, "attach")["ok"]["socket"].as_str().unwrap());
+    let mut ga = Guest::connect(&sa, true);
+    let mut gb = Guest::connect(&sb, true);
+    let data = pattern(7, 8192);
+    ga.write(0, &data);
+    gb.write(0, &data);
+    ga.jump_avail(Guest::queue_size() + 5);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    // `list` answers, from another thread so that a hang fails the test.
+    let dir = svc.dir.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, Write};
+        let mut s = std::os::unix::net::UnixStream::connect(dir.join("control.sock")).unwrap();
+        writeln!(s, "{}", serde_json::json!({"id": 1, "op": "list"})).unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(s).read_line(&mut line).unwrap();
+        let _ = tx.send(line);
+    });
+    let line = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("list answers while a ring is out of step");
+    let l: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(l["ok"]["disks"].as_array().unwrap().len(), 2, "{l}");
+    // The other disk, on the same reactor, still serves.
+    gb.wait = std::time::Duration::from_secs(10);
+    assert!(gb.read(0, 8192) == data, "the other disk reads back");
+    let more = pattern(8, 4096);
+    gb.write(8192, &more);
+    assert!(gb.read(8192, 4096) == more);
+}
