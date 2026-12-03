@@ -668,10 +668,11 @@ status = "planned"
 
 [[milestone.item]]
 what = "A restarted service keeps its leases; hypervisors reconnect, and requests in flight run again"
-spec = ["11-frontends.md §11.1", "G6", "D143", "D145", "I173", "I174", "I424", "I425"]
+spec = ["11-frontends.md §11.1", "G6", "D143", "D145", "D447", "I173", "I174", "I424", "I425", "I493"]
 status = "done"
 tests = [
     "vhost::a_restarted_service_takes_its_volumes_back",
+    "vhost::a_restart_listens_at_once_and_waits_out_its_own_label",
     "hyperstor_vhost::tests::the_state_file_round_trips_and_bad_ones_say_why",
     "hyperstor_vhost::tests::a_socket_appears_only_once_its_group_can_open_it",
     "hyperstor_vhost::inflight::tests::requests_taken_and_not_answered_are_found_after_a_restart",
@@ -1840,7 +1841,7 @@ tests = [
 
 [[milestone.item]]
 what = "X4: a memory budget with eviction, the head map for long version chains, and the pilot's devices converted"
-spec = ["08-engine.md §7.6", "D415", "D442", "D443", "D445", "D446", "D447", "D448"]
+spec = ["08-engine.md §7.6", "D415", "D442", "D443", "D445", "D446", "D448", "D449"]
 status = "partial"
 tests = [
     "engine::a_small_index_cache_evicts_and_checkpoints_and_loses_nothing",

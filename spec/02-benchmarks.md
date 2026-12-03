@@ -3533,7 +3533,7 @@ batches 8 and 128).
 5. A single 4 KiB write is about even (3,796 against 3,699), and the
    prototype's leaves are twice a real B's, which favours A here.
 
-### Format 5 as built (D446, I493)
+### Format 5 as built (D446, I495)
 
 The same host, drive and command with `HS_BENCH_INDEX=tree4` (format 4)
 and `tree` (format 5, checksums in range entries in the leaves), two

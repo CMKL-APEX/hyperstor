@@ -2105,5 +2105,5 @@ B, keep each range's checksums in its leaf.
 
 | # | Point | Answer | Result |
 |---|---|---|---|
-| 390 | A or B: B (recommended) — with the index eight times its cache, a tenth of the pages for digests, 2.5× the 1 MiB reads and up to 2.2× the batched small writes; even with the index cached, digests 1.5× faster; A keeps the format and spends RAM | B | D446; D447–D448 drafted for review |
+| 390 | A or B: B (recommended) — with the index eight times its cache, a tenth of the pages for digests, 2.5× the 1 MiB reads and up to 2.2× the batched small writes; even with the index cached, digests 1.5× faster; A keeps the format and spends RAM | B | D446; D448 and D449 drafted for review |
 
