@@ -554,7 +554,7 @@ tests = [
 
 [[milestone.item]]
 what = "Scrub"
-spec = ["09-replication.md §8.5", "I58", "I60", "I104", "I105", "D223", "I249", "I253"]
+spec = ["09-replication.md §8.5", "I58", "I60", "I104", "I105", "D223", "I249", "I253", "I500"]
 status = "done"
 tests = [
     "cluster::scrub_repairs_a_copy_the_others_outvote",
@@ -563,7 +563,10 @@ tests = [
     "cluster::scrub_repairs_zeros_where_a_copy_has_holes",
     "cluster::scrub_repairs_an_outvoted_primary_and_reports_what_it_cant",
     "cluster::deep_scrub_finds_a_damaged_block_and_repairs_it",
+    "cluster::deep_scrub_repairs_a_damaged_block_in_a_pool_of_two_copies",
     "hyperstor_daemon::tests::scrub_repairs_only_from_a_majority",
+    "hyperstor_daemon::tests::a_damaged_copy_is_repaired_from_the_sound_ones_without_a_majority",
+    "hyperstor_daemon::tests::an_unresolved_volume_chunk_is_named_by_lineage_and_chunk",
 ]
 
 [[milestone.item]]
@@ -641,11 +644,12 @@ tests = [
 
 [[milestone.item]]
 what = "Reactors per NUMA node: a disk on its guest's node's reactor, its connection and lease moved there"
-spec = ["11-frontends.md §11.1", "D290", "D291", "D292", "G59", "I350", "I357", "I358"]
+spec = ["11-frontends.md §11.1", "D290", "D291", "D292", "G59", "I350", "I357", "I358", "I501"]
 status = "partial"
 tests = [
     "vhost::each_disk_runs_on_its_guests_reactor",
     "vhost::an_unbound_guests_disk_follows_its_pages",
+    "vhost::a_move_that_waits_too_long_answers_each_request_once",
     "hyperstor_vhost::numa::tests::pages_touched_are_found_on_their_node",
     "hyperstor_vhost::numa::tests::the_node_most_pages_are_on_wins",
     "hyperstor_vhost::numa::tests::a_memfds_binding_is_seen_through_another_mapping",
@@ -668,12 +672,13 @@ status = "planned"
 
 [[milestone.item]]
 what = "A restarted service keeps its leases; hypervisors reconnect, and requests in flight run again"
-spec = ["11-frontends.md §11.1", "G6", "D143", "D145", "D447", "I173", "I174", "I424", "I425", "I493"]
+spec = ["11-frontends.md §11.1", "G6", "D143", "D145", "D447", "I173", "I174", "I424", "I425", "I493", "I498"]
 status = "done"
 tests = [
     "vhost::a_restarted_service_takes_its_volumes_back",
     "vhost::a_restart_listens_at_once_and_waits_out_its_own_label",
     "vhost::a_ring_out_of_step_stops_without_holding_its_reactor",
+    "vhost::a_stopping_service_refuses_reconnects_until_the_next_one_listens",
     "hyperstor_vhost::tests::the_state_file_round_trips_and_bad_ones_say_why",
     "hyperstor_vhost::tests::a_socket_appears_only_once_its_group_can_open_it",
     "hyperstor_vhost::inflight::tests::requests_taken_and_not_answered_are_found_after_a_restart",
@@ -966,7 +971,7 @@ title = "RDMA over RoCEv2 and InfiniBand"
 
 [[milestone.item]]
 what = "One transport layer: a `Transport` trait in the reactor, with TCP (io_uring sockets) behind it first"
-spec = ["13-protocol.md §13.2", "D30", "I498"]
+spec = ["13-protocol.md §13.2", "D30", "I502"]
 status = "done"
 tests = [
     "hyperstor_rpc::transport::tests::tcp_carries_frames_whole_and_in_order",
@@ -975,7 +980,7 @@ tests = [
 
 [[milestone.item]]
 what = "A verbs module on rdma-core (devices, protection domains, completion queues polled by the reactor, RC queue pairs), in a small FFI module"
-spec = ["13-protocol.md §13.2", "D30", "I499"]
+spec = ["13-protocol.md §13.2", "D30", "I503"]
 status = "done"
 tests = [
     "hyperstor_rpc::verbs::tests::chunks_are_put_back_into_their_frame",
@@ -986,7 +991,7 @@ tests = [
 
 [[milestone.item]]
 what = "Connection setup over the authenticated TCP session: queue pair numbers, GIDs and credits exchanged, the session kept for a clean close and a dead peer"
-spec = ["13-protocol.md §13.2", "D25", "I500"]
+spec = ["13-protocol.md §13.2", "D25", "I504"]
 status = "done"
 tests = [
     "hyperstor_rpc::rdma_tests::a_data_session_moves_to_rdma_when_both_ends_can",
@@ -996,7 +1001,7 @@ tests = [
 
 [[milestone.item]]
 what = "A shared receive queue per reactor, and flow control by credits returned in every reply"
-spec = ["13-protocol.md §13.2", "I500"]
+spec = ["13-protocol.md §13.2", "I504"]
 status = "partial"
 
 [[milestone.item]]

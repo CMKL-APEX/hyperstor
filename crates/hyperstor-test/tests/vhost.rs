@@ -382,6 +382,61 @@ fn a_restart_listens_at_once_and_waits_out_its_own_label() {
     svc.stop();
 }
 
+/// A stopping service refuses connects before its frontends are cut off
+/// (I498): a hypervisor that reconnects as soon as its connection closes
+/// is refused, and retries until the next process listens, rather than
+/// taken into the old listener's backlog and reset mid-handshake, which
+/// Cloud Hypervisor takes as fatal.
+#[test]
+fn a_stopping_service_refuses_reconnects_until_the_next_one_listens() {
+    use std::os::unix::net::UnixStream;
+    let c = Cluster::all_in_one("vhost-stop", 3);
+    let disks: Vec<String> = (0..4).map(|_| volume(&c, "16M")).collect();
+    let mut svc = Service::start(&c, "vhost-stop", &["--cpus", "0,1,2,3"]);
+    let sockets: Vec<PathBuf> = disks
+        .iter()
+        .map(|v| PathBuf::from(svc.attach(v, "attach")["ok"]["socket"].as_str().unwrap()))
+        .collect();
+    let data = pattern(9, 4096);
+    for round in 0..5 {
+        // Hypervisors with their disks set up and in use.
+        let guests: Vec<Guest> = sockets
+            .iter()
+            .map(|s| {
+                let mut g = Guest::connect(s, true);
+                g.write(0, &data);
+                g
+            })
+            .collect();
+        let fds: Vec<i32> = guests.iter().map(|g| g.socket_fd()).collect();
+        svc.terminate();
+        std::thread::scope(|s| {
+            for (fd, socket) in fds.into_iter().zip(&sockets) {
+                s.spawn(move || {
+                    // Cut off as the service stops; reconnect at once.
+                    assert!(
+                        Guest::hung_up(fd, std::time::Duration::from_secs(20)),
+                        "round {round}: never hung up"
+                    );
+                    match UnixStream::connect(socket) {
+                        Err(e) => assert_eq!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionRefused,
+                            "round {round}: {e}"
+                        ),
+                        Ok(_) => panic!("round {round}: taken by a stopping service"),
+                    }
+                });
+            }
+        });
+        drop(guests);
+        svc.wait_stopped();
+        svc.resume();
+        assert_eq!(svc.listed().len(), disks.len(), "round {round}: taken back");
+    }
+    svc.stop();
+}
+
 /// A detach is refused while a hypervisor is connected (04-decisions.md
 /// D256): the guest keeps its disk. Once the hypervisor hangs up, or with
 /// `force`, it goes.
@@ -706,6 +761,75 @@ fn an_unbound_guests_disk_follows_its_pages() {
     drop(g);
     let d = svc.ctl(serde_json::json!({"id": 2, "op": "detach", "args": {"volume": a}}));
     assert!(d.get("ok").is_some(), "{d}");
+    svc.stop();
+}
+
+/// #531: a move whose requests in flight outlast the park's wait (5 s)
+/// leaves the disk where it is and starts its ring again, without running
+/// those requests a second time from the in-flight buffer: each is
+/// answered once. A second answer is a used entry for a head the guest no
+/// longer has out, which Linux reports as "id N is not a head" and stops
+/// the disk for. Needs two NUMA nodes.
+#[test]
+fn a_move_that_waits_too_long_answers_each_request_once() {
+    let nodes = nodes();
+    let (Some(first), Some(last)) = (nodes.first(), nodes.last()) else {
+        return;
+    };
+    if first.0 == last.0 {
+        eprintln!("one NUMA node: nothing to move between");
+        return;
+    }
+    let mut c = Cluster::all_in_one("vhost-park", 3);
+    let a = volume(&c, "16M");
+    let cpus = format!("{},{}", last.1, first.1);
+    let svc = Service::start(&c, "vhost-park", &["--cpus", &cpus, "--hold-outage", "120"]);
+    let sa = PathBuf::from(svc.attach(&a, "attach")["ok"]["socket"].as_str().unwrap());
+    // Its memory on the last node, its disk on the first node's reactor.
+    pin(last.1);
+    let mut g = Guest::connect_touched(&sa, true);
+    assert!(
+        g.inflight.is_some(),
+        "the service offers in-flight tracking"
+    );
+    g.wait = std::time::Duration::from_secs(60);
+    let reactor = || {
+        let r = svc.ctl(serde_json::json!({"id": 1, "op": "list"}));
+        r["ok"]["disks"][0]["reactor"].as_u64().unwrap()
+    };
+    assert_eq!(reactor(), 1, "unbound: the least loaded");
+    // Its first requests, writes, are held while the storage nodes are
+    // away, as they restart in a roll. Their pages (64, past the 32 a
+    // move needs to see, D292), read as each was taken, ask for a move,
+    // which waits for them past its 5 s and gives up.
+    let data: Vec<Vec<u8>> = (0..4).map(|k| pattern(10 + k, 64 << 10)).collect();
+    let writes: Vec<(u64, &[u8])> = data
+        .iter()
+        .enumerate()
+        .map(|(k, d)| ((k as u64) << 16, &d[..]))
+        .collect();
+    for n in 0..3 {
+        c.kill_node(n);
+    }
+    let statuses = std::thread::scope(|s| {
+        let w = s.spawn(|| g.write_together(&writes));
+        std::thread::sleep(std::time::Duration::from_secs(9));
+        for n in 0..3 {
+            c.start_node(n);
+        }
+        w.join().unwrap()
+    });
+    assert_eq!(statuses, vec![S_OK; 4]);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert_eq!(g.used_idx(), g.avail_idx(), "each write answered once");
+    assert_eq!(reactor(), 1, "the move gave up");
+    for (k, d) in data.iter().enumerate() {
+        assert!(g.read((k as u64) << 16, d.len() as u32) == *d, "write {k}");
+    }
+    // The ring goes on.
+    g.write(0, &pattern(4, 4096));
+    assert!(g.read(0, 4096) == pattern(4, 4096));
+    drop(g);
     svc.stop();
 }
 

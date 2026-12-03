@@ -13,7 +13,9 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
-use vhost::vhost_user::message::{VhostUserConfigFlags, VhostUserProtocolFeatures};
+use vhost::vhost_user::message::{
+    VhostUserConfigFlags, VhostUserInflight, VhostUserProtocolFeatures,
+};
 use vhost::vhost_user::{Frontend, VhostUserFrontend};
 use vhost::{VhostBackend, VhostUserDirtyLogRegion, VhostUserMemoryRegionInfo, VringConfigData};
 use vm_memory::{Bytes, FileOffset, GuestAddress, GuestMemoryMmap, GuestRegionMmap, MmapRegion};
@@ -79,8 +81,18 @@ impl Service {
 
     /// Stops it with SIGTERM, keeping its directory (and state file).
     pub fn pause(&mut self) {
+        self.terminate();
+        self.wait_stopped();
+    }
+
+    /// Sends SIGTERM without waiting for it to exit.
+    pub fn terminate(&self) {
         // SAFETY: kill on our own child's pid.
         unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+    }
+
+    /// Waits for it to exit after [`Service::terminate`].
+    pub fn wait_stopped(&mut self) {
         let st = self.child.wait().unwrap();
         assert!(st.success(), "hyperstor-vhost exited with {st}");
     }
@@ -171,9 +183,30 @@ pub struct Guest {
     /// within this long; [`Guest::late_kicks`] counts those.
     pub kick_after: Option<Duration>,
     pub late_kicks: u32,
+    /// The in-flight buffer the service gave (D145), kept as a hypervisor
+    /// keeps it across the service's restarts.
+    pub inflight: Option<File>,
 }
 
 impl Guest {
+    /// The connection's socket, to watch for the service hanging up.
+    pub fn socket_fd(&self) -> i32 {
+        self.front.as_raw_fd()
+    }
+
+    /// Waits up to `limit` for the service to hang up on socket `fd`
+    /// ([`Guest::socket_fd`]); whether it did.
+    pub fn hung_up(fd: i32, limit: Duration) -> bool {
+        let mut p = libc::pollfd {
+            fd,
+            events: libc::POLLRDHUP,
+            revents: 0,
+        };
+        // SAFETY: one pollfd on the stack, for a socket the caller holds.
+        let n = unsafe { libc::poll(&mut p, 1, limit.as_millis() as i32) };
+        n == 1 && p.revents & (libc::POLLRDHUP | libc::POLLHUP) != 0
+    }
+
     /// Connects and sets up queue 0, with or without `EVENT_IDX`.
     pub fn connect(socket: &Path, event_idx: bool) -> Guest {
         Self::connect_bound(socket, event_idx, None)
@@ -252,7 +285,8 @@ impl Guest {
                 VhostUserProtocolFeatures::MQ
                     | VhostUserProtocolFeatures::CONFIG
                     | VhostUserProtocolFeatures::REPLY_ACK
-                    | (pf & VhostUserProtocolFeatures::LOG_SHMFD),
+                    | (pf & VhostUserProtocolFeatures::LOG_SHMFD)
+                    | (pf & VhostUserProtocolFeatures::INFLIGHT_SHMFD),
             )
             .unwrap();
         assert!(front.get_queue_num().unwrap() >= 1);
@@ -269,6 +303,21 @@ impl Guest {
             }])
             .unwrap();
         front.set_vring_num(0, QSIZE).unwrap();
+        // In-flight tracking when offered, as Cloud Hypervisor and QEMU
+        // take it: asked for, then handed back, before the ring is placed.
+        let inflight = pf
+            .contains(VhostUserProtocolFeatures::INFLIGHT_SHMFD)
+            .then(|| {
+                let (info, file) = front
+                    .get_inflight_fd(&VhostUserInflight {
+                        num_queues: 1,
+                        queue_size: QSIZE,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                front.set_inflight_fd(&info, file.as_raw_fd()).unwrap();
+                file
+            });
         front
             .set_vring_addr(
                 0,
@@ -302,6 +351,7 @@ impl Guest {
             kick_after: None,
             late_kicks: 0,
             config: config.to_vec(),
+            inflight,
         }
     }
 
@@ -400,6 +450,11 @@ impl Guest {
             assert!(t.elapsed() < self.wait, "requests not taken");
             std::thread::sleep(Duration::from_micros(100));
         }
+    }
+
+    /// The avail ring's index: requests made available so far.
+    pub fn avail_idx(&self) -> u16 {
+        self.avail
     }
 
     /// Sets the avail ring's index `by` past the requests made available

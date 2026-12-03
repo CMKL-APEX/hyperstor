@@ -3572,10 +3572,10 @@ CPU alone), format 5 against format 4: 4 KiB overwrites at batch 1
    cache, sets how much of an index a cache holds; D442's 256 MiB
    budget stays.
 
-## 2026-12-01: The transport layer in front of TCP (HS6, I498)
+## 2026-12-01: The transport layer in front of TCP (HS6, I502)
 
 Question: does putting the session's frames behind a transport
-(`hyperstor_rpc::transport`, I498) cost anything on TCP? It should not:
+(`hyperstor_rpc::transport`, I502) cost anything on TCP? It should not:
 the TCP transport is the same writer and the same readers, reached
 through an enum.
 
@@ -3605,10 +3605,10 @@ median of the eight per-round ratios, with their range.
   and from 5,348 to 8,172 on writes. The numbers want confirming on
   bare metal, where a difference of a percent would show.
 
-## 2026-12-01: Sessions on InfiniBand queue pairs against TCP over IPoIB (HS6, I500)
+## 2026-12-01: Sessions on InfiniBand queue pairs against TCP over IPoIB (HS6, I504)
 
 Question: what does moving a session's frames from TCP over IPoIB to an
-RDMA queue pair (I499, I500) give, end to end, before data moves by RDMA
+RDMA queue pair (I503, I504) give, end to end, before data moves by RDMA
 reads and writes? Today every frame goes as `SEND`s of up to 16.5 KiB,
 copied once at each end.
 
