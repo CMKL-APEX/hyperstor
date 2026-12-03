@@ -146,7 +146,12 @@ pub fn merge(items: &mut Vec<Item>) {
     for it in items.drain(..) {
         if let Some(last) = out.last_mut()
             && last.joins(&it)
-            && last.count + it.count <= MAX_COUNT
+            && last.count + it.count
+                <= if inline_crcs() {
+                    MAX_PACKED as u64
+                } else {
+                    MAX_COUNT
+                }
         {
             last.count += it.count;
             if let (What::Mapped { crcs: Some(a), .. }, What::Mapped { crcs: Some(b), .. }) =
@@ -175,7 +180,21 @@ pub fn merge_around(items: &mut Vec<Item>, i: usize, n: usize) {
 /// one object's logically adjacent mapped runs, ranges or packed
 /// entries, whichever is smaller. Returns the entries as
 /// (first item, items) groups with a flag for packed.
+/// A prototype of keeping every checksum in the leaves (I490's option B),
+/// for benchmarks only: every mapped stretch is coded as packed entries,
+/// and the checksum table is neither written nor read. Set before a
+/// device is formatted, never on a device written without it: its
+/// ranges' checksums would read as 0. Not a format: a device written
+/// with it is only for the benchmark that wrote it.
+pub static INLINE_CRCS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether [`INLINE_CRCS`] is set.
+pub fn inline_crcs() -> bool {
+    INLINE_CRCS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn plan(items: &[Item]) -> Vec<(usize, usize, bool)> {
+    let inline = inline_crcs();
     let mut out = Vec::new();
     let mut i = 0;
     while i < items.len() {
@@ -203,7 +222,7 @@ fn plan(items: &[Item]) -> Vec<(usize, usize, bool)> {
         };
         let lo = items[i..j].iter().map(|x| phys(x).0).min().unwrap();
         let hi = items[i..j].iter().map(|x| phys(x).1).max().unwrap();
-        if packed < ranges && hi - lo <= u32::MAX as u64 {
+        if (packed < ranges || inline) && hi - lo <= u32::MAX as u64 {
             out.push((i, j - i, true));
         } else {
             for k in i..j {
