@@ -382,6 +382,61 @@ fn a_restart_listens_at_once_and_waits_out_its_own_label() {
     svc.stop();
 }
 
+/// A stopping service refuses connects before its frontends are cut off
+/// (I498): a hypervisor that reconnects as soon as its connection closes
+/// is refused, and retries until the next process listens, rather than
+/// taken into the old listener's backlog and reset mid-handshake, which
+/// Cloud Hypervisor takes as fatal.
+#[test]
+fn a_stopping_service_refuses_reconnects_until_the_next_one_listens() {
+    use std::os::unix::net::UnixStream;
+    let c = Cluster::all_in_one("vhost-stop", 3);
+    let disks: Vec<String> = (0..4).map(|_| volume(&c, "16M")).collect();
+    let mut svc = Service::start(&c, "vhost-stop", &["--cpus", "0,1,2,3"]);
+    let sockets: Vec<PathBuf> = disks
+        .iter()
+        .map(|v| PathBuf::from(svc.attach(v, "attach")["ok"]["socket"].as_str().unwrap()))
+        .collect();
+    let data = pattern(9, 4096);
+    for round in 0..5 {
+        // Hypervisors with their disks set up and in use.
+        let guests: Vec<Guest> = sockets
+            .iter()
+            .map(|s| {
+                let mut g = Guest::connect(s, true);
+                g.write(0, &data);
+                g
+            })
+            .collect();
+        let fds: Vec<i32> = guests.iter().map(|g| g.socket_fd()).collect();
+        svc.terminate();
+        std::thread::scope(|s| {
+            for (fd, socket) in fds.into_iter().zip(&sockets) {
+                s.spawn(move || {
+                    // Cut off as the service stops; reconnect at once.
+                    assert!(
+                        Guest::hung_up(fd, std::time::Duration::from_secs(20)),
+                        "round {round}: never hung up"
+                    );
+                    match UnixStream::connect(socket) {
+                        Err(e) => assert_eq!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionRefused,
+                            "round {round}: {e}"
+                        ),
+                        Ok(_) => panic!("round {round}: taken by a stopping service"),
+                    }
+                });
+            }
+        });
+        drop(guests);
+        svc.wait_stopped();
+        svc.resume();
+        assert_eq!(svc.listed().len(), disks.len(), "round {round}: taken back");
+    }
+    svc.stop();
+}
+
 /// A detach is refused while a hypervisor is connected (04-decisions.md
 /// D256): the guest keeps its disk. Once the hypervisor hangs up, or with
 /// `force`, it goes.
