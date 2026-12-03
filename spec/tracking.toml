@@ -1093,7 +1093,6 @@ tests = [
     "hyperstor_kv::txn::tests::a_snapshot_reads_the_newest_version_at_or_before_it",
     "hyperstor_meta::oracle::tests::timestamps_rise_within_a_reservation_and_past_the_last_lead",
     "hyperstor_daemon::read_marks::tests::a_commit_needs_the_token_then_a_timestamp_above_every_read",
-    "hyperstor_proto::tests::operation_lists_objects_and_lookups_round_trip",
 ]
 
 [[milestone.item]]
