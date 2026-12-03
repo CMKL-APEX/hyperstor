@@ -1244,6 +1244,58 @@ fn scrub_report_pb(s: &crate::scrubs::Summary) -> pb::PgScrubReport {
     }
 }
 
+/// One row of `ListPgObjects`: the object, its volume chunk if it is one,
+/// and each member's copy.
+fn pg_object_pb(
+    o: &crate::ComparedObject,
+    members: &[(u32, Result<crate::MemberHolds, String>)],
+    chunk_size: u64,
+    volumes: &std::collections::BTreeMap<u128, Vec<pb::ChunkVolume>>,
+) -> pb::PgObject {
+    use crate::CopyState as C;
+    let name = &o.key.name;
+    let chunk = (o.key.ns == hyperstor_client::NS_VOL && name.len() >= 24).then(|| {
+        let lineage = u128::from_be_bytes(name[..16].try_into().unwrap_or_default());
+        let chunk = u64::from_be_bytes(name[16..24].try_into().unwrap_or_default());
+        pb::VolumeChunk {
+            lineage: format!("{lineage:032x}"),
+            chunk,
+            offset: chunk.saturating_mul(chunk_size),
+            volumes: volumes.get(&lineage).cloned().unwrap_or_default(),
+            ..Default::default()
+        }
+    });
+    pb::PgObject {
+        namespace: u32::from(o.key.ns),
+        name: name.iter().map(|b| format!("{b:02x}")).collect(),
+        version: o.key.version,
+        chunk: chunk.map_or_else(buffa::MessageField::none, buffa::MessageField::some),
+        copies: o
+            .copies
+            .iter()
+            .zip(members)
+            .map(|((state, blocks), (device, _))| pb::ObjectCopy {
+                device: *device,
+                state: match state {
+                    C::Unknown => pb::CopyState::COPY_STATE_UNSPECIFIED,
+                    C::Missing => pb::CopyState::COPY_STATE_MISSING,
+                    C::Damaged => pb::CopyState::COPY_STATE_DAMAGED,
+                    C::Present(_) => pb::CopyState::COPY_STATE_PRESENT,
+                }
+                .into(),
+                digest: match state {
+                    C::Present(d) => format!("{d:016x}"),
+                    _ => String::new(),
+                },
+                blocks: *blocks,
+                ..Default::default()
+            })
+            .collect(),
+        differ: o.differ,
+        ..Default::default()
+    }
+}
+
 /// A PG's record as `ListPgScrubs` answers it.
 pub fn pg_scrubs_pb(
     pool: &crate::PoolInfo,
@@ -1577,6 +1629,109 @@ impl ClusterService for Api {
             .collect();
         Ok(pb::ListPgScrubsResponse {
             pgs,
+            ..Default::default()
+        }
+        .into())
+    }
+
+    async fn list_pg_objects(
+        &self,
+        ctx: RequestContext,
+        req: ServiceRequest<'_, pb::ListPgObjectsRequest>,
+    ) -> ServiceResult<pb::ListPgObjectsResponse> {
+        let (pool, pg, deep, differing) = (req.pool, req.pg, req.deep, req.differing);
+        let target = format!("PG {pool}.{pg}{}", if deep { " deep" } else { "" });
+        // It changes nothing, but object names are data (S3 keys, file
+        // names): admin or mgmt only, and audited (#535).
+        let who = self.authorize_as(&ctx, "ListPgObjects", &target, Need::Write)?;
+        let (reply, rx) = oneshot();
+        self.tx
+            .send(Admin::PgObjects {
+                pool,
+                pg,
+                deep,
+                reply,
+            })
+            .map_err(|_| ConnectError::unavailable("map service stopped"))?;
+        let r = rx.recv().await;
+        audit(
+            &who,
+            "ListPgObjects",
+            &target,
+            &match &r {
+                Some(Ok(c)) => format!("ok, map epoch {}", c.epoch),
+                Some(Err(e)) => format!("failed: {e}"),
+                None => "failed: map service stopped".into(),
+            },
+        );
+        let copies = match r {
+            Some(Ok(c)) => c,
+            Some(Err(e)) if e.starts_with("no ") => {
+                return Err(meta_error(e, ConnectError::not_found, "not_found"));
+            }
+            Some(Err(e)) => return Err(ConnectError::invalid_argument(e)),
+            None => return Err(ConnectError::unavailable("map service stopped")),
+        };
+        let (map, ..) = self.published().await?;
+        let chunk_size = map.pools.get(&pool).map_or(0, |p| u64::from(p.chunk_size));
+        let compared = crate::compare_copies(&copies.members);
+        // The volumes of each lineage in the pool, for volume chunks.
+        let mut volumes: std::collections::BTreeMap<u128, Vec<pb::ChunkVolume>> =
+            std::collections::BTreeMap::new();
+        if compared
+            .iter()
+            .any(|o| o.key.ns == hyperstor_client::NS_VOL)
+        {
+            let (reply, rx) = oneshot();
+            self.tx
+                .send(Admin::ListVolumes {
+                    pool,
+                    trash: false,
+                    reply,
+                })
+                .map_err(|_| ConnectError::unavailable("map service stopped"))?;
+            if let Some(Ok(vols)) = rx.recv().await {
+                for v in vols {
+                    volumes.entry(v.lineage).or_default().push(pb::ChunkVolume {
+                        id: format!("{:032x}", v.id),
+                        name: v.name.clone(),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        let objects = compared.len() as u32;
+        let differ = compared.iter().filter(|o| o.differ).count() as u32;
+        let matched: Vec<&crate::ComparedObject> =
+            compared.iter().filter(|o| !differing || o.differ).collect();
+        let limit = match req.limit {
+            0 => 1000,
+            n => n.min(10_000),
+        } as usize;
+        let rows = matched
+            .iter()
+            .skip(req.offset as usize)
+            .take(limit)
+            .map(|o| pg_object_pb(o, &copies.members, chunk_size, &volumes))
+            .collect();
+        Ok(pb::ListPgObjectsResponse {
+            map_epoch: copies.epoch,
+            devices: copies.members.iter().map(|(d, _)| *d).collect(),
+            errors: copies
+                .members
+                .iter()
+                .filter_map(|(d, m)| {
+                    m.as_ref().err().map(|e| pb::PgMemberError {
+                        device: *d,
+                        message: e.clone(),
+                        ..Default::default()
+                    })
+                })
+                .collect(),
+            objects,
+            differing: differ,
+            matched: matched.len() as u32,
+            rows,
             ..Default::default()
         }
         .into())

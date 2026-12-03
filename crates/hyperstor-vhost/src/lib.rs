@@ -233,7 +233,7 @@ struct Service {
     opts: Options,
     client: Rc<Client>,
     disks: RefCell<BTreeMap<u128, Served>>,
-    /// Volumes a restart is still taking back (I503): kept in the state
+    /// Volumes a restart is still taking back (I507): kept in the state
     /// file and listed, their sockets listening, until taken or given up.
     pending: RefCell<BTreeMap<u128, Pending>>,
     reactors: Reactors,
@@ -241,7 +241,7 @@ struct Service {
     load: RefCell<Vec<usize>>,
 }
 
-/// A volume a restart is still taking back (I503), as the state file
+/// A volume a restart is still taking back (I507), as the state file
 /// names it; `cancel` is set by a forced detach.
 struct Pending {
     serial: String,
@@ -253,13 +253,13 @@ struct Pending {
 }
 
 /// How long a start waits for its volumes to be taken back before it
-/// answers on its control socket; the rest go on in the background (I503).
+/// answers on its control socket; the rest go on in the background (I507).
 const TAKE_BACK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How often a take-back that failed for a passing reason is tried again.
 const TAKE_BACK_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Whether a take-back that failed may succeed if tried again (I503): the
+/// Whether a take-back that failed may succeed if tried again (I507): the
 /// cluster can't serve the volume yet (no map leader, a node without its
 /// map lease, no primary, a connection lost), as against a volume gone or
 /// held by someone else.
@@ -459,7 +459,7 @@ pub fn serve(
                 .collect();
             // The control socket answers once they are all taken back, or
             // after TAKE_BACK_WAIT: those the cluster can't serve yet are
-            // tried again in the background (I503), listed meanwhile.
+            // tried again in the background (I507), listed meanwhile.
             let t0 = std::time::Instant::now();
             while left.get() > 0 && t0.elapsed() < TAKE_BACK_WAIT {
                 hyperstor_reactor::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -864,7 +864,7 @@ impl Service {
             })
             .collect();
         let mut out = Vec::new();
-        // Those still being taken back (I503), not served yet.
+        // Those still being taken back (I507), not served yet.
         for (volume, p) in self.pending.borrow().iter() {
             if self.disks.borrow().contains_key(volume) {
                 continue;
@@ -995,7 +995,7 @@ impl Service {
         // Tried again while the cluster can't serve the volume yet, for as
         // long as an outage's I/O is held (D354): the socket listens all
         // the while, so the hypervisor's connection waits in its backlog
-        // rather than failing (I503). Gone, or held by someone else: given
+        // rather than failing (I507). Gone, or held by someone else: given
         // up at once. A forced detach cancels it.
         let cancel = self.pending.borrow().get(&volume).map(|p| p.cancel.clone());
         let until = std::time::Instant::now() + self.opts.hold_outage;
@@ -1050,7 +1050,7 @@ impl Service {
         poll: bool,
         owner: Owner,
     ) -> Result<control::Value, Refused> {
-        // Still being taken back after a restart (I503): its socket is
+        // Still being taken back after a restart (I507): its socket is
         // the one the state file named; ask again once it is.
         if let Some(p) = self.pending.borrow().get(&volume) {
             if p.owner != owner {
@@ -1199,7 +1199,7 @@ impl Service {
     /// pull a running VM's disk. One that hangs up within [`HANGUP_GRACE`]
     /// is let go.
     async fn detach(&self, volume: u128, force: bool) -> Result<(), (&'static str, String)> {
-        // Still being taken back (I503): its hypervisor may be waiting on
+        // Still being taken back (I507): its hypervisor may be waiting on
         // the socket, so only with force; that ends the take-back, which
         // then closes the socket.
         if let Some(cancel) = self.pending.borrow().get(&volume).map(|p| p.cancel.clone()) {

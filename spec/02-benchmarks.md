@@ -3572,3 +3572,82 @@ CPU alone), format 5 against format 4: 4 KiB overwrites at batch 1
    cache, sets how much of an index a cache holds; D442's 256 MiB
    budget stays.
 
+## 2026-12-01: The transport layer in front of TCP (HS6, I503)
+
+Question: does putting the session's frames behind a transport
+(`hyperstor_rpc::transport`, I503) cost anything on TCP? It should not:
+the TCP transport is the same writer and the same readers, reached
+through an enum.
+
+`HS_BENCH_SECS=3 hyperstor-bench cluster mem 1` (three nodes and the
+client in one process, over loopback) on the prism2 guest (a Cloud
+Hypervisor guest, 12 vCPUs of an AMD EPYC 7742, kernel 6.8), `main` at
+`29a7643b` against the branch, eight rounds alternating (three with
+`main` first, five with the branch first). Medians; the change is the
+median of the eight per-round ratios, with their range.
+
+| Test | `main`: ops/s, mean µs, CPU µs/op | Branch | Change in ops/s, per round | Range over rounds |
+|---|---|---|---|---|
+| 4 KiB random writes, QD1 | 6204, 152, 202 | 6206, 158, 210 | +0.9% | −15% to +9% |
+| 4 KiB random writes, QD32 | 26336, 919, 137 | 22667, 1006, 158 | −1.2% | −31% to +6% |
+| 4 KiB random reads, QD1 | 12050, 82, 79 | 12638, 78, 76 | +0.3% | −8% to +11% |
+| 4 KiB random reads, QD32 | 43762, 462, 52 | 46457, 450, 51 | +5.0% | −9% to +23% |
+| 1 MiB writes, QD4 | 975, 3946, 2844 | 914, 4249, 3054 | −4.6% | −10% to +6% |
+| 1 MiB reads, QD1 | 1161, 848, 1104 | 1124, 884, 1148 | +1.1% | −7% to +6% |
+| 1 MiB reads, QD2 | 1720, 1085, 1088 | 1658, 1139, 1111 | −0.9% | −12% to +6% |
+| 1 MiB reads, QD4 | 2588, 1414, 1069 | 2444, 1533, 1103 | −0.3% | −14% to +11% |
+
+- **No difference that this guest can show.** The per-round changes
+  have both signs in every test, and their medians lie between −4.6%
+  and +5.0%.
+- **The guest itself moved more than that:** `main` alone ranged from
+  11,596 to 18,787 ops/s on 4 KiB reads at QD1 over the eight rounds,
+  and from 5,348 to 8,172 on writes. The numbers want confirming on
+  bare metal, where a difference of a percent would show.
+
+## 2026-12-01: Sessions on InfiniBand queue pairs against TCP over IPoIB (HS6, I505)
+
+Question: what does moving a session's frames from TCP over IPoIB to an
+RDMA queue pair (I504, I505) give, end to end, before data moves by RDMA
+reads and writes? Today every frame goes as `SEND`s of up to 16.5 KiB,
+copied once at each end.
+
+Two Cloud Hypervisor guests (12 vCPUs of an AMD EPYC 7742, 31 GiB,
+Ubuntu 24.04, kernel 6.8, rdma-core 2610.0.8), one on **prism2** and one
+on **prism1**, each with a ConnectX-6 (InfiniBand HDR, 200 Gb/s) passed
+through; IPoIB in datagram mode. The map service, storage node 0 and the
+client on the prism2 guest, storage node 1 on the prism1 guest; one
+device each, a 4 GiB file on tmpfs; a pool of two copies, one a host; an
+8 GiB volume through `hyperstor-ublk`, filled first. `hyperstord
+--spin-us 200`. `fio --direct=1 --ioengine=libaio --time_based
+--runtime=20` on the block device. The same binaries both ways:
+`HS_RDMA=1` in the environment of the storage nodes and the client, or
+not. Four rounds, alternating which goes first, the nodes restarted for
+each; medians. With `HS_RDMA=1`, `rdma res show qp` lists three queue
+pairs under each storage node and two under the client, and none under
+the map service; without, none.
+
+| Test | TCP over IPoIB: ops/s, p50 µs, p99 µs | Queue pairs | ops/s | p50 | CPU µs per op, nodes and client |
+|---|---|---|---|---|---|
+| 4 KiB random writes, QD1 | 3889, 247, 379 | 7847, 119, 175 | +102% | −52% | 582 → 310 (−47%) |
+| 4 KiB random writes, QD32 | 17905, 1909, 3359 | 31832, 995, 1262 | +78% | −48% | 164 → 80 (−52%) |
+| 4 KiB random reads, QD1 | 7317, 128, 218 | 10676, 86, 139 | +46% | −33% | 243 → 207 (−15%) |
+| 4 KiB random reads, QD32 | 30559, 1212, 1892 | 71680, 424, 786 | +135% | −65% | 102 → 45 (−56%) |
+| 1 MiB writes, QD8 | 976, 7537, 16450 | 1023, 7274, 16613 | +5% | −3% | 3561 → 3095 (−13%) |
+| 1 MiB reads, QD8 | 940, 7963, 14483 | 1192, 6488, 8716 | +27% | −19% | 2202 → 2150 (−2%) |
+
+- **Small requests gain most:** 46% to 135% more operations per second
+  at 4 KiB, with the median latency a third to two thirds lower, for
+  less CPU per operation at both ends. The spread over the four rounds
+  doesn't overlap in any 4 KiB test (QD1 writes: 3,755 to 4,424 over
+  TCP, 7,539 to 8,223 on queue pairs).
+- **Large transfers gain little yet:** 5% and 27% at 1 MiB, where the
+  rounds' ranges overlap for writes (916 to 1,130 against 996 to
+  1,250). A 1 MiB payload is 63 chunks, each copied twice; the wire
+  carried 1 to 1.2 GiB/s of the 23 GiB/s it has. This is what §13.2's
+  RDMA reads and writes are for.
+- **CPU is still the limit.** The storage nodes used about two cores in
+  every test, spinning (I38); the queue pairs' poller spins with the
+  reactor's window.
+- These are virtual machines, with memory devices: the shape should
+  hold, the numbers want confirming on bare metal with NVMe.

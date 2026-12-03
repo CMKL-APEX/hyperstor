@@ -438,7 +438,7 @@ fn a_stopping_service_refuses_reconnects_until_the_next_one_listens() {
 }
 
 /// A restart whose take-back the cluster can't serve yet keeps trying
-/// (I503): on the pilot a node without its map lease made the take-back
+/// (I507): on the pilot a node without its map lease made the take-back
 /// give up after 30 s and drop the volume, and the VM lost its disk. Here
 /// every storage node is down while the service restarts: its control
 /// socket answers after a while with the volume listed as being taken
@@ -1295,11 +1295,14 @@ fn a_disk_is_handed_to_a_migrations_target() {
     gt.wait = std::time::Duration::from_secs(30);
     let b = pattern(2, 64 << 10);
     let early = std::time::Duration::from_secs(1);
+    // Timed from before the writer starts, as the promotion is: a writer
+    // thread started late on a busy runner would otherwise measure a write
+    // held until the promotion as under `early`.
+    let t0 = std::time::Instant::now();
     let (status, t, p) = std::thread::scope(|s| {
         let w = s.spawn(|| {
-            let t = std::time::Instant::now();
             let (status, _, _) = gt.request(T_OUT, 0, &b, 0);
-            (status, t.elapsed())
+            (status, t0.elapsed())
         });
         std::thread::sleep(early);
         let p = ctl(&dst, "promote", serde_json::json!({"volume": v}));

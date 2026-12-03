@@ -2664,7 +2664,7 @@ fn restart_order(restart: &[String]) -> (Vec<String>, Vec<String>) {
 
 /// How long this host's storage nodes must have been heard by the map
 /// service's leader, without a break, before hyperstor-vhost restarts
-/// (I503): a node holds its map lease only while the leader hears it, and
+/// (I507): a node holds its map lease only while the leader hears it, and
 /// a map service member's restart can set off elections for tens of
 /// seconds after the nodes first answer.
 const NODES_STEADY: std::time::Duration = std::time::Duration::from_secs(5);
@@ -2687,7 +2687,7 @@ fn leases_held(st: &hyperstor_api::GetStatusResponse, ids: &[u32]) -> bool {
 /// Waits up to `wait_secs` for the map service to answer and to hold this
 /// host's storage nodes up, through the API this host's endpoints use:
 /// each node up and heard by the leader within [`HEARD_WITHIN_MS`], so
-/// holding its map lease, for [`NODES_STEADY`] without a break (I503).
+/// holding its map lease, for [`NODES_STEADY`] without a break (I507).
 /// With no leader, a follower's answer has no heartbeat ages, and the wait
 /// goes on. Whether they are; a host without a certificate to ask with
 /// doesn't wait.
@@ -7620,7 +7620,7 @@ mod tests {
         assert!(listed_volumes("").is_empty());
     }
 
-    /// A node holds its lease only while the leader hears it (I503).
+    /// A node holds its lease only while the leader hears it (I507).
     #[test]
     fn nodes_hold_their_leases_only_while_the_leader_hears_them() {
         let node = |id: u32, up: bool, heard: Option<u64>| hyperstor_api::Node {
