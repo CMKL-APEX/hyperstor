@@ -126,6 +126,7 @@ covered by tests that run on every change.
 | hyperstor-vhost for live migration: dirty-page logging (LOG_SHMFD, VHOST_F_LOG_ALL) and ring stops that finish their requests in flight | Done |
 | A connection's requests hold at most 64 MiB in buffers; more wait, in order, and none is refused | Done |
 | hyperstor-install --vhost / --role vhost: the service and its unit, for the users named | Done |
+| hyperstor-install restarts hyperstor-vhost last, once the map service and the host's storage nodes answer | Done |
 | Discard and write-zeroes that drop blocks rather than write them, in hyperstor-vhost and hyperstor-ublk, decided per block by each chunk's primary | Done |
 | Expand signalled to the guest (the config-change event) | Planned |
 | Fencing one volume of a shared client: a lease identity per attached volume, with delegates acting under it | Done |
