@@ -989,6 +989,10 @@ struct Quiesce {
 /// before reporting it too slow for the PG (04-decisions.md D91).
 pub const REPL_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The most objects a scrub's second look holds against writes (I506):
+/// a PG whose copies differ in more is compared without holding the rest.
+const SCRUB_HOLD_MAX: usize = 64;
+
 /// The code a failed commit is answered with: a shard out of space is
 /// `NoSpace` (clients report it as such, `hyperstor-ublk` as `ENOSPC`);
 /// anything else is `Io`. Commit errors travel as text (`CommitResult`).
@@ -6445,6 +6449,22 @@ impl ShardState {
         }
     }
 
+    /// Waits, at most [`REPL_TIMEOUT`], until every write this primary
+    /// accepted for `pool`.`pg` has been answered, so its members have
+    /// them all.
+    async fn writes_answered(&self, pool: u32, pg: u32) {
+        let t = std::time::Instant::now();
+        while self
+            .pg_inflight
+            .borrow()
+            .get(&(pool, pg))
+            .is_some_and(|n| *n > 0)
+            && t.elapsed() <= REPL_TIMEOUT
+        {
+            sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     /// Holds `key` against writes from this primary, as a repair does
     /// (`exec_locks`): once a list on it already deciding or a repair is
     /// done, or None after [`REPL_TIMEOUT`]. Released when dropped.
@@ -7014,8 +7034,24 @@ impl ShardState {
         if self.map().pg(pool, pg).map(|p| p.epoch) != Some(info.epoch) {
             return;
         }
+        // The second look at copies that still have the same writes
+        // (I506): each member's digests are taken at a moment of its own,
+        // so an object being written can differ between them though
+        // nothing is wrong. The suspects are held against writes, as a
+        // repair holds one, and the PG's writes in flight are let finish,
+        // so every member has the same writes of them; released before any
+        // repair, which holds its object itself.
+        let mut holds = Vec::new();
+        for k in suspects.iter().take(SCRUB_HOLD_MAX) {
+            if let Some(h) = self.hold_key(k).await {
+                holds.push(h);
+            }
+        }
+        self.writes_answered(pool, pg).await;
         // Damage found by a deep read stays marked, so a light look will do.
-        let Some(second) = self.member_digests(pool, pg, info, false).await else {
+        let second = self.member_digests(pool, pg, info, false).await;
+        drop(holds);
+        let Some(second) = second else {
             return;
         };
         let bad = differing(&second, &mut suspects.into_iter());
