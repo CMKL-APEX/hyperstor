@@ -6973,9 +6973,14 @@ impl ShardState {
                         .filter_map(|(k, h)| Some((engine_key(&to, &k).ok()?, h)))
                         .collect::<HashMap<_, _>>(),
                 ),
+                // Refused: its reason (no map lease while the map
+                // service has no leader, a map change), not a guess.
+                Ok((Msg::Error { code, detail, .. }, _)) => {
+                    return Err(format!("device {d} refused: {code:?}: {detail}"));
+                }
                 Ok((m, _)) => {
                     return Err(format!(
-                        "device {d} answered kind {}, not HoldsOk (from before Holds?)",
+                        "device {d} answered kind {}, not HoldsOk",
                         m.kind()
                     ));
                 }
