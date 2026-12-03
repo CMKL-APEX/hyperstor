@@ -458,7 +458,7 @@ impl Cluster {
             all_addrs.push(addrs);
             listeners.push(ls);
         }
-        let mut pool = replicated_pool(POOL, "vol", 3, 64);
+        let mut pool = replicated_pool(POOL, "vol", POOL_COPIES.with(|c| c.get()), 64);
         pool.chunk_size = CHUNK;
         // The tests' PG counts are theirs: no autoscaler (D184).
         pool.autoscale = false;
@@ -1467,7 +1467,7 @@ fn copies_agree(map: &ClusterMap, devs: Devices, chunks: &[(u128, u64)]) {
         let pg = pg_of(*v, *chunk, pool.pg_count);
         let info = map.pg(POOL, pg).unwrap();
         assert_eq!(info.acting, info.up, "PG {pg} still backfilling");
-        assert_eq!(info.acting.len(), 3);
+        assert_eq!(info.acting.len(), usize::from(pool.size));
         let key = ObjKey::new(POOL, pg, Namespace::Vol, chunk_name(*v, *chunk), 0);
         let copies: Vec<Vec<u8>> = info
             .acting
@@ -2077,8 +2077,27 @@ fn damaged_checkpoint_pages_are_rewritten_before_a_restart() {
     c.stop();
 }
 
+thread_local! {
+    /// The copies of the test pool a cluster started on this thread has
+    /// (3 unless a test sets it).
+    static POOL_COPIES: std::cell::Cell<u8> = const { std::cell::Cell::new(3) };
+}
+
 #[test]
 fn deep_scrub_finds_a_damaged_block_and_repairs_it() {
+    deep_scrub_repairs_a_damaged_block(3);
+}
+
+/// In a pool of two copies, a damaged copy has no majority against it,
+/// yet the sound copy is known good: it is repaired from it (I500), not
+/// left unresolved, as on the pilot's PG 3.188.
+#[test]
+fn deep_scrub_repairs_a_damaged_block_in_a_pool_of_two_copies() {
+    deep_scrub_repairs_a_damaged_block(2);
+}
+
+fn deep_scrub_repairs_a_damaged_block(copies: u8) {
+    POOL_COPIES.with(|c| c.set(copies));
     let mut c = Cluster::start_with(
         4,
         1,
@@ -2136,6 +2155,7 @@ fn deep_scrub_finds_a_damaged_block_and_repairs_it() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert_eq!(count(node_of(replica), |m| &m.scrub_damaged), 1);
+    assert_eq!(count(node_of(primary), |m| &m.scrub_unresolved), 0);
     let v1r = v1.clone();
     std::thread::spawn(move || {
         block_on(async move {

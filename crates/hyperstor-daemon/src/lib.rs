@@ -1135,6 +1135,40 @@ fn row(table: &[HashMap<ObjKey, u64>], key: &ObjKey) -> Vec<Option<u64>> {
         .collect()
 }
 
+/// [`verdict`] on each member's digest of `key`, then, where no majority
+/// decides, the rule for damage (09-replication.md §8.5): copies that
+/// failed their CRCs on a deep read are repaired from the sound copies
+/// when every other copy is sound and they all agree. In a pool of two
+/// copies, one damaged, no majority can form, yet the sound copy is
+/// known good (I500). A copy missing, or sound copies that differ, still
+/// leave it unresolved.
+fn scrub_verdict(table: &[HashMap<ObjKey, u64>], key: &ObjKey) -> Verdict {
+    let v = verdict(&row(table, key));
+    if v != Verdict::Unresolved {
+        return v;
+    }
+    let copies: Vec<Option<u64>> = table.iter().map(|m| m.get(key).copied()).collect();
+    let damaged: Vec<usize> = (0..copies.len())
+        .filter(|i| copies[*i] == Some(DAMAGED))
+        .collect();
+    let mut sound = copies
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| **d != Some(DAMAGED));
+    let Some((from, good)) = sound.next() else {
+        return v;
+    };
+    if damaged.is_empty() || good.is_none() || !sound.all(|(_, d)| d == good) {
+        return v;
+    }
+    let fix: Vec<usize> = damaged.into_iter().filter(|i| *i != 0).collect();
+    if from == 0 {
+        Verdict::Repair(fix)
+    } else {
+        Verdict::Pull { from, fix }
+    }
+}
+
 /// How often a scrubber looks again at a pool with scrub off, and the
 /// supervisor for pools new to the map.
 const SCRUB_RECHECK: Duration = Duration::from_secs(30);
@@ -6952,7 +6986,7 @@ impl ShardState {
         for key in bad {
             metrics::ShardMetrics::add(&self.metrics.scrub_inconsistent, 1);
             d.inconsistent += 1;
-            let v = match verdict(&row(&second, &key)) {
+            let v = match scrub_verdict(&second, &key) {
                 // Pull the majority's copy first; then it is this copy.
                 Verdict::Pull { from, fix } => {
                     if self.repair_own(to, &key, others[from - 1]).await {
@@ -6975,10 +7009,26 @@ impl ShardState {
                 Verdict::Unresolved => {
                     unresolved += 1;
                     metrics::ShardMetrics::add(&self.metrics.scrub_unresolved, 1);
+                    let copies: Vec<String> = second
+                        .iter()
+                        .enumerate()
+                        .map(|(i, m)| {
+                            let device = if i == 0 { self.me } else { others[i - 1] };
+                            match m.get(&key) {
+                                None => format!("device {device}: missing"),
+                                Some(&DAMAGED) => format!("device {device}: damaged"),
+                                Some(d) => format!("device {device}: digest {d:016x}"),
+                            }
+                        })
+                        .collect();
                     eprintln!(
-                        "hyperstord: scrub: pool {pool} PG {pg}: copies of an object disagree \
-                         and no majority decides; left as is (namespace {:?}, version {})",
-                        key.ns, key.version
+                        "hyperstord: scrub: pool {pool} PG {pg}: copies of object {} disagree \
+                         and no majority decides; left as is (namespace {:?}, version {}{}; {})",
+                        hex(&key.name),
+                        key.ns,
+                        key.version,
+                        chunk_of(&key),
+                        copies.join(", ")
                     );
                 }
             }
@@ -7782,6 +7832,17 @@ impl Drop for InflightGuard {
 }
 
 /// `b` in lowercase hex, for logs.
+/// A volume chunk's lineage and chunk index, for a log line: a volume's
+/// lineage is its id, or the id of the volume it was cloned from.
+fn chunk_of(key: &ObjKey) -> String {
+    if key.ns != Namespace::Vol || key.name.len() < CHUNK_NAME_LEN {
+        return String::new();
+    }
+    let lineage = u128::from_be_bytes(key.name[..16].try_into().unwrap_or_default());
+    let chunk = u64::from_be_bytes(key.name[16..24].try_into().unwrap_or_default());
+    format!(", lineage {lineage:032x} chunk {chunk}")
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -8319,6 +8380,64 @@ mod tests {
         use super::{Code, OpError, commit_code};
         assert_eq!(commit_code(&OpError::NoSpace.to_string()), Code::NoSpace);
         assert_eq!(commit_code("I/O error: boom"), Code::Io);
+    }
+
+    #[test]
+    fn a_damaged_copy_is_repaired_from_the_sound_ones_without_a_majority() {
+        use super::DAMAGED;
+        use hyperstor_engine::{Namespace, ObjKey};
+        use std::collections::HashMap;
+        let k = ObjKey::new(3, 188, Namespace::Vol, b"chunk".to_vec(), 1);
+        let t = |ds: &[Option<u64>]| -> Vec<HashMap<ObjKey, u64>> {
+            ds.iter()
+                .map(|d| {
+                    d.map(|d| HashMap::from([(k.clone(), d)]))
+                        .unwrap_or_default()
+                })
+                .collect()
+        };
+        let v = |ds: &[Option<u64>]| super::scrub_verdict(&t(ds), &k);
+        // Two copies: the replica's damaged, or this one's.
+        assert_eq!(v(&[Some(7), Some(DAMAGED)]), Verdict::Repair(vec![1]));
+        assert_eq!(
+            v(&[Some(DAMAGED), Some(7)]),
+            Verdict::Pull {
+                from: 1,
+                fix: vec![]
+            }
+        );
+        // Three: two damaged, one sound.
+        assert_eq!(
+            v(&[Some(DAMAGED), Some(DAMAGED), Some(7)]),
+            Verdict::Pull {
+                from: 2,
+                fix: vec![1]
+            }
+        );
+        // Sound copies that differ, every copy damaged, or one missing:
+        // nothing to go by.
+        assert_eq!(v(&[Some(7), Some(8)]), Verdict::Unresolved);
+        assert_eq!(v(&[Some(7), Some(8), Some(DAMAGED)]), Verdict::Unresolved);
+        assert_eq!(v(&[Some(DAMAGED), Some(DAMAGED)]), Verdict::Unresolved);
+        assert_eq!(v(&[None, Some(DAMAGED)]), Verdict::Unresolved);
+        // A majority still decides as before.
+        assert_eq!(
+            v(&[Some(7), Some(7), Some(DAMAGED)]),
+            Verdict::Repair(vec![2])
+        );
+    }
+
+    #[test]
+    fn an_unresolved_volume_chunk_is_named_by_lineage_and_chunk() {
+        use hyperstor_engine::{Namespace, ObjKey};
+        let name = hyperstor_client::chunk_name(0xab << 64 | 0xcd, 37);
+        let k = ObjKey::new(3, 188, Namespace::Vol, name, 1);
+        assert_eq!(
+            super::chunk_of(&k),
+            ", lineage 00000000000000ab00000000000000cd chunk 37"
+        );
+        let other = ObjKey::new(3, 188, Namespace::Internal, b"x".to_vec(), 0);
+        assert_eq!(super::chunk_of(&other), "");
     }
 
     #[test]
