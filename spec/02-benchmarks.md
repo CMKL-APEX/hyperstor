@@ -3533,3 +3533,42 @@ batches 8 and 128).
 5. A single 4 KiB write is about even (3,796 against 3,699), and the
    prototype's leaves are twice a real B's, which favours A here.
 
+### Format 5 as built (D446, I493)
+
+The same host, drive and command with `HS_BENCH_INDEX=tree4` (format 4)
+and `tree` (format 5, checksums in range entries in the leaves), two
+alternating runs each; the drive's other traffic still varies them, so
+both runs are given.
+
+| Test | Format 4, 4 MiB cache | Format 5, 4 MiB cache | Format 4, 256 MiB | Format 5, 256 MiB |
+|---|---|---|---|---|
+| Digest of an object, µs p50 (pages read) | 2,658 / 2,900 (55 / 39) | 181 / 174 (2.0 / 1.9) | 55 / 60 | 52 / 50 |
+| 1 MiB random reads, ops/s (pages per read) | 725 / 675 (15.4 / 11.5) | 1,627 / 1,480 (0.85) | 1,466 / 1,413 | 1,435 / 1,445 |
+| 128 KiB random reads | 3,112 / 2,710 (3.4 / 2.8) | 4,748 / 4,557 (0.84) | 5,434 / 5,237 | 5,203 / 5,263 |
+| 4 KiB random reads | 7,267 / 5,283 (1.6 / 1.5) | 8,082 / 7,080 (0.84) | 13,588 / 13,575 | 12,990 / 13,085 |
+| 4 KiB overwrites, batch 1 (pages written per op) | 3,848 / 1,776 (1.9 / 1.6) | 3,711 / 2,306 (1.5) | 2,406 / 2,391 | 2,071 / 1,477 |
+| 4 KiB overwrites, batch 32 | 8,481 / 5,342 (2.5 / 2.3) | 13,322 / 9,677 (1.5) | 18,309 / 33,653 | 28,996 / 25,328 |
+| 4 KiB overwrites, batch 128 | 8,324 / 5,825 (2.4 / 2.2) | 14,182 / 8,175 (1.3) | 40,198 / 30,232 | 39,285 / 39,510 |
+| Index cache at the end | 3 MiB | 3 MiB | 24 MiB | 32 MiB |
+
+On memory (`hyperstor-bench mem`, 200 objects, 2 s a test, two runs,
+CPU alone), format 5 against format 4: 4 KiB overwrites at batch 1
+124,500 against 97,000 a second, at batch 8 201,000 against 193,000;
+4 KiB reads 186,000 against 144,000–152,000; digests 83 against
+87–106 µs; batches of 32 and 128 vary with when checkpoints fall,
+135,000–208,000 for both.
+
+1. **As the prototype measured, and better on digests**: with the index
+   eight times its cache, a digest reads 2 pages instead of 39–55 and
+   takes 175 µs instead of 2.7–2.9 ms (15×; the prototype's packed
+   entries took 336 µs), 1 MiB reads are 2.2× as many, and batched
+   small writes write 1.3–1.5 index pages each instead of 2.2–2.5.
+2. **With the index cached, the formats are within the drive's
+   noise**, and on memory format 5 is as fast or faster: its leaf gives
+   a read its checksum without a table lookup.
+3. **Its index is a third larger** here (32 against 24 MiB): leaves
+   are split to three quarters full, so the checksums they carry take
+   more room than in the table's full pages. The leaf count, not the
+   cache, sets how much of an index a cache holds; D442's 256 MiB
+   budget stays.
+

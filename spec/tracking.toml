@@ -1840,19 +1840,25 @@ tests = [
 
 [[milestone.item]]
 what = "X4: a memory budget with eviction, the head map for long version chains, and the pilot's devices converted"
-spec = ["08-engine.md §7.6", "D415", "D442", "D443", "D445"]
+spec = ["08-engine.md §7.6", "D415", "D442", "D443", "D445", "D446", "D447", "D448"]
 status = "partial"
 tests = [
     "engine::a_small_index_cache_evicts_and_checkpoints_and_loses_nothing",
     "hyperstor_engine::tree::pool::tests::pages_being_written_are_not_evicted_until_written",
     "hyperstor_map::port_tests::devices_to_convert_to_the_tree_travel_only_while_asked",
-    "hyperstor_meta::tests::devices_convert_to_the_tree_until_they_report_format_4",
+    "hyperstor_meta::tests::devices_convert_to_the_tree_until_they_report_format_5",
     "cluster::devices_convert_to_the_tree_at_their_nodes_next_start",
     "hyperstor_engine::tree::map::tests::single_block_rewrites_change_leaves_in_place",
     "engine::an_object_with_many_keys_converts_to_the_tree",
     "engine::digests_in_the_tree_are_kept_and_follow_every_change",
     "engine::runs_read_from_the_tree_match_the_runs_before_converting",
-    "inline_crcs::inline_checksums_read_and_digest_as_runs",
+    "engine::format_5_reads_and_digests_as_runs_and_format_4",
+    "engine::a_format_4_device_converts_to_format_5",
+    "crash::a_format_4_device_converted_to_format_5_while_power_fails_keeps_every_change",
+    "hyperstor_engine::tree::map::tests::a_tree_with_checksums_in_its_leaves_matches_a_model_across_crashes",
+    "hyperstor_engine::tree::mapleaf::tests::ranges_carry_their_checksums_in_format_5",
+    "hyperstor_engine::tree::mapleaf::tests::two_longest_ranges_with_checksums_fit_a_leaf",
+    "hyperstor_engine::tree::mapleaf::tests::fragmented_stretches_stay_packed_in_format_5",
 ]
 
 [[milestone]]

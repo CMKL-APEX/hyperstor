@@ -23,7 +23,8 @@ const FORMAT_V2: u32 = 2;
 /// flag here.
 const KNOWN_COMPAT: u64 = COMPAT_BACKUP_SUPER;
 const KNOWN_RO_COMPAT: u64 = 0;
-const KNOWN_INCOMPAT: u64 = INCOMPAT_SHARD_V2 | INCOMPAT_TREE_INDEX | INCOMPAT_META_TREE;
+const KNOWN_INCOMPAT: u64 =
+    INCOMPAT_SHARD_V2 | INCOMPAT_TREE_INDEX | INCOMPAT_META_TREE | INCOMPAT_LEAF_CRCS;
 /// The second shard format (v0.0.8): chained log records (D266), superblock
 /// mirrors at the end of each log ring (D267) and dense block maps relative
 /// to each shard's data start (D270). New devices are formatted with it; an
@@ -37,6 +38,13 @@ pub const INCOMPAT_TREE_INDEX: u64 = 1 << 1;
 /// checkpoints (HS22 X3, D439), with [`INCOMPAT_TREE_INDEX`]: the
 /// on-device index's final layout.
 pub const INCOMPAT_META_TREE: u64 = 1 << 2;
+/// The block-map trees' leaves carry every mapped block's checksum, with
+/// no checksum table (format 5, D446, D447), with
+/// [`INCOMPAT_META_TREE`]. Each shard's superblock says whether it has
+/// switched yet, so a conversion cut short opens shard by shard.
+pub const INCOMPAT_LEAF_CRCS: u64 = 1 << 3;
+/// The flags of the on-device index's final layout (format 5).
+const TREE_FLAGS: u64 = INCOMPAT_TREE_INDEX | INCOMPAT_META_TREE | INCOMPAT_LEAF_CRCS;
 /// A third copy of the superblock in the device's last block (D271), read
 /// when both at its start fail: they sit in its first 8 KiB, which a
 /// partition table or a mistaken `dd` overwrites. Older builds ignore it,
@@ -89,11 +97,17 @@ impl Features {
         self.incompat & INCOMPAT_META_TREE != 0
     }
 
+    /// Whether the device's trees keep checksums in their leaves (format
+    /// 5, D446).
+    pub fn leaf_crcs(&self) -> bool {
+        self.incompat & INCOMPAT_LEAF_CRCS != 0
+    }
+
     /// The current features with the on-device index (HS22, opt-in): block
-    /// maps and metadata in trees.
+    /// maps and metadata in trees, checksums in the leaves (format 5).
     pub fn with_tree() -> Self {
         let mut f = Features::current();
-        f.incompat |= INCOMPAT_TREE_INDEX | INCOMPAT_META_TREE;
+        f.incompat |= TREE_FLAGS;
         f
     }
 
@@ -281,6 +295,7 @@ pub fn format(dev: &Arc<dyn BlockDev>, cfg: &DeviceConfig) -> Result<DeviceInfo,
             info.features.shard_v2(),
             info.features.tree(),
             info.features.meta_tree(),
+            info.features.leaf_crcs(),
         )?;
     }
     let sb = info.encode();
@@ -423,8 +438,8 @@ pub fn upgrade(dev: &Arc<dyn BlockDev>) -> Result<(DeviceInfo, Vec<Shard>), Engi
 /// converted to the second first ([`upgrade`]).
 pub fn convert_to_tree(dev: &Arc<dyn BlockDev>) -> Result<(DeviceInfo, Vec<Shard>), EngineError> {
     let (mut info, mut shards) = upgrade(dev)?;
-    if !info.features.tree() || !info.features.meta_tree() {
-        info.features.incompat |= INCOMPAT_TREE_INDEX | INCOMPAT_META_TREE;
+    if info.features.incompat & TREE_FLAGS != TREE_FLAGS {
+        info.features.incompat |= TREE_FLAGS;
         rewrite(dev, &info)?;
     }
     for (i, sh) in shards.iter_mut().enumerate() {

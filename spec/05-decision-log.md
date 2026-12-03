@@ -2094,3 +2094,16 @@ could be drafted. Asked with options; the recommendations were taken.
 | 387 | Commit across ranges: two phases now, async commit later if measured (recommended); async commit from the start | Two phases now | D427 |
 | 388 | Timestamps: the leader's oracle, as D35 (recommended); hybrid logical clocks | The leader's oracle | D428 |
 | 389 | D429–D432, taken while drafting 32-kv-transactions.md (2026-12-02): settle as written (recommended); change any | Settled as written | D429–D432 |
+
+## The on-device index: where a range's checksums live (2026-12-03)
+
+After the pilot's first NVMe conversion, digests from the checksum table
+(D434) stalled backfill (I490, I491). Options benchmarked on the same
+drive as 2026-12-02 (02-benchmarks.md, 2026-12-03; I492): A, keep the
+table and size the cache to it (up to 3.6 GB for a full 3.84 TB drive);
+B, keep each range's checksums in its leaf.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 390 | A or B: B (recommended) — with the index eight times its cache, a tenth of the pages for digests, 2.5× the 1 MiB reads and up to 2.2× the batched small writes; even with the index cached, digests 1.5× faster; A keeps the format and spends RAM | B | D446; D447–D448 drafted for review |
+

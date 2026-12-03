@@ -404,7 +404,9 @@ is in (I479, D438); X3, object metadata in metadata trees, the
 index's final layout, is in (I480, D439–D441); X4a, the page cache's
 budget, is in (I481, D442); X4b, the trees' pages written with a
 commit round, is in (I482, D444); X4c, converting through the cluster
-with `hsctl device upgrade --index tree`, is in (I483, D445). Designed, not built; the measurements behind
+with `hsctl device upgrade --index tree`, is in (I483, D445); format 5,
+checksums in the leaves and the conversion from format 4, is in (I493,
+D446–D448). Designed, not built; the measurements behind
 each choice are in 02-benchmarks.md (2026-11-27 and 2026-11-28) and
 05-decision-log.md points 368–373.
 
@@ -416,10 +418,12 @@ each choice are in 02-benchmarks.md (2026-11-27 and 2026-11-28) and
   cost more as ranges, as a VM disk's chunks after random overwrites,
   is one packed entry instead: first block, count, a 64-bit base, then
   per block a 32-bit offset from the base and its CRC32C.
-- **Checksums** (D409, D434): inline in packed entries; for range
-  entries, in the shard's checksum table by physical block, 1,020 a
-  page, its pages copy-on-write under a fixed-shape radix, read and
-  cached by use.
+- **Checksums** (D409, D446, D447): inline in every mapped entry. A
+  packed entry carries each block's beside its offset; a range entry
+  (at most 496 blocks) carries them after its physical block, so an
+  object's checksums come with its leaves, in logical order. Format-4
+  devices keep them for ranges in a checksum table by physical block
+  (D434, replaced), until converted to format 5 (D448).
   Our CRC32C stays the checksum on every device; where a drive offers
   NVMe protection information (4096+8), the drive inserts and checks it
   as an extra check inside the drive (D418, G40).

@@ -109,6 +109,10 @@ pub enum ScrubRefused {
 /// The longest a cache pool's PGs may wait for a down member (D189).
 /// Why: past an hour, the node is better taken out, and its PGs' reads
 /// keep missing meanwhile.
+/// The on-device index's final layout (D446, D448): devices asked with
+/// `--index tree` convert until they report it.
+const INDEX_FORMAT: u8 = 5;
+
 pub const CACHE_GRACE_MAX: u32 = 3600;
 
 /// Checks a cache grace (D189) for a pool of `kind`.
@@ -2678,7 +2682,8 @@ impl Meta {
 
     /// Asks devices to convert to the on-device index at their node's next
     /// start (HS22 X4c, D445): as [`Meta::upgrade_devices`], devices
-    /// that report format 4 (the index's final layout) are done already.
+    /// that report format 5 (the index's final layout, D446) are done
+    /// already.
     pub fn upgrade_devices_to_tree(&self, devices: &[u32], all: bool) -> Result<Upgraded, String> {
         if !self.leads() {
             return Err(self.not_leader());
@@ -2705,7 +2710,7 @@ impl Meta {
                          is down, or hasn't reported yet (every 5 s)"
                     ));
                 }
-                Some(&f) if f >= 4 => done.push(d),
+                Some(&f) if f >= INDEX_FORMAT => done.push(d),
                 Some(_) => asked.push(d),
             }
         }
@@ -5554,7 +5559,7 @@ impl Meta {
                         map.epoch += 1;
                     }
                     // HS22 X4c: on the on-device index's final layout.
-                    if format >= 4 && map.tree_upgrades.remove(&device) {
+                    if format >= INDEX_FORMAT && map.tree_upgrades.remove(&device) {
                         map.epoch += 1;
                     }
                 }
@@ -7411,17 +7416,17 @@ mod tests {
         assert_eq!(m.device_formats().get(&rest[0]), Some(&2));
     }
 
-    /// HS22 X4c (D445): devices asked to convert to the on-device index are
-    /// those not yet at format 4; one that reports 4 leaves the list, and
-    /// the v0.0.8 request for a device stays apart from it.
+    /// HS22 X4c (D445, D448): devices asked to convert to the on-device
+    /// index are those not yet at format 5; one that reports 5 leaves the
+    /// list, and the v0.0.8 request for a device stays apart from it.
     #[test]
-    fn devices_convert_to_the_tree_until_they_report_format_4() {
+    fn devices_convert_to_the_tree_until_they_report_format_5() {
         use hyperstor_proto::Msg;
         let m = Meta::new(map());
         let devices: Vec<u32> = m.map.borrow().devices.keys().copied().collect();
         let report = |device: u32, format: u8| m.handle(Ok(Msg::DeviceFormat { device, format }));
         let (first, rest) = devices.split_first().unwrap();
-        report(*first, 4);
+        report(*first, 5);
         let err = m.upgrade_devices_to_tree(&[], true).unwrap_err();
         assert!(err.contains("hasn't reported its format"), "{err}");
         for d in rest {
@@ -7431,10 +7436,13 @@ mod tests {
         assert_eq!((asked.as_slice(), done.as_slice()), (rest, &[*first][..]));
         assert_eq!(m.map.borrow().tree_upgrades.len(), rest.len());
         assert!(m.map.borrow().upgrades.is_empty());
-        // At format 3 (block maps in the tree) still asked; at 4, done.
+        // At format 3 (block maps in the tree) and 4 (checksums in a
+        // table) still asked; at 5, done.
         report(rest[0], 3);
         assert!(m.map.borrow().tree_upgrades.contains(&rest[0]));
         report(rest[0], 4);
+        assert!(m.map.borrow().tree_upgrades.contains(&rest[0]));
+        report(rest[0], 5);
         assert!(!m.map.borrow().tree_upgrades.contains(&rest[0]));
     }
 
