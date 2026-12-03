@@ -66,7 +66,9 @@ vhost-user-blk for VMs, the NVMe-oF target, the host read cache, and later front
   restart it re-registers them, and the hypervisor reconnects to its
   sockets: QEMU with `reconnect`, Cloud Hypervisor on its own (G6). The
   requests in flight run again from the frontend's in-flight buffer
-  (D143, D145). Each socket listens again before its volume is taken
+  (D143, D145), once per start of a ring by the frontend: a ring started
+  again after a move's park (D292), which keeps its place, runs nothing
+  again, as its requests are still running (I497). Each socket listens again before its volume is taken
   back, and all the volumes are taken back together: Cloud Hypervisor
   stops trying to connect after 60 s (D447).
 - **Live migration** (D349; glidex's live migration, which also needs
