@@ -192,12 +192,17 @@ impl Pool {
     /// Reads page `pno` from the device, past the cache, and checks it
     /// against its own checksum and `want`, the one its parent records
     /// (D452): deep scrub's read. A page changed and not yet written isn't
-    /// on the device yet, and passes.
-    pub fn check_on_device(&mut self, pno: u64, want: Option<u32>) -> Result<(), EngineError> {
+    /// on the device yet, and passes. Returns the page read, `None` for
+    /// one not on the device yet.
+    pub fn check_on_device(
+        &mut self,
+        pno: u64,
+        want: Option<u32>,
+    ) -> Result<Option<AlignedBuf>, EngineError> {
         if let Some(&f) = self.table.get(&pno) {
             let fr = &self.frames[f];
             if fr.dirty || fr.writing {
-                return Ok(());
+                return Ok(None);
             }
         }
         let mut buf = AlignedBuf::zeroed(PAGE);
@@ -210,7 +215,7 @@ impl Pool {
                 "index page {pno}: not the page its parent names (sealed {:08x}, named {w:08x})",
                 page::sealed_with(&buf[..PAGE])
             ))),
-            _ => Ok(()),
+            _ => Ok(Some(buf)),
         }
     }
 

@@ -3294,15 +3294,17 @@ impl Shard {
         &self.index_scrub
     }
 
-    /// How many index pages deep scrub reads in a pass (D452): every page
-    /// of the trees, listed now, at the start of a pass, with the checksum
-    /// its parent records. 0 for a shard without trees.
-    /// A page the listing reads that isn't the page its parent names
-    /// wasn't cached (else it wouldn't be read), so it can't be rewritten:
-    /// the shard fails (D268).
+    /// Starts a pass of deep scrub over the index (D452): lists every page
+    /// of the trees with the checksum its parent records, reading only
+    /// inner pages, and returns how many. The metadata tree's value chains
+    /// join the list as scrub reads the leaves that name them, so it grows
+    /// during the pass ([`Shard::index_scrub_list`]). 0 for a shard
+    /// without trees. An inner page the listing reads from the device and
+    /// finds wrong wasn't cached, so it can't be written back: the shard
+    /// fails (D268).
     pub fn index_scrub_start(&mut self) -> Result<usize, EngineError> {
         self.check()?;
-        match self.index_links() {
+        match self.index_links_shallow() {
             Ok(l) => self.index_scrub = l,
             Err(e @ EngineError::Corrupt(_)) => {
                 self.index_damage += 1;
@@ -3314,6 +3316,27 @@ impl Shard {
         Ok(self.index_scrub.len())
     }
 
+    /// The pass's first list: every page but the metadata tree's value
+    /// chains, read from inner pages alone, which the cache keeps (D411),
+    /// so listing holds the shard without reading the device. Chains join
+    /// the list as scrub reads the leaves that name them.
+    fn index_links_shallow(&mut self) -> Result<Vec<(u64, Option<u32>, bool)>, EngineError> {
+        let mut out = Vec::new();
+        if let Some(t) = &self.tree {
+            out.extend(t.get().links()?.into_iter().map(|(p, w)| (p, w, false)));
+        }
+        if let Some(m) = &self.meta {
+            out.extend(
+                m.get()
+                    .links_shallow()?
+                    .into_iter()
+                    .map(|(p, w)| (p, w, true)),
+            );
+        }
+        Ok(out)
+    }
+
+    /// Every page with the checksum its parent records, value chains too.
     fn index_links(&mut self) -> Result<Vec<(u64, Option<u32>, bool)>, EngineError> {
         let mut out = Vec::new();
         if let Some(t) = &self.tree {
@@ -3365,10 +3388,22 @@ impl Shard {
         Err(e)
     }
 
-    fn check_index_page(&self, pno: u64, want: Option<u32>, meta: bool) -> Result<(), EngineError> {
+    /// Checks page `pno` on the device; a metadata page found sound adds
+    /// the value-chain pages it names to the pass's list.
+    fn check_index_page(
+        &mut self,
+        pno: u64,
+        want: Option<u32>,
+        meta: bool,
+    ) -> Result<(), EngineError> {
         match (meta, &self.tree, &self.meta) {
             (false, Some(t), _) => t.get().check_on_device(pno, want),
-            (true, _, Some(m)) => m.get().check_on_device(pno, want),
+            (true, _, Some(m)) => {
+                let more = m.get().check_on_device(pno, want)?;
+                self.index_scrub
+                    .extend(more.into_iter().map(|(p, w)| (p, w, true)));
+                Ok(())
+            }
             _ => Ok(()),
         }
     }

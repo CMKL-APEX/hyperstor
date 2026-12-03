@@ -71,9 +71,13 @@ impl Cow {
     /// Page `pno` on the device checked against `want` (D452,
     /// [`Pool::check_on_device`]); a page written since the last
     /// checkpoint isn't there yet, and passes.
-    pub fn check_on_device(&mut self, pno: u64, want: Option<u32>) -> Result<(), EngineError> {
+    pub fn check_on_device(
+        &mut self,
+        pno: u64,
+        want: Option<u32>,
+    ) -> Result<Option<crate::AlignedBuf>, EngineError> {
         if self.fresh.contains(&pno) {
-            return Ok(());
+            return Ok(None);
         }
         self.pool.check_on_device(pno, want)
     }

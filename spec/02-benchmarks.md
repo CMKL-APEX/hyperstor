@@ -3782,3 +3782,25 @@ operation where they differ from 0:
 3. **Reads read the same pages**, and opening, which reads the bitmap
    to build free space, takes as long: its pages are checked against
    their parents' records with no hashing beyond each page's own.
+
+### Converting to format 6, and deep scrub's list (D452, D453, I508)
+
+`HS_CONVERT_OBJECTS=155000 cargo test --release -p hyperstor-engine
+--test engine many_fragmented_objects_convert -- --ignored --nocapture`:
+155,000 objects of ten one-block runs each (1.55 million runs) on a
+memory device, the same host:
+
+| From | Converted in | Index pages | Listing them after opening | Device reads to list | Reading every page |
+|---|---|---|---|---|---|
+| Format 5 | 22.8 s | 20,677 | 0.5 ms | 0 | 38 ms |
+| Format 2 (block maps in memory) | 22.9 s | 20,681 | 0.7 ms | 0 | 39 ms |
+
+1. **Converting to format 6 takes as long from format 5 as from format
+   2**: both build the two trees whole. The pilot's device 2 took about
+   156 s to convert to format 4 (I489, I490), so expect about as long a
+   stop per device.
+2. **Deep scrub's list holds the shard for under a millisecond** and
+   reads nothing from the device: it is made from inner pages, which
+   opening leaves in the cache. Reading the pages is spread over the
+   deep period, one a step.
+

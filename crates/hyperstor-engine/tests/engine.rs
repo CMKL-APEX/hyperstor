@@ -1680,13 +1680,31 @@ fn a_run_of_gigabytes_converts_to_the_tree() {
 #[test]
 #[ignore = "takes minutes and GiB of memory: cargo test --release -- --ignored --nocapture"]
 fn many_fragmented_objects_convert_to_the_tree() {
+    convert_many(cfg(1, None), "from format 2");
+}
+
+/// The same from format 5 to 6 (D452): both trees built again, with their
+/// links' checksums; how long a pilot device's conversion takes.
+#[test]
+#[ignore = "takes minutes and GiB of memory: cargo test --release -- --ignored --nocapture"]
+fn many_fragmented_objects_convert_from_format_5_to_6() {
+    convert_many(
+        DeviceConfig {
+            features: format_5(),
+            ..cfg(1, None)
+        },
+        "from format 5",
+    );
+}
+
+fn convert_many(config: DeviceConfig, from: &str) {
     let objects: u64 = std::env::var("HS_CONVERT_OBJECTS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(20_000);
     let per = 10u64;
     let d = dev(objects * per * 2 + 300_000);
-    format(&d, &cfg(1, None)).unwrap();
+    format(&d, &config).unwrap();
     let mut sh = open(&d).unwrap().1.pop().unwrap();
     let t = std::time::Instant::now();
     for o in 0..objects {
@@ -1714,9 +1732,12 @@ fn many_fragmented_objects_convert_to_the_tree() {
     drop(sh);
     let t = std::time::Instant::now();
     let (_, mut shards) = convert_to_tree(&d).unwrap();
-    eprintln!("converted in {:?}", t.elapsed());
-    let sh = shards.pop().unwrap();
-    assert!(sh.has_meta_tree());
+    eprintln!("converted {from} in {:?}", t.elapsed());
+    let mut sh = shards.pop().unwrap();
+    assert!(sh.has_meta_tree() && sh.has_child_crcs());
+    let t = std::time::Instant::now();
+    let n = sh.index_scrub_start().unwrap();
+    eprintln!("deep scrub listed {n} index pages in {:?}", t.elapsed());
     for o in [0, objects / 2, objects - 1] {
         let r = sh
             .read(
@@ -1729,8 +1750,27 @@ fn many_fragmented_objects_convert_to_the_tree() {
     }
     drop(sh);
     let t = std::time::Instant::now();
-    let _ = reopen(&d);
+    let mut sh = reopen(&d);
     eprintln!("opened again in {:?}", t.elapsed());
+    // What a pass of deep scrub holds the shard for to list the index,
+    // its cache as opening left it, and what reading every page takes.
+    let t = std::time::Instant::now();
+    let reads = sh.index_cache_stats().1;
+    let n = sh.index_scrub_start().unwrap();
+    let read = sh.index_cache_stats().1 - reads;
+    eprintln!(
+        "after opening, listed {n} index pages in {:?}, reading {read} from the device",
+        t.elapsed()
+    );
+    // Only inner pages are read to list, about one in a hundred.
+    assert!(read * 50 < n as u64, "{read} pages read to list {n}");
+    let t = std::time::Instant::now();
+    let mut i = 0;
+    while i < sh.index_scrub_list().len() {
+        assert!(!sh.scrub_index_page(i).unwrap());
+        i += 1;
+    }
+    eprintln!("scrubbed every page ({i}) in {:?}", t.elapsed());
 }
 
 /// An object whose keys and values take thousands of metadata pages (a
@@ -2057,10 +2097,15 @@ fn a_format_5_device_converts_to_format_6() {
     check(&six);
     let n = six.index_scrub_start().unwrap();
     assert!(n > 10, "{n} index pages");
-    assert!(six.index_scrub_list().iter().all(|l| l.1.is_some()));
-    for i in 0..n {
+    let mut i = 0;
+    while i < six.index_scrub_list().len() {
         six.scrub_index_page(i).unwrap();
+        i += 1;
     }
+    // The value in overflow pages joined the list as its leaf was read,
+    // and every link carries its page's checksum.
+    assert!(i >= n + 5, "{i} pages scrubbed, {n} listed at the start");
+    assert!(six.index_scrub_list().iter().all(|l| l.1.is_some()));
     assert_eq!(six.stats().index_damage, 0);
 }
 
@@ -2119,8 +2164,15 @@ fn deep_scrub_finds_a_stale_index_page_only_with_child_checksums() {
             // Its last write was lost: the older page is still there.
             d.write(pno * BLOCK as u64, &before[&pno]).unwrap();
         }
-        let n = sh.index_scrub_start().unwrap();
-        let r: Result<Vec<bool>, _> = (0..n).map(|j| sh.scrub_index_page(j)).collect();
+        sh.index_scrub_start().unwrap();
+        let mut j = 0;
+        let r: Result<Vec<bool>, _> = std::iter::from_fn(|| {
+            (j < sh.index_scrub_list().len()).then(|| {
+                j += 1;
+                sh.scrub_index_page(j - 1)
+            })
+        })
+        .collect();
         let st = sh.stats();
         match (six, cached) {
             (false, _) => {

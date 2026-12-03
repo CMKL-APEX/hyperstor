@@ -921,10 +921,61 @@ impl MetaTree {
         Ok(out)
     }
 
+    /// The tree's inner pages, read, and its leaves, named, each with the
+    /// checksum the link to it records where links keep them: deep scrub's
+    /// list at the start of a pass, which reads only inner pages (kept in
+    /// the cache, D411). Value chains are found as scrub reads the leaves
+    /// ([`MetaTree::check_on_device`]).
+    pub fn links_shallow(&mut self) -> Result<Vec<(u64, Option<u32>)>, EngineError> {
+        let mut out = Vec::new();
+        let crcs = self.child_crcs;
+        let mut stack = if self.root == 0 {
+            Vec::new()
+        } else {
+            vec![(self.root, self.want_root(), self.height)]
+        };
+        while let Some((pno, want, level)) = stack.pop() {
+            out.push((pno, want));
+            if level == 0 {
+                continue;
+            }
+            let p = self.cow.copy_sealed(pno, want)?;
+            for (_, child, crc) in read_inner(&p, pno, level, crcs)? {
+                stack.push((child, crcs.then_some(crc), level - 1));
+            }
+        }
+        Ok(out)
+    }
+
     /// Page `pno` as it is on the device, checked against its own checksum
-    /// and `want` (D452): deep scrub's read, past the cache.
-    pub fn check_on_device(&mut self, pno: u64, want: Option<u32>) -> Result<(), EngineError> {
-        self.cow.check_on_device(pno, want)
+    /// and `want` (D452): deep scrub's read, past the cache. Returns the
+    /// pages it links to that [`MetaTree::links_shallow`] leaves out: a
+    /// leaf's values' first overflow pages, an overflow page's next, each
+    /// with its checksum where links keep them.
+    pub fn check_on_device(
+        &mut self,
+        pno: u64,
+        want: Option<u32>,
+    ) -> Result<Vec<(u64, Option<u32>)>, EngineError> {
+        let Some(p) = self.cow.check_on_device(pno, want)? else {
+            return Ok(Vec::new());
+        };
+        let p = &p[..PAGE];
+        let crcs = self.child_crcs;
+        Ok(match page::parse(p, pno)?.kind {
+            Kind::MetaLeaf => read_leaf(p, pno)?
+                .into_iter()
+                .filter_map(|e| match e.val {
+                    Val::Over { first, crc, .. } if first != 0 => Some((first, crc)),
+                    _ => None,
+                })
+                .collect(),
+            Kind::Overflow => match u64_at(p, HEADER) {
+                0 => Vec::new(),
+                next => vec![(next, crcs.then(|| u32_at(p, HEADER + 10)))],
+            },
+            _ => Vec::new(),
+        })
     }
 
     /// Writes page `pno` back to its place from the cache, if the cache

@@ -473,7 +473,11 @@ each choice are in 02-benchmarks.md (2026-11-27 and 2026-11-28) and
   - **Scrub:** once per the shortest deep scrub period of the device's
     pools, deep scrub lists every index page with the checksum its
     parent records, then reads each from the device, past the cache,
-    one at a time spread over the period. A page that fails is looked up
+    one at a time spread over the period. The list is made from inner
+    pages alone, which the cache keeps (D411), so making it holds the
+    shard without reading the device; a metadata leaf's value chains
+    join the list as scrub reads the leaf, and an overflow page's next
+    as it reads that page. A page that fails is looked up
     again (the trees may have moved on) and read again. Damage that
     remains is written over from the page cache where it holds the page
     as its parent names it (D453): the same bytes, in the same place, so

@@ -104,6 +104,10 @@ pub struct ShardMetrics {
     pub commits: AtomicU64,
     pub checkpoints: AtomicU64,
     pub checkpoint_damage: AtomicU64,
+    /// Index pages deep scrub found damaged or stale (D452), and of them
+    /// those written back from the cache (D453).
+    pub index_damage: AtomicU64,
+    pub index_rewritten: AtomicU64,
     pub discarded_bytes: AtomicU64,
     pub discard_queued_bytes: AtomicU64,
     pub map_epoch: AtomicU64,
@@ -384,6 +388,19 @@ pub fn render(node: u32, shards: &[(u32, Arc<ShardMetrics>)]) -> String {
         &|m| vec![("", g(&m.checkpoint_damage))],
     );
     family(
+        "hyperstor_index_damage_total",
+        "counter",
+        "Index pages deep scrub found damaged or older than their parents name (D452), \
+         by what became of them: written back from the cache (D453), or the shard failed.",
+        &|m| {
+            let (found, rewritten) = (g(&m.index_damage), g(&m.index_rewritten));
+            vec![
+                ("rewritten", rewritten),
+                ("failed", found.saturating_sub(rewritten)),
+            ]
+        },
+    );
+    family(
         "hyperstor_discarded_bytes_total",
         "counter",
         "Freed bytes discarded on the device (D275).",
@@ -561,6 +578,12 @@ mod tests {
         ));
         assert!(t.contains("hyperstor_push_holds_total{node=\"4\",device=\"4001\"} 0\n"));
         assert!(t.contains("hyperstor_checkpoint_damage_total{node=\"4\",device=\"4001\"} 0\n"));
+        assert!(t.contains(
+            "hyperstor_index_damage_total{node=\"4\",device=\"4001\",kind=\"rewritten\"} 0\n"
+        ));
+        assert!(t.contains(
+            "hyperstor_index_damage_total{node=\"4\",device=\"4001\",kind=\"failed\"} 0\n"
+        ));
         assert!(t.contains("hyperstor_discarded_bytes_total{node=\"4\",device=\"4000\"} 0\n"));
         assert!(t.contains(
             "hyperstor_unauthenticated_connections_total{node=\"4\",device=\"4000\"} 0\n"
@@ -578,7 +601,7 @@ mod tests {
         assert!(t.contains(
             "hyperstor_index_cache_total{node=\"4\",device=\"4000\",kind=\"evictions\"} 0\n"
         ));
-        assert_eq!(t.matches("# TYPE ").count(), 35);
+        assert_eq!(t.matches("# TYPE ").count(), 36);
         // Histograms are cumulative and end at +Inf with the count.
         let c = Arc::new(ShardMetrics::default());
         for us in [10, 20, 100, 100_000] {

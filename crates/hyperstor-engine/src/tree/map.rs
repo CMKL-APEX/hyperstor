@@ -847,12 +847,13 @@ impl MapTree {
             self.cow.drop_page(pno);
             return self.replace(up, Vec::new());
         }
-        let parts: Vec<Vec<(Key, u64, u32)>> = if entries.len() <= inner::capacity(crcs) {
-            vec![entries]
-        } else {
-            let half = entries.len().div_ceil(2);
-            vec![entries[..half].to_vec(), entries[half..].to_vec()]
-        };
+        // As many nodes as the entries need, each as full as the others:
+        // one edit can bring more than two nodes' worth (a long run mapped
+        // at once comes as many leaves).
+        let cap = inner::capacity(crcs);
+        let n = entries.len().div_ceil(cap);
+        let per = entries.len().div_ceil(n);
+        let parts: Vec<Vec<(Key, u64, u32)>> = entries.chunks(per).map(|c| c.to_vec()).collect();
         let mut out = Vec::with_capacity(parts.len());
         for (i, part) in parts.iter().enumerate() {
             let p = if i == 0 { pno } else { self.cow.new_page()?.0 };
@@ -1035,7 +1036,7 @@ impl MapTree {
     /// past the cache. A page changed since the last checkpoint isn't
     /// there yet, and passes.
     pub fn check_on_device(&mut self, pno: u64, want: Option<u32>) -> Result<(), EngineError> {
-        self.cow.check_on_device(pno, want)
+        self.cow.check_on_device(pno, want).map(|_| ())
     }
 
     /// Writes page `pno` back to its place from the cache, if the cache
@@ -1599,6 +1600,63 @@ mod tests {
                     crc: c
                 },
                 "block {b} after rewrites"
+            );
+        }
+    }
+
+    /// One edit that brings more than two inner nodes' worth of leaves (a
+    /// long run mapped at once, as a conversion does) splits the node into
+    /// as many as it needs, with child checksums (145 entries a node) and
+    /// without (170).
+    #[test]
+    fn a_long_run_mapped_at_once_splits_an_inner_node_into_many() {
+        for child_crcs in [false, true] {
+            let dev: Arc<dyn BlockDev> = Arc::new(MemDev::new(40_000 * PAGE as u64));
+            let free = Rc::new(RefCell::new((16..40_000).collect::<BTreeSet<u64>>()));
+            let mut t = MapTree::open(
+                dev.clone(),
+                7,
+                Box::new(Alloc(free.clone())),
+                8192,
+                Root {
+                    crcs: Radix::new(1 << 26),
+                    used: Radix::bitmap(1 << 26, child_crcs),
+                    inline: true,
+                    child_crcs,
+                    ..Default::default()
+                },
+            );
+            // An inner level first.
+            for b in 0..2_000u64 {
+                t.map(5, b, 1_000_000 + 7 * b, &[b as u32]).unwrap();
+            }
+            assert!(t.root().height >= 1);
+            // 500,000 blocks in one run: about 1,000 ranges, 500 leaves, in
+            // one edit.
+            let n = 500_000u64;
+            let crcs: Vec<u32> = (0..n as u32).collect();
+            t.map(6, 0, 10_000_000, &crcs).unwrap();
+            let root = t.checkpoint().unwrap();
+            t.durable();
+            drop(t);
+            let scratch = Rc::new(RefCell::new(BTreeSet::new()));
+            let mut t = MapTree::open(dev, 7, Box::new(Alloc(scratch)), 64, root);
+            for b in (0..n).step_by(9_973).chain([n - 1]) {
+                assert_eq!(
+                    t.lookup(6, b).unwrap(),
+                    Loc::Mapped {
+                        physical: 10_000_000 + b,
+                        crc: b as u32
+                    },
+                    "block {b}, child checksums {child_crcs}"
+                );
+            }
+            assert_eq!(
+                t.lookup(5, 1_999).unwrap(),
+                Loc::Mapped {
+                    physical: 1_000_000 + 7 * 1_999,
+                    crc: 1_999
+                }
             );
         }
     }

@@ -2524,6 +2524,8 @@ impl ShardState {
                 m.commits.store(st.commits, Relaxed);
                 m.checkpoints.store(st.checkpoints, Relaxed);
                 m.checkpoint_damage.store(st.checkpoint_damage, Relaxed);
+                m.index_damage.store(st.index_damage, Relaxed);
+                m.index_rewritten.store(st.index_rewritten, Relaxed);
                 m.discarded_bytes
                     .store(st.discarded_blocks * block, Relaxed);
                 m.discard_queued_bytes
@@ -6814,6 +6816,8 @@ impl ShardState {
                 }
             }
             let pages = self.shard.get().await.stats().checkpoint_pages as usize;
+            // The list grows as scrub reads leaves that name value chains.
+            index = index.max(self.shard.get().await.index_scrub_list().len());
             sleep(period / ((pages + index) as u32).saturating_add(1)).await;
             let r = {
                 let mut sh = self.shard.get_mut().await;
