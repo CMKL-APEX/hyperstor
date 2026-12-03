@@ -3627,9 +3627,36 @@ overwrites, batch"`):
 2. **On memory, reads and digests are unchanged** (within 1–3%).
 3. **4 KiB overwrites at batch 8 ran 15–20% slower in three of six
    runs with child checksums, and in none of six without**; the other
-   three were within 2%. Not explained yet: the read path adds one
-   page-table lookup per descent, and the checkpoint walk visits only
-   changed pages. To be profiled before format 6 is built; it doesn't
-   show on a device.
+   three were within 2%. Profiled below: it was scheduling on the
+   shared host, not the checksums.
 4. The checkpoint with the index cached took 3% longer (119–121
    against 115–116 ms), the walk that seals children first.
+
+### The batch-8 slowdown, profiled
+
+`perf` isn't open to us on this host (`perf_event_paranoid` 4), so by
+measurement: the same test on memory, alternating, pinned or not, and
+two switches in a build made for it (not kept) that each skip one part
+of the prototype: the leaf's check in a descent (one more page-table
+lookup per descent) and the checkpoint's walk that seals children
+first. Median ops/s of 4 KiB overwrites at batch 8:
+
+| Runs | Without | With | Without the leaf's check | Without the seal walk |
+|---|---|---|---|---|
+| Overwrites alone, one core (`taskset -c 40`), 8 each | 216,900 | 216,200 | — | — |
+| Overwrites alone, not pinned, 10 each | 211,400 | 211,900 (one at 194,137) | — | — |
+| Overwrites alone, 8 cores of one NUMA node, 10 each | 214,000 | 215,600 | — | — |
+| Overwrites alone, one NUMA node, 6 each | 237,418 | 236,939 | 235,904 | 236,150 |
+| The whole suite, one NUMA node, 5 each | 235,328 | 233,156 | 234,960 | 234,199 |
+
+1. **The 15–20% dips were the host's scheduling, not the checksums:**
+   every one came from a run not pinned, on a host shared with other
+   sessions; in 35 pinned runs with child checksums none fell more
+   than 2% below its set's median.
+2. **What is left is at most 1%, within the runs' spread** (the
+   whole suite: 233,156 against 235,328, ranges 230,709–235,608 and
+   233,909–237,803); at batch 1 the variants are within 0.3%. Most of
+   it goes with the leaf's check, a second page-table lookup for a
+   page its caller looks up again next; a descent that returns the
+   leaf's frame removes it, for format 6.
+
