@@ -172,7 +172,10 @@ Every storage node compares, once a day by default, the copies of each
 placement group it leads. Each pool has its own scrub settings, changed
 with `hsctl scrub set` (see [Scrub settings](#scrub-settings)). A copy
 that differs from the others, when the rest agree, is replaced from the
-majority's copy, the primary's own included. Once a week, and the first
+majority's copy, the primary's own included. Before it decides, scrub
+looks again at the objects that differed with their writes held for a
+moment, so an object being written isn't taken for one whose copies
+differ. Once a week, and the first
 time a PG is scrubbed, the scrub is **deep**: every copy is read in
 full and each block's checksum checked, at a limited rate, so damage that
 no client has read yet is found and replaced from the other copies

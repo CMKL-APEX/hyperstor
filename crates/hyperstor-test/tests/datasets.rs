@@ -234,8 +234,12 @@ fn datasets_are_named_in_projects_and_inherit_properties() {
     assert_eq!(prop(&got, "quota")["value"], "1T");
     assert_eq!(prop(&got, "quota")["source"], "acme");
 
-    // Audited, by who set them.
-    let audit = c.ctl(&["audit", "list", "--op", "SetDatasetProperty"]).ok();
+    // Audited, by who set them: records reach .meta within a few
+    // seconds, longer on a busy runner.
+    let audit = wait_for("SetDatasetProperty in the audit log", 30, || {
+        let r = c.ctl(&["audit", "list", "--op", "SetDatasetProperty"]).ok();
+        (r.has("acme/ml") && r.has("pool=fast")).then_some(r)
+    });
     assert!(
         audit.has("acme/ml") && audit.has("pool=fast"),
         "{}",
