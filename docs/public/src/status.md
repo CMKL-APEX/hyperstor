@@ -24,7 +24,7 @@ covered by tests that run on every change.
 | HS10: Hard-disk pools with flash log devices | Planned |
 | HS10b: Cache pools and priority classes | Planned |
 | HS11: Key-value ranges | Done |
-| HS11b: Key-value transactions | Planned |
+| HS11b: Key-value transactions | In progress |
 | HS12: S3 gateway | Done |
 | HS13: S3 over RDMA | Planned |
 | HS14: Distributed filesystem | In progress |
@@ -191,7 +191,7 @@ covered by tests that run on every change.
 
 | Feature | Status |
 |---|---|
-| K1: transactional tables, AssertKvEmpty, the leader's timestamp oracle, single-range transactions | Planned |
+| K1: transactional tables (plain batches and reads refused on them), versions per key by commit timestamp, AssertKvEmpty, the leader's timestamp oracle (reserved through Raft, a new leader above the last reservation, clients batching and waiting through elections), transactions that read a snapshot with their own writes, scan across ranges at one timestamp, lock what they read, and commit in one operation on one range, with the primary's read marks (AssertReadsBefore, ForgetReads at a merge) | Done |
 | K2: transactions across ranges: prewrite, primary commit, resolving locks, time-to-live, locks on reads; Jepsen-style histories checked for snapshot isolation under faults | Planned |
 | K3: old versions collected below the safe point, held back by snapshots | Planned |
 | K4: async commit, if G73 calls for it | Planned |
