@@ -15,7 +15,7 @@
 //! The tag is the count's top two bits. A stretch of logically adjacent
 //! runs goes packed when that is smaller than a range each, as on a VM
 //! disk after random overwrites. In a tree that keeps its checksums in
-//! its leaves (format 5, D446, D448) a mapped range is a range with
+//! its leaves (format 5, D446, D449) a mapped range is a range with
 //! checksums; in a format-4 tree, ranges' checksums are in the shard's
 //! checksum table, by physical block (D434), and only packed entries
 //! carry theirs.
@@ -35,7 +35,7 @@ const TAG_PACKED: u32 = 1;
 const TAG_ZEROS: u32 = 2;
 const TAG_RANGE_CRCS: u32 = 3;
 
-/// Blocks a range with checksums holds at most (D448): two always fit a
+/// Blocks a range with checksums holds at most (D449): two always fit a
 /// leaf with their groups' headers.
 pub const MAX_INLINE_RANGE: u64 = 496;
 

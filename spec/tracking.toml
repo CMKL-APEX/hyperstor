@@ -734,6 +734,12 @@ tests = [
 ]
 
 [[milestone.item]]
+what = "hyperstor-install restarts hyperstor-vhost last, once the map service and the host's storage nodes answer"
+spec = ["19-administration.md §23.4", "D448"]
+status = "done"
+tests = ["hyperstor_install::tests::vhost_restarts_after_the_others"]
+
+[[milestone.item]]
 what = "Discard and write-zeroes that drop blocks rather than write them, in hyperstor-vhost and hyperstor-ublk, decided per block by each chunk's primary"
 spec = ["11-frontends.md §11.1", "08-engine.md §7.4", "D357", "D358", "I159", "I434"]
 status = "done"
@@ -1841,7 +1847,7 @@ tests = [
 
 [[milestone.item]]
 what = "X4: a memory budget with eviction, the head map for long version chains, and the pilot's devices converted"
-spec = ["08-engine.md §7.6", "D415", "D442", "D443", "D445", "D446", "D448", "D449"]
+spec = ["08-engine.md §7.6", "D415", "D442", "D443", "D445", "D446", "D449", "D450"]
 status = "partial"
 tests = [
     "engine::a_small_index_cache_evicts_and_checkpoints_and_loses_nothing",

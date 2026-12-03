@@ -670,7 +670,7 @@ fn a_device_converted_to_the_tree_while_power_fails_keeps_every_change() {
     assert!(done > 50 && crashed > 50, "conversions were exercised");
 }
 
-/// D449: format-4 devices (ranges' checksums in the table) converted to
+/// D450: format-4 devices (ranges' checksums in the table) converted to
 /// format 5 during recovery, power lost at random points: every change
 /// survives either way.
 #[test]

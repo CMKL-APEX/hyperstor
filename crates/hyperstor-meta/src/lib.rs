@@ -109,7 +109,7 @@ pub enum ScrubRefused {
 /// The longest a cache pool's PGs may wait for a down member (D189).
 /// Why: past an hour, the node is better taken out, and its PGs' reads
 /// keep missing meanwhile.
-/// The on-device index's final layout (D446, D449): devices asked with
+/// The on-device index's final layout (D446, D450): devices asked with
 /// `--index tree` convert until they report it.
 const INDEX_FORMAT: u8 = 5;
 
@@ -7416,7 +7416,7 @@ mod tests {
         assert_eq!(m.device_formats().get(&rest[0]), Some(&2));
     }
 
-    /// HS22 X4c (D445, D449): devices asked to convert to the on-device
+    /// HS22 X4c (D445, D450): devices asked to convert to the on-device
     /// index are those not yet at format 5; one that reports 5 leaves the
     /// list, and the v0.0.8 request for a device stays apart from it.
     #[test]

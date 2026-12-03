@@ -1982,7 +1982,7 @@ fn format_5_reads_and_digests_as_runs_and_format_4() {
     check(&five);
 }
 
-/// A format-4 device converts to format 5 (D449): a new block-map tree
+/// A format-4 device converts to format 5 (D450): a new block-map tree
 /// built from the old one, with the table's checksums, object numbers
 /// and metadata kept; the old tree's pages are free again; the data reads
 /// and digests as before, after reopening too; converting again changes

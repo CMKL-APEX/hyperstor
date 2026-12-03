@@ -39,7 +39,7 @@ pub const INCOMPAT_TREE_INDEX: u64 = 1 << 1;
 /// on-device index's final layout.
 pub const INCOMPAT_META_TREE: u64 = 1 << 2;
 /// The block-map trees' leaves carry every mapped block's checksum, with
-/// no checksum table (format 5, D446, D448), with
+/// no checksum table (format 5, D446, D449), with
 /// [`INCOMPAT_META_TREE`]. Each shard's superblock says whether it has
 /// switched yet, so a conversion cut short opens shard by shard.
 pub const INCOMPAT_LEAF_CRCS: u64 = 1 << 3;
