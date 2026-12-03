@@ -2662,10 +2662,35 @@ fn restart_order(restart: &[String]) -> (Vec<String>, Vec<String>) {
         .partition(|u| u != "hyperstor-vhost.service")
 }
 
+/// How long this host's storage nodes must have been heard by the map
+/// service's leader, without a break, before hyperstor-vhost restarts
+/// (I503): a node holds its map lease only while the leader hears it, and
+/// a map service member's restart can set off elections for tens of
+/// seconds after the nodes first answer.
+const NODES_STEADY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The longest since the leader last heard a node for it to count as
+/// holding its map lease: its heartbeats come every few hundred ms.
+const HEARD_WITHIN_MS: u64 = 1000;
+
+/// Whether every node in `ids` is up and was heard by the map service's
+/// leader within [`HEARD_WITHIN_MS`], as `st` says: so it holds its map
+/// lease. No heartbeat age (no leader) counts as not held.
+fn leases_held(st: &hyperstor_api::GetStatusResponse, ids: &[u32]) -> bool {
+    ids.iter().all(|id| {
+        st.nodes
+            .iter()
+            .any(|m| m.id == *id && m.up && m.last_heard_ms.is_some_and(|h| h <= HEARD_WITHIN_MS))
+    })
+}
+
 /// Waits up to `wait_secs` for the map service to answer and to hold this
-/// host's storage nodes up, through the API this host's endpoints use.
-/// Whether they are; a host without a certificate to ask with doesn't
-/// wait.
+/// host's storage nodes up, through the API this host's endpoints use:
+/// each node up and heard by the leader within [`HEARD_WITHIN_MS`], so
+/// holding its map lease, for [`NODES_STEADY`] without a break (I503).
+/// With no leader, a follower's answer has no heartbeat ages, and the wait
+/// goes on. Whether they are; a host without a certificate to ask with
+/// doesn't wait.
 fn nodes_answer(root: &Path, s: &Settings, p: &Plan, wait_secs: u64) -> bool {
     let api = if s.join.is_empty() {
         p.api.clone()
@@ -2682,6 +2707,7 @@ fn nodes_answer(root: &Path, s: &Settings, p: &Plan, wait_secs: u64) -> bool {
         return false;
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+    let mut steady: Option<std::time::Instant> = None;
     loop {
         let status = host_tls(root, who).map(|tls| {
             api_call(&api, tls, |c| async move {
@@ -2691,20 +2717,21 @@ fn nodes_answer(root: &Path, s: &Settings, p: &Plan, wait_secs: u64) -> bool {
                     .map(|r| r.into_owned())
             })
         });
-        if let Some(Ok(st)) = status
-            && p.nodes
-                .iter()
-                .all(|n| st.nodes.iter().any(|m| m.id == n.n && m.up))
-        {
+        let ids: Vec<u32> = p.nodes.iter().map(|n| n.n).collect();
+        let held = matches!(&status, Some(Ok(st)) if leases_held(st, &ids));
+        if !held {
+            steady = None;
+        } else if steady.get_or_insert_with(std::time::Instant::now).elapsed() >= NODES_STEADY {
             return true;
         }
         if std::time::Instant::now() >= deadline {
             eprintln!(
-                "hyperstor-install: the map service or this host's storage nodes don't answer after {wait_secs} s; restarting hyperstor-vhost anyway"
+                "hyperstor-install: this host's storage nodes haven't held their map leases for {} s running after {wait_secs} s (the map service or its leader isn't steady); restarting hyperstor-vhost anyway",
+                NODES_STEADY.as_secs()
             );
             return false;
         }
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        std::thread::sleep(std::time::Duration::from_millis(500));
     }
 }
 
@@ -4931,7 +4958,7 @@ fn install(
             }
             if !last.is_empty() {
                 if !first.is_empty() {
-                    nodes_answer(root, s, &p, 60);
+                    nodes_answer(root, s, &p, 120);
                 }
                 let mut args = vec!["restart"];
                 args.extend(last.iter().map(String::as_str));
@@ -7591,6 +7618,31 @@ mod tests {
         );
         assert_eq!(listed_volumes(&answer), vec![a.to_string()]);
         assert!(listed_volumes("").is_empty());
+    }
+
+    /// A node holds its lease only while the leader hears it (I503).
+    #[test]
+    fn nodes_hold_their_leases_only_while_the_leader_hears_them() {
+        let node = |id: u32, up: bool, heard: Option<u64>| hyperstor_api::Node {
+            id,
+            up,
+            last_heard_ms: heard,
+            ..Default::default()
+        };
+        let st = |nodes: Vec<hyperstor_api::Node>| hyperstor_api::GetStatusResponse {
+            nodes,
+            ..Default::default()
+        };
+        let held = st(vec![node(1, true, Some(120)), node(2, true, Some(900))]);
+        assert!(leases_held(&held, &[1, 2]));
+        assert!(leases_held(&held, &[1]));
+        // No leader: a follower's answer has no heartbeat ages.
+        assert!(!leases_held(&st(vec![node(1, true, None)]), &[1]));
+        // Up in the map, but not heard lately.
+        assert!(!leases_held(&st(vec![node(1, true, Some(1500))]), &[1]));
+        assert!(!leases_held(&st(vec![node(1, false, Some(10))]), &[1]));
+        // A node of this host the map doesn't list.
+        assert!(!leases_held(&held, &[1, 3]));
     }
 
     /// hyperstor-vhost is restarted last, alone (#525, D448).

@@ -437,6 +437,59 @@ fn a_stopping_service_refuses_reconnects_until_the_next_one_listens() {
     svc.stop();
 }
 
+/// A restart whose take-back the cluster can't serve yet keeps trying
+/// (I503): on the pilot a node without its map lease made the take-back
+/// give up after 30 s and drop the volume, and the VM lost its disk. Here
+/// every storage node is down while the service restarts: its control
+/// socket answers after a while with the volume listed as being taken
+/// back, the hypervisor's connection waits on the socket, attach and
+/// detach without force are refused, and once the nodes are back the
+/// volume is taken back and the guest reads its data.
+#[test]
+fn a_take_back_the_cluster_cant_serve_yet_is_tried_again() {
+    let mut c = Cluster::all_in_one("vhost-retake", 3);
+    let a = volume(&c, "16M");
+    let mut svc = Service::start(&c, "vhost-retake", &[]);
+    let sa = PathBuf::from(svc.attach(&a, "attach")["ok"]["socket"].as_str().unwrap());
+    let data = pattern(11, 64 << 10);
+    let mut g = Guest::connect(&sa, true);
+    g.write(0, &data);
+    drop(g);
+    svc.pause();
+    for n in 0..3 {
+        c.kill_node(n);
+    }
+    let t = std::time::Instant::now();
+    svc.resume();
+    assert!(
+        t.elapsed().as_secs() >= 25,
+        "answered before giving up waiting"
+    );
+    let l = svc.ctl(serde_json::json!({"id": 1, "op": "list"}));
+    let disks = l["ok"]["disks"].as_array().unwrap_or_else(|| panic!("{l}"));
+    assert_eq!(disks.len(), 1, "{l}");
+    assert_eq!(disks[0]["taking_back"], true, "{l}");
+    let busy = svc.attach(&a, "attach");
+    assert_eq!(busy["error"]["code"], "busy", "{busy}");
+    let d = svc.ctl(serde_json::json!({"id": 2, "op": "detach", "args": {"volume": a}}));
+    assert_eq!(d["error"]["code"], "busy", "{d}");
+    let state = std::fs::read_to_string(svc.dir.join("state.json")).unwrap();
+    assert!(state.contains(&a), "still in the state file: {state}");
+    std::thread::scope(|s| {
+        // The hypervisor connects meanwhile; its handshake waits.
+        let guest = s.spawn(|| Guest::connect(&sa, true).read(0, data.len() as u32));
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert!(!guest.is_finished(), "served before the nodes are back");
+        for n in 0..3 {
+            c.start_node(n);
+        }
+        assert!(guest.join().unwrap() == data, "served once taken back");
+    });
+    let l = svc.ctl(serde_json::json!({"id": 3, "op": "list"}));
+    assert_eq!(l["ok"]["disks"][0]["taking_back"], false, "{l}");
+    svc.stop();
+}
+
 /// A detach is refused while a hypervisor is connected (04-decisions.md
 /// D256): the guest keeps its disk. Once the hypervisor hangs up, or with
 /// `force`, it goes.

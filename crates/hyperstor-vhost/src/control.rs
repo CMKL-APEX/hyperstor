@@ -296,6 +296,9 @@ pub struct Listed {
     /// Attached as a delegate waiting to be promoted, a live migration's
     /// target (D350): glidex's clean-up of stale holds leaves it.
     pub delegate: bool,
+    /// Still being taken back after a restart (I503): its socket listens,
+    /// and it is served once the cluster can.
+    pub taking_back: bool,
 }
 
 pub fn list(disks: Vec<Listed>) -> Value {
@@ -312,6 +315,7 @@ pub fn list(disks: Vec<Listed>) -> Value {
                 "node": d.node,
                 "poll": d.poll,
                 "role": if d.delegate { "delegate" } else { "holder" },
+                "taking_back": d.taking_back,
             })
         })
         .collect();
