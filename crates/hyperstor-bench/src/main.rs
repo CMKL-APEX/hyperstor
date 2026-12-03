@@ -118,15 +118,22 @@ fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
     // checksums in a table, D434); HS_INDEX_CACHE_MIB caps its page
     // cache, HS_BENCH_OBJECTS sets how many 4 MiB objects the fill may
     // write (64 by default).
+    // HS_BENCH_CHILD_CRCS=1 gives a format-5 tree's inner nodes their
+    // children's checksums (D452's prototype).
     let index = std::env::var("HS_BENCH_INDEX").unwrap_or_default();
     let tree4 = index == "tree4";
     let tree = index == "tree" || tree4;
+    let child_crcs = tree && !tree4 && env_u64("HS_BENCH_CHILD_CRCS") == Some(1);
+    hyperstor_engine::tree::inner::CHILD_CRCS
+        .store(child_crcs, std::sync::atomic::Ordering::Relaxed);
     let cache = env_u64("HS_INDEX_CACHE_MIB").map(|m| m << 20);
     let objects = env_u64("HS_BENCH_OBJECTS").unwrap_or(OBJECTS);
     let label = &format!(
         "{label}, {}{}",
         if tree4 {
             "tree (format 4)"
+        } else if child_crcs {
+            "tree, child checksums"
         } else if tree {
             "tree"
         } else {

@@ -302,6 +302,7 @@ covered by tests that run on every change.
 | X2: the tree in the shard behind a new incompatible format flag, with log replay into it, bitmap free space, 64-bit blocks and a conversion an operator asks for | Done |
 | X3: metadata trees for key-value tables and attributes, with variable-length keys | Done |
 | X4: a memory budget with eviction, the head map for long version chains, and the pilot's devices converted | In progress |
+| Format 6: every link to an index page carries the page's checksum (a Merkle tree), with the conversion from format 5; prototyped in the block-map tree for measurement | In progress |
 
 ## AD0: Administration API, identities and CLI
 

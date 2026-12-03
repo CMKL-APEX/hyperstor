@@ -55,6 +55,18 @@ impl Cow {
         self.pool.get(pno)
     }
 
+    /// The frame of page `pno`, refused if read from the device and not
+    /// sealed with `want` (D452, [`Pool::get_sealed`]).
+    pub fn read_sealed(&mut self, pno: u64, want: Option<u32>) -> Result<FrameId, EngineError> {
+        self.pool.get_sealed(pno, want)
+    }
+
+    /// Whether page `pno` was written since the last checkpoint: changed,
+    /// so sealed again at the next one.
+    pub fn is_fresh(&self, pno: u64) -> bool {
+        self.fresh.contains(&pno)
+    }
+
     /// Page `pno` to change: itself if written since the last checkpoint,
     /// else a copy at a new page, `pno` retired. Returns the page to use.
     pub fn writable(&mut self, pno: u64) -> Result<(u64, FrameId), EngineError> {

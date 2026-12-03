@@ -3572,3 +3572,64 @@ CPU alone), format 5 against format 4: 4 KiB overwrites at batch 1
    cache, sets how much of an index a cache holds; D442's 256 MiB
    budget stays.
 
+
+## 2026-12-03: Child checksums in the index's inner nodes (D452, I502)
+
+Question: what does making the index a Merkle tree cost, each inner
+entry carrying its child's checksum (28 bytes instead of 24, 145
+entries a node instead of 170), each page read from the device checked
+against it, and each checkpoint sealing its changed pages from the
+leaves up?
+
+Host: one AMD EPYC 7742 (ext4 on md RAID of data-center NVMe, shared
+with other sessions). The prototype covers the block-map tree only
+(I502); format 5 with and without it, alternating, two runs each:
+
+```sh
+HS_BENCH_SECS=2 HS_BENCH_INDEX=tree [HS_BENCH_CHILD_CRCS=1] hyperstor-bench mem
+HS_BENCH_SECS=5 HS_BENCH_OBJECTS=2048 HS_BENCH_INDEX=tree [HS_BENCH_CHILD_CRCS=1] \
+  HS_INDEX_CACHE_MIB={4,256} hyperstor-bench engine <file> 16
+```
+
+On the file (8 GiB of 4 MiB objects, as 2026-12-03 above), ops/s for
+run 1 / run 2, and index pages read / written per operation where
+they differ from 0:
+
+| Test | Without, 4 MiB cache | With, 4 MiB | Without, 256 MiB | With, 256 MiB |
+|---|---|---|---|---|
+| 4 KiB overwrites, batch 1 | 2,781 / 2,792 (0.85 / 1.51) | 2,772 / 2,677 (0.85 / 1.57) | 5,668 / 5,746 | 5,793 / 5,553 |
+| 4 KiB overwrites, batch 32 | 5,040 / 5,007 (0.84 / 1.50) | 5,003 / 4,952 (0.84 / 1.54) | 33,624 / 33,992 | 33,739 / 33,413 |
+| 4 KiB overwrites, batch 128 | 5,219 / 5,152 (0.84 / 1.37) | 5,139 / 5,090 (0.84 / 1.39) | 63,344 / 63,458 | 63,582 / 62,602 |
+| 64 KiB overwrites, batch 32 | 3,906 / 3,884 | 3,816 / 3,852 | 10,398 / 11,062 | 10,564 / 9,725 |
+| 4 KiB random reads, QD1 | 2,849 / 2,827 (0.84) | 2,836 / 2,834 (0.84) | 4,998 / 4,978 | 5,009 / 4,994 |
+| 1 MiB random reads, QD1 | 965 / 955 (0.86) | 965 / 951 (0.85) | 864 / 861 | 866 / 857 |
+| Digest of an object, ops/s | 2,507 / 2,500 (1.88) | 2,517 / 2,428 | 11,542 / 11,853 | 11,593 / 11,676 |
+| Checkpoint at the end, ms | 5 / 6 | 6 / 4 | 115 / 116 | 119 / 121 |
+
+On memory (CPU alone), ops/s, run 1 / run 2 of the suite, then four
+more alternating runs of the overwrites alone (`HS_BENCH_ONLY="4 KiB
+overwrites, batch"`):
+
+| Test | Without | With |
+|---|---|---|
+| 4 KiB overwrites, batch 1 | 162,576 / 162,839; 164,486, 161,969, 155,882, 164,738 | 145,700 / 160,934; 163,448, 163,289, 148,276, 162,388 |
+| 4 KiB overwrites, batch 8 | 232,843 / 238,454; 236,723, 226,646, 227,261, 234,582 | 189,445 / 182,979; 235,613, 230,534, 197,734, 230,349 |
+| 4 KiB overwrites, batch 32 | 228,984 / 199,010; 232,409, 227,037, 232,745, 233,182 | 226,305 / 213,905; 232,996, 229,696, 232,360, 227,365 |
+| 4 KiB random reads, QD1 | 350,093 / 356,707 | 346,188 / 351,573 |
+| 1 MiB random reads, QD1 | 6,886 / 6,972 | 6,888 / 6,925 |
+| Digest of an object, ops/s | 27,504 / 26,726 | 26,114 / 26,792 |
+
+1. **On a device, the cost is within the drive's noise**, with the
+   index 8× its cache or fully cached: reads read the same 0.84 index
+   pages each (the check compares a stored value, with no hashing),
+   and writes write 2–4% more pages (1.54–1.57 against 1.50–1.51 at
+   batches 1 and 32): fewer entries a node make a few more inner pages.
+2. **On memory, reads and digests are unchanged** (within 1–3%).
+3. **4 KiB overwrites at batch 8 ran 15–20% slower in three of six
+   runs with child checksums, and in none of six without**; the other
+   three were within 2%. Not explained yet: the read path adds one
+   page-table lookup per descent, and the checkpoint walk visits only
+   changed pages. To be profiled before format 6 is built; it doesn't
+   show on a device.
+4. The checkpoint with the index cached took 3% longer (119–121
+   against 115–116 ms), the walk that seals children first.

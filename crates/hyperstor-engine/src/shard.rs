@@ -285,6 +285,8 @@ impl Super {
                         },
                         generation: d.u32()?,
                         inline,
+                        child_crcs: false,
+                        crc: None,
                     },
                     next_number: d.u64()?,
                     meta: None,
@@ -1652,12 +1654,17 @@ impl Shard {
             &self.shard.to_le_bytes(),
         );
         let (frames, meta_frames) = self.cache_frames();
+        let mut root = rec.root;
+        // D452's prototype: child checksums only where the benchmark asks
+        // for them, on a format-5 tree it formatted so.
+        root.child_crcs = root.inline
+            && crate::tree::inner::CHILD_CRCS.load(std::sync::atomic::Ordering::Relaxed);
         let tree = crate::tree::map::MapTree::open(
             self.dev.clone(),
             seed,
             Box::new(TreePages(self.tree_pages.clone())),
             frames,
-            rec.root,
+            root,
         );
         let cell = crate::tree::TreeCell::new(tree);
         self.index.attach(cell.clone(), rec.next_number);

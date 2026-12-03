@@ -133,10 +133,17 @@ fn checksum(page: &[u8], pno: u64, seed: u32) -> u32 {
 }
 
 /// Sets the checksum of `page`, to be written as page `pno` of a tree
-/// whose checksums are seeded with `seed`.
-pub fn seal(page: &mut [u8], pno: u64, seed: u32) {
+/// whose checksums are seeded with `seed`, and returns it: what a parent
+/// with child checksums records (D452).
+pub fn seal(page: &mut [u8], pno: u64, seed: u32) -> u32 {
     let c = checksum(page, pno, seed);
     page[CHECKSUM].copy_from_slice(&c.to_le_bytes());
+    c
+}
+
+/// The checksum a page was sealed with, as stored in it.
+pub fn sealed_with(page: &[u8]) -> u32 {
+    u32::from_le_bytes(page[CHECKSUM].try_into().unwrap())
 }
 
 /// Checks `page`, read from page `pno`, and returns its header: refused

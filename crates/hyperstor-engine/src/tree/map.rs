@@ -10,7 +10,7 @@
 //! durably before [`MapTree::durable`] frees the pages it replaced.
 
 use super::cow::{Cow, PageAlloc};
-use super::inner::{self, CAPACITY, Key};
+use super::inner::{self, Key};
 use super::mapleaf::{self, Found, Item, MAX_BLOCK, What};
 use super::page::{self, Kind, PAGE};
 use super::radix::Radix;
@@ -39,6 +39,14 @@ pub struct Root {
     /// D449): the checksum table is then empty and never read. Not
     /// encoded with the root; the shard's superblock says it.
     pub inline: bool,
+    /// Whether each inner entry records the checksum its child was sealed
+    /// with (D452), so a page read in place of the one its parent names
+    /// is refused. Not encoded with the root yet: the prototype's switch
+    /// ([`inner::CHILD_CRCS`]) says it.
+    pub child_crcs: bool,
+    /// The checksum the top page was sealed with, where known: checked
+    /// when it is read from the device (D452).
+    pub crc: Option<u32>,
 }
 
 /// Where a logical block is.
@@ -62,6 +70,8 @@ pub struct MapTree {
     crcs: Radix,
     used: Radix,
     inline: bool,
+    child_crcs: bool,
+    root_crc: Option<u32>,
 }
 
 impl MapTree {
@@ -101,6 +111,8 @@ impl MapTree {
             crcs: root.crcs,
             used: root.used,
             inline: root.inline,
+            child_crcs: root.child_crcs,
+            root_crc: root.crc,
         }
     }
 
@@ -118,9 +130,12 @@ impl MapTree {
     fn descend(&mut self, key: Key) -> Result<(Vec<Step>, u64, Option<Key>), EngineError> {
         let mut path = Vec::with_capacity(self.height as usize);
         let mut pno = self.root;
+        let mut want = self.root_crc;
         let mut hi = None;
         for level in (1..=self.height).rev() {
-            let f = self.cow.read(pno)?;
+            let f = self
+                .cow
+                .read_sealed(pno, want.filter(|_| self.child_crcs))?;
             let pg = self.cow.pool.page(f);
             let h = page::parse(pg, pno)?;
             if h.kind != Kind::Inner || h.level != level || h.count == 0 {
@@ -129,12 +144,20 @@ impl MapTree {
                     h.kind, h.level, h.count
                 )));
             }
-            let (idx, child) = inner::find(pg, h.count as usize, key);
+            let (idx, child) = inner::find(pg, h.count as usize, key, self.child_crcs);
             if idx + 1 < h.count as usize {
-                hi = Some(inner::entry(pg, idx + 1).0);
+                hi = Some(inner::entry(pg, idx + 1, self.child_crcs).0);
+            }
+            if self.child_crcs {
+                want = Some(inner::crc(pg, idx));
             }
             path.push(Step { pno, idx });
             pno = child;
+        }
+        if self.child_crcs {
+            // The leaf, checked against its parent's record; the caller
+            // reads it next, from the cache.
+            self.cow.read_sealed(pno, want)?;
         }
         Ok((path, pno, hi))
     }
@@ -248,7 +271,7 @@ impl MapTree {
         let generation = self.cow.generation;
         let (pno, f) = self.cow.writable(step.pno)?;
         let pg = self.cow.pool.page_mut(f);
-        inner::set_child(pg, step.idx, child);
+        inner::set_child(pg, step.idx, child, self.child_crcs);
         pg[12..16].copy_from_slice(&generation.to_le_bytes());
         if pno != step.pno {
             self.repoint(up, pno)?;
@@ -709,6 +732,7 @@ impl MapTree {
                     block: c[0].block,
                 },
                 pno,
+                0,
             ));
         }
         self.replace(path, children)
@@ -725,6 +749,7 @@ impl MapTree {
                     block: c[0].block,
                 },
                 pno,
+                0,
             ));
         }
         self.replace(&[], children)
@@ -756,14 +781,23 @@ impl MapTree {
 
     /// Replaces the entry `path.last()` points at with `children` (none
     /// removes it), copying the path up to the root.
-    fn replace(&mut self, path: &[Step], children: Vec<(Key, u64)>) -> Result<(), EngineError> {
+    /// Each child is (first key, page, checksum); a page written this
+    /// interval has its checksum recorded when sealed ([`Self::seal_tree`]).
+    fn replace(
+        &mut self,
+        path: &[Step],
+        children: Vec<(Key, u64, u32)>,
+    ) -> Result<(), EngineError> {
         let Some((step, up)) = path.split_last() else {
             match children.len() {
                 0 => {
                     self.root = 0;
                     self.height = 0;
                 }
-                1 => self.root = children[0].1,
+                1 => {
+                    self.root = children[0].1;
+                    self.root_crc = Some(children[0].2);
+                }
                 _ => {
                     // A new root above the old one's pieces, as many levels
                     // as they need.
@@ -771,10 +805,11 @@ impl MapTree {
                     let mut nodes = children;
                     while nodes.len() > 1 {
                         let mut up_nodes = Vec::new();
-                        for chunk in nodes.chunks(CAPACITY) {
+                        for chunk in nodes.chunks(inner::capacity(self.child_crcs)) {
                             let (pno, _) = self.cow.new_page()?;
                             self.write_inner(pno, level, chunk);
-                            up_nodes.push((chunk[0].0, pno));
+                            // Its checksum is recorded when it is sealed.
+                            up_nodes.push((chunk[0].0, pno, 0));
                         }
                         nodes = up_nodes;
                         level += 1;
@@ -788,8 +823,13 @@ impl MapTree {
         let (pno, f) = self.cow.writable(step.pno)?;
         let pg = self.cow.pool.page(f);
         let h = page::parse(pg, pno)?;
-        let mut entries: Vec<(Key, u64)> =
-            (0..h.count as usize).map(|i| inner::entry(pg, i)).collect();
+        let crcs = self.child_crcs;
+        let mut entries: Vec<(Key, u64, u32)> = (0..h.count as usize)
+            .map(|i| {
+                let (k, c) = inner::entry(pg, i, crcs);
+                (k, c, if crcs { inner::crc(pg, i) } else { 0 })
+            })
+            .collect();
         let lower = entries[step.idx].0;
         let mut children = children;
         if let Some(first) = children.first_mut() {
@@ -802,7 +842,7 @@ impl MapTree {
             self.cow.drop_page(pno);
             return self.replace(up, Vec::new());
         }
-        let parts: Vec<Vec<(Key, u64)>> = if entries.len() <= CAPACITY {
+        let parts: Vec<Vec<(Key, u64, u32)>> = if entries.len() <= inner::capacity(crcs) {
             vec![entries]
         } else {
             let half = entries.len().div_ceil(2);
@@ -812,14 +852,20 @@ impl MapTree {
         for (i, part) in parts.iter().enumerate() {
             let p = if i == 0 { pno } else { self.cow.new_page()?.0 };
             self.write_inner(p, h.level, part);
-            out.push((part[0].0, p));
+            out.push((part[0].0, p, 0));
         }
         self.replace(up, out)
     }
 
-    fn write_inner(&mut self, pno: u64, level: u8, entries: &[(Key, u64)]) {
+    fn write_inner(&mut self, pno: u64, level: u8, entries: &[(Key, u64, u32)]) {
         let mut buf = vec![0u8; PAGE];
-        inner::write(&mut buf, level, self.cow.generation, entries);
+        inner::write(
+            &mut buf,
+            level,
+            self.cow.generation,
+            entries,
+            self.child_crcs,
+        );
         let f = self
             .cow
             .read(pno)
@@ -836,7 +882,10 @@ impl MapTree {
             if h.count != 1 {
                 break;
             }
-            let child = inner::entry(pg, 0).1;
+            let child = inner::entry(pg, 0, self.child_crcs).1;
+            if self.child_crcs {
+                self.root_crc = Some(inner::crc(pg, 0));
+            }
             self.cow.drop_page(self.root);
             self.root = child;
             self.height -= 1;
@@ -847,8 +896,42 @@ impl MapTree {
     /// Writes every changed page and makes them durable, returning the
     /// root to record. Call [`MapTree::durable`] once it is recorded.
     pub fn checkpoint(&mut self) -> Result<Root, EngineError> {
+        self.seal_tree();
         self.cow.checkpoint()?;
         Ok(self.root())
+    }
+
+    /// In a tree with child checksums (D452), seals the pages changed
+    /// this interval from the leaves up, each parent recording its
+    /// children's checksums before it is sealed itself, and the top
+    /// page's kept for the root. Every changed page's parent changed too
+    /// (copy-on-write), so the walk follows changed pages only; a page
+    /// left as it was keeps the checksum its parent already records.
+    fn seal_tree(&mut self) {
+        if !self.child_crcs || self.root == 0 || !self.cow.is_fresh(self.root) {
+            return;
+        }
+        self.root_crc = Some(self.seal_page(self.root, self.height));
+    }
+
+    fn seal_page(&mut self, pno: u64, level: u8) -> u32 {
+        // Pages changed this interval are dirty, so cached until written.
+        let cached = "a page written this interval is cached";
+        if level > 0 {
+            let f = self.cow.read(pno).expect(cached);
+            let n = self.cow.pool.header(f).expect(cached).count as usize;
+            for i in 0..n {
+                let f = self.cow.read(pno).expect(cached);
+                let child = inner::entry(self.cow.pool.page(f), i, true).1;
+                if self.cow.is_fresh(child) {
+                    let c = self.seal_page(child, level - 1);
+                    let f = self.cow.read(pno).expect(cached);
+                    inner::set_crc(self.cow.pool.page_mut(f), i, c);
+                }
+            }
+        }
+        let f = self.cow.read(pno).expect(cached);
+        self.cow.pool.seal(f)
     }
 
     /// The root as it stands.
@@ -860,6 +943,8 @@ impl MapTree {
             used: self.used,
             generation: self.cow.generation,
             inline: self.inline,
+            child_crcs: self.child_crcs,
+            crc: self.root_crc,
         }
     }
 
@@ -883,6 +968,7 @@ impl MapTree {
     /// Ends a checkpoint interval without writing (D444): the root to
     /// record and the pages to write before it is.
     pub fn stage(&mut self) -> (Root, Vec<(u64, crate::AlignedBuf)>) {
+        self.seal_tree();
         let w = self.cow.stage();
         (self.root(), w)
     }
@@ -918,7 +1004,7 @@ impl MapTree {
             let p = self.cow.copy_of(pno)?;
             let h = page::parse(&p, pno)?;
             for i in 0..h.count as usize {
-                stack.push((inner::entry(&p, i).1, level - 1));
+                stack.push((inner::entry(&p, i, self.child_crcs).1, level - 1));
             }
         }
         self.crcs.pages(&mut self.cow, &mut out)?;
@@ -1074,7 +1160,7 @@ mod tests {
             .and_then(|s| s.parse().ok())
             .unwrap_or(3);
         for seed in 1..=seeds {
-            run(seed, 6000, false);
+            run(seed, 6000, false, false);
         }
     }
 
@@ -1087,11 +1173,108 @@ mod tests {
             .and_then(|s| s.parse().ok())
             .unwrap_or(3);
         for seed in 1..=seeds {
-            run(seed, 6000, true);
+            run(seed, 6000, true, false);
         }
     }
 
-    fn run(seed: u64, steps: usize, inline: bool) {
+    /// The same with child checksums in the inner nodes (D452): every
+    /// page read back after a crash is the one its parent sealed.
+    #[test]
+    fn a_tree_with_child_checksums_matches_a_model_across_crashes() {
+        let seeds: u64 = std::env::var("HS_TREE_SEEDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3);
+        for seed in 1..=seeds {
+            run(seed, 6000, true, true);
+        }
+    }
+
+    /// A leaf whose last write was lost leaves an older leaf in its place,
+    /// sealed for that place, so it passes its own checksum. Without child
+    /// checksums the tree reads its stale mapping as current; with them
+    /// the read is refused as damage (D452).
+    #[test]
+    fn a_stale_leaf_in_its_place_is_refused_with_child_checksums() {
+        for child_crcs in [false, true] {
+            let dev: Arc<dyn BlockDev> = Arc::new(MemDev::new(PAGES.end * PAGE as u64));
+            let free = Rc::new(RefCell::new(PAGES.collect::<BTreeSet<u64>>()));
+            let open = |root: Root| {
+                MapTree::open(dev.clone(), 7, Box::new(Alloc(free.clone())), 4096, root)
+            };
+            let mut t = open(Root {
+                crcs: Radix::new(1 << 24),
+                used: Radix::bitmap(1 << 24),
+                inline: true,
+                child_crcs,
+                ..Default::default()
+            });
+            // Enough scattered blocks for inner nodes above the leaves.
+            let n = 20_000u64;
+            for b in 0..n {
+                t.map(5, b, 1_000_000 + (b * 7919) % 5_000_000, &[b as u32])
+                    .unwrap();
+            }
+            assert!(t.root().height >= 1);
+            t.checkpoint().unwrap();
+            t.durable();
+            // Every page as this checkpoint left it.
+            let image = |dev: &Arc<dyn BlockDev>, pno: u64| {
+                let mut b = vec![0u8; PAGE];
+                dev.read(pno * PAGE as u64, &mut b).unwrap();
+                b
+            };
+            let mut old = BTreeMap::new();
+            for pno in t.pages().unwrap() {
+                old.insert(pno, image(&dev, pno));
+            }
+            // Rewrite block 7's checksum until its leaf lands on a page
+            // that held a leaf before: the copy-on-write reuses freed pages.
+            let mut crc = 0xdead_0000u32;
+            let leaf = loop {
+                crc += 1;
+                t.map(5, 7, 1_000_000 + 7 * 7919, &[crc]).unwrap();
+                let root = t.checkpoint().unwrap();
+                t.durable();
+                let (_, leaf, _) = t
+                    .descend(Key {
+                        object: 5,
+                        block: 7,
+                    })
+                    .unwrap();
+                let was = old.get(&leaf).map(|p| page::parse(p, leaf).unwrap().kind);
+                if was == Some(Kind::MapLeaf) {
+                    break (leaf, root);
+                }
+                assert!(crc < 0xdead_0100, "no leaf page reused");
+            };
+            let (pno, root) = leaf;
+            // The new leaf's write is lost: the old leaf is still there.
+            dev.write(pno * PAGE as u64, &old[&pno]).unwrap();
+            drop(t);
+            let mut t = open(root);
+            let r = t.lookup(5, 7);
+            if child_crcs {
+                assert!(
+                    matches!(&r, Err(EngineError::Corrupt(m)) if m.contains("not the page its parent names")),
+                    "{r:?}"
+                );
+            } else {
+                // Read as current: a mapping from another leaf, or block
+                // 7's checksum before the rewrites.
+                assert_ne!(
+                    r.unwrap(),
+                    Loc::Mapped {
+                        physical: 1_000_000 + 7 * 7919,
+                        crc
+                    },
+                    "the stale leaf reads as if it were current"
+                );
+            }
+        }
+    }
+
+    fn run(seed: u64, steps: usize, inline: bool, child_crcs: bool) {
         let mut r = rng(seed);
         let dev: Arc<dyn BlockDev> = Arc::new(MemDev::new(PAGES.end * PAGE as u64));
         let free = Rc::new(RefCell::new(PAGES.collect::<BTreeSet<u64>>()));
@@ -1104,6 +1287,7 @@ mod tests {
                 crcs: Radix::new(1 << 20),
                 used: Radix::bitmap(1 << 20),
                 inline,
+                child_crcs,
                 ..Default::default()
             },
         );

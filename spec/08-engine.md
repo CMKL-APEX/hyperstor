@@ -392,7 +392,7 @@ the outline it refines.
   older than the oldest running transaction, and at most after ten
   minutes.
 
-### 7.6 The on-device index (designed, being built as HS22; D43, D44, D408–D413, D415–D419, D433–D445; #299, #486)
+### 7.6 The on-device index (designed, being built as HS22; D43, D44, D408–D413, D415–D419, D433–D445, D449–D452; #299, #486)
 
 The index moves out of memory into a copy-on-write B+tree in each
 shard's data region (D43). Built in stages (D433): X0, the pages and the buffer pool, is in
@@ -406,12 +406,14 @@ budget, is in (I481, D442); X4b, the trees' pages written with a
 commit round, is in (I482, D444); X4c, converting through the cluster
 with `hsctl device upgrade --index tree`, is in (I483, D445); format 5,
 checksums in the leaves and the conversion from format 4, is in (I496,
-D449, D450 and D451). Designed, not built; the measurements behind
+D449, D450 and D451); format 6, child checksums (D452), is drafted
+and measured on a prototype of the block-map tree (I502). Designed, not built; the measurements behind
 each choice are in 02-benchmarks.md (2026-11-27 and 2026-11-28) and
 05-decision-log.md points 368–373.
 
 - **Nodes** are 4 KiB pages. Inner nodes hold (key, child page) entries,
-  a key being an object and a logical block.
+  a key being an object and a logical block; from format 6, (key, child
+  page, child checksum) (D452).
 - **Leaves hold range keys** (D408). An entry maps a run of an object's
   logical blocks to a physical extent: first block, count, physical
   block (64-bit, D413). A stretch of logically adjacent runs that would
@@ -439,6 +441,37 @@ each choice are in 02-benchmarks.md (2026-11-27 and 2026-11-28) and
   the shard; inner nodes are written twice or read by deep scrub, as
   today's checkpoint directory and pages are (D269). Which, is settled
   with the node format.
+- **Child checksums** (D452, format 6). Every page's own checksum is
+  seeded with its page number and the shard's salt, so damage and a
+  page written to the wrong place fail. An older page of the same shard
+  left where a newer write was lost does not: it was sealed for that
+  place. So every link to a page also carries the checksum the page was
+  sealed with, making the index a Merkle tree, as ZFS's block pointers
+  make its trees:
+
+  | Link | Carries |
+  |---|---|
+  | Block-map inner entry | key, child page, child's CRC32C (28 bytes; 145 a node instead of 170) |
+  | Metadata tree's slotted inner record | key, child page, child's CRC32C |
+  | Radix page (the free-space bitmap's) | each child's page and CRC32C |
+  | Overflow page | the next page and its CRC32C |
+  | Shard superblock (`HSSHRD06`) | each tree's top page and its CRC32C |
+
+  - **Reading:** a page read from the device must have been sealed with
+    the checksum its parent names, or it is damage (D268). A cached
+    page was checked when read, or is the tree's own.
+  - **Checkpoint:** the pages changed since the last one are sealed
+    from the leaves up, each parent recording its children's checksums
+    before it is sealed. Every changed page's parent changed too
+    (copy-on-write), so the walk visits changed pages only. Nothing is
+    hashed twice: the pool writes a page as sealed unless it changed
+    after.
+  - **Scrub:** deep scrub's read of the index (D269) walks from the
+    roots and checks each page against its parent as well.
+  - **Conversion:** format 5 writes every inner, radix and overflow
+    page again in one checkpoint, leaves untouched; format 4 goes
+    straight to 6 through D451's rebuild; the pilot's format-4 devices
+    wait for it rather than converting to 5 first.
 - **Buffer pool** (D411, D442: 256 MiB a device by default, `hyperstord
   --index-cache-mib`). Pages are cached in frames found through a
   page table (page number to frame); inner nodes stay resident and

@@ -1882,6 +1882,16 @@ tests = [
     "hyperstor_engine::tree::mapleaf::tests::fragmented_stretches_stay_packed_in_format_5",
 ]
 
+[[milestone.item]]
+what = "Format 6: every link to an index page carries the page's checksum (a Merkle tree), with the conversion from format 5; prototyped in the block-map tree for measurement"
+spec = ["08-engine.md §7.6", "D452"]
+status = "partial"
+tests = [
+    "hyperstor_engine::tree::inner::tests::a_childs_checksum_changes_in_place_and_leaves_the_rest",
+    "hyperstor_engine::tree::map::tests::a_tree_with_child_checksums_matches_a_model_across_crashes",
+    "hyperstor_engine::tree::map::tests::a_stale_leaf_in_its_place_is_refused_with_child_checksums",
+]
+
 [[milestone]]
 id = "AD0"
 title = "Administration API, identities and CLI"
