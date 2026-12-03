@@ -2104,3 +2104,15 @@ Asked with options.
 | # | Point | Answer | Result |
 |---|---|---|---|
 | 390 | One-range commits: the range's primary tracks reads' timestamps and a commit asserts none at or after its own (recommended); two phases for every transaction; discuss first | The primary tracks reads | D446 |
+
+## The on-device index: where a range's checksums live (2026-12-03)
+
+After the pilot's first NVMe conversion, digests from the checksum table
+(D434) stalled backfill (I490, I491). Options benchmarked on the same
+drive as 2026-12-02 (02-benchmarks.md, 2026-12-03; I492): A, keep the
+table and size the cache to it (up to 3.6 GB for a full 3.84 TB drive);
+B, keep each range's checksums in its leaf.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 391 | A or B: B (recommended) — with the index eight times its cache, a tenth of the pages for digests, 2.5× the 1 MiB reads and up to 2.2× the batched small writes; even with the index cached, digests 1.5× faster; A keeps the format and spends RAM | B | D449; D450 and D451 drafted for review |

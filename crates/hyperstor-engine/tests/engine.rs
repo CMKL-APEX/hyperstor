@@ -502,13 +502,13 @@ fn features_this_build_does_not_know_are_refused_unless_compatible() {
         d
     };
     let d = with(Features {
-        incompat: 1 << 3,
+        incompat: 1 << 20,
         ..Default::default()
     });
     assert!(matches!(
         open(&d),
         Err(EngineError::UnsupportedFeatures {
-            incompat: 8,
+            incompat: 0x10_0000,
             ro_compat: 0
         })
     ));
@@ -1891,4 +1891,153 @@ fn runs_read_from_the_tree_match_the_runs_before_converting() {
     for (o, b) in before.iter().enumerate() {
         assert_eq!(sh.digest(&key(&format!("o{o}"))), Some(*b), "object {o}");
     }
+}
+
+/// The features of a format-4 device: both trees, ranges' checksums in
+/// the table (D434).
+fn format_4() -> Features {
+    let mut f = Features::with_tree();
+    f.incompat &= !INCOMPAT_LEAF_CRCS;
+    f
+}
+
+fn dev_with(blocks: u64, features: Features) -> (Arc<dyn BlockDev>, Shard) {
+    let d = dev(blocks);
+    format(
+        &d,
+        &DeviceConfig {
+            device_id: 7,
+            cluster_id: 9,
+            shards: 1,
+            log_blocks: None,
+            features,
+        },
+    )
+    .unwrap();
+    let sh = open(&d).unwrap().1.pop().unwrap();
+    (d, sh)
+}
+
+/// Writes at random, long and short, to `objects` objects on each shard,
+/// the same writes on all.
+fn same_writes(shards: &mut [&mut Shard], objects: u64, writes: u64) {
+    let mut x = 12345u64;
+    let mut rnd = |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % n
+    };
+    for i in 0..writes {
+        let o = rnd(objects);
+        let len = 1 + rnd(if i < writes / 10 { 900 } else { 6 });
+        let off = rnd(1024 - len.min(1023));
+        let fill = (i % 251) as u8;
+        for sh in shards.iter_mut() {
+            one(
+                sh,
+                key(&format!("o{o}")),
+                vec![Op::Write {
+                    off: off * BLOCK as u64,
+                    data: block(fill, len as usize).into(),
+                    crcs: None,
+                }],
+            )
+            .unwrap();
+        }
+        if i % 500 == 499 {
+            for sh in shards.iter_mut() {
+                sh.checkpoint().unwrap();
+            }
+        }
+    }
+}
+
+/// Format 5 keeps a range's checksums in its leaf (D449): objects written
+/// at random read back and digest as on a device without the tree and as
+/// on format 4, before and after reopening; its tree has no table pages.
+#[test]
+fn format_5_reads_and_digests_as_runs_and_format_4() {
+    let (_, mut runs) = dev_with(100_000, Features::current());
+    let (_, mut four) = dev_with(100_000, format_4());
+    let (d5, mut five) = dev_with(100_000, Features::with_tree());
+    assert!(five.has_leaf_crcs() && !four.has_leaf_crcs());
+    same_writes(&mut [&mut runs, &mut four, &mut five], 40, 3000);
+    let check = |five: &Shard| {
+        for o in 0..40 {
+            let k = key(&format!("o{o}"));
+            assert_eq!(five.digest(&k), runs.digest(&k), "object {o}");
+            assert_eq!(five.digest(&k), four.digest(&k), "object {o}");
+            let a = runs.read(&k, 0, 1024 * BLOCK as u64).unwrap();
+            let b = five.read(&k, 0, 1024 * BLOCK as u64).unwrap();
+            assert!(a[..] == b[..], "object {o} reads the same");
+        }
+        five.check_tree_space().unwrap();
+    };
+    check(&five);
+    five.checkpoint().unwrap();
+    drop(five);
+    let five = reopen(&d5);
+    assert!(five.has_leaf_crcs());
+    check(&five);
+}
+
+/// A format-4 device converts to format 5 (D451): a new block-map tree
+/// built from the old one, with the table's checksums, object numbers
+/// and metadata kept; the old tree's pages are free again; the data reads
+/// and digests as before, after reopening too; converting again changes
+/// nothing.
+#[test]
+fn a_format_4_device_converts_to_format_5() {
+    let (_, mut runs) = dev_with(100_000, Features::current());
+    let (d, mut four) = dev_with(100_000, format_4());
+    same_writes(&mut [&mut runs, &mut four], 40, 2000);
+    for sh in [&mut runs, &mut four] {
+        one(
+            sh,
+            key("o3"),
+            vec![
+                Op::KvPut(b"k".to_vec(), b"v".to_vec()),
+                Op::SetAttr(b"a".to_vec(), b"1".to_vec()),
+            ],
+        )
+        .unwrap();
+    }
+    four.checkpoint().unwrap();
+    let free4 = four.stats().free_blocks;
+    drop(four);
+    let (info, mut shards) = convert_to_tree(&d).unwrap();
+    assert!(info.features.leaf_crcs());
+    let five = shards.pop().unwrap();
+    assert!(five.has_leaf_crcs() && five.has_meta_tree());
+    let check = |five: &Shard| {
+        for o in 0..40 {
+            let k = key(&format!("o{o}"));
+            assert_eq!(five.digest(&k), runs.digest(&k), "object {o}");
+            let a = runs.read(&k, 0, 1024 * BLOCK as u64).unwrap();
+            let b = five.read(&k, 0, 1024 * BLOCK as u64).unwrap();
+            assert!(a[..] == b[..], "object {o} reads the same");
+        }
+        assert_eq!(five.kv_get(&key("o3"), b"k"), Some(&b"v"[..]));
+        five.check_tree_space().unwrap();
+    };
+    check(&five);
+    // The old tree and its table went back to free space (the new
+    // leaves hold the checksums instead: within a few hundred blocks).
+    let free5 = five.stats().free_blocks;
+    assert!(free5 + 400 >= free4, "free {free4} before, {free5} after");
+    drop(five);
+    let five = reopen(&d);
+    assert!(five.has_leaf_crcs());
+    check(&five);
+    // Reopened, the tree's page reserve is refilled to its size: within
+    // what it may hold, nothing lost.
+    let after = five.stats().free_blocks;
+    assert!(
+        after.abs_diff(free5) <= 4 * 1024,
+        "free {free5}, after reopening {after}"
+    );
+    drop(five);
+    let (_, mut again) = convert_to_tree(&d).unwrap();
+    check(&again.pop().unwrap());
 }
