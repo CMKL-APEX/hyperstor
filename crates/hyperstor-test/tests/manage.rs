@@ -84,6 +84,81 @@ fn status_and_tables() {
     c.ctl(&["pg-grid", "--pool", "9"]).expect(1);
 }
 
+/// A PG's objects are listed copy by copy (#535): a volume's chunks name
+/// the volume and their offset, every copy agrees, `--differing` lists
+/// none, the listing is audited, and a PG or pool that isn't there is
+/// refused.
+#[test]
+fn a_pgs_objects_are_listed_copy_by_copy() {
+    let c = Cluster::all_in_one("pgobjects", 3);
+    c.ctl(&["status", "--wait", "60"]).ok();
+    let made = c
+        .ctl(&["create-volume", "--size", "16M", "--name", "listed"])
+        .ok();
+    let id = made.out.split_whitespace().nth(1).unwrap().to_string();
+    let data: Vec<u8> = (0..(8u32 << 20)).map(|i| (i % 251) as u8).collect();
+    let src = c.scratch.path("listed.raw");
+    std::fs::write(&src, &data).unwrap();
+    c.ctl(&["write-volume", "--id", &id, "--file", src.to_str().unwrap()])
+        .ok();
+    // The PGs holding its chunks, from each PG's listing.
+    let mut found = Vec::new();
+    for pg in 0..64 {
+        let pg = pg.to_string();
+        let r = c
+            .ctl(&["pg", "objects", "--pool", "1", "--pg", &pg, "--json"])
+            .ok();
+        let v: serde_json::Value = serde_json::from_str(&r.out).unwrap();
+        assert_eq!(v["devices"].as_array().unwrap().len(), 3, "{}", r.out);
+        assert_eq!(v["differing"].as_u64().unwrap_or(0), 0, "{}", r.out);
+        let ours = v["rows"].as_array().into_iter().flatten().any(|row| {
+            row["chunk"]["volumes"]
+                .as_array()
+                .is_some_and(|vs| vs.iter().any(|x| x["id"] == id.as_str()))
+        });
+        if ours {
+            found.push(pg);
+        }
+    }
+    assert!(!found.is_empty(), "no PG lists volume {id}");
+    let t = c
+        .ctl(&["pg", "objects", "--pool", "1", "--pg", &found[0]])
+        .ok();
+    assert!(
+        t.has(&format!("PG 1.{}, map epoch ", found[0]))
+            && t.has(&format!("  volume listed ({id}) chunk "))
+            && t.has(", 0 differing")
+            && !t.has("\n* ")
+            && t.has(" blocks\n"),
+        "{}",
+        t.out
+    );
+    let d = c
+        .ctl(&[
+            "pg",
+            "objects",
+            "--pool",
+            "1",
+            "--pg",
+            &found[0],
+            "--differing",
+        ])
+        .ok();
+    assert_eq!(d.out.lines().count(), 1, "only the summary: {}", d.out);
+    // Deep: each member reads the PG's blocks first; still alike.
+    c.ctl(&["pg", "objects", "--pool", "1", "--pg", &found[0], "--deep"])
+        .ok();
+    c.ctl(&["pg", "objects", "--pool", "1", "--pg", "64"])
+        .expect(1);
+    c.ctl(&["pg", "objects", "--pool", "9", "--pg", "0"])
+        .expect(1);
+    let audit = wait_for("ListPgObjects in the audit log", 20, || {
+        let r = c.ctl(&["audit", "list", "--op", "ListPgObjects"]).ok();
+        r.has(&format!("PG 1.{} deep", found[0])).then_some(r)
+    });
+    assert!(audit.has("ok, map epoch"), "{}", audit.out);
+}
+
 /// D167: a device appended to a running node waits at weight 0, so
 /// nothing moves; once the node is restarted with one more `--shard`, the
 /// device reports its capacity, is weighted, and PGs move onto it, while

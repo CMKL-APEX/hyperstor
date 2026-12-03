@@ -181,6 +181,15 @@ object is counted under `hyperstor_scrub_objects_total{kind="unresolved"}`
 and logged, and `hsctl status` warns with the PG
 (`PG(s) inconsistent`), for an operator to look at.
 
+To look, list the PG's objects copy by copy: `hsctl pg objects --pool P
+--pg N --differing` names each object whose copies differ (for a volume,
+the volume, chunk and byte offset) and, per device, its digest and the
+blocks it holds, or `missing` or `damaged`. `--deep` has each device
+read the PG and check its checksums first. It changes nothing; it is for
+administrators only, and each listing goes in the audit log, since
+object names include S3 keys and file names. In the web UI, pick the PG
+in the pool's PG grid and press **List objects**.
+
 Scrub also checks that copies hold the same blocks. Before the fix for
 issue #158 (November 2026), recovery copied an object with zeros in its unwritten blocks.
 For a clone or a snapshotted volume, those zeros hide the parent's or
@@ -264,7 +273,9 @@ buttons and **Change** for the settings. The PG grid's **Scrub** view
 shades each PG by the age of its last deep scrub: green when fresh,
 amber as it falls due, red once overdue, with a dark centre for a PG
 whose last scrubs found something. Click a PG for its last light and
-deep scrub.
+deep scrub, and, for an operator, **List objects** for its objects
+compared copy by copy (`hsctl pg objects`), only those that differ by
+default when scrub couldn't repair the PG.
 
 After a node comes back, a device is replaced, or anything else changes
 which devices hold a PG, the PG is scrubbed light, holes checked, about a

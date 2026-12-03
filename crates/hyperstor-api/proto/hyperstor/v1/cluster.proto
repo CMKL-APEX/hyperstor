@@ -190,6 +190,14 @@ service ClusterService {
   // One pool's PGs with their last light and deep scrub (D227). Read.
   rpc ListPgScrubs(ListPgScrubsRequest) returns (ListPgScrubsResponse);
 
+  // One PG's objects, compared copy by copy (#535, 28-scrub.md §31.8):
+  // each object's name, its volume and chunk for a volume's, and each
+  // acting member's digest of it (or missing, damaged). Asks the members
+  // as they stand; with deep, each reads the PG's blocks and checks their
+  // CRCs first, at the pool's deep rate. Changes nothing. Admin or mgmt,
+  // and audited: object names include S3 keys and file names.
+  rpc ListPgObjects(ListPgObjectsRequest) returns (ListPgObjectsResponse);
+
   // Scrubs a pool's PGs, or some of them, now, ahead of their turn
   // (28-scrub.md §31.6, D229), light or deep, at the pool's deep rate; the
   // regular schedule goes on around them. An operation: done once each PG
@@ -812,6 +820,84 @@ message StartScrubRequest {
 
 message StartScrubResponse {
   Operation operation = 1;
+}
+
+message ListPgObjectsRequest {
+  uint32 pool = 1;
+  uint32 pg = 2;
+  // Only objects whose copies differ.
+  bool differing = 3;
+  // Each member reads every block of the PG and checks its CRCs first.
+  bool deep = 4;
+  // Rows to skip, and at most this many (0: 1000; at most 10000).
+  uint32 offset = 5;
+  uint32 limit = 6;
+}
+
+message ListPgObjectsResponse {
+  // The map epoch the members were asked at.
+  uint64 map_epoch = 1 [json_name = "map_epoch"];
+  // The acting members, in order (the primary first): each row's copies
+  // follow this order.
+  repeated uint32 devices = 2;
+  // Members that didn't answer, with why: their copies show as unknown.
+  repeated PgMemberError errors = 3;
+  // The objects in the PG, the copies that differ among them, and the
+  // rows after the filter (before offset and limit).
+  uint32 objects = 4;
+  uint32 differing = 5;
+  uint32 matched = 6;
+  repeated PgObject rows = 7;
+}
+
+message PgMemberError {
+  uint32 device = 1;
+  string message = 2;
+}
+
+message PgObject {
+  // The engine's namespace (1: volume chunks), the name in hex, and the
+  // version.
+  uint32 namespace = 1;
+  string name = 2;
+  uint64 version = 3;
+  // For a volume chunk: its lineage (the volume's id, or its origin's
+  // for a clone), chunk index and byte offset, and the volumes of that
+  // lineage in the pool.
+  optional VolumeChunk chunk = 4;
+  repeated ObjectCopy copies = 5;
+  // Whether the copies differ.
+  bool differ = 6;
+}
+
+message VolumeChunk {
+  string lineage = 1;
+  uint64 chunk = 2;
+  uint64 offset = 3;
+  repeated ChunkVolume volumes = 4;
+}
+
+message ChunkVolume {
+  string id = 1;
+  string name = 2;
+}
+
+message ObjectCopy {
+  uint32 device = 1;
+  CopyState state = 2;
+  // The content digest, in hex, when present.
+  string digest = 3;
+  // The blocks it holds, when the member says.
+  optional uint64 blocks = 4;
+}
+
+enum CopyState {
+  // The member didn't answer.
+  COPY_STATE_UNSPECIFIED = 0;
+  COPY_STATE_PRESENT = 1;
+  COPY_STATE_MISSING = 2;
+  // Its blocks failed their CRCs.
+  COPY_STATE_DAMAGED = 3;
 }
 
 message ListPgScrubsRequest {

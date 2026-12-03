@@ -1138,7 +1138,6 @@ impl Msg {
             | Msg::PushKv { .. }
             | Msg::Fetch { .. }
             | Msg::FetchPart { .. }
-            | Msg::Holds { .. }
             | Msg::ReadCopy { .. }
             | Msg::Heartbeat { .. }
             | Msg::PeerDown { .. }
@@ -1166,7 +1165,9 @@ impl Msg {
             | Msg::StuckState
             | Msg::DriveState
             | Msg::FormatState => Sender::Meta,
-            Msg::Digests { .. } => Sender::NodeOrMeta,
+            // The map service asks too: promotion (D359) and a PG's
+            // objects (#535).
+            Msg::Digests { .. } | Msg::Holds { .. } => Sender::NodeOrMeta,
         }
     }
 

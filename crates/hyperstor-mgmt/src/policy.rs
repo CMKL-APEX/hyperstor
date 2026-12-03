@@ -98,6 +98,8 @@ pub const ACTIONS: &[(&str, Group, bool)] = &[
     ("ClusterService.RemoveDevice", Group::Operate, true),
     // Gives up what lost copies acknowledged (D359).
     ("ClusterService.PromotePgs", Group::Operate, true),
+    // Reads only, but object names are data (#535): operators.
+    ("ClusterService.ListPgObjects", Group::Operate, false),
     ("NodeService.DrainNode", Group::Operate, false),
     ("OperationService.CancelOperation", Group::Operate, false),
     // Operators protect data before maintenance and undo a mistaken

@@ -141,6 +141,104 @@ pub struct Promotion {
     pub device: Result<u32, String>,
 }
 
+/// What each acting member of a PG answered for [`Admin::PgObjects`]: the
+/// map epoch asked at, and per member, in acting order, its digests of
+/// the PG's objects and the blocks it holds of each (`None` from a node
+/// that doesn't answer the map service's `Holds`), or why it didn't
+/// answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgCopies {
+    pub epoch: u64,
+    pub members: Vec<(u32, Result<MemberHolds, String>)>,
+}
+
+/// One member's answer in [`PgCopies`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberHolds {
+    pub digests: Vec<(hyperstor_proto::WireKey, u64)>,
+    pub blocks: Option<Vec<(hyperstor_proto::WireKey, u64)>>,
+}
+
+/// One member's copy of an object, as [`compare_copies`] finds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyState {
+    /// The member didn't answer.
+    Unknown,
+    Missing,
+    Damaged,
+    Present(u64),
+}
+
+/// One object of a PG and each member's copy of it ([`compare_copies`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComparedObject {
+    pub key: hyperstor_proto::WireKey,
+    /// Per member, in acting order: its copy and the blocks it holds.
+    pub copies: Vec<(CopyState, Option<u64>)>,
+    pub differ: bool,
+}
+
+/// Every object any member holds, in key order, with each member's copy
+/// (#535). Copies differ when a member that answered is missing it, holds
+/// it damaged, or holds another digest; a member that didn't answer
+/// doesn't count either way.
+pub fn compare_copies(members: &[(u32, Result<MemberHolds, String>)]) -> Vec<ComparedObject> {
+    use hyperstor_proto::WireKey;
+    use std::collections::{BTreeMap, HashMap};
+    type Key = (u8, Vec<u8>, u64);
+    /// A member's digests and blocks by key.
+    type ByKey = (HashMap<Key, u64>, Option<HashMap<Key, u64>>);
+    let key = |k: &WireKey| -> Key { (k.ns, k.name.clone(), k.version) };
+    let mut all: BTreeMap<Key, WireKey> = BTreeMap::new();
+    let maps: Vec<Option<ByKey>> = members
+        .iter()
+        .map(|(_, m)| {
+            m.as_ref().ok().map(|m| {
+                for (k, _) in &m.digests {
+                    all.entry(key(k)).or_insert_with(|| k.clone());
+                }
+                (
+                    m.digests.iter().map(|(k, d)| (key(k), *d)).collect(),
+                    m.blocks
+                        .as_ref()
+                        .map(|b| b.iter().map(|(k, n)| (key(k), *n)).collect()),
+                )
+            })
+        })
+        .collect();
+    all.into_iter()
+        .map(|(k, wire)| {
+            let copies: Vec<(CopyState, Option<u64>)> = maps
+                .iter()
+                .map(|m| match m {
+                    None => (CopyState::Unknown, None),
+                    Some((d, b)) => {
+                        let state = match d.get(&k) {
+                            None => CopyState::Missing,
+                            Some(&hyperstor_proto::DAMAGED) => CopyState::Damaged,
+                            Some(&v) => CopyState::Present(v),
+                        };
+                        (state, b.as_ref().and_then(|b| b.get(&k).copied()))
+                    }
+                })
+                .collect();
+            let known: Vec<CopyState> = copies
+                .iter()
+                .map(|c| c.0)
+                .filter(|c| *c != CopyState::Unknown)
+                .collect();
+            let differ = known
+                .iter()
+                .any(|c| !matches!(c, CopyState::Present(_)) || *c != known[0]);
+            ComparedObject {
+                key: wire,
+                copies,
+                differ,
+            }
+        })
+        .collect()
+}
+
 /// A candidate for promotion and what it holds of the PG, `(key, digest)`
 /// as it answered `Digests`; `None` if it didn't answer.
 pub type Held = (u32, Option<Vec<(hyperstor_proto::WireKey, u64)>>);
@@ -353,6 +451,14 @@ pub enum Admin {
         device: Option<u32>,
         dry_run: bool,
         reply: hyperstor_reactor::chan::OneSender<Result<(u64, Vec<Promotion>), String>>,
+    },
+    /// Asks each acting member of `pool`.`pg` for its digests of the PG's
+    /// objects, and the blocks it holds of each (#535); changes nothing.
+    PgObjects {
+        pool: u32,
+        pg: u32,
+        deep: bool,
+        reply: hyperstor_reactor::chan::OneSender<Result<PgCopies, String>>,
     },
     /// Takes a device out to remove it (24-pools-and-devices.md §27.2.5,
     /// D175), or with `dry_run` only works out what that would do.
@@ -3374,6 +3480,73 @@ impl Meta {
         Ok(moves)
     }
 
+    /// [`Admin::PgObjects`]: asks each acting member of `pool`.`pg`, at the
+    /// published map, for its digests (`Digests`, deep if asked) and the
+    /// blocks it holds (`Holds`). A light look waits at most a minute for
+    /// each; a deep one as long as reading the PG takes, up to an hour.
+    pub async fn pg_objects(
+        self: &Rc<Self>,
+        pool: u32,
+        pg: u32,
+        deep: bool,
+    ) -> Result<PgCopies, String> {
+        use hyperstor_proto::{Msg, Target, decode_digests, decode_holds};
+        let published = self.published.borrow().clone();
+        match published.pools.get(&pool) {
+            None => return Err(format!("no pool {pool}")),
+            Some(p) if p.kind == PoolKind::Cache => {
+                return Err(format!(
+                    "pool {pool} is a cache pool: its copies aren't compared"
+                ));
+            }
+            Some(_) => {}
+        }
+        let Some(info) = published.pg(pool, pg).cloned() else {
+            return Err(format!("no PG {pool}.{pg}"));
+        };
+        let to = Target {
+            pool,
+            pg,
+            map_epoch: published.epoch,
+            pg_epoch: info.epoch,
+            lease: 0,
+        };
+        let wait = Duration::from_secs(if deep { 3600 } else { 60 });
+        let mut members = Vec::new();
+        for d in &info.acting {
+            let asked = async {
+                let addr = published
+                    .device_addr(*d)
+                    .ok_or_else(|| format!("device {d} has no address"))?;
+                let c = self.conn(addr).await.map_err(|e| e.to_string())?;
+                let digests = match c.call(&Msg::Digests { to, deep }, &[]).await {
+                    Ok((Msg::DigestsOk, p)) => decode_digests(&p).map_err(|e| e.to_string())?,
+                    Ok((Msg::Error { code, detail, .. }, _)) => {
+                        return Err(format!("{code:?}: {detail}"));
+                    }
+                    Ok((m, _)) => return Err(format!("answered {m:?}")),
+                    Err(e) => return Err(e.to_string()),
+                };
+                // A node from before #535 refuses the map service's Holds.
+                let blocks = match c.call(&Msg::Holds { to }, &[]).await {
+                    Ok((Msg::HoldsOk, p)) => decode_holds(&p)
+                        .ok()
+                        .map(|h| h.into_iter().map(|(k, h)| (k, h.blocks)).collect()),
+                    _ => None,
+                };
+                Ok(MemberHolds { digests, blocks })
+            };
+            let r = hyperstor_reactor::time::timeout(wait, asked)
+                .await
+                .unwrap_or_else(|_| Err(format!("no answer in {} s", wait.as_secs())));
+            members.push((*d, r));
+        }
+        Ok(PgCopies {
+            epoch: published.epoch,
+            members,
+        })
+    }
+
     /// [`Admin::PromotePgs`]: for each PG whose copies are lost, asks each
     /// live member of its `up` what it holds (`Digests`, as backfill
     /// does), chooses one ([`choose_promoted`]) and, unless `dry_run`,
@@ -3863,6 +4036,18 @@ impl Meta {
                             Err(e) => Err(e),
                         };
                         let _ = reply.send(r);
+                    });
+                }
+                // A task of its own: a deep look reads the whole PG.
+                Admin::PgObjects {
+                    pool,
+                    pg,
+                    deep,
+                    reply,
+                } => {
+                    let me = self.clone();
+                    hyperstor_reactor::spawn(async move {
+                        let _ = reply.send(me.pg_objects(pool, pg, deep).await);
                     });
                 }
                 Admin::RemoveDevice {
@@ -7623,6 +7808,48 @@ mod tests {
         assert!(m.map.borrow().pgs.values().all(|p| !p.up.contains(&new)));
         report(new, TIB);
         assert_eq!(weight(new), 1.0);
+    }
+
+    #[test]
+    fn copies_are_compared_object_by_object() {
+        use super::{CopyState as C, MemberHolds, compare_copies};
+        use hyperstor_proto::{DAMAGED, WireKey};
+        let k = |n: u8| WireKey {
+            ns: 1,
+            name: vec![n],
+            version: 1,
+        };
+        let held = |d: Vec<(WireKey, u64)>| {
+            Ok(MemberHolds {
+                blocks: Some(d.iter().map(|(k, _)| (k.clone(), 4)).collect()),
+                digests: d,
+            })
+        };
+        let members = vec![
+            (3001, held(vec![(k(1), 7), (k(2), 8), (k(3), 9)])),
+            (1002, held(vec![(k(1), 7), (k(2), DAMAGED)])),
+            (2, Err("no answer".to_string())),
+        ];
+        let rows = compare_copies(&members);
+        assert_eq!(rows.len(), 3);
+        // Alike where both answered; the silent member doesn't count.
+        assert!(!rows[0].differ);
+        assert_eq!(
+            rows[0].copies,
+            vec![
+                (C::Present(7), Some(4)),
+                (C::Present(7), Some(4)),
+                (C::Unknown, None)
+            ]
+        );
+        // Damaged on one, missing from another: both differ.
+        assert!(rows[1].differ);
+        assert_eq!(rows[1].copies[1].0, C::Damaged);
+        assert!(rows[2].differ);
+        assert_eq!(rows[2].copies[1], (C::Missing, None));
+        // Two digests that differ.
+        let rows = compare_copies(&[(1, held(vec![(k(1), 7)])), (2, held(vec![(k(1), 6)]))]);
+        assert!(rows[0].differ);
     }
 
     /// D359: the member promoted is the only one holding anything, or the

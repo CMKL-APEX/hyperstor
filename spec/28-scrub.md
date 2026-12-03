@@ -168,6 +168,7 @@ from the digest cache) per recovery.
 |---|---|---|
 | `GetScrubStatus(pool?)` | read | Per pool: its settings, PG count, oldest light and deep scrub, overdue PGs, and the last 7 days' totals |
 | `ListPgScrubs(pool)` | read | Per PG: last light and deep report (§31.4) |
+| `ListPgObjects(pool, pg, differing, deep)` | admin or mgmt, audited | One PG's objects, each member's digest and blocks (or missing, damaged); a volume chunk's volume and offset (#535, I502) |
 | `SetScrubSettings(pool, …, reason)` | write (step-up when weakening) | §31.3 |
 | `StartScrub(pool, pgs, deep)` | write | §31.6; returns an operation |
 
@@ -180,6 +181,7 @@ hsctl scrub set --pool P [--hours N] [--deep-every N]
                        [--hole-repair repair|report] [--deep-rate MIB]
                        [--reason TEXT]
 hsctl scrub start --pool P [--pg N ...] [--deep]
+hsctl pg objects --pool P --pg N [--differing] [--deep] [--offset N] [--limit N]
 ```
 
 **Web UI:**
@@ -190,7 +192,8 @@ hsctl scrub start --pool P [--pg N ...] [--deep]
   and a "Scrub now" button.
 - **PG grid:** a Scrub view shades each PG by the age of its last deep
   scrub, from fresh to overdue, and marks PGs with findings. The detail
-  shows the last reports.
+  shows the last reports, and, for an operator, the PG's objects copy by
+  copy on request (`ListPgObjects`).
 - **Overview:** the health checks of §31.5 link to the pool and its PGs.
 
 **Metrics:** every map service member exports, per pool,

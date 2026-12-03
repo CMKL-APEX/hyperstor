@@ -104,6 +104,7 @@ covered by tests that run on every change.
 | Peering and delta recovery, by content digests instead of a PG log | Done |
 | Reads: under map leases (no replica read leases), served from a member when the primary's copy fails its checksums | Done |
 | Scrub | Done |
+| A PG's objects listed copy by copy: hsctl pg objects, the cluster API and the web UI | Done |
 | Promoting a live member of a PG whose copies are lost | Done |
 | Blocklist and forced takeovers | Done |
 | Down and out, and failed devices | Done |
