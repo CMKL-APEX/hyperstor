@@ -127,7 +127,8 @@ members, as long as there are at least `min_size` of them. Below
 - **As built** (HS2, 01-implementation-notes.md I58): light scrub by the
   same digests, every pool's `scrub.hours` (default 24; D224, I263) for
   each clean PG a device is primary of, spread evenly over the interval. A difference that persists after a
-  second look is repaired from the primary's copy when a majority of
+  second look, taken with the objects that differed held against writes
+  and the PG's writes in flight answered (I506), is repaired from the primary's copy when a majority of
   the copies agree with it, and otherwise reported. A PG is scrubbed
   **deep** (I60) once its last deep scrub is `deep_every` intervals old,
   and the first time, from the map service's records (D227, I265): each member first reads

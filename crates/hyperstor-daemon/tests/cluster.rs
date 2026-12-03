@@ -2096,6 +2096,72 @@ fn deep_scrub_repairs_a_damaged_block_in_a_pool_of_two_copies() {
     deep_scrub_repairs_a_damaged_block(2);
 }
 
+/// Scrub doesn't take copies of an object being written for copies that
+/// differ (I506): each member's digests are taken at a moment of its own,
+/// and on the pilot a clone's chunk under a running VM's writes showed
+/// two sound copies "disagreeing" in a pool of two copies. Here a writer
+/// rewrites a few chunks without pause while every PG is scrubbed every
+/// 300 ms; no scrub finds copies that differ, and the copies agree after.
+#[test]
+fn scrub_finds_no_difference_in_objects_being_written() {
+    POOL_COPIES.with(|c| c.set(2));
+    let c = Cluster::start_with(
+        3,
+        1,
+        LEASE,
+        DOWN_AFTER,
+        std::time::Duration::ZERO,
+        std::time::Duration::from_millis(300),
+    );
+    let meta = c.meta_addr;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_w = stop.clone();
+    let writer = std::thread::spawn(move || {
+        block_on(async move {
+            let cl = Client::connect(meta, 5).await.unwrap();
+            wait_backfilled(&cl).await;
+            let mut n: u64 = 0;
+            while !stop_w.load(std::sync::atomic::Ordering::Relaxed) {
+                // Four chunks, a block of each at a time.
+                let chunk = n % 4;
+                let data = pattern(n % 251, 4096);
+                cl.write(POOL, 1, chunk * u64::from(CHUNK) + (n % 16) * 4096, data)
+                    .await
+                    .unwrap();
+                n += 1;
+            }
+            n
+        })
+    });
+    let count = |f: fn(&metrics::ShardMetrics) -> &std::sync::atomic::AtomicU64| -> u64 {
+        c.nodes
+            .iter()
+            .flatten()
+            .map(|n| f(&n.metrics[0].1).load(std::sync::atomic::Ordering::Relaxed))
+            .sum()
+    };
+    let t = std::time::Instant::now();
+    let start = count(|m| &m.scrub_objects);
+    // Long enough for the PGs of the chunks written to be scrubbed many
+    // times over.
+    while t.elapsed() < std::time::Duration::from_secs(8) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let writes = writer.join().unwrap();
+    assert!(writes > 100, "only {writes} writes");
+    assert!(
+        count(|m| &m.scrub_objects) > start,
+        "no scrub compared anything"
+    );
+    assert_eq!(count(|m| &m.scrub_inconsistent), 0, "differences found");
+    assert_eq!(count(|m| &m.scrub_unresolved), 0, "left unresolved");
+    let map = c.published();
+    let (_, devs) = c.stop();
+    let chunks: Vec<(u128, u64)> = (0..4u64).map(|c| (1, c)).collect();
+    copies_agree(&map, devs, &chunks);
+}
+
 fn deep_scrub_repairs_a_damaged_block(copies: u8) {
     POOL_COPIES.with(|c| c.set(copies));
     let mut c = Cluster::start_with(
