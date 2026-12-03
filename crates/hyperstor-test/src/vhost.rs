@@ -81,8 +81,18 @@ impl Service {
 
     /// Stops it with SIGTERM, keeping its directory (and state file).
     pub fn pause(&mut self) {
+        self.terminate();
+        self.wait_stopped();
+    }
+
+    /// Sends SIGTERM without waiting for it to exit.
+    pub fn terminate(&self) {
         // SAFETY: kill on our own child's pid.
         unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+    }
+
+    /// Waits for it to exit after [`Service::terminate`].
+    pub fn wait_stopped(&mut self) {
         let st = self.child.wait().unwrap();
         assert!(st.success(), "hyperstor-vhost exited with {st}");
     }
@@ -179,6 +189,24 @@ pub struct Guest {
 }
 
 impl Guest {
+    /// The connection's socket, to watch for the service hanging up.
+    pub fn socket_fd(&self) -> i32 {
+        self.front.as_raw_fd()
+    }
+
+    /// Waits up to `limit` for the service to hang up on socket `fd`
+    /// ([`Guest::socket_fd`]); whether it did.
+    pub fn hung_up(fd: i32, limit: Duration) -> bool {
+        let mut p = libc::pollfd {
+            fd,
+            events: libc::POLLRDHUP,
+            revents: 0,
+        };
+        // SAFETY: one pollfd on the stack, for a socket the caller holds.
+        let n = unsafe { libc::poll(&mut p, 1, limit.as_millis() as i32) };
+        n == 1 && p.revents & (libc::POLLRDHUP | libc::POLLHUP) != 0
+    }
+
     /// Connects and sets up queue 0, with or without `EVENT_IDX`.
     pub fn connect(socket: &Path, event_idx: bool) -> Guest {
         Self::connect_bound(socket, event_idx, None)

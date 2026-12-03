@@ -395,6 +395,7 @@ pub fn serve(
         ready(&path);
         let _accept = hyperstor_reactor::spawn(accept_control(svc.clone(), listener));
         let _ = rx.recv().await;
+        svc.refuse_connections();
         // The volumes stay attached for the next start (D143): their
         // leases lapse with this process, and the state file names them.
         let _ = std::fs::remove_file(&path);
@@ -1016,6 +1017,22 @@ impl Service {
         );
         self.save_state();
         Ok(control::attached(&socket, size))
+    }
+
+    /// Stops every disk's socket taking connections, before the process
+    /// exits (I498). A listener left open until exit would take a
+    /// hypervisor's reconnect into its backlog, its connection to this
+    /// process having just closed, and reset it in the middle of the
+    /// handshake: Cloud Hypervisor takes that as fatal and leaves the disk
+    /// broken until the VM restarts. A refused connect it retries until the
+    /// next process listens. The frontends stay connected until exit.
+    fn refuse_connections(&self) {
+        for d in self.disks.borrow().values() {
+            d.stopping.set(true);
+            // SAFETY: shutdown on a socket this service owns; later
+            // connects to it are refused.
+            unsafe { libc::shutdown(d.listener.as_raw_fd(), libc::SHUT_RDWR) };
+        }
     }
 
     /// Closes the volume's socket, cuts off its frontend, and detaches it.
