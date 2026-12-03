@@ -331,6 +331,10 @@ struct Vring {
     /// (D292), keeps its place and runs nothing again: the requests it
     /// has taken are still running (#531).
     recovered: Option<u64>,
+    /// Its available index is out of step with where requests are taken
+    /// from ([`out_of_step`]): the ring stays stopped until the front end
+    /// sets it up again, rather than spin its reactor.
+    broken: bool,
     /// The used ring's guest address, and where its writes are logged
     /// (`VHOST_VRING_F_LOG`'s address; otherwise the ring's own).
     used_gpa: u64,
@@ -469,6 +473,7 @@ impl State {
                 taken: 0,
                 stopping: false,
                 recovered: None,
+                broken: false,
                 used_gpa: 0,
                 log_used: None,
             })
@@ -539,6 +544,7 @@ impl State {
         let v = &mut self.vrings[index];
         v.generation += 1;
         v.stopping = false;
+        v.broken = false;
         // Completions of the old generation are dropped (I161), and
         // counted no more.
         v.taken = 0;
@@ -606,6 +612,20 @@ fn start(shared: &Shared, index: usize) {
             v.counter = r.next_counter;
             again = r.heads;
         }
+    }
+    let volume = s.volume;
+    let v = &mut s.vrings[index];
+    if v.broken {
+        return;
+    }
+    if let Some((avail, next)) = out_of_step(&v.queue, &mem) {
+        // The in-flight record or the front end's base doesn't fit the
+        // ring: serving it would find no request where it says there are
+        // more, forever (I497).
+        v.broken = true;
+        drop(s);
+        report_out_of_step(volume, index, avail, next);
+        return;
     }
     let Some(disk) = local_disk(s.volume) else {
         return;
@@ -696,8 +716,13 @@ async fn run(shared: Shared, disk: Rc<Disk>, index: usize, generation: u64) {
     let mut last = Instant::now();
     // Chains made available before the first kick are served at once.
     loop {
-        let Some(took) = drain(&shared, &disk, index, generation) else {
-            return;
+        let took = match drain(&shared, &disk, index, generation) {
+            Drained::Stopped => return,
+            Drained::Done(took) => took,
+            Drained::More => {
+                hyperstor_reactor::yield_now().await;
+                continue;
+            }
         };
         // D293: a polled ring looks again, its guest not notifying, while
         // requests are running and for a window after the last one.
@@ -788,24 +813,65 @@ fn notify_again(shared: &Shared, index: usize, generation: u64) -> bool {
     again
 }
 
-/// Takes every available chain and starts a task for each: whether it
-/// took any, or `None` if the ring has stopped. A polled ring's guest is
-/// left not notifying (D293).
-fn drain(shared: &Shared, disk: &Rc<Disk>, index: usize, generation: u64) -> Option<bool> {
+/// Rounds [`drain`] takes before it lets its reactor run other tasks:
+/// a guest adding requests as fast as they are taken can't hold it.
+const DRAIN_ROUNDS: usize = 64;
+
+/// Whether `q`'s available index is more than a ring ahead of where
+/// requests are taken from (or behind it): its available ring then
+/// can't be read (`virtio-queue` gives no chain), while
+/// `enable_notification` keeps saying there are more. The available index
+/// and where requests are taken from, if so.
+fn out_of_step(q: &Queue, mem: &GuestMemoryMmap) -> Option<(u16, u16)> {
+    let avail = q
+        .avail_idx(mem, std::sync::atomic::Ordering::Acquire)
+        .ok()?
+        .0;
+    let next = q.next_avail();
+    (avail.wrapping_sub(next) > q.size()).then_some((avail, next))
+}
+
+fn report_out_of_step(volume: u128, index: usize, avail: u16, next: u16) {
+    eprintln!(
+        "hyperstor-vhost: volume {volume:032x}: ring {index} is out of step (available index \
+         {avail}, next to take {next}); it is stopped until the VM's front end sets it up \
+         again (restart the VM)"
+    );
+}
+
+/// What [`drain`] did.
+enum Drained {
+    /// The ring stopped, or is out of step: its task ends.
+    Stopped,
+    /// Whether it took any chain; nothing more is available.
+    Done(bool),
+    /// It took chains for [`DRAIN_ROUNDS`] rounds and more came: the task
+    /// yields and drains again.
+    More,
+}
+
+/// Takes every available chain and starts a task for each (D293: a polled
+/// ring's guest is left not notifying). A ring whose available index is
+/// out of step is stopped (I497).
+fn drain(shared: &Shared, disk: &Rc<Disk>, index: usize, generation: u64) -> Drained {
     let mut took = false;
+    let mut rounds = 0;
     loop {
+        rounds += 1;
         let mut s = lock(shared);
         let event_idx = s.event_idx();
-        let mem = s.mem.clone()?;
+        let Some(mem) = s.mem.clone() else {
+            return Drained::Stopped;
+        };
         let inflight = s.inflight.clone();
         // Parked for a move: [`resume`] starts the ring again there.
         if s.parked {
-            return None;
+            return Drained::Stopped;
         }
         let v = &mut s.vrings[index];
         // Stopping (D349): the ring's task ends; those taken finish.
-        if v.generation != generation || v.stopping {
-            return None;
+        if v.generation != generation || v.stopping || v.broken {
+            return Drained::Stopped;
         }
         if event_idx || disk.poll {
             let _ = v.queue.disable_notification(&*mem);
@@ -817,6 +883,15 @@ fn drain(shared: &Shared, disk: &Rc<Disk>, index: usize, generation: u64) -> Opt
             }
             v.counter += 1;
             chains.push(c);
+        }
+        if chains.is_empty()
+            && let Some((avail, next)) = out_of_step(&v.queue, &mem)
+        {
+            v.broken = true;
+            let volume = s.volume;
+            drop(s);
+            report_out_of_step(volume, index, avail, next);
+            return Drained::Stopped;
         }
         // With EVENT_IDX, chains added while notifications were off are
         // seen here: go round again.
@@ -851,7 +926,10 @@ fn drain(shared: &Shared, disk: &Rc<Disk>, index: usize, generation: u64) -> Opt
             ));
         }
         if !more {
-            return Some(took);
+            return Drained::Done(took);
+        }
+        if rounds >= DRAIN_ROUNDS {
+            return Drained::More;
         }
     }
 }
