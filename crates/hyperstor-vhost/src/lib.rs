@@ -782,7 +782,24 @@ impl Service {
             .collect();
         let mut out = Vec::new();
         for (volume, socket, connected, home, poll, delegate) in disks {
-            let (lost, size) = self.status(volume).await.unwrap_or((true, 0));
+            // A reactor that doesn't answer (one held by a ring, I497)
+            // doesn't hold the list: its disks show as lost.
+            let (lost, size) = match hyperstor_reactor::time::timeout(
+                LIST_WAIT,
+                self.status(volume),
+            )
+            .await
+            {
+                Ok(s) => s.unwrap_or((true, 0)),
+                Err(_) => {
+                    eprintln!(
+                        "hyperstor-vhost: volume {volume:032x}: its reactor {home} didn't answer \
+                         in {} s; listed as lost",
+                        LIST_WAIT.as_secs()
+                    );
+                    (true, 0)
+                }
+            };
             out.push(control::Listed {
                 volume,
                 socket,
@@ -1069,6 +1086,9 @@ impl Service {
 /// answers `busy` (D256): a hypervisor that was just stopped closes its
 /// socket only once its process has exited, which takes a large VM a
 /// while, and a process forked meanwhile holds the socket until it execs.
+/// How long `list` waits for a disk's reactor (I497).
+const LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 const HANGUP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether the frontend on `s` is still there: a hypervisor that exited
