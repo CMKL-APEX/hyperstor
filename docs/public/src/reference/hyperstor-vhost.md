@@ -256,9 +256,10 @@ is taken back, `list` shows it with `"taking_back": true`, `attach`
 answers `busy`, and `detach` needs `--force`, which gives it up. The
 state file keeps it, so another restart meanwhile takes it back too. A
 volume deleted, or held by another client, is dropped at once. A volume
-still held under this host's label (`vhost:<host>`) by an earlier lease
-is waited out and taken back; it is dropped only if that lease is still
-renewed after 12 s.
+still held under this host's label (`vhost:<host>`), by an earlier lease
+or one still renewed, is tried again the same way until that lease runs
+out: a storage node that restarted, or a PG that changed, times a lease
+afresh, so during a roll the lease can outlast a single wait.
 
 A stopping service refuses new connections on the volumes' sockets
 before it exits, so a hypervisor that reconnects at once is refused and

@@ -691,6 +691,7 @@ tests = [
     "vhost::a_restart_listens_at_once_and_waits_out_its_own_label",
     "vhost::a_ring_out_of_step_stops_without_holding_its_reactor",
     "vhost::a_take_back_the_cluster_cant_serve_yet_is_tried_again",
+    "vhost::a_take_back_of_its_own_lease_still_running_is_tried_again",
     "hyperstor_install::tests::nodes_hold_their_leases_only_while_the_leader_hears_them",
     "vhost::a_stopping_service_refuses_reconnects_until_the_next_one_listens",
     "hyperstor_vhost::tests::the_state_file_round_trips_and_bad_ones_say_why",
