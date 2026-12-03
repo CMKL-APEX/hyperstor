@@ -202,7 +202,9 @@ impl MapTree {
             } => {
                 // The table keeps every mapped block's checksum: a leaf
                 // written again may code this block in a range.
-                self.crcs.set(&mut self.cow, physical, &[crc])?;
+                if !mapleaf::inline_crcs() {
+                    self.crcs.set(&mut self.cow, physical, &[crc])?;
+                }
                 self.patch_leaf(&path, leaf, &[(crc_at, &crc.to_le_bytes())])?;
                 Ok(Some(physical))
             }
@@ -382,7 +384,20 @@ impl MapTree {
         if crcs.is_empty() {
             return Ok(Vec::new());
         }
-        self.crcs.set(&mut self.cow, physical, crcs)?;
+        // With checksums in the leaves (the benchmark's prototype), an
+        // item is at most a packed entry's 256 blocks, so that any item
+        // fits a leaf.
+        if mapleaf::inline_crcs() && crcs.len() > mapleaf::MAX_PACKED {
+            let mut freed = Vec::new();
+            for (i, c) in crcs.chunks(mapleaf::MAX_PACKED).enumerate() {
+                let off = (i * mapleaf::MAX_PACKED) as u64;
+                freed.extend(self.map(object, block + off, physical + off, c)?);
+            }
+            return Ok(freed);
+        }
+        if !mapleaf::inline_crcs() {
+            self.crcs.set(&mut self.cow, physical, crcs)?;
+        }
         if crcs.len() == 1
             && let Some(old) = self.remap_in_place(object, block, physical, crcs[0])?
         {

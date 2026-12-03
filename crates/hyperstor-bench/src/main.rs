@@ -119,9 +119,20 @@ fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
     let tree = std::env::var("HS_BENCH_INDEX").is_ok_and(|v| v == "tree");
     let cache = env_u64("HS_INDEX_CACHE_MIB").map(|m| m << 20);
     let objects = env_u64("HS_BENCH_OBJECTS").unwrap_or(OBJECTS);
+    // HS_BENCH_INLINE_CRCS=1: the prototype of checksums in the leaves
+    // (I490's option B), instead of the table by physical block.
+    let inline = tree && std::env::var("HS_BENCH_INLINE_CRCS").is_ok_and(|v| v == "1");
+    hyperstor_engine::tree::mapleaf::INLINE_CRCS
+        .store(inline, std::sync::atomic::Ordering::Relaxed);
     let label = &format!(
         "{label}, {}{}",
-        if tree { "tree" } else { "runs" },
+        if inline {
+            "tree, checksums in leaves"
+        } else if tree {
+            "tree"
+        } else {
+            "runs"
+        },
         cache.map_or(String::new(), |c| format!(" cache {} MiB", c >> 20))
     );
     let rss0 = rss_bytes();
@@ -161,6 +172,17 @@ fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
     let label = &format!("{label}, defer<{}", defer.unwrap_or(DEFER_MAX));
     let mut rng = SmallRng::seed_from_u64(1);
     let budget = Duration::from_secs_f64(secs);
+    // Index pages read and written per operation, after each test.
+    let mut io0 = sh.index_page_io();
+    let mut io_row = |sh: &Shard, name: &str, ops: u64| {
+        let io = sh.index_page_io();
+        eprintln!(
+            "{name}: index pages read {:.2}, written {:.2} per op",
+            (io.0 - io0.0) as f64 / ops.max(1) as f64,
+            (io.1 - io0.1) as f64 / ops.max(1) as f64
+        );
+        io0 = io;
+    };
 
     // Fill: 1 MiB sequential writes, batches of 8 (new extents).
     let mb = vec![0x5au8; 256 * BLOCK];
@@ -192,6 +214,11 @@ fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
         t.elapsed(),
         256 * BLOCK as u64,
         &mut lat,
+    );
+    io_row(
+        &sh,
+        &format!("{label}: 1 MiB writes, new extents, QD1"),
+        ops,
     );
 
     let filled = ops * 256; // blocks written
@@ -230,6 +257,11 @@ fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
             BLOCK as u64,
             &mut lat,
         );
+        io_row(
+            &sh,
+            &format!("{label}: 4 KiB overwrites, batch {batch}"),
+            ops,
+        );
     }
     sh.apply_deferred().unwrap();
     for batch in [1usize, 32] {
@@ -263,6 +295,11 @@ fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
             16 * BLOCK as u64,
             &mut lat,
         );
+        io_row(
+            &sh,
+            &format!("{label}: 64 KiB overwrites, batch {batch}"),
+            ops,
+        );
     }
     for (name, len) in [("4 KiB", 1u64), ("128 KiB", 32), ("1 MiB", 256)] {
         if !want(&format!("{name} random reads")) {
@@ -289,6 +326,26 @@ fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
             len * BLOCK as u64,
             &mut lat,
         );
+        io_row(&sh, &format!("{label}: {name} random reads, QD1"), ops);
+    }
+    // Every object's digest once, as backfill and scrub ask for a PG's
+    // (I490): the first time for each, so none comes from the cache.
+    if want("digest sweep") {
+        let mut lat = Lat(Vec::new());
+        let t = Instant::now();
+        for o in 0..objs {
+            let s = Instant::now();
+            std::hint::black_box(sh.digest(&key(o)));
+            lat.0.push(s.elapsed());
+        }
+        row(
+            &format!("{label}: digest sweep, per object"),
+            objs,
+            t.elapsed(),
+            0,
+            &mut lat,
+        );
+        io_row(&sh, &format!("{label}: digest sweep"), objs);
     }
     let st = sh.stats();
     eprintln!("{label}: {st:?}");
