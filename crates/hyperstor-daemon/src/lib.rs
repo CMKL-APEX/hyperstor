@@ -37,7 +37,7 @@ mod shard_cell;
 pub mod space;
 use shard_cell::ReadKind;
 
-use hyperstor_client::rpc::{CALL_TIMEOUT, Conn, Frame, counter_of, read_request, writer};
+use hyperstor_client::rpc::{CALL_TIMEOUT, Conn, Frame, Link, Transport};
 use hyperstor_client::volume::{
     DELEGATES_ATTR, Holder, LEASE_ATTR, decode_delegates, decode_holder, encode_delegates,
     encode_holder, header_deleting, header_project, header_tenant, header_version,
@@ -988,6 +988,10 @@ struct Quiesce {
 /// How long a primary waits for a replica to answer a replicated change
 /// before reporting it too slow for the PG (04-decisions.md D91).
 pub const REPL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The most objects a scrub's second look holds against writes (I506):
+/// a PG whose copies differ in more is compared without holding the rest.
+const SCRUB_HOLD_MAX: usize = 64;
 
 /// The code a failed commit is answered with: a shard out of space is
 /// `NoSpace` (clients report it as such, `hyperstor-ublk` as `ENOSPC`);
@@ -2331,7 +2335,7 @@ impl ShardState {
         let c = self
             .peers
             .get_with(addr, |addr| async move {
-                let (c, _) = Conn::open(
+                let (c, _) = Conn::open_data(
                     addr,
                     hyperstor_client::rpc::CONNECT_TIMEOUT,
                     &hello,
@@ -2573,8 +2577,13 @@ impl ShardState {
 
     async fn serve(self: Rc<Self>, s: TcpStream) {
         let s = Rc::new(s);
-        let (tx, rx) = channel::<Frame>();
-        spawn(writer(s.clone(), rx));
+        // What carries the session's frames (13-protocol.md §13.2): the
+        // connection itself. `s` stays the session's connection, for its
+        // handshakes, its addresses and its end.
+        let mut link = Link::tcp(s.clone());
+        let (mut tx, rx) = channel::<Frame>();
+        let out = link.clone();
+        spawn(async move { out.write_from(rx).await });
         // The client instance named at `Hello`; 0 for peers, which don't
         // send one and are never blocklisted.
         let mut instance = 0;
@@ -2594,10 +2603,9 @@ impl ShardState {
         let mut counted = false;
         // Counted and logged once it is refused something (D377).
         let mut refused = false;
-        let counter = counter_of(&s);
         loop {
-            let Ok((h, msg, payload)) = read_request(&s, counter.as_deref()).await else {
-                let _ = s.shutdown();
+            let Ok((h, msg, payload)) = link.read_request().await else {
+                link.shutdown();
                 return;
             };
             // An older build can't decode a kind it doesn't know, and
@@ -2783,6 +2791,53 @@ impl ShardState {
                                 self.me,
                                 s.peer_addr().map_or("?".into(), |a| a.to_string())
                             );
+                            let _ = s.shutdown();
+                            return;
+                        }
+                    }
+                }
+                Msg::StartRdma {
+                    qpn,
+                    psn,
+                    lid,
+                    gid,
+                    window,
+                    chunk,
+                } => {
+                    let theirs = hyperstor_client::rpc::verbs::Params {
+                        qpn,
+                        psn,
+                        lid,
+                        gid,
+                        window,
+                        chunk,
+                    };
+                    let no = err(
+                        Code::Invalid,
+                        &self.map(),
+                        "this node keeps the session on its connection: it has no RDMA there, or the session is encrypted",
+                    );
+                    // A session that stays encrypted stays where it is: a
+                    // queue pair's bytes aren't (D405).
+                    let allowed = !peer.as_ref().is_some_and(|p| p.encrypted);
+                    let answered = hyperstor_client::rpc::answer_start_rdma(
+                        &s, &tx, h.req, theirs, allowed, no,
+                    )
+                    .await;
+                    match answered {
+                        // The session's frames come and go by the queue
+                        // pair from here (13-protocol.md §13.2): replies
+                        // get a new queue and its writer, and the
+                        // connection's writer ends with the old one.
+                        Ok(Some(moved)) => {
+                            let (moved_tx, moved_rx) = channel::<Frame>();
+                            let out = moved.clone();
+                            spawn(async move { out.write_from(moved_rx).await });
+                            tx = moved_tx;
+                            link = moved;
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
                             let _ = s.shutdown();
                             return;
                         }
@@ -6396,6 +6451,22 @@ impl ShardState {
         }
     }
 
+    /// Waits, at most [`REPL_TIMEOUT`], until every write this primary
+    /// accepted for `pool`.`pg` has been answered, so its members have
+    /// them all.
+    async fn writes_answered(&self, pool: u32, pg: u32) {
+        let t = std::time::Instant::now();
+        while self
+            .pg_inflight
+            .borrow()
+            .get(&(pool, pg))
+            .is_some_and(|n| *n > 0)
+            && t.elapsed() <= REPL_TIMEOUT
+        {
+            sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     /// Holds `key` against writes from this primary, as a repair does
     /// (`exec_locks`): once a list on it already deciding or a repair is
     /// done, or None after [`REPL_TIMEOUT`]. Released when dropped.
@@ -6983,8 +7054,24 @@ impl ShardState {
         if self.map().pg(pool, pg).map(|p| p.epoch) != Some(info.epoch) {
             return;
         }
+        // The second look at copies that still have the same writes
+        // (I506): each member's digests are taken at a moment of its own,
+        // so an object being written can differ between them though
+        // nothing is wrong. The suspects are held against writes, as a
+        // repair holds one, and the PG's writes in flight are let finish,
+        // so every member has the same writes of them; released before any
+        // repair, which holds its object itself.
+        let mut holds = Vec::new();
+        for k in suspects.iter().take(SCRUB_HOLD_MAX) {
+            if let Some(h) = self.hold_key(k).await {
+                holds.push(h);
+            }
+        }
+        self.writes_answered(pool, pg).await;
         // Damage found by a deep read stays marked, so a light look will do.
-        let Some(second) = self.member_digests(pool, pg, info, false).await else {
+        let second = self.member_digests(pool, pg, info, false).await;
+        drop(holds);
+        let Some(second) = second else {
             return;
         };
         let bad = differing(&second, &mut suspects.into_iter());

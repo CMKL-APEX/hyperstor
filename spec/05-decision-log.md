@@ -2129,4 +2129,4 @@ and every write updating hashes up to the root).
 
 | # | Point | Answer | Result |
 |---|---|---|---|
-| 392 | A (recommended), B or C: A closes the one gap pages' own checksums leave, an older page of the same shard where a newer write was lost, for 4 bytes a link and no extra I/O; B only speeds comparisons; C costs index cache and write throughput for a threat we don't plan for | A; and hold D451's L3, the pilot's conversion to format 5, so its devices convert once, to 6 | D452; I503 |
+| 392 | A (recommended), B or C: A closes the one gap pages' own checksums leave, an older page of the same shard where a newer write was lost, for 4 bytes a link and no extra I/O; B only speeds comparisons; C costs index cache and write throughput for a threat we don't plan for | A; and hold D451's L3, the pilot's conversion to format 5, so its devices convert once, to 6 | D452; I508 |
