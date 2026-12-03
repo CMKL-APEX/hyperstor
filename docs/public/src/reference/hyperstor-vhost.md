@@ -52,6 +52,13 @@ attached here already answers with its socket; one that was taken
 elsewhere (`lost` in `list`, its I/O failing) is let go and attached
 afresh.
 
+`list` waits at most 2 s for each disk's reactor; a disk whose reactor
+doesn't answer in time is listed as `lost`, and the service logs it. A
+queue whose available index is more than a ring ahead of the device
+(the hypervisor's ring and the device's view out of step) is stopped,
+and the service logs `ring N is out of step`: that disk takes no more
+requests until its VM is restarted, and the other disks are unaffected.
+
 `detach` is refused (`busy`) while a hypervisor is connected to the
 volume's socket, so a running VM keeps its disk whoever asks: stop the
 VM first, or pass `--force` (`"force": true`) to cut it off. A
@@ -228,6 +235,17 @@ again from the hypervisor's in-flight buffer. Cloud Hypervisor
 reconnects by itself; give QEMU's chardev `reconnect=1` (QEMU 9.2 and
 later: `reconnect-ms=1000`). A volume another node took while the
 service was down is left to it.
+
+A restart first listens on every volume's socket again, within a second
+of starting. A hypervisor's connection then waits there until its volume
+is taken back, and the volumes are taken back together. This matters for
+Cloud Hypervisor, which gives a disk up for good if it can't connect for
+60 s. Restart the service only once the map service and the local
+storage node answer, so the volumes can be taken back promptly;
+`hyperstor-install` restarts it last, after they answer (D448). A volume
+still held under this host's label (`vhost:<host>`) by an earlier lease
+is waited out and taken back; it is dropped only if that lease is still
+renewed after 12 s.
 
 The state file is in the runtime directory: a reboot clears it, and with
 it the VMs that used the volumes. To stop the service for good, detach

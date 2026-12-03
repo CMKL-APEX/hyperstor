@@ -331,6 +331,57 @@ fn a_restarted_service_takes_its_volumes_back() {
     svc.stop();
 }
 
+/// A restart listens on every volume's socket before it takes the
+/// volumes back (#525): a hypervisor's connect succeeds at once, as Cloud
+/// Hypervisor needs within 60 s, and its handshake waits until the volume
+/// is served. A lease under this host's label that the state file doesn't
+/// name is waited out and taken over, not dropped.
+#[test]
+fn a_restart_listens_at_once_and_waits_out_its_own_label() {
+    let c = Cluster::all_in_one("vhost-early", 3);
+    let a = volume(&c, "16M");
+    let attach = |svc: &Service, take: &str| {
+        svc.ctl(serde_json::json!({"id": 1, "op": "attach", "args": {
+            "volume": a, "serial": "disk-under-test", "take": take, "holder": "host-e"}}))
+    };
+    let mut svc = Service::start(&c, "vhost-e", &[]);
+    let r = attach(&svc, "attach");
+    let sa = PathBuf::from(r["ok"]["socket"].as_str().unwrap_or_else(|| panic!("{r}")));
+    let data = pattern(5, 64 << 10);
+    let mut g = Guest::connect(&sa, true);
+    g.write(0, &data);
+    drop(g);
+    svc.pause();
+    // Meanwhile a lease under the same label, which the state file
+    // doesn't name, is held and renewed.
+    let other = Service::start(&c, "vhost-e2", &[]);
+    let r = attach(&other, "take_over");
+    assert!(r.get("ok").is_some(), "{r}");
+    std::thread::scope(|s| {
+        let started = s.spawn(|| svc.resume());
+        let t0 = std::time::Instant::now();
+        while std::os::unix::net::UnixStream::connect(&sa).is_err() {
+            assert!(t0.elapsed().as_secs() < 20, "the socket never listened");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let guest = s.spawn(|| Guest::connect(&sa, true).read(0, data.len() as u32));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(
+            !started.is_finished(),
+            "it listened before taking the volume"
+        );
+        assert!(!guest.is_finished(), "the handshake waits for the volume");
+        // Let go: the restarted service takes it.
+        let d = other.ctl(serde_json::json!({"id": 2, "op": "detach", "args": {"volume": a}}));
+        assert!(d.get("ok").is_some(), "{d}");
+        started.join().unwrap();
+        assert!(guest.join().unwrap() == data, "served once taken back");
+    });
+    assert_eq!(svc.listed(), vec![a.clone()]);
+    other.stop();
+    svc.stop();
+}
+
 /// A detach is refused while a hypervisor is connected (04-decisions.md
 /// D256): the guest keeps its disk. Once the hypervisor hangs up, or with
 /// `force`, it goes.
@@ -1159,4 +1210,47 @@ fn a_disk_is_handed_to_a_migrations_target() {
     assert_eq!(o.status.code(), Some(2));
     src.stop();
     dst.stop();
+}
+
+/// I497: a ring whose available index jumps more than a ring ahead of the
+/// device (the pilot's, after a restart) is stopped, instead of holding
+/// its reactor in `drain` forever: another disk on the same reactor keeps
+/// serving, and `list` answers.
+#[test]
+fn a_ring_out_of_step_stops_without_holding_its_reactor() {
+    let c = Cluster::all_in_one("vhost-step", 3);
+    let (a, b) = (volume(&c, "16M"), volume(&c, "16M"));
+    // One reactor: both disks on it.
+    let svc = Service::start(&c, "vhost-step", &["--cpus", "0"]);
+    let sa = PathBuf::from(svc.attach(&a, "attach")["ok"]["socket"].as_str().unwrap());
+    let sb = PathBuf::from(svc.attach(&b, "attach")["ok"]["socket"].as_str().unwrap());
+    let mut ga = Guest::connect(&sa, true);
+    let mut gb = Guest::connect(&sb, true);
+    let data = pattern(7, 8192);
+    ga.write(0, &data);
+    gb.write(0, &data);
+    ga.jump_avail(Guest::queue_size() + 5);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    // `list` answers, from another thread so that a hang fails the test.
+    let dir = svc.dir.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, Write};
+        let mut s = std::os::unix::net::UnixStream::connect(dir.join("control.sock")).unwrap();
+        writeln!(s, "{}", serde_json::json!({"id": 1, "op": "list"})).unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(s).read_line(&mut line).unwrap();
+        let _ = tx.send(line);
+    });
+    let line = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("list answers while a ring is out of step");
+    let l: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(l["ok"]["disks"].as_array().unwrap().len(), 2, "{l}");
+    // The other disk, on the same reactor, still serves.
+    gb.wait = std::time::Duration::from_secs(10);
+    assert!(gb.read(0, 8192) == data, "the other disk reads back");
+    let more = pattern(8, 4096);
+    gb.write(8192, &more);
+    assert!(gb.read(8192, 4096) == more);
 }

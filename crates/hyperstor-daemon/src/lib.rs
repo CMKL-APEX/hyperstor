@@ -31,6 +31,7 @@ pub mod heat;
 mod kv;
 pub mod metrics;
 mod ports;
+mod read_marks;
 pub mod sealing;
 mod shard_cell;
 pub mod space;
@@ -837,6 +838,8 @@ struct ShardState {
     watched: RefCell<HashMap<ObjKey, (u32, u64)>>,
     /// Objects an operation list is being decided for (`exec`).
     exec_locks: RefCell<HashSet<ObjKey>>,
+    /// Reads served in transactions, per range object (D446).
+    read_marks: RefCell<read_marks::ReadMarks>,
     /// Key–value ranges written since their size was last looked at
     /// (25-kv-ranges.md §28.7).
     kv_written: RefCell<HashSet<ObjKey>>,
@@ -1211,6 +1214,7 @@ fn decode_ops_as(version: u16, payload: &[u8]) -> Option<Vec<WireOp>> {
     let known = |o: &WireOp| match o {
         WireOp::WriteCrcs { .. } => version >= hyperstor_proto::WRITE_CRCS_VERSION,
         WireOp::ZeroRange { .. } => version >= hyperstor_proto::ZERO_RANGE_VERSION,
+        o if o.is_transactional() => version >= hyperstor_proto::TXN_VERSION,
         _ => true,
     };
     ops.iter().all(known).then_some(ops)
@@ -1286,6 +1290,9 @@ fn engine_op(key: &ObjKey, op: WireOp) -> Option<Op> {
         | WireOp::AssertAbsent
         | WireOp::AssertAttr { .. }
         | WireOp::AssertKv { .. }
+        | WireOp::AssertKvEmpty { .. }
+        | WireOp::AssertReadsBefore { .. }
+        | WireOp::ForgetReads
         | WireOp::ZeroRange { .. } => return None,
         WireOp::Touch => Op::Touch,
         WireOp::Write { off, data } => Op::Write {
@@ -1572,9 +1579,11 @@ impl ShardState {
                  the copy, and the fresh checkpoint wrote both again (D269)"
             );
         }
-        // 1, 2 (v0.0.8's), 3 (block maps in the tree, X2's layout) or 4 (the
-        // on-device index's final layout).
+        // 1, 2 (v0.0.8's), 3 (block maps in the tree, X2's layout), 4 (both
+        // trees, ranges' checksums in a table) or 5 (the on-device index's
+        // final layout, checksums in the leaves, D449).
         let format = match (shard.has_meta_tree(), shard.has_tree(), shard.is_v2()) {
+            (true, _, _) if shard.has_leaf_crcs() => 5,
             (true, _, _) => 4,
             (false, true, _) => 3,
             (false, false, true) => 2,
@@ -1626,6 +1635,7 @@ impl ShardState {
             damaged: RefCell::new(HashSet::new()),
             watched: RefCell::new(HashMap::new()),
             exec_locks: RefCell::new(HashSet::new()),
+            read_marks: RefCell::default(),
             kv_written: RefCell::new(HashSet::new()),
             kv_jobs: RefCell::new(HashSet::new()),
             leases: RefCell::new(HashMap::new()),
@@ -2928,8 +2938,11 @@ impl ShardState {
                     kv_to,
                     kv_limit,
                     sized,
+                    read_ts,
                 } => {
-                    let (m, p) = self.lookup(to, key, kv_from, kv_to, kv_limit, sized).await;
+                    let (m, p) = self
+                        .lookup(to, key, kv_from, kv_to, kv_limit, sized, read_ts)
+                        .await;
                     reply(&m, &p);
                 }
                 Msg::PushObject { to, key } => {
@@ -3520,33 +3533,45 @@ impl ShardState {
             return send(err(code, &self.map(), why));
         }
         self.kv_wrote(&to, &key);
-        let decide = |me: &Self, okey: &ObjKey| match me.assertions_hold(okey, &ops) {
-            Err(why) => Err(err(Code::Conflict, &me.map(), why)),
-            Ok(()) => {
-                let mut effects = Vec::new();
-                for o in ops.iter().filter(|o| !o.is_assertion()) {
-                    match o {
-                        // Decided here, on the object and its chunk as they
-                        // are now (D357).
-                        WireOp::ZeroRange { off, len, fill } => {
-                            let sh = me.shard.borrow();
-                            let more = zero_range_effects(
-                                &sh,
+        let pg_of = (to.pool, to.pg, to.pg_epoch);
+        let decide =
+            |me: &Self, okey: &ObjKey| match me.reads_before(pg_of, okey, &ops).and_then(|()| {
+                me.assertions_hold(okey, &ops)
+                    .map_err(|why| err(Code::Conflict, &me.map(), why))
+            }) {
+                Err(m) => Err(m),
+                Ok(()) => {
+                    let mut effects = Vec::new();
+                    for o in ops.iter().filter(|o| !o.is_assertion()) {
+                        match o {
+                            // Decided here: never reaches the engine or the
+                            // replicas.
+                            WireOp::ForgetReads => me.read_marks.borrow_mut().forget(
                                 okey,
-                                !effects.is_empty(),
-                                *off,
-                                *len,
-                                *fill,
-                            )
-                            .map_err(|why| err(Code::Invalid, &me.map(), why))?;
-                            effects.extend(more);
+                                pg_of.2,
+                                hyperstor_client::random_u64,
+                            ),
+                            // Decided here, on the object and its chunk as they
+                            // are now (D357).
+                            WireOp::ZeroRange { off, len, fill } => {
+                                let sh = me.shard.borrow();
+                                let more = zero_range_effects(
+                                    &sh,
+                                    okey,
+                                    !effects.is_empty(),
+                                    *off,
+                                    *len,
+                                    *fill,
+                                )
+                                .map_err(|why| err(Code::Invalid, &me.map(), why))?;
+                                effects.extend(more);
+                            }
+                            o => effects.push(o.clone()),
                         }
-                        o => effects.push(o.clone()),
                     }
+                    Ok(effects)
                 }
-                Ok(effects)
-            }
-        };
+            };
         let done = self.decide_and_apply(instance, to, key, decide).await;
         spawn(async move {
             send(match done.await {
@@ -4141,6 +4166,12 @@ impl ShardState {
         let Ok(okey) = engine_key(&to, &key) else {
             return err(Code::Invalid, &self.map(), "bad namespace");
         };
+        if ops
+            .iter()
+            .any(|o| matches!(o, WireOp::AssertReadsBefore { .. } | WireOp::ForgetReads))
+        {
+            return err(Code::Invalid, &self.map(), "read marks outside a commit");
+        }
         let decide = |me: &Self, okey: &ObjKey| match me.assertions_hold(okey, &ops) {
             Err(why) => Err(err(Code::Conflict, &me.map(), why)),
             Ok(()) => Ok(ops
@@ -4705,7 +4736,41 @@ impl ShardState {
                         String::from_utf8_lossy(k)
                     ));
                 }
+                WireOp::AssertKvEmpty { from, to }
+                    if !sh.kv_scan(key, from, Some(to), 1).is_empty() =>
+                {
+                    return Err("a span of keys asserted empty isn't".into());
+                }
+                // Decided apart, by `reads_before`.
+                WireOp::AssertReadsBefore { .. } => {}
                 _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `ops`' read assertions hold on `key` of PG `pg_of` (pool,
+    /// PG, epoch): every read served in a transaction was below the
+    /// commit's timestamp, and this primary knows its reads (D446). Else
+    /// `ReadAfter`, with the token for the next try.
+    fn reads_before(
+        &self,
+        pg_of: (u32, u32, u64),
+        key: &ObjKey,
+        ops: &[WireOp],
+    ) -> Result<(), Msg> {
+        let (_, _, epoch) = pg_of;
+        for op in ops {
+            if let WireOp::AssertReadsBefore { ts, token } = op
+                && let Err(mine) = self.read_marks.borrow_mut().check(
+                    key,
+                    epoch,
+                    *ts,
+                    *token,
+                    hyperstor_client::random_u64,
+                )
+            {
+                return Err(err(Code::ReadAfter, &self.map(), mine.to_string()));
             }
         }
         Ok(())
@@ -4765,6 +4830,7 @@ impl ShardState {
 
     /// An object's size, attributes and a range of its key–value table,
     /// from the primary.
+    #[allow(clippy::too_many_arguments)]
     async fn lookup(
         &self,
         to: Target,
@@ -4773,6 +4839,7 @@ impl ShardState {
         kv_to: Option<Vec<u8>>,
         kv_limit: u32,
         sized: bool,
+        read_ts: u64,
     ) -> (Msg, Vec<u8>) {
         if let Err(m) = self.check(&to, true).await {
             return (m, Vec::new());
@@ -4780,6 +4847,9 @@ impl ShardState {
         let Ok(okey) = engine_key(&to, &key) else {
             return (err(Code::Invalid, &self.map(), "bad namespace"), Vec::new());
         };
+        if read_ts != 0 {
+            self.read_marked(&to, &okey, read_ts).await;
+        }
         let sh = self.shard.get().await;
         let Some(st) = sh.stat(&okey) else {
             return (Msg::LookupOk { found: false }, Vec::new());
@@ -4794,6 +4864,26 @@ impl ShardState {
             kv_bytes: sized.then_some(st.kv_bytes),
         };
         (Msg::LookupOk { found: true }, encode_looked(&looked))
+    }
+
+    /// Marks a transaction's read of `okey` at `ts` (D446), then waits
+    /// until every commit already decided on it is applied: a commit
+    /// decided before the mark passed its read assertion without it, so
+    /// the read must see it. Those decided are queued (deciding and
+    /// queueing don't wait in between), and the queue is taken whole by
+    /// the next commit, so the read waits for that one to end.
+    async fn read_marked(&self, to: &Target, okey: &ObjKey, ts: u64) {
+        self.read_marks
+            .borrow_mut()
+            .read(okey, to.pg_epoch, ts, hyperstor_client::random_u64);
+        if !self.queue.borrow().iter().any(|(l, _)| l.key == *okey) {
+            return;
+        }
+        // One commit in flight ends first, then the one that takes it.
+        let until = self.batches.get() + if self.shard.busy() { 2 } else { 1 };
+        while self.batches.get() < until && !self.failed.get() {
+            hyperstor_reactor::yield_now().await;
+        }
     }
 
     /// Replaces an object with a primary's whole copy: refill, repair and

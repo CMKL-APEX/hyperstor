@@ -47,9 +47,18 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   version 12, answered `StartTlsEncrypted` when either side's map says
   the address is encrypted: the handshake's session then stays, in
   kernel TLS (30-data-path-tls.md §33.11).
-- **Sessions moved to RDMA** (version 13, I491). `StartRdma`, once the
+- **Transactions** (version 13, D428, D431, D446, I495;
+  32-kv-transactions.md §35). `Timestamps { count }` to the map service's
+  leader, answered `TimestampsOk { first }`. `Lookup` with a read
+  timestamp (its own kind) marks the range object read at it. In
+  operation lists, `AssertKvEmpty { from, to }`, `AssertReadsBefore { ts,
+  token }` (refused with `ReadAfter`, code 15, and the token) and
+  `ForgetReads`, all decided by the primary and never sent to replicas.
+  Sent only to a peer of version 13; `ForgetReads` is left out for an
+  older primary, which served no timestamped reads.
+- **Sessions moved to RDMA** (version 14, I500). `StartRdma`, once the
   session is set up (`Hello`, and TLS where the cluster has it) and
-  before any request, to a storage node of version 13: the caller's
+  before any request, to a storage node of version 14: the caller's
   queue pair number, first packet number, LID and GID, the chunks it
   lets the answerer have outstanding, and the largest chunk it takes.
   Answered `StartRdmaOk` with the answerer's own, after which frames

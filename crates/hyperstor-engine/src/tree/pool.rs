@@ -68,6 +68,10 @@ pub struct Pool {
     stats: PoolStats,
     /// Frames holding a page changed since it was last written.
     dirty: usize,
+    /// Frames holding no page: taken before the clock hand evicts. A scan
+    /// for them on every miss cost a third of a reactor's time on the
+    /// pilot, with 65,536 frames (I490).
+    empty: Vec<usize>,
 }
 
 impl Pool {
@@ -84,6 +88,7 @@ impl Pool {
             hand: 0,
             stats: PoolStats::default(),
             dirty: 0,
+            empty: Vec::new(),
         }
     }
 
@@ -114,6 +119,7 @@ impl Pool {
             .enumerate()
             .filter_map(|(i, f)| f.pno.map(|p| (p, i)))
             .collect();
+        self.empty.clear();
         self.hand = 0;
     }
 
@@ -149,9 +155,15 @@ impl Pool {
             return Ok(FrameId(f));
         }
         let f = self.free_frame()?;
-        self.dev
-            .read(pno * PAGE as u64, &mut self.frames[f].buf[..PAGE])?;
-        page::check(&self.frames[f].buf[..PAGE], pno, self.seed)?;
+        let r = self
+            .dev
+            .read(pno * PAGE as u64, &mut self.frames[f].buf[..PAGE])
+            .map_err(EngineError::from)
+            .and_then(|()| page::check(&self.frames[f].buf[..PAGE], pno, self.seed).map(|_| ()));
+        if let Err(e) = r {
+            self.empty.push(f);
+            return Err(e);
+        }
         self.stats.reads += 1;
         self.install(f, pno, false);
         Ok(FrameId(f))
@@ -211,6 +223,7 @@ impl Pool {
             }
             fr.pno = None;
             fr.dirty = false;
+            self.empty.push(f);
         }
     }
 
@@ -290,8 +303,10 @@ impl Pool {
     /// or one the clock hand evicts. Fails when every frame is pinned or
     /// dirty: the caller must flush, or the pool is too small.
     fn free_frame(&mut self) -> Result<usize, EngineError> {
-        if let Some(f) = self.frames.iter().position(|f| f.pno.is_none()) {
-            return Ok(f);
+        while let Some(f) = self.empty.pop() {
+            if self.frames.get(f).is_some_and(|fr| fr.pno.is_none()) {
+                return Ok(f);
+            }
         }
         if self.frames.len() < self.capacity {
             self.frames.push(Frame {

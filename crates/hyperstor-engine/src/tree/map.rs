@@ -11,7 +11,7 @@
 
 use super::cow::{Cow, PageAlloc};
 use super::inner::{self, CAPACITY, Key};
-use super::mapleaf::{self, Found, Item, MAX_BLOCK, MAX_COUNT, What};
+use super::mapleaf::{self, Found, Item, MAX_BLOCK, What};
 use super::page::{self, Kind, PAGE};
 use super::radix::Radix;
 use crate::{BlockDev, EngineError};
@@ -35,6 +35,10 @@ pub struct Root {
     pub used: Radix,
     /// The generation the next pages are written with.
     pub generation: u32,
+    /// Whether leaves carry every mapped block's checksum (format 5,
+    /// D449): the checksum table is then empty and never read. Not
+    /// encoded with the root; the shard's superblock says it.
+    pub inline: bool,
 }
 
 /// Where a logical block is.
@@ -57,6 +61,7 @@ pub struct MapTree {
     height: u8,
     crcs: Radix,
     used: Radix,
+    inline: bool,
 }
 
 impl MapTree {
@@ -95,7 +100,13 @@ impl MapTree {
             height: root.height,
             crcs: root.crcs,
             used: root.used,
+            inline: root.inline,
         }
+    }
+
+    /// Whether leaves carry the checksums (format 5, D449).
+    pub fn inline(&self) -> bool {
+        self.inline
     }
 
     pub fn pool_stats(&self) -> super::pool::PoolStats {
@@ -138,7 +149,7 @@ impl MapTree {
                 h.kind
             )));
         }
-        mapleaf::read(pg, h.count, pno)
+        mapleaf::read(pg, h.count, pno, mapleaf::item_cap(self.inline))
     }
 
     /// Where block `block` of object `object` is: read from its leaf's
@@ -161,6 +172,11 @@ impl MapTree {
             Found::Hole => Loc::Hole,
             Found::Zeros => Loc::Zeros,
             Found::Packed { physical, crc, .. } => Loc::Mapped { physical, crc },
+            Found::Range {
+                physical,
+                crc: Some(crc),
+                ..
+            } => Loc::Mapped { physical, crc },
             Found::Range { physical, .. } => Loc::Mapped {
                 physical,
                 crc: self.crcs.get(&mut self.cow, physical)?,
@@ -193,6 +209,14 @@ impl MapTree {
             )));
         }
         match mapleaf::find(pg, h.count, object, block, leaf)? {
+            Found::Range {
+                physical,
+                crc_at: Some(at),
+                ..
+            } => {
+                self.patch_leaf(&path, leaf, &[(at, &crc.to_le_bytes())])?;
+                Ok(Some(physical))
+            }
             Found::Range { physical, .. } => {
                 self.crcs.set(&mut self.cow, physical, &[crc])?;
                 Ok(Some(physical))
@@ -202,7 +226,9 @@ impl MapTree {
             } => {
                 // The table keeps every mapped block's checksum: a leaf
                 // written again may code this block in a range.
-                self.crcs.set(&mut self.cow, physical, &[crc])?;
+                if !self.inline {
+                    self.crcs.set(&mut self.cow, physical, &[crc])?;
+                }
                 self.patch_leaf(&path, leaf, &[(crc_at, &crc.to_le_bytes())])?;
                 Ok(Some(physical))
             }
@@ -292,8 +318,15 @@ impl MapTree {
                 physical: old,
                 count: 1,
                 phys_at,
+                crc_at,
+                ..
             } => {
-                self.patch_leaf(&path, leaf, &[(phys_at, &physical.to_le_bytes())])?;
+                let p = physical.to_le_bytes();
+                let c = crc.to_le_bytes();
+                match crc_at {
+                    Some(at) => self.patch_leaf(&path, leaf, &[(phys_at, &p), (at, &c)])?,
+                    None => self.patch_leaf(&path, leaf, &[(phys_at, &p)])?,
+                }
                 old
             }
             _ => return Ok(None),
@@ -382,7 +415,9 @@ impl MapTree {
         if crcs.is_empty() {
             return Ok(Vec::new());
         }
-        self.crcs.set(&mut self.cow, physical, crcs)?;
+        if !self.inline {
+            self.crcs.set(&mut self.cow, physical, crcs)?;
+        }
         if crcs.len() == 1
             && let Some(old) = self.remap_in_place(object, block, physical, crcs[0])?
         {
@@ -491,6 +526,12 @@ impl MapTree {
         self.crcs.get(&mut self.cow, p)
     }
 
+    /// The checksums the table holds for physical blocks `[p, p + n)`,
+    /// appended to `out`: one descent per table page, not per block.
+    pub fn table_crcs(&mut self, p: u64, n: u64, out: &mut Vec<u32>) -> Result<(), EngineError> {
+        self.crcs.get_run(&mut self.cow, p, n, out)
+    }
+
     /// Every item in the tree, in key order: for the walk at open (until
     /// D412's bitmap pages replace it) and orphan sweeps.
     pub fn all_items(&mut self) -> Result<Vec<Item>, EngineError> {
@@ -547,7 +588,7 @@ impl MapTree {
         let mut freed = Vec::new();
         if self.root == 0 {
             if let Some(it) = whole {
-                self.store_root_leaf(chunked(it))?;
+                self.store_root_leaf(chunked(it, self.inline))?;
             }
             return Ok(freed);
         }
@@ -556,7 +597,7 @@ impl MapTree {
             if self.root == 0 {
                 // Emptied by this edit's earlier leaves.
                 if let Some(w) = &whole {
-                    self.store_root_leaf(chunked(w.slice(start, hi)))?;
+                    self.store_root_leaf(chunked(w.slice(start, hi), self.inline))?;
                 }
                 break;
             }
@@ -575,7 +616,9 @@ impl MapTree {
             // The new run goes where it sorts, so the leaf stays in
             // order with nothing sorted, and only its neighbours can
             // merge with it.
-            let mut new = whole.as_ref().map(|w| chunked(w.slice(start, end)));
+            let mut new = whole
+                .as_ref()
+                .map(|w| chunked(w.slice(start, end), self.inline));
             let mut at = None;
             let mut place = |kept: &mut Vec<Item>, new: &mut Option<Vec<Item>>| {
                 if let Some(n) = new.take() {
@@ -605,9 +648,11 @@ impl MapTree {
             }
             place(&mut kept, &mut new);
             match at {
-                Some((i, n)) => mapleaf::merge_around(&mut kept, i, n),
+                Some((i, n)) => {
+                    mapleaf::merge_around(&mut kept, i, n, mapleaf::item_cap(self.inline))
+                }
                 // Only removed: the runs either side may now meet.
-                None => mapleaf::merge(&mut kept),
+                None => mapleaf::merge(&mut kept, mapleaf::item_cap(self.inline)),
             }
             debug_assert!(
                 kept.windows(2)
@@ -649,7 +694,7 @@ impl MapTree {
             }
             return Ok(());
         }
-        let chunks = split(items);
+        let chunks = split(items, self.inline);
         let mut children = Vec::with_capacity(chunks.len());
         for (i, c) in chunks.iter().enumerate() {
             let pno = if i == 0 {
@@ -671,7 +716,7 @@ impl MapTree {
 
     fn store_root_leaf(&mut self, items: Vec<Item>) -> Result<(), EngineError> {
         let mut children = Vec::new();
-        for c in split(items) {
+        for c in split(items, self.inline) {
             let (pno, _) = self.cow.new_page()?;
             self.write_leaf(pno, &c)?;
             children.push((
@@ -689,18 +734,20 @@ impl MapTree {
     fn leaf_page_if_fits(&mut self, items: &[Item]) -> Result<Option<Vec<u8>>, EngineError> {
         let mut buf = vec![0u8; PAGE];
         let generation = self.cow.generation;
+        let inline = self.inline;
         let (crcs, cow) = (&self.crcs, &mut self.cow);
-        let mut crc = |p: u64| crcs.get(cow, p);
-        Ok(mapleaf::write_if_fits(&mut buf, generation, items, &mut crc)?.then_some(buf))
+        let mut crc = |p: u64| table_crc(inline, crcs, cow, p);
+        Ok(mapleaf::write_if_fits(&mut buf, generation, items, inline, &mut crc)?.then_some(buf))
     }
 
     fn write_leaf(&mut self, pno: u64, items: &[Item]) -> Result<(), EngineError> {
         let mut buf = vec![0u8; PAGE];
         let generation = self.cow.generation;
         {
+            let inline = self.inline;
             let (crcs, cow) = (&self.crcs, &mut self.cow);
-            let mut crc = |p: u64| crcs.get(cow, p);
-            mapleaf::write(&mut buf, generation, items, &mut crc)?;
+            let mut crc = |p: u64| table_crc(inline, crcs, cow, p);
+            mapleaf::write(&mut buf, generation, items, inline, &mut crc)?;
         }
         let f = self.cow.read(pno)?;
         self.cow.pool.page_mut(f).copy_from_slice(&buf);
@@ -812,6 +859,7 @@ impl MapTree {
             crcs: self.crcs,
             used: self.used,
             generation: self.cow.generation,
+            inline: self.inline,
         }
     }
 
@@ -879,12 +927,24 @@ impl MapTree {
     }
 }
 
-/// A run cut so each piece's count fits an entry.
-fn chunked(it: Item) -> Vec<Item> {
+/// A mapped block's checksum from the table, for a leaf coding it where
+/// its item doesn't carry it: never in a tree whose leaves carry them.
+fn table_crc(inline: bool, crcs: &Radix, cow: &mut Cow, p: u64) -> Result<u32, EngineError> {
+    if inline {
+        return Err(EngineError::Corrupt(format!(
+            "block {p}: a run without its checksums in a tree whose leaves carry them"
+        )));
+    }
+    crcs.get(cow, p)
+}
+
+/// A run cut so each piece's count fits an entry ([`mapleaf::item_cap`]).
+fn chunked(it: Item, inline: bool) -> Vec<Item> {
+    let cap = mapleaf::item_cap(inline);
     let mut out = Vec::new();
     let mut at = it.block;
     while at < it.end() {
-        let to = (at + MAX_COUNT).min(it.end());
+        let to = (at + cap).min(it.end());
         out.push(it.slice(at, to));
         at = to;
     }
@@ -892,18 +952,18 @@ fn chunked(it: Item) -> Vec<Item> {
 }
 
 /// Items cut into leaves that each fit, about evenly by bytes.
-fn split(items: Vec<Item>) -> Vec<Vec<Item>> {
-    if mapleaf::fits(&items) {
+fn split(items: Vec<Item>, inline: bool) -> Vec<Vec<Item>> {
+    if mapleaf::fits(&items, inline) {
         return vec![items];
     }
-    let total = mapleaf::size(&items);
+    let total = mapleaf::size(&items, inline);
     let parts = total.div_ceil(super::page::PAYLOAD * 3 / 4).max(2);
     let target = total / parts;
     let mut out: Vec<Vec<Item>> = Vec::new();
     let mut cur: Vec<Item> = Vec::new();
     for it in items {
         cur.push(it);
-        if mapleaf::size(&cur) >= target {
+        if mapleaf::size(&cur, inline) >= target {
             out.push(std::mem::take(&mut cur));
         }
     }
@@ -916,7 +976,7 @@ fn split(items: Vec<Item>) -> Vec<Vec<Item>> {
     for p in out {
         let mut queue = vec![p];
         while let Some(p) = queue.pop() {
-            if mapleaf::fits(&p) || p.len() == 1 {
+            if mapleaf::fits(&p, inline) || p.len() == 1 {
                 fitted.push(p);
             } else {
                 let half = p.len() / 2;
@@ -1014,15 +1074,39 @@ mod tests {
             .and_then(|s| s.parse().ok())
             .unwrap_or(3);
         for seed in 1..=seeds {
-            run(seed, 6000);
+            run(seed, 6000, false);
         }
     }
 
-    fn run(seed: u64, steps: usize) {
+    /// The same with every checksum in the leaves (format 5, D449): no
+    /// table page is ever written.
+    #[test]
+    fn a_tree_with_checksums_in_its_leaves_matches_a_model_across_crashes() {
+        let seeds: u64 = std::env::var("HS_TREE_SEEDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3);
+        for seed in 1..=seeds {
+            run(seed, 6000, true);
+        }
+    }
+
+    fn run(seed: u64, steps: usize, inline: bool) {
         let mut r = rng(seed);
         let dev: Arc<dyn BlockDev> = Arc::new(MemDev::new(PAGES.end * PAGE as u64));
         let free = Rc::new(RefCell::new(PAGES.collect::<BTreeSet<u64>>()));
-        let mut t = MapTree::create(dev.clone(), 7, Box::new(Alloc(free.clone())), 4096, 1 << 20);
+        let mut t = MapTree::open(
+            dev.clone(),
+            7,
+            Box::new(Alloc(free.clone())),
+            4096,
+            Root {
+                crcs: Radix::new(1 << 20),
+                used: Radix::bitmap(1 << 20),
+                inline,
+                ..Default::default()
+            },
+        );
         let (objects, span) = (4u64, 700u64);
         let mut model = Model::new();
         let mut durable = (Root::default(), Model::new());
@@ -1202,6 +1286,9 @@ mod tests {
             checkpoints > 50 && crashes > 30 && torn > 10,
             "{checkpoints} {crashes} {torn}"
         );
+        if inline {
+            assert_eq!(t.root().crcs.root, 0, "no checksum table page");
+        }
     }
 
     /// Single-block writes over a fragmented object take the in-place

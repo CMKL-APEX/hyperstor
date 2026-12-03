@@ -305,6 +305,9 @@ thread_local! {
     /// Runs format devices in X2's layout: block maps in a tree, metadata
     /// in paged checkpoints.
     static X2_LAYOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Runs format devices of format 4: both trees, ranges' checksums in
+    /// the table (D434), before D449.
+    static FORMAT_4: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The block-map policy each open applies (the dense-map test forces
     /// dense maps for every object with more than one run).
     static POLICY: std::cell::Cell<Option<DensePolicy>> = const { std::cell::Cell::new(None) };
@@ -366,11 +369,16 @@ fn run(seed: u64) -> usize {
             shards: 1,
             // Without deferred writes (D38) the tree's records are small: a
             // smaller log, so checkpoints still come often.
-            log_blocks: Some(if TREE.with(|f| f.get()) || X2_LAYOUT.with(|f| f.get()) {
-                24
-            } else {
-                64
-            }),
+            log_blocks: Some(
+                if TREE.with(|f| f.get())
+                    || X2_LAYOUT.with(|f| f.get())
+                    || FORMAT_4.with(|f| f.get())
+                {
+                    24
+                } else {
+                    64
+                },
+            ),
             features: if FIRST_FORMAT.with(|f| f.get()) {
                 Features::default()
             } else if TREE.with(|f| f.get()) {
@@ -378,6 +386,10 @@ fn run(seed: u64) -> usize {
             } else if X2_LAYOUT.with(|f| f.get()) {
                 let mut f = Features::current();
                 f.incompat |= INCOMPAT_TREE_INDEX;
+                f
+            } else if FORMAT_4.with(|f| f.get()) {
+                let mut f = Features::with_tree();
+                f.incompat &= !INCOMPAT_LEAF_CRCS;
                 f
             } else {
                 Features::current()
@@ -499,7 +511,7 @@ fn run(seed: u64) -> usize {
             }
         }
         if CONVERT.with(|c| c.get())
-            && !device_info(&d).unwrap().features.meta_tree()
+            && !device_info(&d).unwrap().features.leaf_crcs()
             && rng.random_bool(0.5)
         {
             if rng.random_bool(0.6) {
@@ -508,7 +520,7 @@ fn run(seed: u64) -> usize {
             match convert_to_tree(&d) {
                 Ok((info, shards)) => {
                     assert!(info.features.tree());
-                    assert!(shards.iter().all(|s| s.has_tree()));
+                    assert!(shards.iter().all(|s| s.has_tree() && s.has_leaf_crcs()));
                     CONVERTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 Err(_) => {
@@ -655,6 +667,20 @@ fn a_device_converted_to_the_tree_while_power_fails_keeps_every_change() {
     let done = CONVERTED.load(std::sync::atomic::Ordering::Relaxed);
     let crashed = CONVERT_CRASHED.load(std::sync::atomic::Ordering::Relaxed);
     eprintln!("conversions to the tree: {done} done, {crashed} interrupted by power loss");
+    assert!(done > 50 && crashed > 50, "conversions were exercised");
+}
+
+/// D451: format-4 devices (ranges' checksums in the table) converted to
+/// format 5 during recovery, power lost at random points: every change
+/// survives either way.
+#[test]
+fn a_format_4_device_converted_to_format_5_while_power_fails_keeps_every_change() {
+    FORMAT_4.with(|c| c.set(true));
+    CONVERT.with(|c| c.set(true));
+    run_seeds("format 4 converted");
+    let done = CONVERTED.load(std::sync::atomic::Ordering::Relaxed);
+    let crashed = CONVERT_CRASHED.load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!("conversions to format 5: {done} done, {crashed} interrupted by power loss");
     assert!(done > 50 && crashed > 50, "conversions were exercised");
 }
 

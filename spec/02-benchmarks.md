@@ -3465,10 +3465,117 @@ per miss (#502).
    crashes recovered and checked; the tree and metadata trees' model
    tests, 200 seeds.
 
-## 2026-12-01: The transport layer in front of TCP (HS6, I489)
+## 2026-12-03: Checksums in a table by physical block or in the leaves (I490's options A and B, #506)
+
+Question: on the pilot, digests from the tree stalled backfill (I490,
+I491) because a range's checksums are in a table by physical block
+(D434), read in scattered order. Would keeping them in the leaves
+(option B) beat keeping the table and sizing the cache to it (option A)?
+
+Host: the same as 2026-12-02 (one AMD EPYC 9124, WD_BLACK SN770 1 TB);
+that drive also holds a pilot node's device files, which were serving
+traffic, so latencies at p99 vary between repeats. Command, per layout
+and cache:
+
+```sh
+HS_BENCH_SECS=5 HS_BENCH_OBJECTS=2048 HS_BENCH_INDEX=tree \
+  [HS_BENCH_INLINE_CRCS=1] HS_INDEX_CACHE_MIB={1,4,256} \
+  hyperstor-bench engine <file> 16
+```
+
+8 GiB of 4 MiB objects, then the suite's overwrites (which fragment
+them) and reads, then a digest of every object (new: `digest sweep`).
+B is a prototype (`tree::mapleaf::INLINE_CRCS`): every stretch coded as
+packed entries, 8 bytes a block (offset and checksum), and no table. A
+real B would keep ranges with 4 bytes a block, so its leaves would be
+about half the prototype's. The index here is about 26 MiB (A) and
+32 MiB (B, prototype), so a 4 MiB cache holds an eighth of it, as
+256 MiB holds a sixteenth of a full 3.84 TB pilot drive's table. A and B
+at 4 and 256 MiB ran three times, alternating; the table gives the
+median, and the index pages read and written per operation, which
+repeat to within a few percent.
+
+| Test | A, 4 MiB: ops/s (pages read / written per op) | B, 4 MiB | A, 256 MiB | B, 256 MiB |
+|---|---|---|---|---|
+| 4 KiB overwrites, batch 1 | 3,796 (0.76 / 1.92) | 3,699 (0.95 / 1.80) | 2,515 | 2,806 |
+| 4 KiB overwrites, batch 8 | 8,304 (1.16 / 2.43) | 10,527 (0.94 / 1.81) | 17,430 | 22,279 |
+| 4 KiB overwrites, batch 32 | 7,296 (1.44 / 2.51) | 12,680 (0.94 / 1.76) | 24,326 | 27,719 |
+| 4 KiB overwrites, batch 128 | 6,286 (1.55 / 2.33) | 13,952 (0.93 / 1.76) | 37,422 | 40,519 |
+| 64 KiB overwrites, batch 32 | 4,010 (1.25 / 2.22) | 5,294 (0.93 / 1.84) | 8,144 | 7,478 |
+| 4 KiB random reads, QD1 | 5,337 (1.60) | 7,081 (0.93) | 13,850 | 14,573 |
+| 128 KiB random reads, QD1 | 2,547 (3.14) | 4,589 (0.94) | 5,472 | 5,750 |
+| 1 MiB random reads, QD1 | 634 (13.2) | 1,603 (0.93) | 1,480 | 1,598 |
+| Digest of an object (1,024 blocks), µs p50 | 3,329 (44.8 pages) | 336 (3.9) | 79 | 53 |
+| Index cache at the end / process memory | 3 MiB / +22 MiB | 3 MiB / +43 MiB | 25 MiB / +59 MiB | 32 MiB / +73 MiB |
+
+With a 1 MiB cache (one run each), smaller than the prototype's inner
+nodes and leaves in use: digests 2,562 against 347 µs (52 against 4
+pages), 1 MiB reads 751 against 1,420 a second, but 4 KiB reads 6,686
+against 5,431 and writes mixed (A ahead at batch 1 and 64 KiB, B at
+batches 8 and 128).
+
+1. **When the index is larger than its cache, B reads one page per
+   operation where A reads one to fifteen**: the leaf, whose checksums
+   come with it, against the leaf and a table page per stretch of
+   physical blocks. Digests read a tenth of the pages and take a tenth
+   of the time (336 against 3,329 µs an object); 1 MiB reads are 2.5×
+   as many, 4 KiB reads 33% more, batched 4 KiB writes 27–122% more.
+2. **B writes fewer pages per small write** (1.8 against 1.9–2.5): no
+   table page beside the leaf.
+3. **With the index cached, B is still ahead on CPU**: digests 53
+   against 79 µs (the checksums are read with the leaf), reads within
+   10%; writes vary with the drive's other traffic between repeats, and
+   B is ahead at the median but for 64 KiB writes in batches of 32.
+4. **B's index is larger in the prototype** (32 against 25 MiB here),
+   because packed entries keep an 8-byte offset a block; with ranges
+   and 4 bytes a block, B would be about as large as A's leaves and
+   table together.
+5. A single 4 KiB write is about even (3,796 against 3,699), and the
+   prototype's leaves are twice a real B's, which favours A here.
+
+### Format 5 as built (D449, I496)
+
+The same host, drive and command with `HS_BENCH_INDEX=tree4` (format 4)
+and `tree` (format 5, checksums in range entries in the leaves), two
+alternating runs each; the drive's other traffic still varies them, so
+both runs are given.
+
+| Test | Format 4, 4 MiB cache | Format 5, 4 MiB cache | Format 4, 256 MiB | Format 5, 256 MiB |
+|---|---|---|---|---|
+| Digest of an object, µs p50 (pages read) | 2,658 / 2,900 (55 / 39) | 181 / 174 (2.0 / 1.9) | 55 / 60 | 52 / 50 |
+| 1 MiB random reads, ops/s (pages per read) | 725 / 675 (15.4 / 11.5) | 1,627 / 1,480 (0.85) | 1,466 / 1,413 | 1,435 / 1,445 |
+| 128 KiB random reads | 3,112 / 2,710 (3.4 / 2.8) | 4,748 / 4,557 (0.84) | 5,434 / 5,237 | 5,203 / 5,263 |
+| 4 KiB random reads | 7,267 / 5,283 (1.6 / 1.5) | 8,082 / 7,080 (0.84) | 13,588 / 13,575 | 12,990 / 13,085 |
+| 4 KiB overwrites, batch 1 (pages written per op) | 3,848 / 1,776 (1.9 / 1.6) | 3,711 / 2,306 (1.5) | 2,406 / 2,391 | 2,071 / 1,477 |
+| 4 KiB overwrites, batch 32 | 8,481 / 5,342 (2.5 / 2.3) | 13,322 / 9,677 (1.5) | 18,309 / 33,653 | 28,996 / 25,328 |
+| 4 KiB overwrites, batch 128 | 8,324 / 5,825 (2.4 / 2.2) | 14,182 / 8,175 (1.3) | 40,198 / 30,232 | 39,285 / 39,510 |
+| Index cache at the end | 3 MiB | 3 MiB | 24 MiB | 32 MiB |
+
+On memory (`hyperstor-bench mem`, 200 objects, 2 s a test, two runs,
+CPU alone), format 5 against format 4: 4 KiB overwrites at batch 1
+124,500 against 97,000 a second, at batch 8 201,000 against 193,000;
+4 KiB reads 186,000 against 144,000–152,000; digests 83 against
+87–106 µs; batches of 32 and 128 vary with when checkpoints fall,
+135,000–208,000 for both.
+
+1. **As the prototype measured, and better on digests**: with the index
+   eight times its cache, a digest reads 2 pages instead of 39–55 and
+   takes 175 µs instead of 2.7–2.9 ms (15×; the prototype's packed
+   entries took 336 µs), 1 MiB reads are 2.2× as many, and batched
+   small writes write 1.3–1.5 index pages each instead of 2.2–2.5.
+2. **With the index cached, the formats are within the drive's
+   noise**, and on memory format 5 is as fast or faster: its leaf gives
+   a read its checksum without a table lookup.
+3. **Its index is a third larger** here (32 against 24 MiB): leaves
+   are split to three quarters full, so the checksums they carry take
+   more room than in the table's full pages. The leaf count, not the
+   cache, sets how much of an index a cache holds; D442's 256 MiB
+   budget stays.
+
+## 2026-12-01: The transport layer in front of TCP (HS6, I498)
 
 Question: does putting the session's frames behind a transport
-(`hyperstor_rpc::transport`, I489) cost anything on TCP? It should not:
+(`hyperstor_rpc::transport`, I498) cost anything on TCP? It should not:
 the TCP transport is the same writer and the same readers, reached
 through an enum.
 
@@ -3498,10 +3605,10 @@ median of the eight per-round ratios, with their range.
   and from 5,348 to 8,172 on writes. The numbers want confirming on
   bare metal, where a difference of a percent would show.
 
-## 2026-12-01: Sessions on InfiniBand queue pairs against TCP over IPoIB (HS6, I491)
+## 2026-12-01: Sessions on InfiniBand queue pairs against TCP over IPoIB (HS6, I500)
 
 Question: what does moving a session's frames from TCP over IPoIB to an
-RDMA queue pair (I490, I491) give, end to end, before data moves by RDMA
+RDMA queue pair (I499, I500) give, end to end, before data moves by RDMA
 reads and writes? Today every frame goes as `SEND`s of up to 16.5 KiB,
 copied once at each end.
 

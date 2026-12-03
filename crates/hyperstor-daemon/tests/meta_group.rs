@@ -93,6 +93,7 @@ impl MetaMember {
                     tx
                 };
                 let meta = Meta::replicated(seed, LEASE, commits);
+                meta.keep_timestamps(db.clone());
                 meta.keep_scrubs(db);
                 spawn(meta.clone().scrub_writer(Duration::from_millis(200)));
                 spawn(meta.clone().follow(from_raft));
@@ -452,6 +453,65 @@ fn the_map_service_survives_its_leader() {
         assert!(cl.map().nodes[&3].up);
         assert!(cl.read(POOL, 1, 0, want.len() as u64).await.unwrap() == want);
     });
+    g.stop();
+}
+
+/// Transaction timestamps (D428; 32-kv-transactions.md §35.3) only rise:
+/// callers at once each get their own; a new leader starts above the
+/// reservation the old one wrote, which runs at least a second past
+/// anything it handed out, and a group restarted whole carries on above
+/// that too.
+#[test]
+fn transaction_timestamps_rise_across_leaders() {
+    let mut g = Group::start(1);
+    let maps = g.maps();
+    let last = with_client(maps.clone(), 5, async move |cl| {
+        let mut last = 0;
+        for _ in 0..50 {
+            let t = cl.timestamp().await.unwrap();
+            assert!(t > last);
+            last = t;
+        }
+        let many: Vec<_> = (0..20)
+            .map(|_| {
+                let cl = cl.clone();
+                hyperstor_reactor::spawn(async move { cl.timestamp().await.unwrap() })
+            })
+            .collect();
+        let mut got = Vec::new();
+        for h in many {
+            got.push(h.await);
+        }
+        got.sort_unstable();
+        got.dedup();
+        assert_eq!(got.len(), 20, "each caller its own");
+        assert!(got[0] > last);
+        *got.last().unwrap()
+    });
+    let first = wait_leader(&maps, Duration::from_secs(10));
+    g.kill_member(first);
+    let after = with_client(maps.clone(), 6, async move |cl| {
+        cl.timestamp().await.unwrap()
+    });
+    assert!(
+        after > last + 1_000_000,
+        "the new leader started at {after}, within a second of {last}"
+    );
+    g.restart_member(first);
+    for i in 0..g.members.len() {
+        g.kill_member(i);
+    }
+    for i in 0..g.members.len() {
+        g.restart_member(i);
+    }
+    wait_leader(&maps, Duration::from_secs(10));
+    let again = with_client(maps.clone(), 7, async move |cl| {
+        cl.timestamp().await.unwrap()
+    });
+    assert!(
+        again > after + 1_000_000,
+        "{again} after a restart, {after} before"
+    );
     g.stop();
 }
 

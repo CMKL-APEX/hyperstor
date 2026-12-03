@@ -137,6 +137,11 @@ impl ShardCell {
         .await
     }
 
+    /// Whether a commit is in flight.
+    pub fn busy(&self) -> bool {
+        self.busy.get()
+    }
+
     /// The shard, once no commit is in flight.
     pub async fn get(&self) -> Ref<'_, Shard> {
         self.idle().await;

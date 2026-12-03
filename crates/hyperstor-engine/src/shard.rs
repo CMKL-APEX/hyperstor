@@ -56,6 +56,10 @@ pub const INDEX_CACHE: u64 = 256 << 20;
 /// Pages a shard with a tree keeps ready for a round's changes.
 const TREE_RESERVE: u64 = 1024;
 
+/// Bytes of an object's keys and values a conversion writes into the
+/// metadata tree between top-ups of the reserve.
+const META_PIECE: u64 = 256 << 10;
+
 /// The tree's pages come from the shard's reserve ([`Shard::top_up_tree_pages`]),
 /// and go back to it when a checkpoint frees them.
 struct TreePages(std::rc::Rc<std::cell::RefCell<Vec<u64>>>);
@@ -73,6 +77,10 @@ const SUPER_MAGIC3: u64 = 0x4853_5348_5244_3033; // "HSSHRD03"
 /// A shard whose object metadata is in its metadata tree too (HS22 X3,
 /// D439): the superblock also names that tree's root.
 const SUPER_MAGIC4: u64 = 0x4853_5348_5244_3034; // "HSSHRD04"
+/// A shard whose block-map tree's leaves carry every mapped block's
+/// checksum, with no checksum table (format 5, D449, D450); it has a
+/// metadata tree too.
+const SUPER_MAGIC5: u64 = 0x4853_5348_5244_3035; // "HSSHRD05"
 const LOG_MAGIC: u32 = 0x4853_4c47; // "HSLG"
 /// A checkpoint of one blob of objects (I33), read from devices written
 /// before paged checkpoints.
@@ -112,10 +120,15 @@ pub const DEFER_MAX: usize = 64 * 1024;
 /// length is bounded before it is.
 pub const MAX_READ: u64 = 8 << 30;
 /// Objects with at least this many key–value entries and attributes keep
-/// their digest until they change ([`Shard::digest`]).
+/// their digest until they change ([`Shard::digest`]), as do objects whose
+/// block map is in the tree: hashing it reads a checksum-table page per
+/// block written out of order, from the device once the table outgrows
+/// the page cache (I490).
 pub const DIGEST_CACHE_MIN: usize = 1024;
 /// At most this many digests are kept; past it the cache starts again.
-const DIGEST_CACHE_MAX: usize = 4096;
+/// About 150 bytes each: 40 MB at most, for every object of a pilot
+/// device (155,000).
+const DIGEST_CACHE_MAX: usize = 1 << 18;
 /// Pending in-place writes above this many blocks are applied before the
 /// next commit, to bound memory.
 const PENDING_LIMIT: usize = 16 * 1024;
@@ -184,6 +197,9 @@ impl Super {
     fn encode(&self) -> AlignedBuf {
         let mut e = Enc::with_capacity(BLOCK);
         e.u64(match (self.v2, self.tree.is_some()) {
+            (_, true) if self.tree.is_some_and(|t| t.meta.is_some() && t.root.inline) => {
+                SUPER_MAGIC5
+            }
             (_, true) if self.tree.is_some_and(|t| t.meta.is_some()) => SUPER_MAGIC4,
             (_, true) => SUPER_MAGIC3,
             (true, false) => SUPER_MAGIC2,
@@ -240,11 +256,12 @@ impl Super {
     fn decode(buf: &[u8]) -> Option<Self> {
         let mut d = Dec::new(buf);
         let parse = |d: &mut Dec<'_>| -> Result<Super, DecodeError> {
-            let (v2, has_tree, has_meta) = match d.u64()? {
-                SUPER_MAGIC => (false, false, false),
-                SUPER_MAGIC2 => (true, false, false),
-                SUPER_MAGIC3 => (true, true, false),
-                SUPER_MAGIC4 => (true, true, true),
+            let (v2, has_tree, has_meta, inline) = match d.u64()? {
+                SUPER_MAGIC => (false, false, false, false),
+                SUPER_MAGIC2 => (true, false, false, false),
+                SUPER_MAGIC3 => (true, true, false, false),
+                SUPER_MAGIC4 => (true, true, true, false),
+                SUPER_MAGIC5 => (true, true, true, true),
                 _ => return Err(DecodeError::Magic(0)),
             };
             let seq = d.u64()?;
@@ -267,6 +284,7 @@ impl Super {
                             levels: d.u8()?,
                         },
                         generation: d.u32()?,
+                        inline,
                     },
                     next_number: d.u64()?,
                     meta: None,
@@ -690,6 +708,8 @@ pub struct Shard {
     next_revision: u64,
     ckpt: Option<Ckpt>,
     poisoned: bool,
+    /// How far a conversion to the tree got, for the log when it fails.
+    converted: (&'static str, u64, u64),
     /// A round begun by [`Shard::commit_begin`] waits for its writes.
     in_flight: bool,
     /// Physical extents allocated in the current commit round. A write is
@@ -792,7 +812,11 @@ pub(crate) fn holds_super(blk: &[u8]) -> bool {
     blk.get(..8)
         .map(|m| u64::from_le_bytes(m.try_into().unwrap()))
         .is_some_and(|m| {
-            m == SUPER_MAGIC || m == SUPER_MAGIC2 || m == SUPER_MAGIC3 || m == SUPER_MAGIC4
+            m == SUPER_MAGIC
+                || m == SUPER_MAGIC2
+                || m == SUPER_MAGIC3
+                || m == SUPER_MAGIC4
+                || m == SUPER_MAGIC5
         })
 }
 
@@ -910,11 +934,14 @@ impl Shard {
         shard: u32,
         v2: bool,
     ) -> Result<(), EngineError> {
-        Self::format_with(dev, region, device_id, shard, v2, false, false)
+        Self::format_with(dev, region, device_id, shard, v2, false, false, false)
     }
 
     /// Formats an empty shard, with its block maps in a tree when `tree`
-    /// (HS22, D436; second format only).
+    /// (HS22, D436; second format only), its metadata in one when `meta`
+    /// and the tree's checksums in its leaves when `inline` (format 5,
+    /// D449; with both trees).
+    #[allow(clippy::too_many_arguments)]
     pub fn format_with(
         dev: Arc<dyn BlockDev>,
         region: Region,
@@ -923,13 +950,16 @@ impl Shard {
         v2: bool,
         tree: bool,
         meta: bool,
+        inline: bool,
     ) -> Result<(), EngineError> {
         assert!(v2 || !tree, "the tree needs the second shard format");
         assert!(tree || !meta, "the metadata tree needs the block-map tree");
+        assert!(meta || !inline, "format 5 has both trees");
         let tree = tree.then(|| TreeRec {
             root: crate::tree::map::Root {
                 crcs: crate::tree::radix::Radix::new(region.start + region.blocks),
                 used: crate::tree::radix::Radix::bitmap(region.start + region.blocks),
+                inline,
                 ..Default::default()
             },
             next_number: 1,
@@ -1036,6 +1066,7 @@ impl Shard {
             digests: Default::default(),
             ckpt: sup.ckpt.clone(),
             poisoned: false,
+            converted: ("", 0, 0),
             in_flight: false,
             round_fresh: BTreeMap::new(),
             defer_max: DEFER_MAX,
@@ -1231,10 +1262,13 @@ impl Shard {
     /// first; then every object gets a number and its runs go into the
     /// tree, and a full checkpoint names the tree. Until that checkpoint's
     /// superblock is written, the shard opens as it was: the tree's pages
-    /// are in free space.
+    /// are in free space. The tree keeps its checksums in its leaves
+    /// (format 5, D449); a shard of format 3 or 4 gets a new block-map
+    /// tree built from its old one (D451), whose pages and checksum
+    /// table are freed once the new one is named.
     pub fn convert_to_tree(&mut self) -> Result<(), EngineError> {
         self.check()?;
-        if self.tree.is_some() && self.meta.is_some() {
+        if self.meta.is_some() && self.has_leaf_crcs() {
             return Ok(());
         }
         if !self.v2 {
@@ -1258,14 +1292,33 @@ impl Shard {
 
     fn fill_tree(&mut self) -> Result<(), EngineError> {
         if self.tree.is_some() {
-            // Block maps are in the tree already (X2): metadata only.
-            return self.fill_meta();
+            // Block maps are in a tree already (X2, format 3 or 4): in a
+            // new one whose leaves carry the checksums, then metadata if
+            // it isn't in its tree yet.
+            let old = if self.has_leaf_crcs() {
+                Vec::new()
+            } else {
+                self.rebuild_tree()?
+            };
+            if self.meta.is_none() {
+                self.fill_meta()?;
+            } else {
+                self.converted = ("checkpoint", 0, 0);
+                self.checkpoint()?;
+            }
+            // The new tree is named: the old one's pages, its table's and
+            // bitmap's are free.
+            for p in old {
+                self.alloc.free(p, 1);
+            }
+            return Ok(());
         }
         let end = self.region.start + self.region.blocks;
         self.attach_tree(TreeRec {
             root: crate::tree::map::Root {
                 crcs: crate::tree::radix::Radix::new(end),
                 used: crate::tree::radix::Radix::bitmap(end),
+                inline: true,
                 ..Default::default()
             },
             next_number: 1,
@@ -1275,6 +1328,7 @@ impl Shard {
         let keys: Vec<ObjKey> = self.index.objects.keys().cloned().collect();
         for (i, k) in keys.iter().enumerate() {
             let number = i as u64 + 1;
+            self.converted = ("block maps", i as u64, keys.len() as u64);
             self.top_up_tree_pages()?;
             let o = self.index.objects.get_mut(k).expect("listed");
             let runs = o.blocks.runs();
@@ -1306,6 +1360,70 @@ impl Shard {
         self.fill_meta()
     }
 
+    /// A new block-map tree whose leaves carry the checksums (D451), with
+    /// every object's runs and the checksums the old tree's table holds,
+    /// object numbers kept; the index then refers to it. Returns the old
+    /// tree's pages, for the caller to free once a checkpoint names the
+    /// new one.
+    fn rebuild_tree(&mut self) -> Result<Vec<u64>, EngineError> {
+        use crate::index::BlockMap;
+        let old = self.tree.clone().expect("a tree to rebuild");
+        let end = self.region.start + self.region.blocks;
+        let seed = crc32c_append(
+            crc32c(&self.device_id.to_le_bytes()),
+            &self.shard.to_le_bytes(),
+        );
+        let (frames, _) = self.cache_frames();
+        let new = crate::tree::TreeCell::new(crate::tree::map::MapTree::open(
+            self.dev.clone(),
+            seed,
+            Box::new(TreePages(self.tree_pages.clone())),
+            frames,
+            crate::tree::map::Root {
+                crcs: crate::tree::radix::Radix::new(end),
+                used: crate::tree::radix::Radix::bitmap(end),
+                inline: true,
+                ..Default::default()
+            },
+        ));
+        let piece = (self.tree_reserve() / 4).max(1) as usize * 500;
+        let keys: Vec<ObjKey> = self.index.objects.keys().cloned().collect();
+        for (i, k) in keys.iter().enumerate() {
+            self.converted = ("block maps", i as u64, keys.len() as u64);
+            let o = self.index.objects.get(k).expect("listed");
+            let BlockMap::Tree(r) = &o.blocks else {
+                continue;
+            };
+            let number = r.number;
+            // Read through the old tree: its table has the checksums.
+            let runs = o.blocks.runs();
+            if let Some(e) = old.take_error() {
+                return Err(e);
+            }
+            // A page of leaf a 500 blocks or so: mapped in pieces the
+            // reserve covers, topped up between them (I487).
+            for (lb, pb, crcs) in runs {
+                for (j, c) in crcs.chunks(piece).enumerate() {
+                    let off = (j * piece) as u64;
+                    self.top_up_tree_pages()?;
+                    new.get().map(number, lb + off, pb + off, c)?;
+                }
+            }
+        }
+        let mut pages = old.get().pages()?;
+        pages.extend(old.get().held_pages());
+        let next = self.index.next_number;
+        self.index.attach(new.clone(), next);
+        self.tree = Some(new);
+        Ok(pages)
+    }
+
+    /// Whether the shard's block-map tree keeps its checksums in its
+    /// leaves (format 5, D449).
+    pub fn has_leaf_crcs(&self) -> bool {
+        self.tree.as_ref().is_some_and(|t| t.get().inline())
+    }
+
     /// Writes every object's metadata into a new metadata tree (X3), then
     /// a checkpoint that names it and drops the checkpoint's pages.
     fn fill_meta(&mut self) -> Result<(), EngineError> {
@@ -1323,13 +1441,35 @@ impl Shard {
             Default::default(),
         ));
         self.meta = Some(m.clone());
-        self.index.meta = Some(m);
+        self.index.meta = Some(m.clone());
         let keys: Vec<ObjKey> = self.index.objects.keys().cloned().collect();
-        for k in &keys {
-            self.top_up_tree_pages()?;
-            self.index.meta_rewrite(k);
-            self.tree_error()?;
+        for (i, k) in keys.iter().enumerate() {
+            self.converted = ("metadata", i as u64, keys.len() as u64);
+            // An object's entries (a bucket's index, or a value of a few
+            // MiB) can take more pages than the reserve holds: they go in
+            // in pieces, the reserve topped up for each (prism2's device
+            // 2's second attempt).
+            let entries = self.index.meta_entries(k);
+            let mut at = 0;
+            while at < entries.len() {
+                let mut end = at;
+                let mut bytes = 0u64;
+                while end < entries.len() && (end == at || bytes < META_PIECE) {
+                    bytes += (entries[end].0.len() + entries[end].1.len()) as u64;
+                    end += 1;
+                }
+                self.top_up_tree_pages_for(bytes)?;
+                m.run(|t| {
+                    for (key, v) in &entries[at..end] {
+                        t.put(key, v)?;
+                    }
+                    Ok(())
+                });
+                self.tree_error()?;
+                at = end;
+            }
         }
+        self.converted = ("checkpoint", 0, 0);
         self.checkpoint()
     }
 
@@ -1344,6 +1484,12 @@ impl Shard {
         }
         self.region.blocks -= 1;
         true
+    }
+
+    /// How far the last conversion to the tree got: the step (block
+    /// maps, metadata or the checkpoint), and objects done of how many.
+    pub fn conversion_progress(&self) -> (&'static str, u64, u64) {
+        self.converted
     }
 
     /// Whether the shard is in the second format (D266, D267, D270).
@@ -1592,8 +1738,57 @@ impl Shard {
             return Ok(());
         }
         let want = self.tree_reserve();
+        if (self.tree_pages.borrow().len() as u64) < want / 2 {
+            self.tree_pages_at_least(want)?;
+        }
+        Ok(())
+    }
+
+    /// Tops the reserve up for changes of about `bytes` of keys and
+    /// values: two pages for each page of them (leaves split half full,
+    /// and their copies), and the reserve's half besides, for the paths
+    /// above them.
+    fn top_up_tree_pages_for(&mut self, bytes: u64) -> Result<(), EngineError> {
+        self.top_up_tree_pages()?;
+        if self.tree.is_none() && self.meta.is_none() {
+            return Ok(());
+        }
+        let pages = 2 * bytes.div_ceil(crate::tree::page::PAGE as u64);
+        self.tree_pages_at_least(pages + self.tree_reserve() / 2)
+    }
+
+    /// About how many bytes `list` writes into the trees, to size the
+    /// reserve: the keys and values it sets, those of an object it takes
+    /// over, and the checksums of the blocks it writes (eight bytes a
+    /// block: the checksum table, and a packed leaf's copy).
+    fn tree_bytes(&self, list: &OpList) -> u64 {
+        if self.tree.is_none() && self.meta.is_none() {
+            return 0;
+        }
+        let entries = |k: &ObjKey| -> u64 {
+            self.index.objects.get(k).map_or(0, |o| {
+                o.attrs
+                    .iter()
+                    .chain(&o.kv)
+                    .map(|(a, v)| (a.len() + v.len()) as u64)
+                    .sum()
+            })
+        };
+        list.ops
+            .iter()
+            .map(|op| match op {
+                Op::SetAttr(k, v) | Op::KvPut(k, v) => (k.len() + v.len()) as u64,
+                Op::Write { data, .. } => 8 * (data.len() as u64).div_ceil(BLOCK as u64),
+                Op::Take(src) => entries(src),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// Fills the reserve to `want` pages, if it holds fewer.
+    fn tree_pages_at_least(&mut self, want: u64) -> Result<(), EngineError> {
         let have = self.tree_pages.borrow().len() as u64;
-        if have >= want / 2 {
+        if have >= want {
             return Ok(());
         }
         let runs = self.alloc.alloc(want - have).ok_or(EngineError::NoSpace)?;
@@ -1706,6 +1901,23 @@ impl Shard {
         }
         if let Some(m) = &self.meta {
             add(m.get().cache());
+        }
+        out
+    }
+
+    /// Index pages read from the device and written to it so far, by the
+    /// trees' caches: for benchmarks.
+    pub fn index_page_io(&self) -> (u64, u64) {
+        let mut out = (0, 0);
+        for st in [
+            self.tree.as_ref().map(|t| t.get().cache().0),
+            self.meta.as_ref().map(|m| m.get().cache().0),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            out.0 += st.reads;
+            out.1 += st.writes;
         }
         out
     }
@@ -2339,6 +2551,9 @@ impl Shard {
             if count > 0 && payload.len() + est > budget {
                 break;
             }
+            // The trees' pages this list may take: a value of a few MiB
+            // takes more than the reserve holds between rounds.
+            self.top_up_tree_pages_for(self.tree_bytes(list))?;
             let list = lists.pop_front().unwrap();
             let mut others = Vec::new();
             match self.plan(list, &mut fx, &mut writes, &mut others) {
@@ -3682,7 +3897,7 @@ impl Shard {
         // Every list that leaves an object gives it a revision of its own,
         // so a large object's digest is kept until its revision changes.
         // Revision 0 (an object from before revisions) is never trusted.
-        let cache = o.revision != 0 && o.kv.len() + o.attrs.len() >= DIGEST_CACHE_MIN;
+        let cache = Self::digest_kept(o);
         if cache
             && let Some((rev, d)) = self.digests.borrow().get(key)
             && *rev == o.revision
@@ -3698,6 +3913,14 @@ impl Shard {
             c.insert(key.clone(), (o.revision, d));
         }
         Some(d)
+    }
+
+    /// Whether an object's digest is kept until its revision changes.
+    /// Revision 0 (an object from before revisions) is never trusted.
+    fn digest_kept(o: &Object) -> bool {
+        o.revision != 0
+            && (o.kv.len() + o.attrs.len() >= DIGEST_CACHE_MIN
+                || matches!(o.blocks, crate::index::BlockMap::Tree(_)))
     }
 
     fn digest_of(o: &Object) -> u64 {
@@ -3734,6 +3957,7 @@ impl Shard {
     pub fn digest_begin(&self, key: &ObjKey) -> Option<DigestPart> {
         let o = self.index.objects.get(key)?;
         if o.revision == 0 || o.kv.len() + o.attrs.len() < DIGEST_CACHE_MIN {
+            // Kept still, if its block map is in the tree.
             return self.digest(key).map(DigestPart::Done);
         }
         if let Some((rev, d)) = self.digests.borrow().get(key)
@@ -3862,12 +4086,17 @@ impl Shard {
         out
     }
 
-    /// Every object key in one PG, in order.
+    /// Every object key in one PG, in order: a range of the index, as keys
+    /// sort by pool and PG first (`Vol` is the least namespace). A filter
+    /// of every object was a tenth of a reactor answering digests on the
+    /// pilot (I491).
     pub fn list_pg(&self, pool: u32, pg: u32) -> Vec<ObjKey> {
+        let from = ObjKey::new(pool, pg, crate::types::Namespace::Vol, Vec::new(), 0);
         self.index
             .objects
-            .keys()
-            .filter(|k| k.pool == pool && k.pg == pg)
+            .range(from..)
+            .map(|(k, _)| k)
+            .take_while(|k| k.pool == pool && k.pg == pg)
             .cloned()
             .collect()
     }
@@ -4396,6 +4625,10 @@ mod tests {
             .collect();
         assert!(sh.commit(lists).unwrap().iter().all(|r| r.is_ok()));
         assert_eq!(sh.held_pgs(), [(0, 5), (1, 2), (1, u32::MAX), (2, 0)]);
+        assert_eq!(sh.list_pg(1, 2), keys[1..4]);
+        assert_eq!(sh.list_pg(1, u32::MAX), keys[4..5]);
+        assert_eq!(sh.list_pg(0, 5), keys[0..1]);
+        assert!(sh.list_pg(1, 3).is_empty());
         let deletes = sh
             .list_pg(1, 2)
             .into_iter()

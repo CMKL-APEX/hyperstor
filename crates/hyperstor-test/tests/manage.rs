@@ -811,9 +811,9 @@ fn installed_devices_report_the_new_format() {
         let a = c.ctl(&["audit", "list", "--op", "UpgradeDevices"]).ok();
         a.has("every device").then_some(())
     });
-    // HS22 X4c (D445): to the on-device index, devices are asked; `nodes`
-    // and `status` show it; an unknown index is refused, as is --index
-    // with another command.
+    // HS22 X4c (D445, D451): to the on-device index (format 5), devices
+    // are asked; `nodes` and `status` show it; an unknown index is
+    // refused, as is --index with another command.
     let up = c
         .ctl(&["device", "upgrade", "--all", "--index", "tree"])
         .ok();
@@ -824,7 +824,7 @@ fn installed_devices_report_the_new_format() {
     );
     wait_for("the tree conversion published", 20, || {
         let n = c.ctl(&["nodes"]).ok();
-        (n.has("2>4") && n.has(">4 converts to the on-device index")).then_some(())
+        (n.has("2>5") && n.has(">5 converts to the on-device index")).then_some(())
     });
     let s = c.ctl(&["status", "--json"]).ok();
     assert!(s.has("\"tree_asked\":true"), "{}", s.out);

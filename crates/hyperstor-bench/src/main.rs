@@ -113,15 +113,25 @@ fn env_u64(name: &str) -> Option<u64> {
 }
 
 fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
-    // HS_BENCH_INDEX=tree formats with the on-device index (HS22),
-    // HS_INDEX_CACHE_MIB caps its page cache, HS_BENCH_OBJECTS sets how
-    // many 4 MiB objects the fill may write (64 by default).
-    let tree = std::env::var("HS_BENCH_INDEX").is_ok_and(|v| v == "tree");
+    // HS_BENCH_INDEX=tree formats with the on-device index (HS22, format
+    // 5: checksums in the leaves, D449), tree4 with format 4's (ranges'
+    // checksums in a table, D434); HS_INDEX_CACHE_MIB caps its page
+    // cache, HS_BENCH_OBJECTS sets how many 4 MiB objects the fill may
+    // write (64 by default).
+    let index = std::env::var("HS_BENCH_INDEX").unwrap_or_default();
+    let tree4 = index == "tree4";
+    let tree = index == "tree" || tree4;
     let cache = env_u64("HS_INDEX_CACHE_MIB").map(|m| m << 20);
     let objects = env_u64("HS_BENCH_OBJECTS").unwrap_or(OBJECTS);
     let label = &format!(
         "{label}, {}{}",
-        if tree { "tree" } else { "runs" },
+        if tree4 {
+            "tree (format 4)"
+        } else if tree {
+            "tree"
+        } else {
+            "runs"
+        },
         cache.map_or(String::new(), |c| format!(" cache {} MiB", c >> 20))
     );
     let rss0 = rss_bytes();
@@ -139,7 +149,11 @@ fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
             cluster_id: 1,
             shards: 1,
             log_blocks: None,
-            features: if tree {
+            features: if tree4 {
+                let mut f = Features::with_tree();
+                f.incompat &= !hyperstor_engine::INCOMPAT_LEAF_CRCS;
+                f
+            } else if tree {
                 Features::with_tree()
             } else {
                 Features::current()
@@ -161,6 +175,17 @@ fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
     let label = &format!("{label}, defer<{}", defer.unwrap_or(DEFER_MAX));
     let mut rng = SmallRng::seed_from_u64(1);
     let budget = Duration::from_secs_f64(secs);
+    // Index pages read and written per operation, after each test.
+    let mut io0 = sh.index_page_io();
+    let mut io_row = |sh: &Shard, name: &str, ops: u64| {
+        let io = sh.index_page_io();
+        eprintln!(
+            "{name}: index pages read {:.2}, written {:.2} per op",
+            (io.0 - io0.0) as f64 / ops.max(1) as f64,
+            (io.1 - io0.1) as f64 / ops.max(1) as f64
+        );
+        io0 = io;
+    };
 
     // Fill: 1 MiB sequential writes, batches of 8 (new extents).
     let mb = vec![0x5au8; 256 * BLOCK];
@@ -192,6 +217,11 @@ fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
         t.elapsed(),
         256 * BLOCK as u64,
         &mut lat,
+    );
+    io_row(
+        &sh,
+        &format!("{label}: 1 MiB writes, new extents, QD1"),
+        ops,
     );
 
     let filled = ops * 256; // blocks written
@@ -230,6 +260,11 @@ fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
             BLOCK as u64,
             &mut lat,
         );
+        io_row(
+            &sh,
+            &format!("{label}: 4 KiB overwrites, batch {batch}"),
+            ops,
+        );
     }
     sh.apply_deferred().unwrap();
     for batch in [1usize, 32] {
@@ -263,6 +298,11 @@ fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
             16 * BLOCK as u64,
             &mut lat,
         );
+        io_row(
+            &sh,
+            &format!("{label}: 64 KiB overwrites, batch {batch}"),
+            ops,
+        );
     }
     for (name, len) in [("4 KiB", 1u64), ("128 KiB", 32), ("1 MiB", 256)] {
         if !want(&format!("{name} random reads")) {
@@ -289,6 +329,26 @@ fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
             len * BLOCK as u64,
             &mut lat,
         );
+        io_row(&sh, &format!("{label}: {name} random reads, QD1"), ops);
+    }
+    // Every object's digest once, as backfill and scrub ask for a PG's
+    // (I490): the first time for each, so none comes from the cache.
+    if want("digest sweep") {
+        let mut lat = Lat(Vec::new());
+        let t = Instant::now();
+        for o in 0..objs {
+            let s = Instant::now();
+            std::hint::black_box(sh.digest(&key(o)));
+            lat.0.push(s.elapsed());
+        }
+        row(
+            &format!("{label}: digest sweep, per object"),
+            objs,
+            t.elapsed(),
+            0,
+            &mut lat,
+        );
+        io_row(&sh, &format!("{label}: digest sweep"), objs);
     }
     let st = sh.stats();
     eprintln!("{label}: {st:?}");

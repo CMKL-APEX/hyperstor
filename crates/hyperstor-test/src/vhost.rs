@@ -402,6 +402,22 @@ impl Guest {
         }
     }
 
+    /// Sets the avail ring's index `by` past the requests made available
+    /// and kicks, as a ring whose index went out of step with the device
+    /// (I497): more than a ring ahead, its entries can't be read.
+    pub fn jump_avail(&mut self, by: u16) {
+        let idx = self.avail.wrapping_add(by);
+        self.mem
+            .write_slice(&idx.to_le_bytes(), GuestAddress(AVAIL + 2))
+            .unwrap();
+        self.kick.write(1).unwrap();
+    }
+
+    /// The ring's size.
+    pub fn queue_size() -> u16 {
+        QSIZE
+    }
+
     /// The used ring's index, as the device last wrote it.
     pub fn used_idx(&self) -> u16 {
         let mut idx = [0u8; 2];

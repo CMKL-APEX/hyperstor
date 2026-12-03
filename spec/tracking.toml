@@ -668,10 +668,12 @@ status = "planned"
 
 [[milestone.item]]
 what = "A restarted service keeps its leases; hypervisors reconnect, and requests in flight run again"
-spec = ["11-frontends.md §11.1", "G6", "D143", "D145", "I173", "I174", "I424", "I425"]
+spec = ["11-frontends.md §11.1", "G6", "D143", "D145", "D447", "I173", "I174", "I424", "I425", "I493"]
 status = "done"
 tests = [
     "vhost::a_restarted_service_takes_its_volumes_back",
+    "vhost::a_restart_listens_at_once_and_waits_out_its_own_label",
+    "vhost::a_ring_out_of_step_stops_without_holding_its_reactor",
     "hyperstor_vhost::tests::the_state_file_round_trips_and_bad_ones_say_why",
     "hyperstor_vhost::tests::a_socket_appears_only_once_its_group_can_open_it",
     "hyperstor_vhost::inflight::tests::requests_taken_and_not_answered_are_found_after_a_restart",
@@ -731,6 +733,12 @@ tests = [
     "hyperstor_install::tests::vhost_is_installed_for_its_users",
     "hyperstor_install::tests::the_volumes_hyperstor_vhost_lists_are_read",
 ]
+
+[[milestone.item]]
+what = "hyperstor-install restarts hyperstor-vhost last, once the map service and the host's storage nodes answer"
+spec = ["19-administration.md §23.4", "D448"]
+status = "done"
+tests = ["hyperstor_install::tests::vhost_restarts_after_the_others"]
 
 [[milestone.item]]
 what = "Discard and write-zeroes that drop blocks rather than write them, in hyperstor-vhost and hyperstor-ublk, decided per block by each chunk's primary"
@@ -958,7 +966,7 @@ title = "RDMA over RoCEv2 and InfiniBand"
 
 [[milestone.item]]
 what = "One transport layer: a `Transport` trait in the reactor, with TCP (io_uring sockets) behind it first"
-spec = ["13-protocol.md §13.2", "D30", "I489"]
+spec = ["13-protocol.md §13.2", "D30", "I498"]
 status = "done"
 tests = [
     "hyperstor_rpc::transport::tests::tcp_carries_frames_whole_and_in_order",
@@ -967,7 +975,7 @@ tests = [
 
 [[milestone.item]]
 what = "A verbs module on rdma-core (devices, protection domains, completion queues polled by the reactor, RC queue pairs), in a small FFI module"
-spec = ["13-protocol.md §13.2", "D30", "I490"]
+spec = ["13-protocol.md §13.2", "D30", "I499"]
 status = "done"
 tests = [
     "hyperstor_rpc::verbs::tests::chunks_are_put_back_into_their_frame",
@@ -978,7 +986,7 @@ tests = [
 
 [[milestone.item]]
 what = "Connection setup over the authenticated TCP session: queue pair numbers, GIDs and credits exchanged, the session kept for a clean close and a dead peer"
-spec = ["13-protocol.md §13.2", "D25", "I491"]
+spec = ["13-protocol.md §13.2", "D25", "I500"]
 status = "done"
 tests = [
     "hyperstor_rpc::rdma_tests::a_data_session_moves_to_rdma_when_both_ends_can",
@@ -988,7 +996,7 @@ tests = [
 
 [[milestone.item]]
 what = "A shared receive queue per reactor, and flow control by credits returned in every reply"
-spec = ["13-protocol.md §13.2", "I491"]
+spec = ["13-protocol.md §13.2", "I500"]
 status = "partial"
 
 [[milestone.item]]
@@ -1091,9 +1099,17 @@ id = "HS11b"
 title = "Key-value transactions"
 
 [[milestone.item]]
-what = "K1: transactional tables, AssertKvEmpty, the leader's timestamp oracle, single-range transactions"
-spec = ["32-kv-transactions.md §35.2", "32-kv-transactions.md §35.3", "D426", "D428", "D429", "D431"]
-status = "planned"
+what = "K1: transactional tables (plain batches and reads refused on them), versions per key by commit timestamp, AssertKvEmpty, the leader's timestamp oracle (reserved through Raft, a new leader above the last reservation, clients batching and waiting through elections), transactions that read a snapshot with their own writes, scan across ranges at one timestamp, lock what they read, and commit in one operation on one range, with the primary's read marks (AssertReadsBefore, ForgetReads at a merge)"
+spec = ["32-kv-transactions.md §35.2", "32-kv-transactions.md §35.3", "32-kv-transactions.md §35.4", "D426", "D428", "D429", "D431", "D446", "I495"]
+status = "done"
+tests = [
+    "cluster::kv_transactions_are_snapshot_isolated_in_one_range",
+    "meta_group::transaction_timestamps_rise_across_leaders",
+    "hyperstor_kv::txn::tests::keys_sort_by_row_column_then_newest_first",
+    "hyperstor_kv::txn::tests::a_snapshot_reads_the_newest_version_at_or_before_it",
+    "hyperstor_meta::oracle::tests::timestamps_rise_within_a_reservation_and_past_the_last_lead",
+    "hyperstor_daemon::read_marks::tests::a_commit_needs_the_token_then_a_timestamp_above_every_read",
+]
 
 [[milestone.item]]
 what = "K2: transactions across ranges: prewrite, primary commit, resolving locks, time-to-live, locks on reads; Jepsen-style histories checked for snapshot isolation under faults"
@@ -1855,15 +1871,25 @@ tests = [
 
 [[milestone.item]]
 what = "X4: a memory budget with eviction, the head map for long version chains, and the pilot's devices converted"
-spec = ["08-engine.md §7.6", "D415", "D442", "D443", "D445"]
+spec = ["08-engine.md §7.6", "D415", "D442", "D443", "D445", "D449", "D450", "D451"]
 status = "partial"
 tests = [
     "engine::a_small_index_cache_evicts_and_checkpoints_and_loses_nothing",
     "hyperstor_engine::tree::pool::tests::pages_being_written_are_not_evicted_until_written",
     "hyperstor_map::port_tests::devices_to_convert_to_the_tree_travel_only_while_asked",
-    "hyperstor_meta::tests::devices_convert_to_the_tree_until_they_report_format_4",
+    "hyperstor_meta::tests::devices_convert_to_the_tree_until_they_report_format_5",
     "cluster::devices_convert_to_the_tree_at_their_nodes_next_start",
     "hyperstor_engine::tree::map::tests::single_block_rewrites_change_leaves_in_place",
+    "engine::an_object_with_many_keys_converts_to_the_tree",
+    "engine::digests_in_the_tree_are_kept_and_follow_every_change",
+    "engine::runs_read_from_the_tree_match_the_runs_before_converting",
+    "engine::format_5_reads_and_digests_as_runs_and_format_4",
+    "engine::a_format_4_device_converts_to_format_5",
+    "crash::a_format_4_device_converted_to_format_5_while_power_fails_keeps_every_change",
+    "hyperstor_engine::tree::map::tests::a_tree_with_checksums_in_its_leaves_matches_a_model_across_crashes",
+    "hyperstor_engine::tree::mapleaf::tests::ranges_carry_their_checksums_in_format_5",
+    "hyperstor_engine::tree::mapleaf::tests::two_longest_ranges_with_checksums_fit_a_leaf",
+    "hyperstor_engine::tree::mapleaf::tests::fragmented_stretches_stay_packed_in_format_5",
 ]
 
 [[milestone]]

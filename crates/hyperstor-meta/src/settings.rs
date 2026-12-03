@@ -141,6 +141,30 @@ impl Settings {
         self.put(&format!("members/api/{map}"), api.as_bytes())
     }
 
+    /// The highest transaction timestamp any leader reserved (D428), 0 if
+    /// none did.
+    pub fn timestamps_reserved(&self) -> Result<u64, Error> {
+        Ok(self
+            .get("timestamps/reserved")?
+            .and_then(|v| String::from_utf8_lossy(&v).trim().parse().ok())
+            .unwrap_or(0))
+    }
+
+    /// Records a leader's reservation. Only the leader.
+    pub fn set_timestamps_reserved(&self, through: u64) -> Result<(), Error> {
+        self.put("timestamps/reserved", through.to_string().as_bytes())
+    }
+
+    /// A new leader's write before it reads the last reservation: it
+    /// commits after every entry of the terms before, so this member's
+    /// copy then has them. Only the leader.
+    pub fn timestamps_barrier(&self) -> Result<(), Error> {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        self.put("timestamps/barrier", n.to_string().as_bytes())
+    }
+
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
         let txn = self
             .0
@@ -203,6 +227,10 @@ mod tests {
         assert_eq!(s.ops_instance().unwrap(), None);
         s.set_ops_instance(u64::MAX).unwrap();
         assert_eq!(s.ops_instance().unwrap(), Some(u64::MAX));
+        assert_eq!(s.timestamps_reserved().unwrap(), 0);
+        s.timestamps_barrier().unwrap();
+        s.set_timestamps_reserved(1 << 52).unwrap();
+        assert_eq!(s.timestamps_reserved().unwrap(), 1 << 52);
         assert_eq!(s.member_api("10.0.0.1:8849").unwrap(), None);
         s.set_member_api("10.0.0.1:8849", "10.0.0.1:8850").unwrap();
         assert_eq!(

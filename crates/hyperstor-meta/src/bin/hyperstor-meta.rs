@@ -433,6 +433,7 @@ fn main() {
                     r.commits.clone(),
                 );
                 meta.keep_scrubs(r.db.clone());
+                meta.keep_timestamps(r.db.clone());
                 hyperstor_reactor::spawn(meta.clone().follow(from_raft));
                 settings = Some(std::sync::Arc::new(
                     hyperstor_meta::settings::Settings::new(r.db.clone()),

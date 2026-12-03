@@ -17,6 +17,7 @@ pub mod fullness;
 pub mod health;
 pub mod mgmt_store;
 pub mod operations;
+pub mod oracle;
 pub mod perf;
 pub mod raft_log;
 pub mod realms;
@@ -109,6 +110,10 @@ pub enum ScrubRefused {
 /// The longest a cache pool's PGs may wait for a down member (D189).
 /// Why: past an hour, the node is better taken out, and its PGs' reads
 /// keep missing meanwhile.
+/// The on-device index's final layout (D449, D451): devices asked with
+/// `--index tree` convert until they report it.
+const INDEX_FORMAT: u8 = 5;
+
 pub const CACHE_GRACE_MAX: u32 = 3600;
 
 /// Checks a cache grace (D189) for a pool of `kind`.
@@ -1156,6 +1161,10 @@ pub struct Meta {
     /// that writes them: a write waits for the group, so not on the
     /// reactor. `None` without Raft: the records stay in memory.
     scrub_store: RefCell<Option<ScrubStore>>,
+    /// Transaction timestamps (D428), and the thread that writes their
+    /// reservations; `None` without Raft: reserved in memory only.
+    oracle: oracle::Oracle,
+    oracle_store: RefCell<Option<std::sync::mpsc::Sender<oracle::Job>>>,
     /// When each PG's primary was last asked to scrub it now (D229, D230),
     /// and whether deep.
     scrub_asked: RefCell<HashMap<(u32, u32), (Instant, bool)>>,
@@ -1471,6 +1480,8 @@ impl Meta {
             scrubs: RefCell::new(BTreeMap::new()),
             scrubs_changed: RefCell::new(BTreeSet::new()),
             scrub_store: RefCell::new(None),
+            oracle: oracle::Oracle::default(),
+            oracle_store: RefCell::new(None),
             scrub_asked: RefCell::new(HashMap::new()),
         })
     }
@@ -1499,6 +1510,112 @@ impl Meta {
             })
             .expect("scrub records thread");
         *self.scrub_store.borrow_mut() = Some(ScrubStore { db, writes });
+    }
+
+    /// Keeps transaction timestamps' reservations (D428) in `db`, the
+    /// replicated store, written by a thread of their own.
+    pub fn keep_timestamps(&self, db: std::sync::Arc<store::Db>) {
+        *self.oracle_store.borrow_mut() = Some(oracle::spawn_writer(db));
+    }
+
+    /// `count` transaction timestamps (D428; 32-kv-transactions.md
+    /// §35.3): from memory within the lead's reservation, which is made,
+    /// or renewed, through Raft when needed. Only the leader answers.
+    pub async fn timestamps(self: Rc<Self>, count: u32) -> hyperstor_proto::Msg {
+        use hyperstor_proto::{Code, Msg};
+        let fail = |code: Code, detail: String| Msg::Error {
+            code,
+            map_epoch: self.published.borrow().epoch,
+            detail,
+        };
+        if count == 0 || count > oracle::MAX_COUNT {
+            return fail(Code::Invalid, format!("{count} timestamps asked"));
+        }
+        let t = Instant::now();
+        loop {
+            if !self.leads() {
+                return fail(Code::NotLeader, self.leader_hint());
+            }
+            let term = self.lead_gen.get();
+            let (take, renew) = self.oracle.take(term, count, oracle::now_us());
+            match take {
+                oracle::Take::Got(first) => {
+                    if renew {
+                        self.clone().reserve_timestamps(term, None);
+                    }
+                    return Msg::TimestampsOk { first };
+                }
+                oracle::Take::Start => self.clone().reserve_timestamps(term, None),
+                oracle::Take::Reserve(through) => {
+                    self.clone().reserve_timestamps(term, Some(through))
+                }
+            }
+            if t.elapsed() > COMMIT_TIMEOUT {
+                return fail(
+                    Code::Unavailable,
+                    "no timestamps reserved (does a majority of members answer?)".into(),
+                );
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Reserves timestamps in lead `term` through `through`, or the first
+    /// reservation of the lead if `None` and it has none, from a task of
+    /// its own; nothing if one is being made.
+    fn reserve_timestamps(self: Rc<Self>, term: u64, through: Option<u64>) {
+        if !self.oracle.begin() {
+            return;
+        }
+        hyperstor_reactor::spawn(async move {
+            let now = oracle::now_us();
+            let starting = self.oracle.take(term, 0, now).0 == oracle::Take::Start;
+            let through = through.unwrap_or(now + oracle::RESERVE.as_micros() as u64);
+            let store = self.oracle_store.borrow().clone();
+            let Some(tx) = store else {
+                if starting {
+                    self.oracle.unreplicated(term);
+                } else {
+                    self.oracle.reserved(term, u64::MAX);
+                }
+                self.oracle.end();
+                return;
+            };
+            // Not forever: without a majority a write never ends, and the
+            // next request tries again.
+            use hyperstor_reactor::time::timeout;
+            let failed = if starting {
+                let (reply, rx) = hyperstor_reactor::chan::oneshot();
+                let _ = tx.send(oracle::Job::Start(reply));
+                match timeout(COMMIT_TIMEOUT, rx.recv()).await {
+                    Ok(Some(Ok((last, limit)))) => {
+                        if self.lead_gen.get() == term {
+                            self.oracle.started(term, last, limit);
+                        }
+                        None
+                    }
+                    Ok(Some(Err(e))) => Some(e),
+                    _ => None,
+                }
+            } else {
+                let (reply, rx) = hyperstor_reactor::chan::oneshot();
+                let _ = tx.send(oracle::Job::Reserve(through, reply));
+                match timeout(COMMIT_TIMEOUT, rx.recv()).await {
+                    Ok(Some(Ok(()))) => {
+                        self.oracle.reserved(term, through);
+                        None
+                    }
+                    Ok(Some(Err(e))) => Some(e),
+                    _ => None,
+                }
+            };
+            if let Some(e) = failed
+                && self.leads()
+            {
+                eprintln!("hyperstor-meta: transaction timestamps not reserved: {e}");
+            }
+            self.oracle.end();
+        });
     }
 
     /// Every PG's scrub record: the leader's own, else this member's copy
@@ -2678,7 +2795,8 @@ impl Meta {
 
     /// Asks devices to convert to the on-device index at their node's next
     /// start (HS22 X4c, D445): as [`Meta::upgrade_devices`], devices
-    /// that report format 4 (the index's final layout) are done already.
+    /// that report format 5 (the index's final layout, D449) are done
+    /// already.
     pub fn upgrade_devices_to_tree(&self, devices: &[u32], all: bool) -> Result<Upgraded, String> {
         if !self.leads() {
             return Err(self.not_leader());
@@ -2705,7 +2823,7 @@ impl Meta {
                          is down, or hasn't reported yet (every 5 s)"
                     ));
                 }
-                Some(&f) if f >= 4 => done.push(d),
+                Some(&f) if f >= INDEX_FORMAT => done.push(d),
                 Some(_) => asked.push(d),
             }
         }
@@ -5554,7 +5672,7 @@ impl Meta {
                         map.epoch += 1;
                     }
                     // HS22 X4c: on the on-device index's final layout.
-                    if format >= 4 && map.tree_upgrades.remove(&device) {
+                    if format >= INDEX_FORMAT && map.tree_upgrades.remove(&device) {
                         map.epoch += 1;
                     }
                 }
@@ -5635,6 +5753,11 @@ impl Meta {
                 code: Code::Invalid,
                 map_epoch: self.map.borrow().epoch,
                 detail: "blocklist requests are answered by `Meta::blocklist`".into(),
+            },
+            Ok(Msg::Timestamps { .. }) => Msg::Error {
+                code: Code::Invalid,
+                map_epoch: self.map.borrow().epoch,
+                detail: "timestamp requests are answered by `Meta::timestamps`".into(),
             },
             _ => Msg::Error {
                 code: Code::Invalid,
@@ -5782,6 +5905,15 @@ pub async fn serve(listener: hyperstor_reactor::net::TcpListener, meta: Rc<Meta>
                     let (meta, tx) = (meta.clone(), tx.clone());
                     spawn(async move {
                         let reply = meta.blocklist(ids).await;
+                        let _ = tx.send(encode_frame(h.req, &reply, &[]).into());
+                    });
+                    continue;
+                }
+                // Answered later too: a reservation may be made first.
+                if let Ok(Msg::Timestamps { count }) = msg {
+                    let (meta, tx) = (meta.clone(), tx.clone());
+                    spawn(async move {
+                        let reply = meta.timestamps(count).await;
                         let _ = tx.send(encode_frame(h.req, &reply, &[]).into());
                     });
                     continue;
@@ -7411,17 +7543,17 @@ mod tests {
         assert_eq!(m.device_formats().get(&rest[0]), Some(&2));
     }
 
-    /// HS22 X4c (D445): devices asked to convert to the on-device index are
-    /// those not yet at format 4; one that reports 4 leaves the list, and
-    /// the v0.0.8 request for a device stays apart from it.
+    /// HS22 X4c (D445, D451): devices asked to convert to the on-device
+    /// index are those not yet at format 5; one that reports 5 leaves the
+    /// list, and the v0.0.8 request for a device stays apart from it.
     #[test]
-    fn devices_convert_to_the_tree_until_they_report_format_4() {
+    fn devices_convert_to_the_tree_until_they_report_format_5() {
         use hyperstor_proto::Msg;
         let m = Meta::new(map());
         let devices: Vec<u32> = m.map.borrow().devices.keys().copied().collect();
         let report = |device: u32, format: u8| m.handle(Ok(Msg::DeviceFormat { device, format }));
         let (first, rest) = devices.split_first().unwrap();
-        report(*first, 4);
+        report(*first, 5);
         let err = m.upgrade_devices_to_tree(&[], true).unwrap_err();
         assert!(err.contains("hasn't reported its format"), "{err}");
         for d in rest {
@@ -7431,10 +7563,13 @@ mod tests {
         assert_eq!((asked.as_slice(), done.as_slice()), (rest, &[*first][..]));
         assert_eq!(m.map.borrow().tree_upgrades.len(), rest.len());
         assert!(m.map.borrow().upgrades.is_empty());
-        // At format 3 (block maps in the tree) still asked; at 4, done.
+        // At format 3 (block maps in the tree) and 4 (checksums in a
+        // table) still asked; at 5, done.
         report(rest[0], 3);
         assert!(m.map.borrow().tree_upgrades.contains(&rest[0]));
         report(rest[0], 4);
+        assert!(m.map.borrow().tree_upgrades.contains(&rest[0]));
+        report(rest[0], 5);
         assert!(!m.map.borrow().tree_upgrades.contains(&rest[0]));
     }
 

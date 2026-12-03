@@ -346,13 +346,49 @@ pub fn serve(
                 uid: (svc.opts.allow_uids.first().copied()).unwrap_or(unsafe { libc::getuid() }),
                 gid: svc.opts.group,
             };
-            for (volume, serial, lease, label, poll, owner) in prev.disks {
-                let old = if lease == 0 { prev.instance } else { lease };
-                let owner = owner.unwrap_or(before);
-                match svc.reclaim(volume, serial, old, &label, poll, owner).await {
-                    Ok(()) => eprintln!("hyperstor-vhost: volume {volume:032x}: taken back"),
-                    Err(e) => eprintln!("hyperstor-vhost: volume {volume:032x}: dropped: {e}"),
-                }
+            // Every socket listens first, within a second of the start: a
+            // hypervisor's connect then succeeds and its handshake waits
+            // in the backlog until the volume is taken back. Cloud
+            // Hypervisor tries to connect for only 60 s, then gives the
+            // disk up for good (#525).
+            let disks: Vec<_> = prev
+                .disks
+                .into_iter()
+                .map(|(volume, serial, lease, label, poll, owner)| {
+                    let owner = owner.unwrap_or(before);
+                    let socket = disk_path(&svc.opts.dir, volume);
+                    let early = bind_shared(&socket, 0o660, owner.gid)
+                        .map_err(|e| eprintln!("hyperstor-vhost: volume {volume:032x}: {e}"))
+                        .ok();
+                    let old = if lease == 0 { prev.instance } else { lease };
+                    (volume, serial, old, label, poll, owner, early)
+                })
+                .collect();
+            // Together: one slow volume doesn't hold the others back.
+            let tasks: Vec<_> = disks
+                .into_iter()
+                .map(|(volume, serial, old, label, poll, owner, early)| {
+                    let svc = svc.clone();
+                    hyperstor_reactor::spawn(async move {
+                        let r = svc
+                            .reclaim(volume, serial, old, &label, poll, owner, early)
+                            .await;
+                        match r {
+                            Ok(()) => {
+                                eprintln!("hyperstor-vhost: volume {volume:032x}: taken back")
+                            }
+                            Err(e) => {
+                                eprintln!("hyperstor-vhost: volume {volume:032x}: dropped: {e}");
+                                // Its hypervisor's connection is cut off with
+                                // the listener; the socket goes too.
+                                let _ = std::fs::remove_file(disk_path(&svc.opts.dir, volume));
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for t in tasks {
+                t.await;
             }
         }
         svc.save_state();
@@ -682,7 +718,7 @@ impl Service {
             att.detach().await.ok();
             return Err(fail(e));
         }
-        self.open_disk(volume, serial, att, poll, owner)
+        self.open_disk(volume, serial, att, poll, owner, None)
             .await
             .map_err(Refused::from)
     }
@@ -746,7 +782,24 @@ impl Service {
             .collect();
         let mut out = Vec::new();
         for (volume, socket, connected, home, poll, delegate) in disks {
-            let (lost, size) = self.status(volume).await.unwrap_or((true, 0));
+            // A reactor that doesn't answer (one held by a ring, I497)
+            // doesn't hold the list: its disks show as lost.
+            let (lost, size) = match hyperstor_reactor::time::timeout(
+                LIST_WAIT,
+                self.status(volume),
+            )
+            .await
+            {
+                Ok(s) => s.unwrap_or((true, 0)),
+                Err(_) => {
+                    eprintln!(
+                        "hyperstor-vhost: volume {volume:032x}: its reactor {home} didn't answer \
+                         in {} s; listed as lost",
+                        LIST_WAIT.as_secs()
+                    );
+                    (true, 0)
+                }
+            };
             out.push(control::Listed {
                 volume,
                 socket,
@@ -797,10 +850,15 @@ impl Service {
         }
     }
 
-    /// Takes `volume` back after a restart: from no one, or from `old`,
-    /// the lease this service held it under before (it lapses within
-    /// seconds of its exit; taking it fences only that lease, D150). Held
-    /// by anyone else, it is left to them.
+    /// Takes `volume` back after a restart, serving it on `early`, its
+    /// socket bound already: from no one, or from `old`, the lease this
+    /// service held it under before (it lapses within seconds of its
+    /// exit; taking it fences only that lease, D150). A lease under this
+    /// host's label (`vhost:<host>`) is this service's too, under an
+    /// identity the state file missed (#525): it is waited out and taken
+    /// over the same way, and left only if it is still renewed. Held by
+    /// anyone else, it is left to them.
+    #[allow(clippy::too_many_arguments)]
     async fn reclaim(
         self: &Rc<Self>,
         volume: u128,
@@ -809,18 +867,25 @@ impl Service {
         label: &str,
         poll: bool,
         owner: Owner,
+        early: Option<UnixListener>,
     ) -> Result<(), String> {
         use hyperstor_client::volume::Take;
+        let ours =
+            |held: &str| held == hyperstor_client::cut_label(label) && label.starts_with("vhost:");
         let att = match self.client.attach_as(volume, Take::Attach, label).await {
             Ok(a) => a,
-            Err(ClientError::LeaseHeld { holder, .. }) if holder == old => self
+            Err(ClientError::LeaseHeld {
+                holder,
+                label: held,
+                ..
+            }) if holder == old || ours(&held) => self
                 .client
                 .attach_as(volume, Take::TakeOver, label)
                 .await
                 .map_err(|e| e.to_string())?,
             Err(e) => return Err(e.to_string()),
         };
-        self.open_disk(volume, serial, att, poll, owner)
+        self.open_disk(volume, serial, att, poll, owner, early)
             .await
             .map(|_| ())
             .map_err(|(_, e)| e)
@@ -870,12 +935,13 @@ impl Service {
                 },
                 _ => Refused::Other(control::error_code(&e), e.to_string()),
             })?;
-        self.open_disk(volume, serial, att, poll, owner)
+        self.open_disk(volume, serial, att, poll, owner, None)
             .await
             .map_err(Refused::from)
     }
 
-    /// Opens the socket of `volume`, attached as `att`, and serves it.
+    /// Opens the socket of `volume`, attached as `att`, and serves it;
+    /// `early`, if bound already (a restart's, #525), is the socket.
     async fn open_disk(
         self: &Rc<Self>,
         volume: u128,
@@ -883,13 +949,18 @@ impl Service {
         att: Rc<hyperstor_client::volume::Attached>,
         poll: bool,
         owner: Owner,
+        early: Option<UnixListener>,
     ) -> Result<control::Value, (&'static str, String)> {
         // Another request may have attached it meanwhile.
         if let Some(d) = self.disks.borrow().get(&volume) {
             return Ok(control::attached(&d.socket, att.volume().size));
         }
         let socket = disk_path(&self.opts.dir, volume);
-        let opened = bind_shared(&socket, 0o660, owner.gid).and_then(|l| {
+        let bound = match early {
+            Some(l) => Ok(l),
+            None => bind_shared(&socket, 0o660, owner.gid),
+        };
+        let opened = bound.and_then(|l| {
             let accepting = l
                 .try_clone()
                 .map_err(|e| format!("{}: {e}", socket.display()))?;
@@ -1015,6 +1086,9 @@ impl Service {
 /// answers `busy` (D256): a hypervisor that was just stopped closes its
 /// socket only once its process has exited, which takes a large VM a
 /// while, and a process forked meanwhile holds the socket until it execs.
+/// How long `list` waits for a disk's reactor (I497).
+const LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 const HANGUP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether the frontend on `s` is still there: a hypervisor that exited
