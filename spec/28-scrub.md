@@ -103,7 +103,11 @@ grows to carry:
   - holes found and holes repaired;
 - whether the hole check was skipped, and why (I253).
 
-The leader keeps, for each PG, its last light and its last deep report.
+The leader keeps, for each PG, its last light and its last deep report,
+and the last report that found something (copies differing, repaired or
+not, damage, or holes), kept after later scrubs find nothing (#546, I511).
+A finding that goes away then still shows when it was made and what it
+was; without it, the next scrub overwrote the only record of it.
 These summaries are **replicated through Raft**, batched at most once a
 minute. They are not part of the published map.
 

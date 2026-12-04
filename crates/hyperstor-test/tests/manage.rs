@@ -2141,6 +2141,48 @@ fn a_killed_node_is_reported_and_comes_back() {
     c.ctl(&["io-test", "--mib", "4"]).ok();
 }
 
+/// #546: recovery logs each copy it changes. Objects written while a node
+/// was down are brought to its copies when it comes back, by peering (a
+/// line per object) or backfill (a line per PG), and those lines name the
+/// pool, PG and target device.
+#[test]
+fn recovery_logs_the_copies_it_changes() {
+    let mut c = Cluster::all_in_one("recoverylog", 3);
+    let made = c
+        .ctl(&["create-volume", "--size", "8M", "--name", "logged"])
+        .ok();
+    let id = made.out.split_whitespace().nth(1).unwrap().to_string();
+    let src = c.scratch.path("logged.raw");
+    std::fs::write(&src, vec![1u8; 4 << 20]).unwrap();
+    c.ctl(&["write-volume", "--id", &id, "--file", src.to_str().unwrap()])
+        .ok();
+    c.kill_node(2);
+    wait_for("node 2 down", 20, || {
+        c.ctl(&["status"]).has("node(s) down: 2").then_some(())
+    });
+    std::fs::write(&src, vec![2u8; 4 << 20]).unwrap();
+    c.ctl(&["write-volume", "--id", &id, "--file", src.to_str().unwrap()])
+        .ok();
+    c.start_node(2);
+    wait_for("every PG clean with node 2 back", 120, || {
+        c.settled().then_some(())
+    });
+    let logs: String = (0..3).map(|n| c.node_log(n)).collect();
+    let peering = logs.lines().any(|l| {
+        l.contains("peering: pool ")
+            && l.contains("replaced device ")
+            && l.contains("copy of object ")
+            && l.contains("lineage ")
+    });
+    let backfill = logs
+        .lines()
+        .any(|l| l.contains("backfill: pool ") && l.contains(" PG ") && l.contains("sent device "));
+    assert!(
+        peering || backfill,
+        "no recovery line in the nodes' logs:\n{logs}"
+    );
+}
+
 /// A node that comes back isn't reported silent again (D40): its peers
 /// forget its old silence, so it goes down once, for the kill, and stays
 /// up after. The map service says why each change happened.
