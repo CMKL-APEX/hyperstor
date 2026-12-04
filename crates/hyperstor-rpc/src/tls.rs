@@ -292,6 +292,48 @@ mod tests {
     use hyperstor_pki::{Pem, Role};
     use hyperstor_reactor::net::TcpListener;
     use hyperstor_reactor::{block_on, spawn};
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::future::Future;
+
+    /// How long a test of many handshakes may take in all. Why: one hung
+    /// for an hour (#540, I509); past this it fails naming where each end
+    /// of each connection still waits.
+    const TEST_DEADLINE: Duration = Duration::from_secs(60);
+
+    thread_local! {
+        /// Where each end of each connection got to, by its client port:
+        /// `caller 41234`, `answerer 41234`. Each test runs on a thread of
+        /// its own.
+        static STEPS: RefCell<BTreeMap<String, &'static str>> =
+            const { RefCell::new(BTreeMap::new()) };
+    }
+
+    fn step(end: &str, port: u16, at: &'static str) {
+        STEPS.with(|s| s.borrow_mut().insert(format!("{end} {port}"), at));
+    }
+
+    /// `fut`, or a panic after [`TEST_DEADLINE`] naming every end that
+    /// hadn't finished.
+    async fn within<T>(fut: impl Future<Output = T>) -> T {
+        within_for(TEST_DEADLINE, fut).await
+    }
+
+    async fn within_for<T>(limit: Duration, fut: impl Future<Output = T>) -> T {
+        match timeout(limit, fut).await {
+            Ok(v) => v,
+            Err(_) => {
+                let stuck: Vec<String> = STEPS.with(|s| {
+                    s.borrow()
+                        .iter()
+                        .filter(|(_, at)| **at != "done")
+                        .map(|(who, at)| format!("{who}: {at}"))
+                        .collect()
+                });
+                panic!("not done in {limit:?}; still waiting: {stuck:?}")
+            }
+        }
+    }
 
     struct Ca {
         root: Pem,
@@ -339,22 +381,34 @@ mod tests {
         n: u8,
     ) -> Result<Identity, TlsError> {
         let s = TcpStream::connect(addr).await?;
+        let port = s.local_addr()?.port();
+        let at = |what| step("caller", port, what);
+        at("writing its hello");
         let (r, _) = s.write_all(vec![n; 5]).await;
         r?;
+        at("reading the hello's answer");
         let (r, hello) = s.read_exact_n(5).await;
         r?;
         assert_eq!(hello, vec![n ^ 0xff; 5]);
-        let who = caller(&s, config).await?.who;
+        at("in the handshake");
+        let who = caller(&s, config).await;
+        if who.is_err() {
+            at("done");
+        }
+        let who = who?.who;
         // Frames go on at once, several before any answer is read.
+        at("writing frames");
         for i in 0..3u8 {
             let (r, _) = s.write_all(vec![n.wrapping_add(i); 1000]).await;
             r?;
         }
         for i in 0..3u8 {
+            at(["reading answer 0", "reading answer 1", "reading answer 2"][i as usize]);
             let (r, back) = s.read_exact_n(1000).await;
             r?;
             assert_eq!(back, vec![n.wrapping_add(i) ^ 0xff; 1000], "frame {i}");
         }
+        at("done");
         Ok(who)
     }
 
@@ -362,18 +416,40 @@ mod tests {
         s: TcpStream,
         config: Arc<rustls::ServerConfig>,
     ) -> Result<Identity, TlsError> {
+        let port = s.peer_addr()?.port();
+        let at = |what| step("answerer", port, what);
+        at("reading the hello");
         let (r, hello) = s.read_exact_n(5).await;
         r?;
+        at("answering the hello");
         let (r, _) = s.write_all(hello.iter().map(|b| b ^ 0xff).collect()).await;
         r?;
-        let who = answerer(&s, config).await?.who;
-        for _ in 0..3 {
+        at("in the handshake");
+        let who = answerer(&s, config).await;
+        if who.is_err() {
+            at("done");
+        }
+        let who = who?.who;
+        for i in 0..3 {
+            at(["reading frame 0", "reading frame 1", "reading frame 2"][i]);
             let (r, frame) = s.read_exact_n(1000).await;
             r?;
             let (r, _) = s.write_all(frame.iter().map(|b| b ^ 0xff).collect()).await;
             r?;
         }
+        at("done");
         Ok(who)
+    }
+
+    /// A test that hangs fails instead, naming where it waits (#540).
+    #[test]
+    #[should_panic(expected = "still waiting: [\"caller 7: reading the hello's answer\"]")]
+    fn a_stuck_test_names_the_step_it_waits_on() {
+        block_on(within_for(Duration::from_millis(50), async {
+            step("caller", 7, "reading the hello's answer");
+            step("answerer", 7, "done");
+            std::future::pending::<()>().await
+        }));
     }
 
     /// G67: after each side's `close_notify`, the next bytes are the
@@ -387,7 +463,7 @@ mod tests {
             &leaf(&c, "7", Role::Host, "hv-1"),
             &leaf(&c, "7", Role::Node, "3"),
         );
-        block_on(async move {
+        block_on(within(async move {
             let l = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
             let addr = l.local_addr().unwrap();
             let accept = spawn(async move {
@@ -420,7 +496,7 @@ mod tests {
                     .iter()
                     .all(|w| (w.role, w.id.as_str()) == (Role::Host, "hv-1"))
             );
-        });
+        }));
     }
 
     /// A peer of another cluster is refused by both ends, and so is a
@@ -445,7 +521,7 @@ mod tests {
             hyperstor_pki::data_client_config(&stranger.cert, &stranger.key, &ours.root.cert)
                 .unwrap(),
         );
-        block_on(async move {
+        block_on(within(async move {
             let l = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
             let addr = l.local_addr().unwrap();
             let accept = spawn(async move {
@@ -460,7 +536,7 @@ mod tests {
             assert!(exchange(addr, forged, 2).await.is_err());
             assert!(exchange(addr, good_client, 3).await.is_ok());
             assert_eq!(accept.await, vec![false, false, true]);
-        });
+        }));
     }
 
     /// A minimal served connection, as nodes serve them: `Hello`,

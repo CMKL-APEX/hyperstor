@@ -990,3 +990,54 @@ fn a_gone_member_in_meta_marks_no_node_down() {
         );
     }
 }
+
+/// A follower that stops answering for longer than an election timeout,
+/// as one on a stalled host does, and comes back, deposes no leader
+/// (#539, I508): it asks the others before it calls an election, and they
+/// still hear the leader. Without the ask, it raised the term as it woke
+/// and the leader stepped down on seeing it.
+#[test]
+fn a_paused_follower_deposes_no_leader() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let g = group("paused", 3, 3);
+    let l = g.leader(&[0, 1, 2]);
+    for i in 0..3 {
+        g.formed(i);
+    }
+    let term = |g: &Group, i: usize| -> u64 {
+        let json = g.ctl(i, &["--json", "member", "list"]).ok();
+        let v: serde_json::Value = serde_json::from_str(&json.out).unwrap();
+        v["term"]
+            .as_u64()
+            .or_else(|| v["term"].as_str()?.parse().ok())
+            .unwrap()
+    };
+    // Settled: the term holds for a few seconds before the pause.
+    let before = wait_for("a settled term", 20, || {
+        let t = term(&g, l);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        (term(&g, l) == t).then_some(t)
+    });
+    let f = (0..3).find(|i| *i != l).unwrap();
+    let pid = g.m[f].proc.as_ref().unwrap().id() as i32;
+    for (sig, wait) in [(libc::SIGSTOP, 2), (libc::SIGCONT, 3)] {
+        // SAFETY: `pid` is the follower this test started and still waits on.
+        assert_eq!(unsafe { libc::kill(pid, sig) }, 0);
+        std::thread::sleep(std::time::Duration::from_secs(wait));
+    }
+    let after = term(&g, l);
+    let still = g.leader(&[0, 1, 2]);
+    if after != before || still != l {
+        for (i, m) in g.m.iter().enumerate() {
+            eprintln!("--- member {}:\n{}", i + 1, m.log());
+        }
+    }
+    assert_eq!((still, after), (l, before), "the leader and its term");
+    let log = g.m[f].log();
+    assert!(
+        log.contains("not calling an election"),
+        "the follower held back:\n{log}"
+    );
+    // A write still commits on every member.
+    g.ctl(l, &["token", "create", "--role", "meta"]).ok();
+}
