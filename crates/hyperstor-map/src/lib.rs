@@ -104,6 +104,38 @@ impl ClusterMap {
             !on.any(|n| n.trusted)
         }
     }
+
+    /// Whether sessions to or from `ip` may move to InfiniBand queue
+    /// pairs (13-protocol.md §13.2), and then the service level they
+    /// carry (D31): `ip` is on a network that carries data and lists
+    /// `ib`, by its subnet or as the address of an endpoint there (a
+    /// network matched by an InfiniBand subnet prefix holds no address
+    /// of its own). The first such network by name. None where they
+    /// stay on TCP.
+    ///
+    /// Both ends ask it of the address the caller dialled, so with the
+    /// same map they agree; with different ones the session stays on
+    /// TCP, since the caller doesn't ask or the answerer refuses.
+    pub fn rdma(&self, ip: std::net::IpAddr) -> Option<u8> {
+        let ip = match ip {
+            std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
+            v4 => v4,
+        };
+        let endpoint_on = |name: &str| {
+            self.endpoints
+                .values()
+                .flatten()
+                .any(|(net, a)| net == name && a.ip() == ip)
+        };
+        self.networks
+            .iter()
+            .find(|(name, n)| {
+                n.transports.ib()
+                    && n.kind != NetKind::Control
+                    && (n.contains(ip) || endpoint_on(name))
+            })
+            .map(|(_, n)| n.service_level)
+    }
 }
 
 /// A revoked certificate or identity as the map carries it (D384;
@@ -563,6 +595,66 @@ impl NetKind {
     }
 }
 
+/// What may carry a network's data sessions (13-protocol.md §13.2). TCP
+/// always: every session starts on it (D25), and stays on it where an
+/// end has nothing else there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Transports(u8);
+
+impl Default for Transports {
+    fn default() -> Self {
+        Transports::TCP
+    }
+}
+
+impl Transports {
+    /// The bits of the map's format: 2 is kept for `roce`.
+    const TCP_BIT: u8 = 1;
+    const IB_BIT: u8 = 4;
+
+    pub const TCP: Transports = Transports(Self::TCP_BIT);
+    pub const TCP_IB: Transports = Transports(Self::TCP_BIT | Self::IB_BIT);
+
+    /// Whether sessions may move to InfiniBand queue pairs.
+    pub fn ib(self) -> bool {
+        self.0 & Self::IB_BIT != 0
+    }
+
+    /// As the cluster file and `SetNetwork` list them: `tcp`, or
+    /// `tcp,ib`.
+    pub fn names(self) -> &'static str {
+        if self.ib() { "tcp,ib" } else { "tcp" }
+    }
+
+    /// From a list as [`Transports::names`] gives it, in any order.
+    pub fn parse(list: &str) -> Result<Transports, String> {
+        let mut bits = 0;
+        for t in list.split(',') {
+            bits |= match t {
+                "tcp" => Self::TCP_BIT,
+                "ib" => Self::IB_BIT,
+                "roce" => {
+                    return Err(
+                        "RoCE isn't built yet: a network's transports are tcp and ib".into(),
+                    );
+                }
+                _ => return Err(format!("a network's transports are tcp and ib, not {t:?}")),
+            };
+        }
+        if bits & Self::TCP_BIT == 0 {
+            return Err("every session starts on TCP: a network's transports list tcp".into());
+        }
+        Ok(Transports(bits))
+    }
+
+    fn from_code(c: u8) -> Option<Transports> {
+        [Self::TCP, Self::TCP_IB].into_iter().find(|t| t.0 == c)
+    }
+}
+
+/// The highest service level InfiniBand has.
+pub const MAX_SERVICE_LEVEL: u8 = 15;
+
 /// A network of the cluster file (26-networks.md §29.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkDef {
@@ -572,6 +664,11 @@ pub struct NetworkDef {
     /// How a port is recognised as on it: `subnet 192.0.2.0/24` or
     /// `ib fe80:0000:0000:0000`.
     pub matches: String,
+    /// What may carry its data sessions (13-protocol.md §13.2).
+    pub transports: Transports,
+    /// Its traffic class on InfiniBand (D31): the service level its
+    /// sessions' queue pairs send with.
+    pub service_level: u8,
 }
 
 impl NetworkDef {
@@ -621,7 +718,35 @@ impl NetworkDef {
             kind,
             trusted,
             matches,
+            transports: Transports::TCP,
+            service_level: 0,
         })
+    }
+
+    /// The network with its transports (`tcp`, or `tcp,ib`) and the
+    /// service level of its sessions on InfiniBand queue pairs (D31), as
+    /// the cluster file and `SetNetwork` give them. A control network's
+    /// sessions stay on TCP (D206), and a service level is for a
+    /// network that lists `ib`.
+    pub fn carried_by(
+        mut self,
+        transports: &str,
+        service_level: u32,
+    ) -> Result<NetworkDef, String> {
+        self.transports = Transports::parse(transports)?;
+        if self.transports.ib() && self.kind == NetKind::Control {
+            return Err("a control network's sessions stay on TCP: its transports are tcp".into());
+        }
+        if service_level > u32::from(MAX_SERVICE_LEVEL) {
+            return Err(format!(
+                "an InfiniBand service level is 0 to {MAX_SERVICE_LEVEL}, not {service_level}"
+            ));
+        }
+        if service_level != 0 && !self.transports.ib() {
+            return Err("a service level is for a network whose transports list ib".into());
+        }
+        self.service_level = service_level as u8;
+        Ok(self)
     }
 }
 
@@ -2133,7 +2258,16 @@ impl ClusterMap {
         // that is on.
         // 26: read-only volumes and buckets (D420), only while there are
         // any.
-        let format = if !self.tree_upgrades.is_empty() {
+        // 28: networks' transports other than TCP and their service
+        // levels (13-protocol.md §13.2, D31), only while a network lists
+        // another.
+        let format = if self
+            .networks
+            .values()
+            .any(|n| n.transports != Transports::TCP || n.service_level != 0)
+        {
+            28
+        } else if !self.tree_upgrades.is_empty() {
             27
         } else if !self.readonly.is_empty() || !self.readonly_buckets.is_empty() {
             26
@@ -2481,13 +2615,19 @@ impl ClusterMap {
                 e.u32(*d);
             });
         }
+        if format >= 28 {
+            // In the order of format 14's networks.
+            for n in self.networks.values() {
+                e.u8(n.transports.0).u8(n.service_level);
+            }
+        }
         e.into_vec()
     }
 
     pub fn decode(b: &[u8]) -> Result<Self, DecodeError> {
         let mut d = Dec::new(b);
         let v = d.u32()?;
-        if !(1..=27).contains(&v) {
+        if !(1..=28).contains(&v) {
             return Err(DecodeError::Invalid {
                 field: "map version",
                 value: v as u64,
@@ -2694,6 +2834,8 @@ impl ClusterMap {
                         kind,
                         trusted,
                         matches,
+                        transports: Transports::TCP,
+                        service_level: 0,
                     },
                 );
             }
@@ -2842,6 +2984,23 @@ impl ClusterMap {
         if v >= 27 {
             m.tree_upgrades = d.seq(4, |d| d.u32())?.into_iter().collect();
         }
+        if v >= 28 {
+            for n in m.networks.values_mut() {
+                let c = d.u8()?;
+                n.transports = Transports::from_code(c).ok_or(DecodeError::Invalid {
+                    field: "network transports",
+                    value: c as u64,
+                })?;
+                let level = d.u8()?;
+                if level > MAX_SERVICE_LEVEL || (level != 0 && !n.transports.ib()) {
+                    return Err(DecodeError::Invalid {
+                        field: "network service level",
+                        value: level as u64,
+                    });
+                }
+                n.service_level = level;
+            }
+        }
         d.finish()?;
         Ok(m)
     }
@@ -2956,11 +3115,27 @@ pub fn parse_cluster(text: &str) -> Result<ClusterMap, String> {
                 let devices: Vec<(u32, SocketAddr)> = ids.into_iter().zip(addrs).collect();
                 map.add_node_ids(node, &devices, num(w[3])? as u32);
             }
-            // network NAME control|data|both [trusted] subnet CIDR | ib PREFIX
+            // network NAME control|data|both [trusted] [transports tcp[,ib]]
+            //   [service-level N] subnet CIDR | ib PREFIX
             "network" if w.len() >= 5 => {
                 let trusted = w[3] == "trusted";
-                let rest = w[3 + usize::from(trusted)..].join(" ");
-                let def = NetworkDef::parse(w[2], trusted, &rest).map_err(|e| bad(&e))?;
+                let mut at = 3 + usize::from(trusted);
+                let (mut transports, mut level) = ("tcp", 0);
+                while at + 1 < w.len() {
+                    match w[at] {
+                        "transports" => transports = w[at + 1],
+                        "service-level" => {
+                            level = u32::try_from(num(w[at + 1])?)
+                                .map_err(|_| bad("bad service level"))?;
+                        }
+                        _ => break,
+                    }
+                    at += 2;
+                }
+                let rest = w[at..].join(" ");
+                let def = NetworkDef::parse(w[2], trusted, &rest)
+                    .and_then(|d| d.carried_by(transports, level))
+                    .map_err(|e| bad(&e))?;
                 if map.networks.contains_key(w[1]) {
                     return Err(bad("network given twice"));
                 }
@@ -3188,6 +3363,104 @@ pool 1 v replicated size 2 min 1 pgs 8
         m.remove_device(0);
         assert!(m.endpoints_down.is_empty());
         assert!(u32::from_le_bytes(m.encode()[..4].try_into().unwrap()) < 15);
+    }
+
+    /// HS6: a network's transports and its service level come from the
+    /// cluster file and `SetNetwork`, travel in format 28 only while a
+    /// network lists more than TCP, and say which addresses' sessions may
+    /// move to InfiniBand queue pairs: those in such a network's subnet,
+    /// and its endpoints' where it is matched by an InfiniBand prefix.
+    #[test]
+    fn a_networks_transports_say_which_sessions_may_move_to_rdma() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let plain = parse_cluster(FILE).unwrap();
+        assert_eq!(plain.networks["ib"].transports, Transports::TCP);
+        assert_eq!(plain.rdma(ip("192.0.2.10")), None);
+        let file = FILE.replace(
+            "network ib data trusted ib",
+            "network ib data trusted transports ib,tcp service-level 3 ib",
+        ) + "network fast both transports tcp,ib subnet 198.51.100.0/24\n";
+        let m = parse_cluster(&file).unwrap();
+        let ib = &m.networks["ib"];
+        assert_eq!((ib.transports, ib.service_level), (Transports::TCP_IB, 3));
+        assert_eq!(
+            (ib.trusted, &ib.matches[..]),
+            (true, "ib fe80:0000:0000:0000")
+        );
+        assert_eq!(ib.transports.names(), "tcp,ib");
+        // An endpoint's address on the network matched by prefix, an
+        // address in the other's subnet (IPv4 as IPv6 too), and none
+        // elsewhere: the control network, an address on no network.
+        assert_eq!(m.rdma(ip("192.0.2.10")), Some(3));
+        assert_eq!(m.rdma(ip("192.0.2.12")), Some(3));
+        assert_eq!(m.rdma(ip("198.51.100.7")), Some(0));
+        assert_eq!(m.rdma(ip("::ffff:198.51.100.7")), Some(0));
+        assert_eq!(m.rdma(ip("192.0.2.13")), None);
+        assert_eq!(m.rdma(ip("203.0.113.10")), None);
+        assert_eq!(m.rdma(ip("127.0.0.1")), None);
+        let b = m.encode();
+        assert_eq!(u32::from_le_bytes(b[..4].try_into().unwrap()), 28);
+        assert_eq!(ClusterMap::decode(&b).unwrap(), m);
+        // Set back through the map (D284), the format goes back with it;
+        // the epoch moves only on a change.
+        let mut back = m.clone();
+        let e = back.epoch;
+        let tcp = |n: &NetworkDef| NetworkDef {
+            transports: Transports::TCP,
+            service_level: 0,
+            ..n.clone()
+        };
+        assert!(
+            back.set_network("ib", Some(tcp(&m.networks["ib"])))
+                .unwrap()
+        );
+        assert!(
+            back.set_network("fast", Some(tcp(&m.networks["fast"])))
+                .unwrap()
+        );
+        assert!(
+            !back
+                .set_network("fast", Some(tcp(&m.networks["fast"])))
+                .unwrap()
+        );
+        assert_eq!(back.epoch, e + 2);
+        assert_eq!(back.rdma(ip("192.0.2.10")), None);
+        let b = back.encode();
+        assert!(u32::from_le_bytes(b[..4].try_into().unwrap()) < 28);
+        assert_eq!(ClusterMap::decode(&b).unwrap(), back);
+        // A map that says what no build writes is refused: a transport
+        // this one doesn't know, a level InfiniBand doesn't have, a
+        // level on a network without `ib`. Two bytes a network, by name:
+        // `fast`, `ib`, `mgmt`.
+        let mut b = m.encode();
+        let n = b.len();
+        for (at, value) in [(n - 4, 3), (n - 2, 2), (n - 3, 16), (n - 1, 1)] {
+            let was = std::mem::replace(&mut b[at], value);
+            assert!(ClusterMap::decode(&b).is_err(), "byte {at} as {value}");
+            b[at] = was;
+        }
+    }
+
+    #[test]
+    fn a_networks_transports_and_service_level_are_checked() {
+        let net = |kind: &str| NetworkDef::parse(kind, false, "subnet 192.0.2.0/24").unwrap();
+        assert_eq!(net("data").carried_by("tcp", 0).unwrap(), net("data"));
+        assert!(net("both").carried_by("tcp,ib", 15).is_ok());
+        let bad = |kind: &str, t: &str, level| net(kind).carried_by(t, level).unwrap_err();
+        assert!(bad("data", "ib", 0).contains("list tcp"));
+        assert!(bad("data", "tcp,roce", 0).contains("RoCE isn't built"));
+        assert!(bad("data", "tcp,udp", 0).contains("not \"udp\""));
+        assert!(bad("data", "", 0).contains("tcp and ib"));
+        assert!(bad("control", "tcp,ib", 0).contains("control network"));
+        assert!(bad("data", "tcp,ib", 16).contains("0 to 15"));
+        assert!(bad("data", "tcp", 1).contains("list ib"));
+        let file = |extra: &str| parse_cluster(&format!("{FILE}{extra}\n")).unwrap_err();
+        assert!(file("network x data transports ib subnet 192.0.2.0/24").contains("list tcp"));
+        assert!(file("network x data service-level 2 subnet 192.0.2.0/24").contains("list ib"));
+        assert!(
+            file("network x data transports tcp,ib service-level 99999999999 subnet 192.0.2.0/24")
+                .contains("bad service level")
+        );
     }
 
     #[test]

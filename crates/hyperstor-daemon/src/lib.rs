@@ -2330,6 +2330,11 @@ impl ShardState {
         self.peers.close_if(addr, |c| {
             hyperstor_client::plaintext_from_before(&map, addr, c)
         });
+        // And one from before its network's transports or service level
+        // changed (13-protocol.md §13.2).
+        self.peers
+            .close_if(addr, |c| hyperstor_client::rdma_from_before(&map, addr, c));
+        let rdma = hyperstor_client::rdma_class(&map, addr.ip());
         let c = self
             .peers
             .get_with(addr, |addr| async move {
@@ -2338,6 +2343,7 @@ impl ShardState {
                     hyperstor_client::rpc::CONNECT_TIMEOUT,
                     &hello,
                     tls.as_ref(),
+                    rdma,
                 )
                 .await?;
                 // The node the map has there, and no other (D377).
@@ -2604,6 +2610,11 @@ impl ShardState {
         // The protocol version this session speaks: the caller's `Hello`
         // against this node's own; 0 before one.
         let mut speaks = 0;
+        // What the map said of moving sessions at this node's address to
+        // RDMA when this one began (26-networks.md §29.3), and the map
+        // epoch that was last compared at.
+        let mut rdma_say: Option<Option<hyperstor_client::rpc::verbs::Class>> = None;
+        let mut rdma_checked = 0;
         loop {
             let Ok((h, msg, payload)) = link.read_request().await else {
                 link.shutdown();
@@ -2620,6 +2631,32 @@ impl ShardState {
             let reply = |m: &Msg, p: &[u8]| {
                 let _ = tx.send(Frame::new(h.req, m, p));
             };
+            // A session whose network began or stopped listing `ib`, or
+            // changed its service level, since it began (13-protocol.md
+            // §13.2): dropped at its next request, checked once a map, so
+            // its caller calls again under the map's new say, whatever
+            // its own map says (a client's is only as new as its last
+            // retry). Callers that never move, and sessions that stay
+            // encrypted, are left alone.
+            {
+                let map = self.map();
+                if map.epoch != rdma_checked {
+                    rdma_checked = map.epoch;
+                    let now = s
+                        .local_addr()
+                        .ok()
+                        .and_then(|a| hyperstor_client::rdma_class(&map, a.ip()));
+                    let began = *rdma_say.get_or_insert(now);
+                    if began != now
+                        && speaks >= hyperstor_proto::RDMA_VERSION
+                        && !peer.as_ref().is_some_and(|p| p.encrypted)
+                    {
+                        link.shutdown();
+                        let _ = s.shutdown();
+                        return;
+                    }
+                }
+            }
             // A certificate revoked since the handshake (D384): the
             // connection is dropped at its next request, checked once a
             // map.
@@ -2816,11 +2853,19 @@ impl ShardState {
                     let no = err(
                         Code::Invalid,
                         &self.map(),
-                        "this node keeps the session on its connection: it has no RDMA there, or the session is encrypted",
+                        "this node keeps the session on its connection: the map lists no ib for its network, the node has no RDMA there, or the session is encrypted",
                     );
-                    // A session that stays encrypted stays where it is: a
-                    // queue pair's bytes aren't (D405).
-                    let allowed = !peer.as_ref().is_some_and(|p| p.encrypted);
+                    // The map's say for the address the caller reached
+                    // this node at, which is what the caller asked it of
+                    // (26-networks.md §29.3). A session that stays
+                    // encrypted stays where it is: a queue pair's bytes
+                    // aren't (D405).
+                    let allowed = match s.local_addr() {
+                        Ok(at) if !peer.as_ref().is_some_and(|p| p.encrypted) => {
+                            hyperstor_client::rdma_class(&self.map(), at.ip())
+                        }
+                        _ => None,
+                    };
                     let bulk = speaks >= hyperstor_proto::BULK_VERSION;
                     let answered = hyperstor_client::rpc::answer_start_rdma(
                         &s, &tx, h.req, theirs, allowed, bulk, no,
@@ -2832,6 +2877,7 @@ impl ShardState {
                         // get a new queue and its writer, and the
                         // connection's writer ends with the old one.
                         Ok(Some(moved)) => {
+                            metrics::ShardMetrics::add(&self.metrics.rdma, 1);
                             let (moved_tx, moved_rx) = channel::<Frame>();
                             let out = moved.clone();
                             spawn(async move { out.write_from(moved_rx).await });

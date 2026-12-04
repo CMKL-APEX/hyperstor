@@ -392,6 +392,10 @@ pub struct Lib {
     pub destroy_srq: unsafe extern "C" fn(*mut ibv_srq) -> c_int,
     pub get_async_event: unsafe extern "C" fn(*mut ibv_context, *mut ibv_async_event) -> c_int,
     pub ack_async_event: unsafe extern "C" fn(*mut ibv_async_event),
+    /// For tests: what the device says a queue pair was set up with.
+    #[cfg(test)]
+    pub query_qp:
+        unsafe extern "C" fn(*mut ibv_qp, *mut ibv_qp_attr, c_int, *mut ibv_qp_init_attr) -> c_int,
 }
 
 /// The library, loaded once; None on a host without it, or with one that
@@ -463,6 +467,8 @@ fn load() -> Option<Lib> {
         destroy_srq: sym!(c"ibv_destroy_srq"),
         get_async_event: sym!(c"ibv_get_async_event"),
         ack_async_event: sym!(c"ibv_ack_async_event"),
+        #[cfg(test)]
+        query_qp: sym!(c"ibv_query_qp"),
     })
 }
 

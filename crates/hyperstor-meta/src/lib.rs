@@ -7274,6 +7274,8 @@ mod tests {
                 kind: hyperstor_map::NetKind::Data,
                 trusted: true,
                 matches: "subnet 127.0.0.2/32".into(),
+                transports: hyperstor_map::Transports::TCP,
+                service_level: 0,
             },
         );
         let ep = |p: u16| SocketAddr::from(([127, 0, 0, 2], p));

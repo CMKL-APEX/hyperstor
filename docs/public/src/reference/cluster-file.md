@@ -59,8 +59,8 @@ keeps the others' numbers this way.
 ## `network`
 
 ```text
-network NAME control|data|both [trusted] subnet IP/LEN
-network NAME control|data|both [trusted] ib PREFIX
+network NAME control|data|both [trusted] [transports tcp[,ib]] [service-level N] subnet IP/LEN
+network NAME control|data|both [trusted] [transports tcp[,ib]] [service-level N] ib PREFIX
 ```
 
 A network the cluster's hosts are on, for hosts with several ports.
@@ -70,6 +70,8 @@ A network the cluster's hosts are on, for hosts with several ports.
 | `NAME` | The network's name, used by `endpoint` lines and `hyperstord --networks` |
 | `control`, `data`, `both` | What it carries: the map service, the API and heartbeats (`control`); reads, writes, replication and recovery (`data`); or everything (`both`) |
 | `trusted` | A dedicated storage network. Recorded for the data path's encryption, which will be on except on trusted networks; the data path isn't encrypted yet, on any network |
+| `transports tcp,ib` | Reads, writes and replication on it go by RDMA on InfiniBand queue pairs between two ends that both have an InfiniBand port on it; without it, or with `transports tcp`, by TCP. Only on a `data` or `both` network. See [RDMA on InfiniBand](../admin-guide/planning.md#rdma-on-infiniband) |
+| `service-level N` | The InfiniBand service level, 0 to 15, its sessions on queue pairs send with (0 unless given); only with `ib` in its transports |
 | `subnet IP/LEN` | Ports with an address in this subnet are on it |
 | `ib PREFIX` | InfiniBand ports with this subnet prefix (four groups, `fe80:0000:0000:0000`) are on it |
 

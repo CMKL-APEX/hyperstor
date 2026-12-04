@@ -240,6 +240,11 @@ mod tests {
 
     /// The same, or None where a side lets no more sessions in.
     async fn verbs_pair_or_none() -> Option<(Link, Link)> {
+        verbs_pair_in(crate::verbs::Class::default()).await
+    }
+
+    /// The same, in the class `class` of a network.
+    async fn verbs_pair_in(class: crate::verbs::Class) -> Option<(Link, Link)> {
         let (name, port) = crate::verbs::any_device()?;
         crate::verbs::set_enabled(true);
         crate::verbs::use_device(Some((&name, port)));
@@ -249,8 +254,8 @@ mod tests {
         let near = Rc::new(TcpStream::connect(addr).await.unwrap());
         let far = Rc::new(far.await);
         // The caller's end, then a storage node's.
-        let (a, mine) = crate::verbs::prepare(&near, false, true)?;
-        let (b, theirs) = crate::verbs::prepare(&far, true, true)?;
+        let (a, mine) = crate::verbs::prepare(&near, false, true, class)?;
+        let (b, theirs) = crate::verbs::prepare(&far, true, true, class)?;
         let a = crate::verbs::connect(a, &theirs).unwrap();
         let b = crate::verbs::connect(b, &mine).unwrap();
         Some((Link::Verbs(a), Link::Verbs(b)))
@@ -701,6 +706,45 @@ mod tests {
                 );
                 assert_eq!(probe::side(dev, true), Some(probe::IDLE), "cut after {cut}");
             }
+        });
+    }
+
+    /// A session's queue pairs send with its network's service level
+    /// (D31): the device says so of both ends, and frames small and of
+    /// many chunks, and a payload moved by RDMA reads, get through at it.
+    /// One that InfiniBand doesn't have leaves the session on TCP.
+    #[test]
+    fn a_sessions_queue_pairs_carry_its_networks_service_level() {
+        block_on(async {
+            let _port = probe::PORT.lock();
+            let Some((name, _)) = verbs::any_device() else {
+                return eprintln!("{NO_PORT}");
+            };
+            for level in [0, 3, verbs::MAX_SERVICE_LEVEL] {
+                let before = probe::faults(&name);
+                let class = verbs::Class {
+                    service_level: level,
+                };
+                let (a, b) = verbs_pair_in(class).await.expect("a queue pair");
+                assert_eq!(verbs_of(&a).service_level(), level);
+                assert_eq!(verbs_of(&b).service_level(), level);
+                let (tx, rx) = channel::<Frame>();
+                let w = a.clone();
+                spawn(async move { w.write_from(rx).await });
+                let sizes = [0, 100, 40_000, 3 * BULK + 5];
+                for (i, n) in sizes.into_iter().enumerate() {
+                    let payload = bytes(level as u64 * 16 + i as u64, n);
+                    tx.send(Frame::new(i as u64, &Msg::Ping, &payload)).unwrap();
+                    let (h, msg, got) = b.read_frame().await.unwrap();
+                    assert_eq!((h.req, msg), (i as u64, Msg::Ping));
+                    assert!(got == payload, "level {level}, {n} bytes");
+                }
+                assert_eq!(probe::faults(&name), before, "level {level}");
+            }
+            let none = verbs::Class {
+                service_level: verbs::MAX_SERVICE_LEVEL + 1,
+            };
+            assert!(verbs_pair_in(none).await.is_none());
         });
     }
 

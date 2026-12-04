@@ -88,6 +88,8 @@ impl Rig {
                 kind: NetKind::Data,
                 trusted: true,
                 matches: "subnet 127.0.0.2/32".into(),
+                transports: Default::default(),
+                service_level: 0,
             },
         );
         let mut specs = Vec::new();

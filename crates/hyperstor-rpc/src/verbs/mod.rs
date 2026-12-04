@@ -64,9 +64,14 @@
 //! completion queue was emptied, so every receive buffer it used is
 //! posted again.
 //!
-//! **Not yet:** RoCE (addresses by GID), payloads without a copy at each
-//! end (the frames' own buffers aren't registered), and the map's say in
-//! which sessions move (today: `HS_RDMA=1`, for tests and measurements).
+//! **Which sessions move** is the map's say (26-networks.md §29.3): those
+//! on a network whose transports list `ib`, as whoever opens or answers
+//! one tells [`prepare`] with the network's [`Class`], whose service
+//! level the queue pair then sends with (D31).
+//!
+//! **Not yet:** RoCE (addresses by GID, DSCP and a PFC priority for its
+//! class), and payloads without a copy at each end (the frames' own
+//! buffers aren't registered).
 
 pub mod sys;
 
@@ -85,7 +90,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ptr::null_mut;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -325,25 +330,37 @@ impl Prefix {
     }
 }
 
-static ENABLED: AtomicU8 = AtomicU8::new(0);
-
-/// Whether sessions move to RDMA where they can: `HS_RDMA=1` in the
-/// environment, unless [`set_enabled`] said otherwise. Until the map
-/// lists each network's transports (§13.2), for tests and measurements.
-pub fn enabled() -> bool {
-    match ENABLED.load(Ordering::Relaxed) {
-        0 => {
-            let on = std::env::var_os("HS_RDMA").is_some_and(|v| v == "1");
-            ENABLED.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-            on
-        }
-        v => v == 2,
-    }
+/// A session's traffic class on its network (D31; 26-networks.md §29.3):
+/// on InfiniBand, the service level its queue pair's packets carry. The
+/// map names it for the networks that list `ib`, and whoever opens or
+/// answers a session there hands it to [`prepare`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Class {
+    pub service_level: u8,
 }
 
-/// Turns [`enabled`] on or off for the process.
+/// The highest service level InfiniBand has.
+pub const MAX_SERVICE_LEVEL: u8 = 15;
+
+static DISABLED: AtomicBool = AtomicBool::new(false);
+
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Ends of sessions on queue pairs in this process, now.
+pub fn sessions() -> usize {
+    LIVE.load(Ordering::Relaxed)
+}
+
+/// Whether this process moves sessions to RDMA where the map says they
+/// may: yes, unless [`set_enabled`] said no.
+pub fn enabled() -> bool {
+    !DISABLED.load(Ordering::Relaxed)
+}
+
+/// Turns [`enabled`] on or off for the process. The map service turns it
+/// off: control traffic stays on TCP (D206).
 pub fn set_enabled(on: bool) {
-    ENABLED.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    DISABLED.store(!on, Ordering::Relaxed);
 }
 
 thread_local! {
@@ -381,15 +398,33 @@ pub fn any_device() -> Option<(String, u8)> {
     None
 }
 
+/// An IPv4 address of this host on the port [`any_device`] names, if it
+/// has one (IPoIB): sessions to it can move. For tests.
+pub fn any_address() -> Option<IpAddr> {
+    let port = any_device()?;
+    addresses()
+        .into_iter()
+        .map(|(_, ip)| ip)
+        .find(|ip| ip.is_ipv4() && device_of(*ip).as_ref() == Some(&port))
+}
+
 /// The interface that has address `ip`.
 fn interface_of(ip: IpAddr) -> Option<String> {
+    addresses()
+        .into_iter()
+        .find(|(_, a)| *a == ip)
+        .map(|(name, _)| name)
+}
+
+/// The host's interfaces' addresses, each with its interface's name.
+fn addresses() -> Vec<(String, IpAddr)> {
     let mut list: *mut libc::ifaddrs = null_mut();
     // SAFETY: `getifaddrs` fills `list` with a list it allocates, freed
     // below.
     if unsafe { libc::getifaddrs(&mut list) } != 0 {
-        return None;
+        return Vec::new();
     }
-    let mut found = None;
+    let mut found = Vec::new();
     let mut at = list;
     while !at.is_null() {
         // SAFETY: `at` is an entry of the list, valid until it is freed.
@@ -400,26 +435,22 @@ fn interface_of(ip: IpAddr) -> Option<String> {
         }
         // SAFETY: a non-null `ifa_addr` points at a socket address, whose
         // family says which kind; each kind is read as its own type.
-        let has = unsafe {
+        let ip = unsafe {
             match i32::from((*e.ifa_addr).sa_family) {
                 libc::AF_INET => {
                     let a = &*(e.ifa_addr as *const libc::sockaddr_in);
-                    IpAddr::V4(Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr))) == ip
+                    IpAddr::V4(Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr)))
                 }
                 libc::AF_INET6 => {
                     let a = &*(e.ifa_addr as *const libc::sockaddr_in6);
-                    IpAddr::V6(Ipv6Addr::from(a.sin6_addr.s6_addr)) == ip
+                    IpAddr::V6(Ipv6Addr::from(a.sin6_addr.s6_addr))
                 }
-                _ => false,
+                _ => continue,
             }
         };
-        if has {
-            // SAFETY: `ifa_name` is the entry's NUL-terminated name.
-            found = unsafe { CStr::from_ptr(e.ifa_name) }
-                .to_str()
-                .ok()
-                .map(str::to_string);
-            break;
+        // SAFETY: `ifa_name` is the entry's NUL-terminated name.
+        if let Ok(name) = unsafe { CStr::from_ptr(e.ifa_name) }.to_str() {
+            found.push((name.to_string(), ip));
         }
     }
     // SAFETY: the list `getifaddrs` gave, not used after this.
@@ -1255,6 +1286,8 @@ struct Inner {
     caller: bool,
     /// Large payloads move by RDMA reads and writes.
     bulk: bool,
+    /// The session's class on its network.
+    class: Class,
     qp: *mut sys::ibv_qp,
     qpn: u32,
     psn: u32,
@@ -1304,6 +1337,7 @@ impl Drop for Inner {
         // its connection.
         if self.live.get() {
             let _ = self.tcp.shutdown();
+            LIVE.fetch_sub(1, Ordering::Relaxed);
         }
         // The queue pair stops: nothing of it is sent, read or written
         // from here, so what it held goes back.
@@ -1706,14 +1740,20 @@ pub struct Verbs(Rc<Inner>);
 /// device this end of `tcp` is on, and says what to tell the peer.
 /// `answers`: this end answers the session (a storage node's, whose large
 /// payloads land block-aligned), else it asked for it. `bulk`: both ends
-/// are of [`BULK_VERSION`].
+/// are of [`BULK_VERSION`]. `class`: the session's on its network.
 ///
 /// None where the session stays on TCP: RDMA isn't [`enabled`], the
-/// address isn't on an InfiniBand port that is up, the host has no
-/// rdma-core, or the reactor's side there has promised all its receive
-/// buffers or has [`MAX_SESSIONS`] already.
-pub fn prepare(tcp: &Rc<TcpStream>, answers: bool, bulk: bool) -> Option<(Pending, Params)> {
-    if !enabled() {
+/// class names a service level InfiniBand doesn't have, the address
+/// isn't on an InfiniBand port that is up, the host has no rdma-core, or
+/// the reactor's side there has promised all its receive buffers or has
+/// [`MAX_SESSIONS`] already.
+pub fn prepare(
+    tcp: &Rc<TcpStream>,
+    answers: bool,
+    bulk: bool,
+    class: Class,
+) -> Option<(Pending, Params)> {
+    if !enabled() || class.service_level > MAX_SERVICE_LEVEL {
         return None;
     }
     let (name, port) = match FORCED.with(|f| f.borrow().clone()) {
@@ -1760,6 +1800,7 @@ pub fn prepare(tcp: &Rc<TcpStream>, answers: bool, bulk: bool) -> Option<(Pendin
         side,
         caller: !answers,
         bulk,
+        class,
         qp,
         qpn,
         psn,
@@ -1832,6 +1873,9 @@ pub fn connect(p: Pending, peer: &Params) -> Result<Verbs, RpcError> {
     a.max_dest_rd_atomic = RD_ATOMIC as u8;
     a.min_rnr_timer = 12;
     a.ah_attr.dlid = peer.lid;
+    // The network's traffic class (D31): every packet this end sends on
+    // the queue pair carries it, acknowledgements too.
+    a.ah_attr.sl = s.class.service_level;
     a.ah_attr.port_num = s.dev.port;
     let mask = sys::IBV_QP_STATE
         | sys::IBV_QP_AV
@@ -1857,6 +1901,7 @@ pub fn connect(p: Pending, peer: &Params) -> Result<Verbs, RpcError> {
         | sys::IBV_QP_MAX_QP_RD_ATOMIC;
     s.modify(&mut a, mask, "RTS")?;
     s.live.set(true);
+    LIVE.fetch_add(1, Ordering::Relaxed);
     s.dev.sessions.borrow_mut().insert(s.qpn, Rc::downgrade(&s));
     s.dev.run();
     // The connection says when the session ends: it is idle from here,
@@ -2271,6 +2316,20 @@ pub(crate) mod probe {
     }
 
     impl Verbs {
+        /// The service level the device says this end's queue pair
+        /// sends with.
+        pub(crate) fn service_level(&self) -> u8 {
+            let s = &self.0;
+            // SAFETY: zeroes are valid attribute structures to fill in.
+            let (mut a, mut init): (sys::ibv_qp_attr, sys::ibv_qp_init_attr) =
+                unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+            // SAFETY: the session's live queue pair and two structures
+            // of the library's layout, which it fills.
+            let r = unsafe { (s.dev.lib.query_qp)(s.qp, &mut a, sys::IBV_QP_AV, &mut init) };
+            assert_eq!(r, 0, "ibv_query_qp");
+            a.ah_attr.sl
+        }
+
         /// Tries what no session does: this end reading `from` itself
         /// (RDMA READ), into a bulk buffer of its side, zeroed first.
         /// The buffer's name, to look at what came. The session breaks

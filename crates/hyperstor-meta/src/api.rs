@@ -1173,6 +1173,8 @@ pub fn status(
                 kind: n.kind.name().into(),
                 trusted: n.trusted,
                 matches: n.matches.clone(),
+                transports: n.transports.names().into(),
+                service_level: u32::from(n.service_level),
                 ..Default::default()
             })
             .collect(),
@@ -2162,9 +2164,15 @@ impl ClusterService for Api {
         let name = net.map(|n| n.name.to_string()).unwrap_or_default();
         let target = match net {
             Some(n) if !req.remove => format!(
-                "network {name} {}{} {}",
+                "network {name} {}{} transports {} service-level {} {}",
                 n.kind,
                 if n.trusted { " trusted" } else { "" },
+                if n.transports.is_empty() {
+                    "tcp"
+                } else {
+                    n.transports
+                },
+                n.service_level,
                 n.matches
             ),
             _ => format!("network {name} remove"),
@@ -2181,7 +2189,16 @@ impl ClusterService for Api {
         }
         let def = match net {
             Some(n) if !req.remove => Some(
-                hyperstor_map::NetworkDef::parse(n.kind, n.trusted, n.matches).map_err(invalid)?,
+                hyperstor_map::NetworkDef::parse(n.kind, n.trusted, n.matches)
+                    .and_then(|d| {
+                        let transports = if n.transports.is_empty() {
+                            "tcp"
+                        } else {
+                            n.transports
+                        };
+                        d.carried_by(transports, n.service_level)
+                    })
+                    .map_err(invalid)?,
             ),
             _ => None,
         };

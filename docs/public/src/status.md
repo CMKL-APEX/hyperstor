@@ -173,8 +173,8 @@ covered by tests that run on every change.
 | Connection setup over the authenticated TCP session: queue pair numbers, GIDs and credits exchanged, the session kept for a clean close and a dead peer | Done |
 | A shared receive queue per reactor, and flow control by credits returned in every reply | Done |
 | Payloads: inline SENDs for small messages, headers from registered buffers, data by RDMA reads and writes that only the server starts; no server rkey leaves the server | Done |
-| Transports per network in the map (`tcp`, `roce`, `ib`), RDMA to a peer when both have it on a common network, TCP otherwise | Planned |
-| A traffic class per network set on every queue pair: DSCP and PFC priority on RoCE, a service level on InfiniBand | Planned |
+| Transports per network in the map (`tcp`, `roce`, `ib`), RDMA to a peer when both have it on a common network, TCP otherwise | In progress |
+| A traffic class per network set on every queue pair: DSCP and PFC priority on RoCE, a service level on InfiniBand | In progress |
 | Fabric readiness checks: no separate traffic class on a converged or compute port, a PFC priority that isn't lossless, a service level equal to NCCL's or SHARP's | Planned |
 | Measured on InfiniBand between two hosts against the perftest baseline: QD1 latency, and throughput per port | Planned |
 

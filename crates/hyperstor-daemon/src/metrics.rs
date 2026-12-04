@@ -132,6 +132,9 @@ pub struct ShardMetrics {
     pub revoked: AtomicU64,
     /// Connections served whose session stayed encrypted (D405).
     pub encrypted: AtomicU64,
+    /// Connections served whose session moved to RDMA queue pairs
+    /// (13-protocol.md §13.2).
+    pub rdma: AtomicU64,
     /// Connections refused a request by their certificate's role, or for
     /// showing none in mode `require` (D377).
     pub refused: AtomicU64,
@@ -414,6 +417,12 @@ pub fn render(node: u32, shards: &[(u32, Arc<ShardMetrics>)]) -> String {
         &|m| vec![("", g(&m.encrypted))],
     );
     family(
+        "hyperstor_rdma_connections_total",
+        "counter",
+        "Connections served whose session moved to RDMA queue pairs: those on networks whose transports list ib, where both ends have a port.",
+        &|m| vec![("", g(&m.rdma))],
+    );
+    family(
         "hyperstor_revoked_connections_total",
         "counter",
         "Connections dropped because the caller showed a revoked certificate, at the handshake or once it was revoked.",
@@ -569,6 +578,7 @@ mod tests {
         assert!(
             t.contains("hyperstor_encrypted_connections_total{node=\"4\",device=\"4000\"} 0\n")
         );
+        assert!(t.contains("hyperstor_rdma_connections_total{node=\"4\",device=\"4000\"} 0\n"));
         assert!(t.contains("hyperstor_refused_connections_total{node=\"4\",device=\"4000\"} 0\n"));
         assert!(t.contains(
             "hyperstor_index_leaf_bytes{node=\"4\",device=\"4001\",kind=\"packed\"} 0\n"
@@ -578,7 +588,7 @@ mod tests {
         assert!(t.contains(
             "hyperstor_index_cache_total{node=\"4\",device=\"4000\",kind=\"evictions\"} 0\n"
         ));
-        assert_eq!(t.matches("# TYPE ").count(), 35);
+        assert_eq!(t.matches("# TYPE ").count(), 36);
         // Histograms are cumulative and end at +Inf with the count.
         let c = Arc::new(ShardMetrics::default());
         for us in [10, 20, 100, 100_000] {

@@ -812,16 +812,28 @@ pub fn ports_text(r: &pb::ListPortsResponse) -> String {
 /// §29.3, D284).
 pub fn networks_text(nets: &[pb::Network]) -> String {
     let mut o = format!(
-        "{:<16} {:<8} {:<8} {}\n",
-        "NETWORK", "KIND", "TRUSTED", "MATCH"
+        "{:<16} {:<8} {:<8} {:<11} {:<3} {}\n",
+        "NETWORK", "KIND", "TRUSTED", "TRANSPORTS", "SL", "MATCH"
     );
     for n in nets {
+        // A service level is a network's on InfiniBand (D31).
+        let ib = n.transports.split(',').any(|t| t == "ib");
         let _ = writeln!(
             o,
-            "{:<16} {:<8} {:<8} {}",
+            "{:<16} {:<8} {:<8} {:<11} {:<3} {}",
             n.name,
             n.kind,
             if n.trusted { "yes" } else { "no" },
+            if n.transports.is_empty() {
+                "tcp"
+            } else {
+                &n.transports
+            },
+            if ib {
+                n.service_level.to_string()
+            } else {
+                "-".into()
+            },
             n.matches
         );
     }
