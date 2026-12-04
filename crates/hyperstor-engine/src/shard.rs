@@ -786,6 +786,9 @@ pub struct Shard {
     /// parent records and whether it is the metadata tree's (D452): made
     /// at the start of a pass.
     index_scrub: Vec<(u64, Option<u32>, bool)>,
+    /// Of them, pages the trees have replaced since the last checkpoint,
+    /// which it still names: what recovery reads after a crash (D453).
+    index_held: std::collections::HashSet<u64>,
     /// Damaged checkpoint pages and directories scrub found (D269).
     checkpoint_damage: u64,
     /// Index pages deep scrub found damaged (D452), and of them those it
@@ -1135,6 +1138,7 @@ impl Shard {
             ckpt_written: 0,
             directory_copy_read: false,
             index_scrub: Vec::new(),
+            index_held: std::collections::HashSet::new(),
             checkpoint_damage: 0,
             index_damage: 0,
             index_rewritten: 0,
@@ -3333,7 +3337,25 @@ impl Shard {
                     .map(|(p, w)| (p, w, true)),
             );
         }
+        // The pages the last checkpoint names that the trees have replaced
+        // since: no parent of the current trees records them, so each is
+        // checked against its own checksum only.
+        self.index_held = self.held_index_pages().into_iter().collect();
+        out.extend(self.index_held.iter().map(|&p| (p, None, false)));
         Ok(out)
+    }
+
+    /// Pages replaced since the last checkpoint that it still names, both
+    /// trees'.
+    fn held_index_pages(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        if let Some(t) = &self.tree {
+            out.extend(t.get().held_pages());
+        }
+        if let Some(m) = &self.meta {
+            out.extend(m.get().held_pages());
+        }
+        out
     }
 
     /// Every page with the checksum its parent records, value chains too.
@@ -3363,6 +3385,9 @@ impl Shard {
         let Some(&(pno, want, meta)) = self.index_scrub.get(i) else {
             return Ok(false);
         };
+        if self.index_held.contains(&pno) {
+            return self.scrub_held_page(pno);
+        }
         if self.check_index_page(pno, want, meta).is_ok() {
             return Ok(false);
         }
@@ -3386,6 +3411,27 @@ impl Shard {
         }
         self.poisoned = true;
         Err(e)
+    }
+
+    /// A page the last checkpoint names that the trees have replaced since
+    /// (D453): read from the device against its own checksum. Damaged and
+    /// still named, it is made unneeded by a checkpoint written now, which
+    /// names the current trees instead, as a damaged checkpoint page is
+    /// (D269); returns `true` then.
+    fn scrub_held_page(&mut self, pno: u64) -> Result<bool, EngineError> {
+        let read = |sh: &Self| -> Result<(), EngineError> {
+            let mut b = AlignedBuf::zeroed(BLOCK);
+            sh.dev.read(pno * BLOCK as u64, &mut b)?;
+            let seed = crc32c_append(crc32c(&sh.device_id.to_le_bytes()), &sh.shard.to_le_bytes());
+            crate::tree::page::check(&b, pno, seed).map(|_| ())
+        };
+        if read(self).is_ok() || !self.held_index_pages().contains(&pno) || read(self).is_ok() {
+            return Ok(false);
+        }
+        self.index_damage += 1;
+        self.checkpoint()?;
+        self.index_rewritten += 1;
+        Ok(true)
     }
 
     /// Checks page `pno` on the device; a metadata page found sound adds

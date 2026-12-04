@@ -1924,6 +1924,9 @@ tests = [
     "engine::a_format_5_device_converts_to_format_6",
     "engine::deep_scrub_finds_a_stale_index_page_only_with_child_checksums",
     "hyperstor_engine::tree::map::tests::a_long_run_mapped_at_once_splits_an_inner_node_into_many",
+    "engine::deep_scrub_of_a_changing_index_finds_no_damage",
+    "engine::deep_scrub_makes_a_damaged_replaced_page_unneeded",
+    "cluster::damaged_index_pages_are_written_back_from_the_cache",
     "crash::a_format_5_device_converted_to_format_6_while_power_fails_keeps_every_change",
 ]
 

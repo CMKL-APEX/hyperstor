@@ -2109,6 +2109,133 @@ fn a_format_5_device_converts_to_format_6() {
     assert_eq!(six.stats().index_damage, 0);
 }
 
+/// Pages the trees replaced since the last checkpoint are still what it
+/// names, and what recovery reads after a crash; no current page links to
+/// them. Deep scrub reads them against their own checksums, and one found
+/// damaged is made unneeded by a checkpoint written at once (D453), so
+/// the shard reopens and reads back: without that, the reopen meets the
+/// damage.
+#[test]
+fn deep_scrub_makes_a_damaged_replaced_page_unneeded() {
+    for scrub in [false, true] {
+        let (d, mut sh) = dev_with(100_000, Features::with_tree());
+        same_writes(&mut [&mut sh], 40, 1500);
+        sh.checkpoint().unwrap();
+        // Changes after the checkpoint: pages it names are replaced.
+        one(
+            &mut sh,
+            key("o3"),
+            vec![Op::SetAttr(b"a".to_vec(), b"2".to_vec())],
+        )
+        .unwrap();
+        for o in 0..40 {
+            one(
+                &mut sh,
+                key(&format!("o{o}")),
+                vec![Op::Write {
+                    off: 0,
+                    data: block(7, 1).into(),
+                    crcs: None,
+                }],
+            )
+            .unwrap();
+        }
+        sh.index_scrub_start().unwrap();
+        let held: Vec<u64> = sh
+            .index_scrub_list()
+            .iter()
+            .filter(|l| l.1.is_none())
+            .map(|l| l.0)
+            .collect();
+        assert!(!held.is_empty(), "pages the checkpoint names were replaced");
+        // Every one of them damaged on the device.
+        for &p in &held {
+            let mut b = vec![0u8; BLOCK];
+            d.read(p * BLOCK as u64, &mut b).unwrap();
+            b[200] ^= 0xff;
+            d.write(p * BLOCK as u64, &b).unwrap();
+        }
+        if scrub {
+            let mut i = 0;
+            while i < sh.index_scrub_list().len() {
+                sh.scrub_index_page(i).unwrap();
+                i += 1;
+            }
+            let st = sh.stats();
+            assert!(
+                st.index_damage >= 1 && st.index_rewritten == st.index_damage,
+                "{st:?}"
+            );
+        }
+        // A crash: what the last checkpoint names is opened.
+        drop(sh);
+        let r = open(&d).and_then(|(_, mut v)| {
+            let sh = v.pop().unwrap();
+            for o in 0..40 {
+                let b = sh.read(&key(&format!("o{o}")), 0, BLOCK as u64)?;
+                assert_eq!(b[0], 7, "object {o}");
+            }
+            Ok(())
+        });
+        assert_eq!(r.is_ok(), scrub, "{r:?}");
+    }
+}
+
+/// Deep scrub of the index while the trees keep changing (D452): between
+/// the list a pass starts with and the read of each page, writes and
+/// checkpoints move pages, free them and reuse their places for others,
+/// and metadata grows value chains. None of that is damage: every page is
+/// looked up again before it is counted, so a busy shard's pass finds
+/// nothing, with its cache as large as the index or small enough that
+/// pages come and go.
+#[test]
+fn deep_scrub_of_a_changing_index_finds_no_damage() {
+    for cache in [None, Some(64 * BLOCK as u64)] {
+        let (_, mut sh) = dev_with(300_000, Features::with_tree());
+        if let Some(c) = cache {
+            sh.set_index_cache(c);
+        }
+        same_writes(&mut [&mut sh], 200, 8000);
+        sh.checkpoint().unwrap();
+        for pass in 0..3u32 {
+            sh.index_scrub_start().unwrap();
+            let mut i = 0;
+            let mut x = 7u64 + pass as u64;
+            while i < sh.index_scrub_list().len() {
+                assert!(!sh.scrub_index_page(i).unwrap(), "pass {pass} page {i}");
+                i += 1;
+                // Writes between pages, and now and then a checkpoint, so
+                // pages listed are replaced, freed and taken again.
+                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let o = (x >> 33) % 200;
+                let ops = if i % 7 == 0 {
+                    // A value long enough for overflow pages, replaced.
+                    vec![Op::KvPut(b"big".to_vec(), vec![(i % 251) as u8; 9_000])]
+                } else {
+                    vec![Op::Write {
+                        off: ((x >> 40) % 1000) * BLOCK as u64,
+                        data: block((i % 251) as u8, 1 + (x >> 50) as usize % 8).into(),
+                        crcs: None,
+                    }]
+                };
+                one(&mut sh, key(&format!("o{o}")), ops).unwrap();
+                if i % 10 == 0 {
+                    sh.checkpoint().unwrap();
+                }
+            }
+            assert!(i > 300, "pass {pass}: {i} pages");
+        }
+        let st = sh.stats();
+        assert_eq!(
+            (st.index_damage, st.index_rewritten),
+            (0, 0),
+            "cache {cache:?}"
+        );
+        sh.checkpoint().unwrap();
+        sh.check_tree_space().unwrap();
+    }
+}
+
 /// Deep scrub of the index (D452, D453): an index page whose last write
 /// was lost leaves an older page of the same shard in its place, sealed
 /// for that place. On format 5 deep scrub passes it, as reads would. On

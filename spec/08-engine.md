@@ -482,7 +482,10 @@ each choice are in 02-benchmarks.md (2026-11-27 and 2026-11-28) and
     remains is written over from the page cache where it holds the page
     as its parent names it (D453): the same bytes, in the same place, so
     the tree doesn't change. Without such a copy, the shard fails (D268)
-    and the other copies rebuild its data.
+    and the other copies rebuild its data. Pages the trees replaced
+    since the last checkpoint, which it still names and recovery would
+    read after a crash, are read against their own checksums; a damaged
+    one is made unneeded by a checkpoint written at once (D453).
     Before format 6, a tree shard's index pages weren't scrubbed at all:
     D269's read covers paged checkpoints only.
   - **Conversion:** formats 3, 4 and 5 convert as 4 converted to 5
