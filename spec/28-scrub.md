@@ -42,7 +42,7 @@ Each pool carries its scrub settings in the map:
 | Setting | Default | Range | Meaning |
 |---|---|---|---|
 | `scrub_hours` | 24 | 1–720, or 0 (off) | Every PG of the pool is light-scrubbed once in this many hours |
-| `deep_every` | 7 | 1–28 | Every *n*-th pass is deep: every block is read and its CRC checked; each device also reads its checkpoint pages and directory once per the shortest deep period of its pools, and rewrites a damaged one (D269, I321), and its index's pages, each checked against the checksum its parent records; a damaged one is written back from the node's page cache where it holds it, and otherwise fails the shard (D452, D453, I511) |
+| `deep_every` | 7 | 1–28 | Every *n*-th pass is deep: every block is read and its CRC checked; each device also reads its checkpoint pages and directory once per the shortest deep period of its pools, and rewrites a damaged one (D269, I321), and its index's pages, each checked against the checksum its parent records; a damaged one is written back from the node's page cache where it holds it, and otherwise fails the shard (D452, D453, I512) |
 | `hole_repair` | `repair` | `repair`, `report` | Whether copies holding zeros where another has holes (D223) are replaced, or only reported |
 | `deep_rate` | 64 MiB/s | 8–1024 MiB/s | The most a deep scrub reads per second, per device |
 
@@ -103,7 +103,11 @@ grows to carry:
   - holes found and holes repaired;
 - whether the hole check was skipped, and why (I253).
 
-The leader keeps, for each PG, its last light and its last deep report.
+The leader keeps, for each PG, its last light and its last deep report,
+and the last report that found something (copies differing, repaired or
+not, damage, or holes), kept after later scrubs find nothing (#546, I511).
+A finding that goes away then still shows when it was made and what it
+was; without it, the next scrub overwrote the only record of it.
 These summaries are **replicated through Raft**, batched at most once a
 minute. They are not part of the published map.
 

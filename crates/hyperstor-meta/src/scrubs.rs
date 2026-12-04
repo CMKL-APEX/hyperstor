@@ -36,6 +36,12 @@ pub struct Summary {
 }
 
 impl Summary {
+    /// Whether the scrub found anything: copies that differed (repaired
+    /// or not), damage, or holes.
+    pub fn found(&self) -> bool {
+        self.inconsistent + self.repaired + self.unresolved + self.damaged + self.holes > 0
+    }
+
     pub fn from_report(unresolved: u32, r: &ScrubDetail) -> Summary {
         Summary {
             at: r.started,
@@ -53,14 +59,19 @@ impl Summary {
 }
 
 /// A PG's record: since when it is counted (made, or first seen by a
-/// leader), its last light and deep scrub, and how many scrubs running
-/// skipped the hole check.
+/// leader), its last light and deep scrub, how many scrubs running
+/// skipped the hole check, and the last scrub that found something (#546).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PgScrubs {
     pub since: u64,
     pub light: Option<Summary>,
     pub deep: Option<Summary>,
     pub skipped: u8,
+    /// The last scrub that found copies differing, damage or holes, and
+    /// whether it was deep: kept when later scrubs find nothing, so a
+    /// finding that went away still shows when it was made and what it
+    /// was (#546).
+    pub finding: Option<(bool, Summary)>,
 }
 
 /// Every PG's record, by pool and PG.
@@ -109,6 +120,9 @@ impl PgScrubs {
         } else {
             self.skipped.saturating_add(1)
         };
+        if s.found() {
+            self.finding = Some((deep, s.clone()));
+        }
         if deep {
             self.deep = Some(s);
         } else {
@@ -197,11 +211,18 @@ fn dec_summary(d: &mut Dec<'_>) -> Result<Option<Summary>, DecodeError> {
 }
 
 /// The record's bytes in the store: a format byte (1), then its fields.
+/// The last finding (#546) comes after them, still format 1: a build
+/// from before it reads the rest and ignores it, so members of mixed
+/// builds keep each other's records.
 pub fn encode(r: &PgScrubs) -> Vec<u8> {
     let mut e = Enc::new();
     e.u8(1).u64(r.since).u8(r.skipped);
     enc_summary(&mut e, &r.light);
     enc_summary(&mut e, &r.deep);
+    if let Some((deep, s)) = &r.finding {
+        e.bool(*deep);
+        enc_summary(&mut e, &Some(s.clone()));
+    }
     e.into_vec()
 }
 
@@ -214,12 +235,18 @@ pub fn decode(b: &[u8]) -> Result<PgScrubs, DecodeError> {
             value: format as u64,
         });
     }
-    Ok(PgScrubs {
+    let mut r = PgScrubs {
         since: d.u64()?,
         skipped: d.u8()?,
         light: dec_summary(&mut d)?,
         deep: dec_summary(&mut d)?,
-    })
+        finding: None,
+    };
+    if d.remaining() > 0 {
+        let deep = d.bool()?;
+        r.finding = dec_summary(&mut d)?.map(|s| (deep, s));
+    }
+    Ok(r)
 }
 
 /// Every record in this member's applied copy of the store.
@@ -449,6 +476,56 @@ mod tests {
         write(&db, &[((1, 3), None)]).unwrap();
         assert_eq!(load(&db).unwrap().len(), 1);
         assert_eq!(settings.audit_days().unwrap(), 30);
+    }
+
+    /// #546: a deep scrub's finding stays in the record after a later
+    /// scrub finds nothing, until another scrub finds something; a record
+    /// with one still reads as format 1, as a build from before it reads
+    /// it (the finding ignored).
+    #[test]
+    fn the_last_finding_is_kept_after_clean_scrubs() {
+        let mut r = PgScrubs::new(0);
+        r.note(summary(100), true);
+        assert_eq!(r.finding, None, "nothing found");
+        let mut found = summary(200);
+        found.inconsistent = 1;
+        found.unresolved = 1;
+        r.note(found.clone(), true);
+        r.note(summary(300), true);
+        r.note(summary(400), false);
+        assert_eq!(r.deep.as_ref().map(|s| s.at), Some(300));
+        assert_eq!(r.finding, Some((true, found)), "kept after clean scrubs");
+        assert_eq!(decode(&encode(&r)).unwrap(), r);
+
+        // How a build from before #546 decodes it: format 1, then the four
+        // fields, with the rest left unread.
+        let b = encode(&r);
+        let mut d = Dec::new(&b);
+        assert_eq!(d.u8().unwrap(), 1);
+        let (since, skipped) = (d.u64().unwrap(), d.u8().unwrap());
+        let (light, deep) = (dec_summary(&mut d).unwrap(), dec_summary(&mut d).unwrap());
+        assert_eq!(
+            (since, skipped, &light, &deep),
+            (r.since, r.skipped, &r.light, &r.deep)
+        );
+        // And a record such a build wrote reads with no finding.
+        let mut old = r.clone();
+        old.finding = None;
+        let mut e = Enc::new();
+        e.u8(1).u64(old.since).u8(old.skipped);
+        enc_summary(&mut e, &old.light);
+        enc_summary(&mut e, &old.deep);
+        assert_eq!(decode(&e.into_vec()).unwrap(), old);
+
+        let mut holes = summary(500);
+        holes.holes = 2;
+        holes.holes_repaired = 2;
+        r.note(holes.clone(), false);
+        assert_eq!(
+            r.finding,
+            Some((false, holes)),
+            "a newer finding replaces it"
+        );
     }
 
     #[test]
