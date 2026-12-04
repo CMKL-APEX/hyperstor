@@ -3652,7 +3652,7 @@ the map service; without, none.
 - These are virtual machines, with memory devices: the shape should
   hold, the numbers want confirming on bare metal with NVMe.
 
-## 2026-12-03: Child checksums in the index's inner nodes (D452, I515)
+## 2026-12-03: Child checksums in the index's inner nodes (D452, I519)
 
 Question: what does making the index a Merkle tree cost, each inner
 entry carrying its child's checksum (28 bytes instead of 24, 145
@@ -3662,7 +3662,7 @@ leaves up?
 
 Host: one AMD EPYC 7742 (ext4 on md RAID of data-center NVMe, shared
 with other sessions). The prototype covers the block-map tree only
-(I515); format 5 with and without it, alternating, two runs each:
+(I519); format 5 with and without it, alternating, two runs each:
 
 ```sh
 HS_BENCH_SECS=2 HS_BENCH_INDEX=tree [HS_BENCH_CHILD_CRCS=1] hyperstor-bench mem
@@ -3740,7 +3740,7 @@ first. Median ops/s of 4 KiB overwrites at batch 8:
    leaf's frame removes it, for format 6.
 
 
-### Format 6 as built (D452, I515)
+### Format 6 as built (D452, I519)
 
 The same host and suite with every tree's links carrying checksums
 (block-map and metadata trees, the bitmap, overflow chains), against
@@ -3783,7 +3783,7 @@ operation where they differ from 0:
    to build free space, takes as long: its pages are checked against
    their parents' records with no hashing beyond each page's own.
 
-### Converting to format 6, and deep scrub's list (D452, D453, I515)
+### Converting to format 6, and deep scrub's list (D452, D453, I519)
 
 `HS_CONVERT_OBJECTS=155000 cargo test --release -p hyperstor-engine
 --test engine many_fragmented_objects_convert -- --ignored --nocapture`:

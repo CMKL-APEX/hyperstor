@@ -15,6 +15,7 @@ pub mod datasets;
 pub mod fabric;
 pub mod fullness;
 pub mod health;
+pub mod member_maps;
 pub mod mgmt_store;
 pub mod operations;
 pub mod oracle;
@@ -1271,6 +1272,10 @@ pub struct Meta {
     /// reservations; `None` without Raft: reserved in memory only.
     oracle: oracle::Oracle,
     oracle_store: RefCell<Option<std::sync::mpsc::Sender<oracle::Job>>>,
+    /// The map service's extra addresses (D457): this member's, recorded
+    /// when it takes the lead, and the store the leader's are read from
+    /// for redirects. `None` without Raft or without extra addresses.
+    map_addrs: RefCell<Option<MapAddrs>>,
     /// When each PG's primary was last asked to scrub it now (D229, D230),
     /// and whether deep.
     scrub_asked: RefCell<HashMap<(u32, u32), (Instant, bool)>>,
@@ -1333,6 +1338,13 @@ pub const SCRUB_ASK_AGAIN: Duration = Duration::from_secs(600);
 /// How many times a recovered PG's primary is asked to scrub it before
 /// giving up (one from before `ScrubNow` never does).
 const RECOVERY_ASKS: u32 = 6;
+
+/// Where members' extra map addresses are kept ([`Meta::keep_map_addresses`]).
+struct MapAddrs {
+    db: std::sync::Arc<store::Db>,
+    /// Asks the writer thread to record this member's row.
+    record: std::sync::mpsc::Sender<()>,
+}
 
 /// Where the leader keeps scrub records ([`Meta::keep_scrubs`]).
 struct ScrubStore {
@@ -1588,6 +1600,7 @@ impl Meta {
             scrub_store: RefCell::new(None),
             oracle: oracle::Oracle::default(),
             oracle_store: RefCell::new(None),
+            map_addrs: RefCell::new(None),
             scrub_asked: RefCell::new(HashMap::new()),
         })
     }
@@ -1616,6 +1629,69 @@ impl Meta {
             })
             .expect("scrub records thread");
         *self.scrub_store.borrow_mut() = Some(ScrubStore { db, writes });
+    }
+
+    /// Keeps this member's extra map addresses `more` (D457) in `db`, the
+    /// replicated store, under its primary address `primary`: written by a
+    /// thread of its own each time it takes the lead (a write waits for
+    /// the group). Followers read the leader's from there to redirect.
+    pub fn keep_map_addresses(
+        &self,
+        db: std::sync::Arc<store::Db>,
+        primary: SocketAddr,
+        more: Vec<SocketAddr>,
+    ) {
+        let (record, rx) = std::sync::mpsc::channel::<()>();
+        let w = db.clone();
+        std::thread::Builder::new()
+            .name("member-maps".into())
+            .spawn(move || {
+                for () in rx {
+                    if let Err(e) = member_maps::set(&w, primary, &more) {
+                        eprintln!("hyperstor-meta: map addresses not recorded: {e}");
+                    }
+                }
+            })
+            .expect("member maps thread");
+        *self.map_addrs.borrow_mut() = Some(MapAddrs { db, record });
+    }
+
+    /// `reply` for a caller that reached this member at `local`: a
+    /// redirect to the leader names the leader's address on the caller's
+    /// network (D457), as the leader recorded its addresses; anything
+    /// else, and a redirect without them, as it was.
+    pub fn redirect_for(
+        &self,
+        local: Option<SocketAddr>,
+        reply: hyperstor_proto::Msg,
+    ) -> hyperstor_proto::Msg {
+        use hyperstor_proto::{Code, Msg};
+        let Msg::Error {
+            code: Code::NotLeader,
+            map_epoch,
+            detail,
+        } = reply
+        else {
+            return reply;
+        };
+        let (Some(local), Ok(leader), Some(a)) = (
+            local,
+            detail.parse::<SocketAddr>(),
+            self.map_addrs.borrow().as_ref().map(|a| a.db.clone()),
+        ) else {
+            return Msg::Error {
+                code: Code::NotLeader,
+                map_epoch,
+                detail,
+            };
+        };
+        let more = member_maps::get(&a, leader);
+        let to = member_maps::pick(&self.published.borrow(), local.ip(), leader, &more);
+        Msg::Error {
+            code: Code::NotLeader,
+            map_epoch,
+            detail: to.to_string(),
+        }
     }
 
     /// Keeps transaction timestamps' reservations (D428) in `db`, the
@@ -2334,6 +2410,11 @@ impl Meta {
                     }
                     let now = Instant::now();
                     self.role.set(Role::Leader { since: now });
+                    // Its extra map addresses, for followers' redirects
+                    // (D457).
+                    if let Some(a) = self.map_addrs.borrow().as_ref() {
+                        let _ = a.record.send(());
+                    }
                     self.lead_gen.set(self.lead_gen.get() + 1);
                     // Liveness starts afresh (D73): every node gets a
                     // timeout's grace from now.
@@ -5973,6 +6054,9 @@ pub async fn serve(listener: hyperstor_reactor::net::TcpListener, meta: Rc<Meta>
         let meta = meta.clone();
         spawn(async move {
             let s = Rc::new(s);
+            // Where the caller reached this member: a redirect names the
+            // leader's address on the same network (D457).
+            let local = s.local_addr().ok();
             let (tx, rx) = hyperstor_reactor::chan::channel::<hyperstor_rpc::Frame>();
             spawn(hyperstor_rpc::writer(s.clone(), rx));
             // Who the caller proved to be (D373), and the map epoch its
@@ -6089,7 +6173,8 @@ pub async fn serve(listener: hyperstor_reactor::net::TcpListener, meta: Rc<Meta>
                 if let Ok(Msg::Blocklist { ids }) = msg {
                     let (meta, tx) = (meta.clone(), tx.clone());
                     spawn(async move {
-                        let reply = meta.blocklist(ids).await;
+                        let reply = meta.clone().blocklist(ids).await;
+                        let reply = meta.redirect_for(local, reply);
                         let _ = tx.send(encode_frame(h.req, &reply, &[]).into());
                     });
                     continue;
@@ -6098,7 +6183,8 @@ pub async fn serve(listener: hyperstor_reactor::net::TcpListener, meta: Rc<Meta>
                 if let Ok(Msg::Timestamps { count }) = msg {
                     let (meta, tx) = (meta.clone(), tx.clone());
                     spawn(async move {
-                        let reply = meta.timestamps(count).await;
+                        let reply = meta.clone().timestamps(count).await;
+                        let reply = meta.redirect_for(local, reply);
                         let _ = tx.send(encode_frame(h.req, &reply, &[]).into());
                     });
                     continue;
@@ -6112,6 +6198,7 @@ pub async fn serve(listener: hyperstor_reactor::net::TcpListener, meta: Rc<Meta>
                 {
                     let (reply, payload) =
                         meta.pg_space(device, full, heads, &body[h.body_len as usize..]);
+                    let reply = meta.redirect_for(local, reply);
                     if tx
                         .send(encode_frame(h.req, &reply, &payload).into())
                         .is_err()
@@ -6120,7 +6207,8 @@ pub async fn serve(listener: hyperstor_reactor::net::TcpListener, meta: Rc<Meta>
                     }
                     continue;
                 }
-                let reply = meta.handle_with(msg, &body[h.body_len as usize..]);
+                let reply =
+                    meta.redirect_for(local, meta.handle_with(msg, &body[h.body_len as usize..]));
                 if tx.send(encode_frame(h.req, &reply, &[]).into()).is_err() {
                     return;
                 }

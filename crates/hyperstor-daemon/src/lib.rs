@@ -6118,6 +6118,7 @@ impl ShardState {
         heads: &hyperstor_proto::space::Heads,
     ) -> (u64, Vec<hyperstor_proto::space::BranchBlocks>) {
         let mut w = space::Walk::default();
+        w.budget = Some(space::SLICE_TIME);
         let mut after = None;
         loop {
             let next = w.step(
