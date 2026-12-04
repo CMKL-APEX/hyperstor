@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// A member of the map service.
@@ -123,6 +124,23 @@ pub struct Progress {
     /// leader makes to every member each heartbeat; none from one never
     /// heard.
     pub heard_ms: std::collections::BTreeMap<RaftId, u64>,
+    /// This member's elections since it started (I508).
+    pub elections: Elections,
+}
+
+/// What a member counted of elections since it started (I508), for
+/// `/metrics`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Elections {
+    /// Elections it called, with a majority agreeing no leader was heard.
+    pub called: u64,
+    /// Elections it would have called but a majority still heard a
+    /// leader.
+    pub held_back: u64,
+    /// Other members' asks it refused, hearing a leader itself.
+    pub refused: u64,
+    /// Changes of leader it saw, to another or to none.
+    pub leader_changes: u64,
 }
 
 /// A change to, or a look at, the group's members (D87), done by the
@@ -247,6 +265,7 @@ async fn run(
         return fail(format!("member {} is not in the member list", cfg.id));
     }
     let heard = Heard::default();
+    let prevote = Arc::new(PreVote::new(&cfg.settings));
     let transport = Arc::new(Tcp {
         tls: cfg.tls.clone(),
         conns: tokio::sync::Mutex::new(HashMap::new()),
@@ -258,13 +277,17 @@ async fn run(
         &cfg.dir.join("raft"),
         cfg.id,
         &cfg.settings,
-        transport,
+        transport.clone(),
     )
     .await
     {
         Ok(n) => n,
         Err(e) => return fail(format!("starting Raft: {e}")),
     };
+    // A member asks the others before it calls an election (I508):
+    // openraft's own timer stays off. It loaded its vote just now, and
+    // calls none before an election timeout and a lease have passed.
+    node.raft.runtime_config().elect(false);
     let maps: HashMap<RaftId, SocketAddr> = cfg.members.iter().map(|m| (m.id, m.map)).collect();
     // Where a member serves the map: its Raft record (members added at run
     // time, D87), else the member list it was started with.
@@ -295,7 +318,11 @@ async fn run(
     };
     tokio::spawn(serve(
         listener,
-        node.service.clone(),
+        Served {
+            service: node.service.clone(),
+            node: node.clone(),
+            prevote: prevote.clone(),
+        },
         cfg.tls.clone(),
         db.clone(),
     ));
@@ -311,6 +338,12 @@ async fn run(
         }
     }
     node.replicate();
+    let elections = tokio::spawn(elect_when_agreed(
+        node.clone(),
+        prevote.clone(),
+        transport,
+        cfg.settings.clone(),
+    ));
     let _ = ready.send(Ok(()));
 
     // Applied maps, in commit order, then whatever the store holds now.
@@ -336,12 +369,15 @@ async fn run(
     };
     // Who leads.
     let watcher = {
-        let (node, to) = (node.clone(), to_reactor.clone());
+        let (node, to, prevote) = (node.clone(), to_reactor.clone(), prevote.clone());
         tokio::spawn(async move {
             let mut metrics = node.raft.metrics();
             let mut last = None;
             // The last leader this member knew, for the audit (I336).
             let mut before: Option<RaftId> = None;
+            // The leader as last seen, none included, for the count of
+            // changes (I508).
+            let mut before_now: Option<RaftId> = None;
             loop {
                 // Copied out first: `map_of` reads the metrics again, and a
                 // second read while this one is held deadlocks once
@@ -373,6 +409,12 @@ async fn run(
                         );
                     }
                     let _ = to.send(ToReactor::Leader(leading));
+                }
+                if current != before_now {
+                    if before_now.is_some() || current.is_some() {
+                        prevote.counts.leader_changes.fetch_add(1, Relaxed);
+                    }
+                    before_now = current;
                 }
                 before = current.or(before);
                 if metrics.changed().await.is_err() {
@@ -425,13 +467,15 @@ async fn run(
     };
     // Member changes (D87).
     let membership = {
-        let node = node.clone();
+        let (node, prevote) = (node.clone(), prevote.clone());
         let me = cfg.id;
         tokio::spawn(async move {
             while let Some(op) = member_ops.recv().await {
                 match op {
                     MemberOp::List(reply) => {
-                        let _ = reply.send(members_now(&node, me, &heard));
+                        let mut m = members_now(&node, me, &heard);
+                        m.raft.elections = prevote.counts.snapshot();
+                        let _ = reply.send(m);
                     }
                     MemberOp::Add {
                         member,
@@ -448,6 +492,7 @@ async fn run(
         })
     };
     let _ = stop.await;
+    elections.abort();
     membership.abort();
     if let Some(b) = backups {
         b.abort();
@@ -464,6 +509,8 @@ async fn run(
 const APPEND: u8 = 1;
 const VOTE: u8 = 2;
 const SNAPSHOT: u8 = 3;
+/// Whether the asking member may call an election (I508).
+const PREVOTE: u8 = 4;
 /// The audit record of a change of leader, as member `me` sees it go from
 /// `before` (the last leader it knew) to `now` (I336): the member that
 /// takes over records `LeaderElected`, and one that led and sees another
@@ -523,6 +570,7 @@ fn members_now(node: &ClusterNode<MapSchema>, me: RaftId, heard: &Heard) -> Memb
                 .iter()
                 .map(|(id, t)| (*id, t.elapsed().as_millis() as u64))
                 .collect(),
+            elections: Elections::default(),
         },
     }
 }
@@ -849,9 +897,17 @@ impl Transport for Tcp {
     }
 }
 
+/// What a member's Raft listener answers with.
+#[derive(Clone)]
+struct Served {
+    service: Arc<RaftService<MapSchema>>,
+    node: Arc<ClusterNode<MapSchema>>,
+    prevote: Arc<PreVote>,
+}
+
 async fn serve(
     listener: tokio::net::TcpListener,
-    service: Arc<RaftService<MapSchema>>,
+    served: Served,
     tls: Option<PeerTls>,
     db: Arc<Db>,
 ) {
@@ -861,7 +917,7 @@ async fn serve(
         };
         let peer = Some(peer);
         let _ = tcp.set_nodelay(true);
-        let (service, tls, db) = (service.clone(), tls.clone(), db.clone());
+        let (served, tls, db) = (served.clone(), tls.clone(), db.clone());
         tokio::spawn(async move {
             let s: Box<dyn Stream> = match &tls {
                 None => Box::new(tcp),
@@ -884,12 +940,13 @@ async fn serve(
                     Box::new(s)
                 }
             };
-            let _ = answer(s, &service).await;
+            let _ = answer(s, &served).await;
         });
     }
 }
 
-async fn answer(mut s: Box<dyn Stream>, service: &RaftService<MapSchema>) -> std::io::Result<()> {
+async fn answer(mut s: Box<dyn Stream>, served: &Served) -> std::io::Result<()> {
+    let service = &served.service;
     loop {
         let kind = s.read_u8().await?;
         let len = s.read_u32_le().await?;
@@ -898,10 +955,16 @@ async fn answer(mut s: Box<dyn Stream>, service: &RaftService<MapSchema>) -> std
         }
         let mut body = vec![0; len as usize];
         s.read_exact(&mut body).await?;
+        // A leader's appends and snapshots, and a candidate's vote
+        // requests, put off this member's own election (I508).
+        if matches!(kind, APPEND | VOTE | SNAPSHOT) {
+            served.prevote.heard();
+        }
         let reply = match kind {
             APPEND => service.handle(Rpc::Append, &body).await,
             VOTE => service.handle(Rpc::Vote, &body).await,
             SNAPSHOT => snapshot(service, &body).await,
+            PREVOTE => answer_prevote(&served.node, &served.prevote, &body),
             k => Err(TransportError(format!("unknown request {k}"))),
         };
         let (ok, out) = match reply {
@@ -940,9 +1003,260 @@ async fn snapshot(
     service.handle_snapshot(header, path).await
 }
 
+// ---------------------------------------------------------------------
+// Elections: a member asks before it calls one (I508).
+
+/// openraft 0.9 has no pre-vote. Its followers refuse a vote while they
+/// heard a leader within a lease (the longest election timeout), but a
+/// member that called an election has raised its term, and the leader's
+/// next append to it sees the higher term and steps down. So one member
+/// that missed a few heartbeats (a busy host, a restart) deposed a
+/// working leader, and the group went without one while it elected
+/// another (#539). Here a member calls an election only once a majority,
+/// itself included, has heard no leader for a lease.
+struct PreVote {
+    /// When this member last heard a leader or a candidate.
+    heard: std::sync::Mutex<std::time::Instant>,
+    /// How long a member that heard a leader trusts it: openraft's own
+    /// lease, the longest election timeout.
+    lease: std::time::Duration,
+    counts: ElectionCounts,
+}
+
+#[derive(Default)]
+struct ElectionCounts {
+    called: AtomicU64,
+    held_back: AtomicU64,
+    refused: AtomicU64,
+    leader_changes: AtomicU64,
+}
+
+impl ElectionCounts {
+    fn snapshot(&self) -> Elections {
+        Elections {
+            called: self.called.load(Relaxed),
+            held_back: self.held_back.load(Relaxed),
+            refused: self.refused.load(Relaxed),
+            leader_changes: self.leader_changes.load(Relaxed),
+        }
+    }
+}
+
+impl PreVote {
+    fn new(settings: &RaftSettings) -> PreVote {
+        PreVote {
+            heard: std::sync::Mutex::new(std::time::Instant::now()),
+            lease: std::time::Duration::from_millis(settings.election_ms.1),
+            counts: ElectionCounts::default(),
+        }
+    }
+
+    fn heard(&self) {
+        *self.heard.lock().unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
+    }
+
+    /// Since this member last heard a leader or a candidate.
+    fn quiet(&self) -> std::time::Duration {
+        self.heard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed()
+    }
+}
+
+/// Whether a member agrees that a candidate whose log ends at `theirs`
+/// may call an election: it doesn't lead with a quorum heard within the
+/// lease, has heard no leader for a lease, and has no longer log.
+fn grants(
+    leads: bool,
+    quiet: std::time::Duration,
+    lease: std::time::Duration,
+    mine: Option<u64>,
+    theirs: Option<u64>,
+) -> bool {
+    !leads && quiet >= lease && theirs >= mine
+}
+
+fn prevote_body(candidate: RaftId, last_log: Option<u64>) -> Vec<u8> {
+    let mut b = candidate.to_le_bytes().to_vec();
+    match last_log {
+        Some(i) => {
+            b.push(1);
+            b.extend_from_slice(&i.to_le_bytes());
+        }
+        None => b.push(0),
+    }
+    b
+}
+
+fn parse_prevote(body: &[u8]) -> Option<(RaftId, Option<u64>)> {
+    let candidate = u64::from_le_bytes(body.get(..8)?.try_into().ok()?);
+    let last_log = match *body.get(8)? {
+        0 if body.len() == 9 => None,
+        1 if body.len() == 17 => Some(u64::from_le_bytes(body[9..17].try_into().ok()?)),
+        _ => return None,
+    };
+    Some((candidate, last_log))
+}
+
+fn answer_prevote(
+    node: &ClusterNode<MapSchema>,
+    pv: &PreVote,
+    body: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    let (_, theirs) =
+        parse_prevote(body).ok_or_else(|| TransportError("malformed pre-vote".into()))?;
+    // Copied out at once: a second read of the metrics while one is held
+    // can deadlock (see the leader watch in `run`).
+    let (leads, ack_ms, mine) = {
+        let m = node.raft.metrics();
+        let b = m.borrow();
+        (
+            b.current_leader == Some(node.id),
+            b.millis_since_quorum_ack,
+            b.last_log_index,
+        )
+    };
+    let lease_ms = pv.lease.as_millis() as u64;
+    let quiet = if leads {
+        std::time::Duration::MAX
+    } else {
+        pv.quiet()
+    };
+    let ok = grants(
+        leads && ack_ms.is_some_and(|ms| ms < lease_ms),
+        quiet,
+        pv.lease,
+        mine,
+        theirs,
+    );
+    if !ok {
+        pv.counts.refused.fetch_add(1, Relaxed);
+    }
+    Ok(vec![u8::from(ok)])
+}
+
+/// A random time within the election timeouts, so that members which
+/// lost the leader together don't all ask at once.
+fn jitter((lo, hi): (u64, u64)) -> std::time::Duration {
+    let mut r = [0u8; 8];
+    // SAFETY: getrandom writes at most 8 bytes into `r`.
+    unsafe { libc::getrandom(r.as_mut_ptr() as *mut libc::c_void, 8, 0) };
+    std::time::Duration::from_millis(lo + u64::from_le_bytes(r) % (hi - lo + 1))
+}
+
+/// How long a member waits for the others' answers before it counts them.
+const PREVOTE_ANSWER: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Calls an election once this member has heard no leader for a lease
+/// and an election timeout, as openraft would, but only when a majority
+/// agrees (I508). A member from before this answers `unknown request`:
+/// it counts as agreeing, as it would have voted.
+async fn elect_when_agreed(
+    node: Arc<ClusterNode<MapSchema>>,
+    pv: Arc<PreVote>,
+    tcp: Arc<Tcp>,
+    settings: RaftSettings,
+) {
+    let tick = std::time::Duration::from_millis(settings.heartbeat_ms);
+    let mut wait = pv.lease + jitter(settings.election_ms);
+    let mut since = std::time::Instant::now();
+    let mut holding = false;
+    loop {
+        tokio::time::sleep(tick).await;
+        let (leads, voters, last_log, term) = {
+            let m = node.raft.metrics();
+            let b = m.borrow();
+            let membership = b.membership_config.membership();
+            let voters: Vec<(RaftId, Option<String>)> = membership
+                .voter_ids()
+                .map(|id| {
+                    let addr = membership
+                        .get_node(&id)
+                        .map(|n| split_node(&n.addr).0.to_string());
+                    (id, addr)
+                })
+                .collect();
+            (
+                b.current_leader == Some(node.id),
+                voters,
+                b.last_log_index,
+                b.current_term,
+            )
+        };
+        if leads || !voters.iter().any(|(id, _)| *id == node.id) {
+            holding = false;
+            since = std::time::Instant::now();
+            continue;
+        }
+        if voters.len() == 1 {
+            let _ = node.raft.trigger().elect().await;
+            continue;
+        }
+        let quiet = pv.quiet().min(since.elapsed());
+        if quiet < wait {
+            continue;
+        }
+        since = std::time::Instant::now();
+        wait = pv.lease + jitter(settings.election_ms);
+        let body = prevote_body(node.id, last_log);
+        let asks = voters
+            .iter()
+            .filter(|(id, _)| *id != node.id)
+            .map(|(id, addr)| {
+                let (tcp, body, id, addr) = (tcp.clone(), body.clone(), *id, addr.clone());
+                async move {
+                    let Some(addr) = addr else {
+                        return (id, false);
+                    };
+                    let r =
+                        tokio::time::timeout(PREVOTE_ANSWER, tcp.request(&addr, PREVOTE, &body))
+                            .await;
+                    let yes = match r {
+                        Ok(Ok(b)) => b == [1],
+                        Ok(Err(e)) => e.0.contains("unknown request"),
+                        Err(_) => false,
+                    };
+                    (id, yes)
+                }
+            });
+        let answers = futures_util::future::join_all(asks).await;
+        let agreed = 1 + answers.iter().filter(|(_, yes)| *yes).count();
+        let need = voters.len() / 2 + 1;
+        if agreed >= need {
+            pv.counts.called.fetch_add(1, Relaxed);
+            holding = false;
+            eprintln!(
+                "hyperstor-meta: no leader heard for {} ms; {agreed} of {} members agree: calling an election (term {term})",
+                quiet.as_millis(),
+                voters.len()
+            );
+            let _ = node.raft.trigger().elect().await;
+        } else {
+            pv.counts.held_back.fetch_add(1, Relaxed);
+            if !holding {
+                let still: Vec<String> = answers
+                    .iter()
+                    .filter(|(_, yes)| !*yes)
+                    .map(|(id, _)| id.to_string())
+                    .collect();
+                eprintln!(
+                    "hyperstor-meta: no leader heard for {} ms, but members {} still hear one or didn't answer: not calling an election (term {term})",
+                    quiet.as_millis(),
+                    still.join(", ")
+                );
+            }
+            holding = true;
+        }
+    }
+}
+
 /// Raft timing for the map service. No lease is renewed while there is no
 /// leader, and leases are short (D48), so elections must be too: a dead
-/// leader is replaced within about half a lease.
+/// leader is replaced within about half a lease. A member calls an
+/// election only once a majority has heard no leader for 400 ms
+/// ([`elect_when_agreed`], I508), so a dead leader is replaced after 600
+/// to 800 ms and the election itself; one slow member deposes no one.
 pub fn settings() -> RaftSettings {
     RaftSettings {
         heartbeat_ms: 50,
@@ -1033,6 +1347,55 @@ mod tests {
 
     /// Members refuse each other's certificates once revoked (D56), and
     /// any that isn't a `meta` of this cluster.
+    /// A member agrees to another's election only when it leads no
+    /// quorum, has heard no leader for a lease, and its log is no longer
+    /// (I508).
+    #[test]
+    fn a_member_agrees_to_an_election_only_when_it_hears_no_leader() {
+        use std::time::Duration as D;
+        let lease = D::from_millis(400);
+        // No leader heard for a lease, logs alike or the candidate's longer.
+        assert!(grants(
+            false,
+            D::from_millis(400),
+            lease,
+            Some(10),
+            Some(10)
+        ));
+        assert!(grants(false, D::from_secs(9), lease, Some(10), Some(12)));
+        assert!(grants(false, D::MAX, lease, None, None));
+        // A leader heard within the lease: refused, as a restarted or a
+        // stalled member would ask.
+        assert!(!grants(
+            false,
+            D::from_millis(120),
+            lease,
+            Some(10),
+            Some(10)
+        ));
+        // A leader whose quorum answered within the lease.
+        assert!(!grants(true, D::MAX, lease, Some(10), Some(10)));
+        // A candidate behind this member's log.
+        assert!(!grants(false, D::from_secs(9), lease, Some(10), Some(9)));
+        assert!(!grants(false, D::from_secs(9), lease, Some(10), None));
+        // The ask's encoding.
+        for last in [None, Some(0), Some(41_241)] {
+            assert_eq!(parse_prevote(&prevote_body(3, last)), Some((3, last)));
+        }
+        assert_eq!(parse_prevote(&[1, 2, 3]), None);
+        let mut long = prevote_body(3, None);
+        long.push(0);
+        assert_eq!(parse_prevote(&long), None);
+        // Jitter stays within the election timeouts.
+        for _ in 0..100 {
+            let j = jitter((200, 400));
+            assert!(
+                j >= D::from_millis(200) && j <= D::from_millis(400),
+                "{j:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_change_of_leader_is_recorded_once_by_each_side() {
         assert_eq!(

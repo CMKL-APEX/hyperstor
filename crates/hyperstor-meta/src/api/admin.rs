@@ -1318,7 +1318,7 @@ fn members_pb(m: &crate::replica::Members) -> Vec<pb::Member> {
 }
 
 impl Api {
-    fn member_ops(
+    pub(super) fn member_ops(
         &self,
     ) -> Result<&tokio::sync::mpsc::UnboundedSender<crate::replica::MemberOp>, ConnectError> {
         self.signing()?.0.members.as_ref().ok_or_else(|| {
