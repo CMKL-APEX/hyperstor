@@ -1386,3 +1386,114 @@ fn a_storage_host_is_promoted_and_a_member_demoted() {
         "nothing changed"
     );
 }
+
+/// D456: a joined storage host is pointed at another of a member's API
+/// addresses (D455) with `--api` and `--map`, without a token: its node
+/// uses them and keeps them across runs, instead of following the
+/// members; `--api ""` goes back to following. Refused on a member and
+/// on a host that hasn't joined.
+#[test]
+fn a_joined_storage_host_is_given_its_api_addresses() {
+    let _one = one_at_a_time();
+    let s = Scratch::new("joinapi");
+    let base = free_ports(8);
+    let (api_port, map_port) = (base, base + 1);
+    let file = s.path("cluster.txt");
+    std::fs::write(
+        &file,
+        "cluster 12\npool 1 vol replicated size 1 min 1 pgs 8 domain host\n",
+    )
+    .unwrap();
+    let meta_root = s.path("meta-host");
+    link_binaries(&meta_root);
+    let meta_data = s.path("meta-data");
+    std::fs::create_dir_all(&meta_data).unwrap();
+    let map = format!("127.0.0.1:{map_port}");
+    install(
+        &meta_root,
+        &[
+            "--cluster",
+            file.to_str().unwrap(),
+            "--role",
+            "meta",
+            "--map",
+            &map,
+            "--api-port",
+            &api_port.to_string(),
+            "--api-addresses",
+            "127.0.0.2",
+            "--data-dir",
+            meta_data.to_str().unwrap(),
+        ],
+    );
+    let bin = meta_root.join("usr/local/bin");
+    let pki = meta_root.join("etc/hyperstor/pki");
+    let api = format!("127.0.0.1:{api_port}");
+    let more = format!("127.0.0.2:{api_port}");
+    let mut procs = Procs::default();
+    procs.0.push(start(
+        &bin.join("hyperstor-meta"),
+        env_args(&meta_root, s.run(), "meta.env"),
+        s.path("meta.log"),
+    ));
+    wait_api(&bin, &api, &pki);
+
+    // A member takes --api-addresses, not --api.
+    let r = install_cmd(&meta_root, "install", &["--api", &more]);
+    assert_eq!(r.code, 1, "{}", r.out);
+    assert!(r.has("--api-addresses"), "{}", r.out);
+    // A host that hasn't joined has nothing to point.
+    let fresh = s.path("fresh");
+    link_binaries(&fresh);
+    let r = install_cmd(
+        &fresh,
+        "install",
+        &["--role", "storage", "--join", &api, "--api", &more],
+    );
+    assert_eq!(r.code, 1, "{}", r.out);
+    assert!(r.has("join first"), "{}", r.out);
+
+    let t = token(&bin, &api, &pki, &s, "node", &[]);
+    let root = s.path("host-0");
+    join_storage(&root, &s.path("data-0"), &api, &t, base + 2, 1, base + 3).ok();
+    let env_of = || std::fs::read_to_string(root.join("etc/hyperstor/node-0.env")).unwrap();
+    assert!(env_of().contains(&format!("--api {api}")), "{}", env_of());
+
+    // --map alone would be followed over: refused.
+    let r = install_cmd(&root, "install", &["--map", &map]);
+    assert_eq!(r.code, 1, "{}", r.out);
+    assert!(r.has("needs --api"), "{}", r.out);
+
+    // Pointed at the member's other address, with no token.
+    let r = install(&root, &["--api", &more, "--map", &map]);
+    assert!(r.has("as given"), "{}", r.out);
+    let env = env_of();
+    assert!(
+        env.contains(&format!("--api {more} ")) && env.contains(&format!("--meta {map} ")),
+        "{env}"
+    );
+    let conf = std::fs::read_to_string(root.join("etc/hyperstor/install.conf")).unwrap();
+    assert!(conf.contains(&format!("api = {more}")), "{conf}");
+    procs.0.push(start(
+        &root.join("usr/local/bin/hyperstord"),
+        env_args(&root, s.run(), "node-0.env"),
+        s.path("node-0.log"),
+    ));
+    let r = ctl(&bin, &api, &pki, &["status", "--wait", "30"]).ok();
+    assert!(r.has("nodes   1 up of 1"), "{}", r.out);
+
+    // A later run keeps them: the members' addresses aren't followed.
+    let r = install(&root, &[]);
+    assert!(!r.has("The map service's members are now"), "{}", r.out);
+    assert_eq!(env_of(), env);
+
+    // Back to following the members, through the address given last.
+    let r = install(&root, &["--api", ""]);
+    assert!(r.has("Following the map service's members"), "{}", r.out);
+    assert!(
+        !std::fs::read_to_string(root.join("etc/hyperstor/install.conf"))
+            .unwrap()
+            .contains("\napi = "),
+    );
+    assert!(env_of().contains(&format!("--api {more},")), "{}", env_of());
+}
