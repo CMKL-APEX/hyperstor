@@ -675,6 +675,8 @@ tests = [
     "manage::the_api_is_served_on_the_addresses_asked_for",
     "meta_group::redirects_name_the_leaders_address_on_the_callers_network",
     "hyperstor_meta::member_maps::tests::the_leaders_address_on_the_callers_network_is_picked",
+    "hyperstor_install::tests::a_joined_storage_host_uses_the_api_given",
+    "join::a_joined_storage_host_is_given_its_api_addresses",
 ]
 
 [[milestone.item]]
