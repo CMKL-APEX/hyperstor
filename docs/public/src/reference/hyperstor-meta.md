@@ -3,12 +3,12 @@
 The map service. See [The map service](../admin-guide/map-service.md).
 
 ```text
-usage: hyperstor-meta --listen ADDR --cluster FILE [--data DIR] [--id N] [--member N=RAFT/MAP ...] [--api ADDR[,ADDR...]] [--api-tls DIR] [--api-socket PATH] [--ca DIR] [--backup-dir DIR] [--backup-every SECS] [--backup-keep N] [--restore FILE] [--force-alone CLUSTER_ID] [--lease-ms L] [--down-after-ms N] [--down-out-secs S]
+usage: hyperstor-meta --listen ADDR[,ADDR...] --cluster FILE [--data DIR] [--id N] [--member N=RAFT/MAP ...] [--api ADDR[,ADDR...]] [--api-tls DIR] [--api-socket PATH] [--ca DIR] [--backup-dir DIR] [--backup-every SECS] [--backup-keep N] [--restore FILE] [--force-alone CLUSTER_ID] [--lease-ms L] [--down-after-ms N] [--down-out-secs S]
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--listen ADDR` | required | `IP:PORT` to serve on; storage nodes and clients connect here |
+| `--listen ADDR[,ADDR...]` | required | `IP:PORT` to serve the map service on, or several. Storage nodes and clients connect here. The first is the member's own, the address Raft records. The rest are recorded in the replicated store when the member leads, so a member that isn't the leader redirects a caller to the leader's address on the caller's network (a network of the cluster file); otherwise to the leader's own (`hyperstor-install --api-addresses` adds them) |
 | `--cluster FILE` | required | The [cluster file](cluster-file.md). With `--data`, it seeds the map the first time; later starts add the nodes, devices and pools it has that the map lacks, and change nothing else |
 | `--data DIR` | off | Keep the map in a replicated store in `DIR`, so it survives restarts. Without `--member`, this member is a group of one |
 | `--id N` | 1 | This member's number in the `--member` list |

@@ -1,4 +1,4 @@
-//! `hyperstor-meta --listen ADDR --cluster FILE [--data DIR] [--id N] [--member N=RAFT/MAP ...] [--api ADDR[,ADDR...]] [--api-tls DIR] [--api-socket PATH] [--ca DIR] [--backup-dir DIR] [--backup-every SECS] [--backup-keep N] [--restore FILE] [--force-alone CLUSTER_ID] [--lease-ms L] [--down-after-ms N] [--down-out-secs S]`
+//! `hyperstor-meta --listen ADDR[,ADDR...] --cluster FILE [--data DIR] [--id N] [--member N=RAFT/MAP ...] [--api ADDR[,ADDR...]] [--api-tls DIR] [--api-socket PATH] [--ca DIR] [--backup-dir DIR] [--backup-every SECS] [--backup-keep N] [--restore FILE] [--force-alone CLUSTER_ID] [--lease-ms L] [--down-after-ms N] [--down-out-secs S]`
 //!
 //! Serves the cluster map described by FILE (see
 //! `hyperstor_meta::parse_cluster`), grants map leases of L ms (default
@@ -61,7 +61,7 @@ fn main() {
     };
     let usage = || -> ! {
         eprintln!(
-            "usage: hyperstor-meta --listen ADDR --cluster FILE [--data DIR] [--id N] [--member N=RAFT/MAP ...] [--api ADDR[,ADDR...]] [--api-tls DIR] [--api-socket PATH] [--ca DIR] [--backup-dir DIR] [--backup-every SECS] [--backup-keep N] [--restore FILE] [--force-alone CLUSTER_ID] [--lease-ms L] [--down-after-ms N] [--down-out-secs S]"
+            "usage: hyperstor-meta --listen ADDR[,ADDR...] --cluster FILE [--data DIR] [--id N] [--member N=RAFT/MAP ...] [--api ADDR[,ADDR...]] [--api-tls DIR] [--api-socket PATH] [--ca DIR] [--backup-dir DIR] [--backup-every SECS] [--backup-keep N] [--restore FILE] [--force-alone CLUSTER_ID] [--lease-ms L] [--down-after-ms N] [--down-out-secs S]"
         );
         std::process::exit(2)
     };
@@ -97,10 +97,16 @@ fn main() {
         map.pgs.len(),
         map.epoch
     );
-    let addr: std::net::SocketAddr = listen.parse().unwrap_or_else(|_| {
-        eprintln!("--listen: not an address: {listen}");
-        std::process::exit(2)
+    // One address, or several (D457): the first is the member's own,
+    // the one Raft records; the map is served the same on each.
+    let mut listens = listen.split(',').map(|a| {
+        a.parse::<std::net::SocketAddr>().unwrap_or_else(|_| {
+            eprintln!("--listen: not an address: {a}");
+            std::process::exit(2)
+        })
     });
+    let addr = listens.next().expect("split gives one");
+    let listen_more: Vec<std::net::SocketAddr> = listens.collect();
     // Bound before anything starts, so a taken port fails at once.
     // One address, or several (D455): the first is the one the API is
     // advertised at; each is served the same.
@@ -411,10 +417,14 @@ fn main() {
         };
     }
     hyperstor_reactor::block_on(async move {
-        let l = hyperstor_reactor::net::TcpListener::bind(addr).unwrap_or_else(|e| {
-            eprintln!("--listen {addr}: {e}");
-            std::process::exit(1)
-        });
+        let bind = |a: std::net::SocketAddr| {
+            hyperstor_reactor::net::TcpListener::bind(a).unwrap_or_else(|e| {
+                eprintln!("--listen {a}: {e}");
+                std::process::exit(1)
+            })
+        };
+        let l = bind(addr);
+        let more: Vec<_> = listen_more.iter().map(|a| bind(*a)).collect();
         // The cluster's settings, the trash's among them (D54): in the
         // replicated store when there is one, else the defaults.
         let mut settings: Option<std::sync::Arc<hyperstor_meta::settings::Settings>> = None;
@@ -442,6 +452,7 @@ fn main() {
                 );
                 meta.keep_scrubs(r.db.clone());
                 meta.keep_timestamps(r.db.clone());
+                meta.keep_map_addresses(r.db.clone(), addr, listen_more.clone());
                 hyperstor_reactor::spawn(meta.clone().follow(from_raft));
                 settings = Some(std::sync::Arc::new(
                     hyperstor_meta::settings::Settings::new(r.db.clone()),
@@ -523,6 +534,13 @@ fn main() {
                     api, api_more, socket, tx, addr, tls, signing, store, every,
                 );
             });
+        }
+        if !listen_more.is_empty() {
+            let on: Vec<String> = listen_more.iter().map(|a| a.to_string()).collect();
+            eprintln!("hyperstor-meta: the map service also on {}", on.join(", "));
+        }
+        for l in more {
+            hyperstor_reactor::spawn(hyperstor_meta::serve(l, meta.clone()));
         }
         hyperstor_meta::serve(l, meta).await
     });
