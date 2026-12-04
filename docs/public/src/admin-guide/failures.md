@@ -134,6 +134,12 @@ for its device (`--read-timeout-ms`) is served from another copy, and
 counted in `hyperstor_read_timeouts_total`; three in a row fail the
 device the same way (`3 reads in a row took over 2000 ms`).
 
+Any other error that stops a device's commits fails it too, for example
+damaged index pages (`Corrupt`). The node logs the first one with its
+text and kind (`device D failed: … (Corrupt(…))`). Before December
+2026, only I/O errors were logged that way, and other failures showed
+only `shard failed earlier and must be reopened`.
+
 If the device is broken, replace it, format the new one (a block device
 with `hyperstor-install format-device`; a file is formatted by the node)
 and start the node again, then bring it back in with `hsctl in
@@ -146,7 +152,11 @@ Past the `full` threshold (95 % by default) a device refuses new data,
 and its pools are `full`: new volumes, clones and snapshots in them are
 refused. Overwrites, deletes and discards still work, so space can
 always be freed. A VM's disk holds a write refused for space for up to a
-minute before the guest sees an I/O error. See
+minute before the guest sees an I/O error. A device with the on-device
+index also refuses a write when it hasn't the free space for the index
+pages the write needs, and goes on serving; it used to fail the whole
+device. On such a device, a delete also needs a few index pages, so free
+space before the device is completely full. See
 [Full devices](pools-and-devices.md#full-devices).
 
 ## Cache pools

@@ -1798,8 +1798,13 @@ impl ShardState {
                 }
             }
             Err(e) => {
-                if matches!(e, EngineError::Io(_) | EngineError::Poisoned) && !self.failed.get() {
-                    eprintln!("hyperstord: device {} failed: {e}", self.me);
+                // Every error a commit ends with fails the shard (it is
+                // poisoned), whatever its kind: a tree's NoSpace or Corrupt
+                // as much as an I/O error. Each is logged, the first with
+                // what it was: only "failed earlier" was logged when the
+                // first was neither I/O nor that (2026-12-04, I513).
+                if !self.failed.get() {
+                    eprintln!("hyperstord: device {} failed: {e} ({e:?})", self.me);
                     self.failed.set(true);
                 }
                 for tx in txs {

@@ -2477,3 +2477,152 @@ fn a_format_4_device_converts_to_format_5() {
     let (_, mut again) = convert_to_tree(&d).unwrap();
     check(&again.pop().unwrap());
 }
+
+/// A backfill push replaces an object whole (`Delete`, then its data and
+/// keys). Deleting an object whose key-value table fills many leaves
+/// rewrites each of them, though the round's reserve of tree pages is
+/// sized from what the list writes; each shape here commits and leaves
+/// the shard usable, on formats 4 and 5 (checked for the pilot's failed
+/// devices, 2026-12-04, I513).
+#[test]
+fn deleting_large_objects_on_the_tree_stays_within_the_reserve() {
+    for features in [format_4(), Features::with_tree()] {
+        let (_d, mut sh) = dev_with(400_000, features);
+        let k = key("table");
+        let n = 40_000u32;
+        for start in (0..n).step_by(2000) {
+            let ops = (start..start + 2000)
+                .map(|i| {
+                    Op::KvPut(
+                        format!("entry-{i:08}").into_bytes(),
+                        vec![(i % 251) as u8; 200],
+                    )
+                })
+                .collect();
+            one(&mut sh, k.clone(), ops).unwrap();
+        }
+        let blocks = key("blocks");
+        one(
+            &mut sh,
+            blocks.clone(),
+            vec![Op::Write {
+                off: 0,
+                data: block(3, 16_384).into(),
+                crcs: None,
+            }],
+        )
+        .unwrap();
+        sh.checkpoint().unwrap();
+        // A push of each: the old copy deleted, the new one written.
+        let push = |k: &ObjKey, ops: Vec<Op>| OpList {
+            key: k.clone(),
+            ops,
+        };
+        let mut kv: Vec<Op> = vec![Op::Delete];
+        kv.extend((0..100u32).map(|i| Op::KvPut(format!("new-{i}").into_bytes(), vec![1; 100])));
+        let r = sh.commit(vec![
+            push(&k, kv),
+            push(
+                &blocks,
+                vec![
+                    Op::Delete,
+                    Op::Write {
+                        off: 0,
+                        data: block(4, 8).into(),
+                        crcs: None,
+                    },
+                ],
+            ),
+            push(
+                &key("other"),
+                vec![Op::KvDelRange(Vec::new(), vec![0xff; 8])],
+            ),
+        ]);
+        let r = r.unwrap_or_else(|e| panic!("{features:?}: the shard failed: {e}"));
+        assert!(r.iter().all(|x| x.is_ok()), "{features:?}: {r:?}");
+        one(
+            &mut sh,
+            key("after"),
+            vec![Op::KvPut(b"a".to_vec(), b"b".to_vec())],
+        )
+        .unwrap();
+        sh.check_tree_space().unwrap();
+    }
+}
+
+/// I513: a list that needs more tree pages than the device has free is
+/// refused (`NoSpace`), and the shard stays up: it reads, commits what fits
+/// and opens again. It used to fail the shard, which took every PG on the
+/// device down.
+#[test]
+fn a_full_tree_device_refuses_the_list_not_the_shard() {
+    for features in [format_4(), Features::with_tree()] {
+        let (d, mut sh) = dev_with(60_000, features);
+        let k = key("kept");
+        one(
+            &mut sh,
+            k.clone(),
+            vec![Op::KvPut(b"a".to_vec(), b"b".to_vec())],
+        )
+        .unwrap();
+        // Fill the data space until writes are refused, in large writes
+        // and then single blocks.
+        let mut i = 0;
+        let mut size = 256;
+        loop {
+            let w = Op::Write {
+                off: 0,
+                data: block(5, size).into(),
+                crcs: None,
+            };
+            match sh.commit(vec![OpList {
+                key: key(&format!("fill{i}")),
+                ops: vec![w],
+            }]) {
+                Ok(mut r) => {
+                    if r.pop().unwrap().is_err() {
+                        if size == 1 {
+                            break;
+                        }
+                        size = 1;
+                    }
+                }
+                Err(e) => panic!("{features:?}: the shard failed while filling: {e}"),
+            }
+            i += 1;
+            assert!(i < 100_000, "never full");
+        }
+        let free = sh.stats().free_blocks;
+        eprintln!("{features:?}: {free} blocks free, {i} writes");
+        // A value of 2 MiB needs more tree pages than the reserve holds and
+        // the device has free.
+        let r = sh
+            .commit(vec![
+                OpList {
+                    key: key("big"),
+                    ops: vec![Op::KvPut(b"v".to_vec(), vec![7; 2 << 20])],
+                },
+                OpList {
+                    key: k.clone(),
+                    ops: vec![Op::RmAttr(b"none".to_vec())],
+                },
+            ])
+            .unwrap_or_else(|e| panic!("{features:?}: the shard failed: {e}"));
+        assert!(matches!(r[0], Err(OpError::NoSpace)), "{features:?}: {r:?}");
+        assert_eq!(
+            sh.kv_get(&k, b"a"),
+            Some(&b"b"[..]),
+            "{features:?}: still reads"
+        );
+        // Room again: the device takes writes as before.
+        one(&mut sh, key("fill0"), vec![Op::Delete])
+            .unwrap_or_else(|e| panic!("{features:?}: {e:?}"));
+        drop(sh);
+        let sh = reopen(&d);
+        assert_eq!(
+            sh.kv_get(&k, b"a"),
+            Some(&b"b"[..]),
+            "{features:?}: after reopening"
+        );
+    }
+}

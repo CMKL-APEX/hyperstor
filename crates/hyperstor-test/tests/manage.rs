@@ -2607,3 +2607,29 @@ fn a_scrub_started_now_finishes_as_an_operation() {
     c.ctl(&["scrub", "status", "--deep"]).expect(2);
     c.ctl(&["scrub", "start"]).expect(2);
 }
+
+/// D455: `hyperstor-install --api-addresses` serves the cluster API on more
+/// addresses, each named in its certificate, so a client on another
+/// network reaches it there over mutual TLS; an address not asked for
+/// isn't served.
+#[test]
+fn the_api_is_served_on_the_addresses_asked_for() {
+    let c = Cluster::all_in_one_with("apiaddrs", 3, &["--api-addresses", "127.0.0.2"]);
+    let port = c.api.rsplit_once(':').unwrap().1.to_string();
+    let env = std::fs::read_to_string(c.root.join("etc/hyperstor/meta.env")).unwrap();
+    assert!(
+        env.contains(&format!("--api 127.0.0.1:{port},127.0.0.2:{port} ")),
+        "{env}"
+    );
+    assert!(
+        c.meta_log().contains(&format!("127.0.0.2:{port}")),
+        "{}",
+        c.meta_log()
+    );
+    let at = |addr: &str| ctl_at(&c.bin, &format!("{addr}:{port}"), &c.pki(), &["status"]);
+    let other = at("127.0.0.2");
+    assert!(other.has("health"), "{}", other.out);
+    assert!(at("127.0.0.1").has("health"));
+    // Not asked for: nothing listens there.
+    assert_ne!(at("127.0.0.3").code, 0);
+}

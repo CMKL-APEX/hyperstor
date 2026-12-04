@@ -1,4 +1,4 @@
-//! `hyperstor-meta --listen ADDR --cluster FILE [--data DIR] [--id N] [--member N=RAFT/MAP ...] [--api ADDR] [--api-tls DIR] [--api-socket PATH] [--ca DIR] [--backup-dir DIR] [--backup-every SECS] [--backup-keep N] [--restore FILE] [--force-alone CLUSTER_ID] [--lease-ms L] [--down-after-ms N] [--down-out-secs S]`
+//! `hyperstor-meta --listen ADDR --cluster FILE [--data DIR] [--id N] [--member N=RAFT/MAP ...] [--api ADDR[,ADDR...]] [--api-tls DIR] [--api-socket PATH] [--ca DIR] [--backup-dir DIR] [--backup-every SECS] [--backup-keep N] [--restore FILE] [--force-alone CLUSTER_ID] [--lease-ms L] [--down-after-ms N] [--down-out-secs S]`
 //!
 //! Serves the cluster map described by FILE (see
 //! `hyperstor_meta::parse_cluster`), grants map leases of L ms (default
@@ -8,7 +8,7 @@
 //! down for S seconds (default 600) has its devices marked out, so its
 //! PGs are placed elsewhere; they are marked in when it returns
 //! (07-placement.md §5.3). With
-//! `--api ADDR`, also serves the cluster API (`hyperstor.v1`;
+//! `--api ADDR[,ADDR...]`, also serves the cluster API (`hyperstor.v1`;
 //! spec/19-administration.md §23.5) there: over mutual TLS with
 //! `--api-tls DIR` (`api.crt`, `api.key`, `root.crt`; §23.8), else plain
 //! HTTP for loopback and tests. `--api-socket PATH` also serves it on a
@@ -61,7 +61,7 @@ fn main() {
     };
     let usage = || -> ! {
         eprintln!(
-            "usage: hyperstor-meta --listen ADDR --cluster FILE [--data DIR] [--id N] [--member N=RAFT/MAP ...] [--api ADDR] [--api-tls DIR] [--api-socket PATH] [--ca DIR] [--backup-dir DIR] [--backup-every SECS] [--backup-keep N] [--restore FILE] [--force-alone CLUSTER_ID] [--lease-ms L] [--down-after-ms N] [--down-out-secs S]"
+            "usage: hyperstor-meta --listen ADDR --cluster FILE [--data DIR] [--id N] [--member N=RAFT/MAP ...] [--api ADDR[,ADDR...]] [--api-tls DIR] [--api-socket PATH] [--ca DIR] [--backup-dir DIR] [--backup-every SECS] [--backup-keep N] [--restore FILE] [--force-alone CLUSTER_ID] [--lease-ms L] [--down-after-ms N] [--down-out-secs S]"
         );
         std::process::exit(2)
     };
@@ -102,11 +102,19 @@ fn main() {
         std::process::exit(2)
     });
     // Bound before anything starts, so a taken port fails at once.
-    let api = get("--api").map(|a| {
-        std::net::TcpListener::bind(&a).unwrap_or_else(|e| {
-            eprintln!("--api {a}: {e}");
-            std::process::exit(1)
-        })
+    // One address, or several (D455): the first is the one the API is
+    // advertised at; each is served the same.
+    let mut api_more = Vec::new();
+    let api = get("--api").map(|list| {
+        let mut bound = list.split(',').map(|a| {
+            std::net::TcpListener::bind(a).unwrap_or_else(|e| {
+                eprintln!("--api {a}: {e}");
+                std::process::exit(1)
+            })
+        });
+        let first = bound.next().expect("split gives one");
+        api_more = bound.collect();
+        first
     });
     let tls = get("--api-tls").map(|d| {
         hyperstor_meta::api::tls_from_dir(std::path::Path::new(&d), map.cluster_id).unwrap_or_else(
@@ -506,11 +514,14 @@ fn main() {
                         hyperstor_reactor::time::sleep(Duration::from_millis(20)).await;
                     }
                 }
-                eprintln!(
-                    "hyperstor-meta: cluster API on {}",
-                    api.local_addr().expect("address")
+                let on: Vec<String> = std::iter::once(&api)
+                    .chain(&api_more)
+                    .map(|l| l.local_addr().expect("address").to_string())
+                    .collect();
+                eprintln!("hyperstor-meta: cluster API on {}", on.join(", "));
+                hyperstor_meta::api::spawn(
+                    api, api_more, socket, tx, addr, tls, signing, store, every,
                 );
-                hyperstor_meta::api::spawn(api, socket, tx, addr, tls, signing, store, every);
             });
         }
         hyperstor_meta::serve(l, meta).await

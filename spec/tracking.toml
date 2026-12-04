@@ -671,6 +671,8 @@ tests = [
     "hyperstor_vhost::numa::tests::the_first_cpu_of_each_node_with_cpus_is_the_default",
     "hyperstor_vhost::numa::tests::cpu_lists_parse_and_bad_ones_say_why",
     "hyperstor_install::tests::vhost_reactors_run_on_the_cpus_glidex_reserves",
+    "hyperstor_install::tests::the_api_is_served_on_more_addresses_when_asked",
+    "manage::the_api_is_served_on_the_addresses_asked_for",
 ]
 
 [[milestone.item]]
@@ -1899,6 +1901,8 @@ tests = [
     "engine::a_small_index_cache_evicts_and_checkpoints_and_loses_nothing",
     "hyperstor_engine::shard::tests::the_index_cache_is_sized_from_the_data",
     "hyperstor_install::tests::the_index_cache_is_passed_to_each_node_and_kept",
+    "engine::deleting_large_objects_on_the_tree_stays_within_the_reserve",
+    "engine::a_full_tree_device_refuses_the_list_not_the_shard",
     "hyperstor_engine::tree::pool::tests::pages_being_written_are_not_evicted_until_written",
     "hyperstor_map::port_tests::devices_to_convert_to_the_tree_travel_only_while_asked",
     "hyperstor_meta::tests::devices_convert_to_the_tree_until_they_report_format_6",

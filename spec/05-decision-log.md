@@ -2129,11 +2129,11 @@ and every write updating hashes up to the root).
 
 | # | Point | Answer | Result |
 |---|---|---|---|
-| 392 | A (recommended), B or C: A closes the one gap pages' own checksums leave, an older page of the same shard where a newer write was lost, for 4 bytes a link and no extra I/O; B only speeds comparisons; C costs index cache and write throughput for a threat we don't plan for | A; and hold D451's L3, the pilot's conversion to format 5, so its devices convert once, to 6 | D452; I513 |
+| 392 | A (recommended), B or C: A closes the one gap pages' own checksums leave, an older page of the same shard where a newer write was lost, for 4 bytes a link and no extra I/O; B only speeds comparisons; C costs index cache and write throughput for a threat we don't plan for | A; and hold D451's L3, the pilot's conversion to format 5, so its devices convert once, to 6 | D452; I515 |
 
 ## The on-device index: what deep scrub does with a damaged page (2026-12-04)
 
-Asked after format 6 was built (I513): deep scrub failed the shard for
+Asked after format 6 was built (I515): deep scrub failed the shard for
 any index page it found damaged or stale, even one the node still held
 in its page cache as the tree names it.
 
