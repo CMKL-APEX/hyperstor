@@ -992,6 +992,15 @@ impl Service {
         use hyperstor_client::volume::Take;
         let ours =
             |held: &str| held == hyperstor_client::cut_label(label) && label.starts_with("vhost:");
+        // This service's own lease, still timed by the volume's primary: a
+        // primary that restarted, or whose PG's epoch moved, gives a lease
+        // it hadn't seen a fresh `LEASE_EXPIRES`, so during a roll the
+        // take-over's wait for it to run out can end before it does. Tried
+        // again, as an outage is (I510).
+        let own = |e: &ClientError| {
+            matches!(e, ClientError::LeaseHeld { holder, label: held, .. }
+                if *holder == old || ours(held))
+        };
         // Tried again while the cluster can't serve the volume yet, for as
         // long as an outage's I/O is held (D354): the socket listens all
         // the while, so the hypervisor's connection waits in its backlog
@@ -1013,7 +1022,7 @@ impl Service {
             };
             match r {
                 Ok(a) => break a,
-                Err(e) if passing(&e) && std::time::Instant::now() < until => {
+                Err(e) if (passing(&e) || own(&e)) && std::time::Instant::now() < until => {
                     tries += 1;
                     // The first, then about once a minute.
                     if tries == 1 || tries.is_multiple_of(12) {
