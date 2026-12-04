@@ -3626,6 +3626,7 @@ fn keep_endpoints(root: &Path, s: &Settings, p: &mut Plan) {
     if !joined || s.endpoints == "off" {
         for node in &mut p.nodes {
             serve_mapped_endpoints(node, &status);
+            own_networks(node, &networks);
         }
         return;
     }
@@ -3710,6 +3711,28 @@ fn keep_endpoints(root: &Path, s: &Settings, p: &mut Plan) {
                 if !node.networks.contains(&net) {
                     node.networks.push(net);
                 }
+            }
+        }
+        own_networks(node, &networks);
+    }
+}
+
+/// I517 (D215, D289): `node` reaches others on each data network one of its devices'
+/// own addresses is on, too. No endpoint is proposed for such a device
+/// on that network (its address is already there), so without this a
+/// host whose devices sit on a data network got no `--networks` and
+/// dialled peers at their primary addresses, off that network.
+fn own_networks(node: &mut NodePlan, networks: &[hyperstor_fabric::model::Network]) {
+    for a in &node.shards {
+        for n in networks.iter().filter(|n| n.kind.carries_data()) {
+            let on = match &n.matches {
+                hyperstor_fabric::model::NetMatch::Subnet { net, prefix } => {
+                    hyperstor_fabric::model::in_subnet(a.ip(), *net, *prefix)
+                }
+                hyperstor_fabric::model::NetMatch::IbSubnet(_) => false,
+            };
+            if on && !node.networks.contains(&n.name) {
+                node.networks.push(n.name.clone());
             }
         }
     }
@@ -7735,6 +7758,43 @@ mod tests {
         t.apply(&s.save());
         assert_eq!(t.api, s.api);
         assert!(!Settings::defaults().save().contains("api ="));
+    }
+
+    /// I517: a node whose device addresses are on a data network reaches
+    /// others on it, though no endpoint is proposed there; networks it
+    /// has no address on, and control-only ones, aren't added.
+    #[test]
+    fn a_node_on_a_data_network_reaches_others_on_it() {
+        let net = |name: &str, kind: &str, subnet: &str| {
+            hyperstor_fabric::model::Network::from_parts(
+                name,
+                kind,
+                true,
+                &format!("subnet {subnet}"),
+            )
+            .unwrap()
+        };
+        let networks = [
+            net("fast", "data", "10.1.0.0/24"),
+            net("other", "data", "10.2.0.0/24"),
+            net("ctl", "control", "10.1.0.0/16"),
+        ];
+        let mut node = NodePlan {
+            n: 2,
+            shards: vec![
+                "10.1.0.4:9102".parse().unwrap(),
+                "10.1.0.4:9103".parse().unwrap(),
+            ],
+            ids: vec![2002, 2003],
+            paths: vec![None, None],
+            admin: "10.1.0.4:9200".into(),
+            endpoints: Vec::new(),
+            networks: Vec::new(),
+        };
+        own_networks(&mut node, &networks);
+        assert_eq!(node.networks, ["fast"]);
+        own_networks(&mut node, &networks);
+        assert_eq!(node.networks, ["fast"], "once");
     }
 
     /// D455: a member's cluster API is served on more addresses when
