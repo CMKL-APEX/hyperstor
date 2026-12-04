@@ -22,12 +22,15 @@ use std::mem::{offset_of, size_of};
 use std::sync::OnceLock;
 
 pub const IBV_ACCESS_LOCAL_WRITE: c_int = 1;
+pub const IBV_ACCESS_REMOTE_WRITE: c_int = 2;
+pub const IBV_ACCESS_REMOTE_READ: c_int = 4;
 pub const IBV_PORT_ACTIVE: c_uint = 4;
 pub const IBV_LINK_LAYER_INFINIBAND: u8 = 1;
 pub const IBV_QPT_RC: c_uint = 2;
 pub const IBV_QPS_INIT: c_uint = 1;
 pub const IBV_QPS_RTR: c_uint = 2;
 pub const IBV_QPS_RTS: c_uint = 3;
+pub const IBV_QPS_ERR: c_uint = 6;
 pub const IBV_QP_STATE: c_int = 1;
 pub const IBV_QP_ACCESS_FLAGS: c_int = 1 << 3;
 pub const IBV_QP_PKEY_INDEX: c_int = 1 << 4;
@@ -43,10 +46,20 @@ pub const IBV_QP_MIN_RNR_TIMER: c_int = 1 << 15;
 pub const IBV_QP_SQ_PSN: c_int = 1 << 16;
 pub const IBV_QP_MAX_DEST_RD_ATOMIC: c_int = 1 << 17;
 pub const IBV_QP_DEST_QPN: c_int = 1 << 20;
+pub const IBV_WR_RDMA_WRITE: c_uint = 0;
 pub const IBV_WR_SEND: c_uint = 2;
+pub const IBV_WR_RDMA_READ: c_uint = 4;
 pub const IBV_SEND_SIGNALED: c_uint = 2;
 pub const IBV_SEND_INLINE: c_uint = 8;
 pub const IBV_WC_SUCCESS: c_uint = 0;
+/// The other end's queue pair doesn't take such a request.
+pub const IBV_WC_REM_INV_REQ_ERR: c_uint = 9;
+/// The other end's memory isn't registered for it.
+pub const IBV_WC_REM_ACCESS_ERR: c_uint = 10;
+/// The other end didn't answer, however often it was asked.
+pub const IBV_WC_RETRY_EXC_ERR: c_uint = 12;
+/// A queue pair on a shared receive queue has taken its last receive.
+pub const IBV_EVENT_QP_LAST_WQE_REACHED: c_int = 16;
 
 /// A device in the library's list. Opaque.
 #[repr(C)]
@@ -67,7 +80,10 @@ pub struct ibv_context_ops {
     _before: [usize; 11],
     pub poll_cq: unsafe extern "C" fn(*mut ibv_cq, c_int, *mut ibv_wc) -> c_int,
     pub req_notify_cq: unsafe extern "C" fn(*mut ibv_cq, c_int) -> c_int,
-    _between: [usize; 12],
+    _between: [usize; 7],
+    pub post_srq_recv:
+        unsafe extern "C" fn(*mut ibv_srq, *mut ibv_recv_wr, *mut *mut ibv_recv_wr) -> c_int,
+    _then: [usize; 4],
     pub post_send:
         unsafe extern "C" fn(*mut ibv_qp, *mut ibv_send_wr, *mut *mut ibv_send_wr) -> c_int,
     pub post_recv:
@@ -80,6 +96,32 @@ pub struct ibv_context_ops {
 pub struct ibv_context {
     pub device: *mut ibv_device,
     pub ops: ibv_context_ops,
+    pub cmd_fd: c_int,
+    pub async_fd: c_int,
+}
+
+/// The start of `struct ibv_srq`.
+#[repr(C)]
+pub struct ibv_srq {
+    pub context: *mut ibv_context,
+}
+
+/// `struct ibv_srq_init_attr`, with its `struct ibv_srq_attr` in place.
+#[repr(C)]
+pub struct ibv_srq_init_attr {
+    pub srq_context: *mut c_void,
+    pub max_wr: u32,
+    pub max_sge: u32,
+    pub srq_limit: u32,
+}
+
+/// `struct ibv_async_event`: what the event is about (a queue pair, a
+/// completion queue, a shared receive queue or a port number), and its
+/// kind.
+#[repr(C)]
+pub struct ibv_async_event {
+    pub element: *mut c_void,
+    pub event_type: c_int,
 }
 
 #[repr(C)]
@@ -104,7 +146,7 @@ pub struct ibv_qp {
     pub pd: *mut ibv_pd,
     pub send_cq: *mut ibv_cq,
     pub recv_cq: *mut ibv_cq,
-    pub srq: *mut c_void,
+    pub srq: *mut ibv_srq,
     pub handle: u32,
     pub qp_num: u32,
 }
@@ -146,8 +188,9 @@ pub struct ibv_sge {
     pub lkey: u32,
 }
 
-/// `struct ibv_send_wr`; what follows `send_flags` (immediate data and
-/// the unions of other operations) is left zeroed.
+/// `struct ibv_send_wr`; of what follows `send_flags`, only an RDMA
+/// operation's remote address and key are named, and the rest (immediate
+/// data, the unions of other operations) is left zeroed.
 #[repr(C)]
 pub struct ibv_send_wr {
     pub wr_id: u64,
@@ -157,7 +200,9 @@ pub struct ibv_send_wr {
     pub opcode: c_uint,
     pub send_flags: c_uint,
     _imm_data: u32,
-    _unions: [u64; 11],
+    pub remote_addr: u64,
+    pub rkey: u32,
+    _rest: [u32; 19],
 }
 
 #[repr(C)]
@@ -183,7 +228,7 @@ pub struct ibv_qp_init_attr {
     pub qp_context: *mut c_void,
     pub send_cq: *mut ibv_cq,
     pub recv_cq: *mut ibv_cq,
-    pub srq: *mut c_void,
+    pub srq: *mut ibv_srq,
     pub cap: ibv_qp_cap,
     pub qp_type: c_uint,
     pub sq_sig_all: c_int,
@@ -282,9 +327,13 @@ const _: () = {
     assert!(size_of::<ibv_context_ops>() == 256);
     assert!(offset_of!(ibv_context_ops, poll_cq) == 88);
     assert!(offset_of!(ibv_context_ops, req_notify_cq) == 96);
+    assert!(offset_of!(ibv_context_ops, post_srq_recv) == 160);
     assert!(offset_of!(ibv_context_ops, post_send) == 200);
     assert!(offset_of!(ibv_context_ops, post_recv) == 208);
     assert!(offset_of!(ibv_context, ops) == 8);
+    assert!(offset_of!(ibv_context, async_fd) == 268);
+    assert!(size_of::<ibv_srq_init_attr>() == 24 && offset_of!(ibv_srq_init_attr, max_wr) == 8);
+    assert!(size_of::<ibv_async_event>() == 16 && offset_of!(ibv_async_event, event_type) == 8);
     assert!(size_of::<ibv_comp_channel>() == 16 && offset_of!(ibv_comp_channel, fd) == 8);
     assert!(offset_of!(ibv_cq, channel) == 8);
     assert!(offset_of!(ibv_qp, qp_num) == 52);
@@ -293,6 +342,8 @@ const _: () = {
     assert!(offset_of!(ibv_wc, byte_len) == 20 && offset_of!(ibv_wc, qp_num) == 28);
     assert!(size_of::<ibv_sge>() == 16 && offset_of!(ibv_sge, lkey) == 12);
     assert!(size_of::<ibv_send_wr>() == 128 && offset_of!(ibv_send_wr, send_flags) == 32);
+    assert!(offset_of!(ibv_send_wr, remote_addr) == 40 && offset_of!(ibv_send_wr, rkey) == 48);
+    assert!(offset_of!(ibv_qp_init_attr, srq) == 24);
     assert!(size_of::<ibv_recv_wr>() == 32 && offset_of!(ibv_recv_wr, num_sge) == 24);
     assert!(size_of::<ibv_qp_cap>() == 20);
     assert!(size_of::<ibv_qp_init_attr>() == 64);
@@ -337,6 +388,10 @@ pub struct Lib {
     pub create_qp: unsafe extern "C" fn(*mut ibv_pd, *mut ibv_qp_init_attr) -> *mut ibv_qp,
     pub destroy_qp: unsafe extern "C" fn(*mut ibv_qp) -> c_int,
     pub modify_qp: unsafe extern "C" fn(*mut ibv_qp, *mut ibv_qp_attr, c_int) -> c_int,
+    pub create_srq: unsafe extern "C" fn(*mut ibv_pd, *mut ibv_srq_init_attr) -> *mut ibv_srq,
+    pub destroy_srq: unsafe extern "C" fn(*mut ibv_srq) -> c_int,
+    pub get_async_event: unsafe extern "C" fn(*mut ibv_context, *mut ibv_async_event) -> c_int,
+    pub ack_async_event: unsafe extern "C" fn(*mut ibv_async_event),
 }
 
 /// The library, loaded once; None on a host without it, or with one that
@@ -404,6 +459,10 @@ fn load() -> Option<Lib> {
         create_qp: sym!(c"ibv_create_qp"),
         destroy_qp: sym!(c"ibv_destroy_qp"),
         modify_qp: sym!(c"ibv_modify_qp"),
+        create_srq: sym!(c"ibv_create_srq"),
+        destroy_srq: sym!(c"ibv_destroy_srq"),
+        get_async_event: sym!(c"ibv_get_async_event"),
+        ack_async_event: sym!(c"ibv_ack_async_event"),
     })
 }
 
@@ -436,6 +495,22 @@ pub unsafe fn post_recv(
 ) -> c_int {
     // SAFETY: as in `post_send`.
     unsafe { ((*(*qp).context).ops.post_recv)(qp, wr, bad) }
+}
+
+/// `ibv_post_srq_recv`.
+///
+/// # Safety
+/// As the C call: `srq` is a live shared receive queue and `wr` a valid
+/// request whose buffers stay registered until it completes.
+#[inline]
+pub unsafe fn post_srq_recv(
+    srq: *mut ibv_srq,
+    wr: *mut ibv_recv_wr,
+    bad: *mut *mut ibv_recv_wr,
+) -> c_int {
+    // SAFETY: a live queue's context and its table are the library's and
+    // outlive it; the rest is the caller's contract.
+    unsafe { ((*(*srq).context).ops.post_srq_recv)(srq, wr, bad) }
 }
 
 /// `ibv_poll_cq`.

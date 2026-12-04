@@ -69,6 +69,10 @@ pub type Reply = (Msg, Vec<u8>);
 pub struct Frame {
     head: Vec<u8>,
     tail: Option<IoBuf>,
+    /// How large a payload its answer may carry ([`Msg::expects`]): a
+    /// transport that moves payloads into the caller's buffers names
+    /// room for it.
+    expect: usize,
     /// A barrier ([`Frame::barrier`]): told once everything queued before
     /// it is on the socket.
     flushed: Option<OneSender<()>>,
@@ -88,6 +92,7 @@ impl From<Vec<u8>> for Frame {
         Frame {
             head,
             tail: None,
+            expect: 0,
             flushed: None,
         }
     }
@@ -96,7 +101,10 @@ impl From<Vec<u8>> for Frame {
 impl Frame {
     /// A frame with `payload` copied in.
     pub fn new(req: u64, msg: &Msg, payload: &[u8]) -> Frame {
-        encode_frame(req, msg, payload).into()
+        Frame {
+            expect: msg.expects(),
+            ..encode_frame(req, msg, payload).into()
+        }
     }
 
     /// A frame that sends `payload` as it is, unless it is small enough
@@ -122,8 +130,16 @@ impl Frame {
         Frame {
             head: encode_head(req, msg, range.len(), 0),
             tail: Some(buf.slice(range)),
+            expect: msg.expects(),
             flushed: None,
         }
+    }
+
+    /// This frame, with an answer of up to `n` bytes of payload expected.
+    #[cfg(test)]
+    pub(crate) fn expecting(mut self, n: usize) -> Frame {
+        self.expect = n;
+        self
     }
 
     /// No bytes: [`writer`] tells `flushed` once every frame queued
@@ -133,6 +149,7 @@ impl Frame {
         Frame {
             head: Vec::new(),
             tail: None,
+            expect: 0,
             flushed: Some(flushed),
         }
     }
@@ -331,7 +348,9 @@ pub async fn answer_start_tls(
 /// the socket, the session's new transport, which the caller's next
 /// frames come by; whoever calls this starts its writer and sends
 /// nothing more through `tx`. Otherwise `refusal` and None: frames go on
-/// as before.
+/// as before. `bulk`: the caller's `Hello` and this end both speak
+/// [`hyperstor_proto::BULK_VERSION`], so large payloads move by RDMA
+/// reads and writes.
 ///
 /// The caller sends nothing after its request until it has the answer,
 /// and this end's queue pair is connected before the answer leaves, so
@@ -342,9 +361,10 @@ pub async fn answer_start_rdma(
     req: u64,
     theirs: verbs::Params,
     allowed: bool,
+    bulk: bool,
     refusal: Msg,
 ) -> Result<Option<Link>, RpcError> {
-    let made = allowed.then(|| verbs::prepare(s, true)).flatten();
+    let made = allowed.then(|| verbs::prepare(s, true, bulk)).flatten();
     let connected =
         made.and_then(|(pending, mine)| Some((verbs::connect(pending, &theirs).ok()?, mine)));
     let Some((v, mine)) = connected else {
@@ -730,7 +750,8 @@ impl Conn {
             if rdma
                 && version >= hyperstor_proto::RDMA_VERSION
                 && !encrypted
-                && let Some((pending, mine)) = verbs::prepare(&s, false)
+                && let Some((pending, mine)) =
+                    verbs::prepare(&s, false, version >= hyperstor_proto::BULK_VERSION)
             {
                 ask(&mine.ask())
                     .await
@@ -1193,7 +1214,7 @@ mod rdma_tests {
                         detail: "no".into(),
                     };
                     let theirs = verbs::Params::asked(&msg).unwrap();
-                    let moved = answer_start_rdma(&s, &tx, h.req, theirs, agrees, no).await;
+                    let moved = answer_start_rdma(&s, &tx, h.req, theirs, agrees, true, no).await;
                     if let Some(moved) = moved.unwrap() {
                         let (moved_tx, moved_rx) = channel::<Frame>();
                         let out = moved.clone();
@@ -1226,6 +1247,7 @@ mod rdma_tests {
     #[test]
     fn a_data_session_moves_to_rdma_when_both_ends_can() {
         block_on(async {
+            let _port = verbs::probe::PORT.lock();
             let Some((name, port)) = verbs::any_device() else {
                 return eprintln!("skipped: no InfiniBand port that is up on this host");
             };
@@ -1266,6 +1288,7 @@ mod rdma_tests {
     #[test]
     fn a_session_stays_on_tcp_when_an_end_cannot_or_will_not_move() {
         block_on(async {
+            let _port = verbs::probe::PORT.lock();
             verbs::set_enabled(true);
             // On a host with a port the caller asks and is refused; on
             // one without, it doesn't ask.
@@ -1531,6 +1554,7 @@ mod pool_tests {
                         head: f[..100].to_vec(),
                         tail: Some(IoBuf::from(f.clone()).slice(100..f.len())),
                         flushed: None,
+                        expect: 0,
                     }
                 } else {
                     f.into()

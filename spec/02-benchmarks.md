@@ -3651,3 +3651,55 @@ the map service; without, none.
   reactor's window.
 - These are virtual machines, with memory devices: the shape should
   hold, the numbers want confirming on bare metal with NVMe.
+
+## 2026-12-02: A shared receive queue and RDMA reads and writes against TCP over IPoIB (HS6, I512)
+
+Question: with a reactor's sessions on one shared receive queue (I511)
+and payloads larger than a chunk moved by RDMA reads and writes that the
+answerer starts (I512), do sessions on queue pairs still do what the
+chunks alone did (2026-12-01, I505), and what do large transfers get?
+
+The same two guests, cluster, volume and `fio` commands as on
+2026-12-01 (I505): one guest on **prism2** with the map service,
+storage node 0 and the client, one on **prism1** with storage node 1;
+InfiniBand HDR; a device each on tmpfs; a pool of two copies; an 8 GiB
+volume through `hyperstor-ublk`; `hyperstord --spin-us 200`. The same
+binaries both ways, `HS_RDMA=1` or not. **One round** of 20 seconds a
+test, the nodes restarted between the two: enough for the direction,
+not for close comparisons with other days. With `HS_RDMA=1`, three
+queue pairs under each storage node, two under the client, none under
+the map service.
+
+| Test | TCP over IPoIB: ops/s, p50 µs, p99 µs | Queue pairs | ops/s | p50 | CPU µs per op, nodes and client |
+|---|---|---|---|---|---|
+| 4 KiB random writes, QD1 | 4023, 237, 358 | 7089, 132, 224 | +76% | −44% | 563 → 353 (−37%) |
+| 4 KiB random writes, QD32 | 16737, 2179, 4293 | 38104, 815, 1335 | +128% | −63% | 178 → 76 (−57%) |
+| 4 KiB random reads, QD1 | 7559, 123, 200 | 10727, 86, 130 | +42% | −31% | 235 → 207 (−12%) |
+| 4 KiB random reads, QD32 | 28068, 1335, 2089 | 80669, 383, 610 | +187% | −71% | 111 → 41 (−63%) |
+| 1 MiB writes, QD8 | 944, 8028, 16908 | 1128, 6521, 13828 | +19% | −19% | 3556 → 2896 (−19%) |
+| 1 MiB reads, QD8 | 835, 9110, 16056 | 1085, 6980, 10945 | +30% | −23% | 2181 → 2037 (−7%) |
+
+- **Small requests kept their gain** on the shared receive queue: 42%
+  to 187% more operations per second than TCP at 4 KiB, as on
+  2026-12-01 (46% to 135%). A 4 KiB payload fits a chunk and still goes
+  in one.
+- **Correct first.** Before these runs `fio --verify=crc32c` wrote and
+  read back 2 GiB at 1 MiB, 1 GiB at 64 KiB, 512 MiB at 16 KiB and
+  256 MiB at 4 KiB through the same volume with no error. The ports'
+  counters (`hw_counters`) showed RDMA reads and writes answered at the
+  callers' ends, and no receiver-not-ready, out-of-sequence or repeated
+  request at either.
+- **Large transfers: 19% and 30% over TCP, and the wire is not the
+  limit.** About 1.1 GiB/s of the 23 GiB/s it has. The client used a
+  whole core at 1 MiB both ways (0.90 and 0.97 of one, `hyperstor-ublk`
+  with one reactor), and each end still copies a payload once between
+  the frame's buffer and the registered one (I512), on top of the
+  copies into and out of the device files on tmpfs. What RDMA reads and
+  writes took away is the 63 chunks a megabyte went in; what remains is
+  the copy at each end and a client on one core.
+- These are virtual machines with memory devices, measured once. In our
+  own trials before this work, plain verbs transfers of 1 MiB between
+  these guests (perftest, and a test program of ours) ran at about half
+  the wire's rate in two runs of five, which we did not chase on
+  virtual machines: the numbers, and above all the large transfers, are
+  to be taken on bare metal with NVMe.

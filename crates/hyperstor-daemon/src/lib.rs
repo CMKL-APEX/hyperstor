@@ -2601,6 +2601,9 @@ impl ShardState {
         let mut counted = false;
         // Counted and logged once it is refused something (D377).
         let mut refused = false;
+        // The protocol version this session speaks: the caller's `Hello`
+        // against this node's own; 0 before one.
+        let mut speaks = 0;
         loop {
             let Ok((h, msg, payload)) = link.read_request().await else {
                 link.shutdown();
@@ -2818,8 +2821,9 @@ impl ShardState {
                     // A session that stays encrypted stays where it is: a
                     // queue pair's bytes aren't (D405).
                     let allowed = !peer.as_ref().is_some_and(|p| p.encrypted);
+                    let bulk = speaks >= hyperstor_proto::BULK_VERSION;
                     let answered = hyperstor_client::rpc::answer_start_rdma(
-                        &s, &tx, h.req, theirs, allowed, no,
+                        &s, &tx, h.req, theirs, allowed, bulk, no,
                     )
                     .await;
                     match answered {
@@ -2866,14 +2870,17 @@ impl ShardState {
                         Err(why) => reply(&err(Code::Denied, &self.map(), why), &[]),
                     }
                 }
-                Msg::Hello { .. } => reply(
-                    &Msg::HelloOk {
-                        version: self.version(),
-                        node: self.me as u64,
-                        map_epoch: self.map().epoch,
-                    },
-                    &[],
-                ),
+                Msg::Hello { max_version, .. } => {
+                    speaks = max_version.min(self.version());
+                    reply(
+                        &Msg::HelloOk {
+                            version: self.version(),
+                            node: self.me as u64,
+                            map_epoch: self.map().epoch,
+                        },
+                        &[],
+                    )
+                }
                 Msg::Ping => reply(&Msg::Pong, &[]),
                 Msg::Host { .. } => reply(
                     &Msg::Noted {

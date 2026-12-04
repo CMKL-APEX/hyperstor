@@ -1002,7 +1002,6 @@ status = "done"
 tests = [
     "hyperstor_rpc::verbs::tests::chunks_are_put_back_into_their_frame",
     "hyperstor_rpc::verbs::tests::chunks_that_are_no_frame_are_refused",
-    "hyperstor_rpc::verbs::tests::a_frame_takes_the_chunks_its_bytes_need",
     "hyperstor_rpc::transport::tests::verbs_carry_frames_whole_and_in_order",
 ]
 
@@ -1018,13 +1017,24 @@ tests = [
 
 [[milestone.item]]
 what = "A shared receive queue per reactor, and flow control by credits returned in every reply"
-spec = ["13-protocol.md §13.2", "I505"]
-status = "partial"
+spec = ["13-protocol.md §13.2", "I505", "I511"]
+status = "done"
+tests = [
+    "hyperstor_rpc::transport::tests::sessions_share_a_sides_receive_buffers_within_their_windows",
+    "hyperstor_rpc::transport::tests::sessions_that_end_with_chunks_unread_lose_no_receive_buffer",
+]
 
 [[milestone.item]]
 what = "Payloads: inline SENDs for small messages, headers from registered buffers, data by RDMA reads and writes that only the server starts; no server rkey leaves the server"
-spec = ["13-protocol.md §13.2", "D13"]
-status = "planned"
+spec = ["13-protocol.md §13.2", "D13", "I512"]
+status = "done"
+tests = [
+    "hyperstor_rpc::transport::tests::large_payloads_go_by_the_answerers_reads_and_writes",
+    "hyperstor_rpc::transport::tests::an_answerers_memory_cannot_be_reached_from_the_other_end",
+    "hyperstor_rpc::transport::tests::a_session_broken_mid_transfer_gives_everything_back",
+    "hyperstor_rpc::verbs::tests::a_first_chunk_names_where_its_payload_is_and_where_the_answer_may_go",
+    "hyperstor_rpc::verbs::tests::a_prefix_and_its_named_buffers_read_back",
+]
 
 [[milestone.item]]
 what = "Transports per network in the map (`tcp`, `roce`, `ib`), RDMA to a peer when both have it on a common network, TCP otherwise"

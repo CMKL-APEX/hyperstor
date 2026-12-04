@@ -230,6 +230,16 @@ mod tests {
     /// InfiniBand port, each reaching the other through the port itself.
     /// None on a host without one.
     async fn verbs_pair() -> Option<(Link, Link)> {
+        crate::verbs::any_device()?;
+        Some(
+            verbs_pair_or_none()
+                .await
+                .expect("a queue pair on the port"),
+        )
+    }
+
+    /// The same, or None where a side lets no more sessions in.
+    async fn verbs_pair_or_none() -> Option<(Link, Link)> {
         let (name, port) = crate::verbs::any_device()?;
         crate::verbs::set_enabled(true);
         crate::verbs::use_device(Some((&name, port)));
@@ -239,8 +249,8 @@ mod tests {
         let near = Rc::new(TcpStream::connect(addr).await.unwrap());
         let far = Rc::new(far.await);
         // The caller's end, then a storage node's.
-        let (a, mine) = crate::verbs::prepare(&near, false).expect("a queue pair on the port");
-        let (b, theirs) = crate::verbs::prepare(&far, true).expect("a queue pair on the port");
+        let (a, mine) = crate::verbs::prepare(&near, false, true)?;
+        let (b, theirs) = crate::verbs::prepare(&far, true, true)?;
         let a = crate::verbs::connect(a, &theirs).unwrap();
         let b = crate::verbs::connect(b, &mine).unwrap();
         Some((Link::Verbs(a), Link::Verbs(b)))
@@ -248,9 +258,456 @@ mod tests {
 
     const NO_PORT: &str = "skipped: no InfiniBand port that is up on this host";
 
+    use crate::verbs::{self, BULK, MAX_DESCS, probe};
+    use std::time::Duration;
+
+    /// `n` bytes that depend on `seed` and on where each is.
+    fn bytes(seed: u64, n: usize) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    fn verbs_of(l: &Link) -> &verbs::Verbs {
+        match l {
+            Link::Verbs(v) => v,
+            Link::Tcp(_) => panic!("a session on a queue pair"),
+        }
+    }
+
+    /// Waits until this thread has no session and no retired queue pair
+    /// on `dev`: what sessions held is back by then.
+    async fn settled(dev: (&str, u8)) {
+        for _ in 0..500 {
+            if probe::sessions(dev) == (0, 0) {
+                return;
+            }
+            hyperstor_reactor::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("queue pairs still held: {:?}", probe::sessions(dev));
+    }
+
+    /// Large payloads go by the answerer's reads and writes, every byte
+    /// where it belongs and every frame in the order it was queued, small
+    /// ones between them too; payloads of too many pieces, or with no
+    /// room named for them, go in chunks and arrive as well. Nothing is
+    /// sent twice, and no receive finds the queue empty.
+    #[test]
+    fn large_payloads_go_by_the_answerers_reads_and_writes() {
+        block_on(async {
+            let _port = probe::PORT.lock();
+            let Some((name, port)) = verbs::any_device() else {
+                return eprintln!("{NO_PORT}");
+            };
+            let dev = (name.as_str(), port);
+            let before = probe::faults(&name);
+            let (a, b) = verbs_pair().await.expect("a port");
+            let (tx, rx) = channel::<Frame>();
+            let out = a.clone();
+            spawn(async move { out.write_from(rx).await });
+            // Caller to answerer.
+            let sizes = [
+                0,
+                100,
+                16 << 10,
+                16_900,
+                64 << 10,
+                BULK - 1,
+                BULK,
+                BULK + 1,
+                3 * BULK + 7,
+                MAX_DESCS * BULK,
+                MAX_DESCS * BULK + 1,
+            ];
+            let (mut req, mut sent, mut reads) = (0, Vec::new(), 0);
+            for _ in 0..3 {
+                for n in sizes {
+                    req += 1;
+                    let p = bytes(req, n);
+                    tx.send(Frame::shared(req, &Msg::Ping, &IoBuf::from(p.clone())))
+                        .unwrap();
+                    // Those that fit no chunk and have few enough pieces
+                    // are read by the answerer, a read a piece.
+                    let fits = 8 + hyperstor_proto::HEADER_LEN + n <= verbs::CHUNK;
+                    if !fits && n.div_ceil(BULK) <= MAX_DESCS {
+                        reads += n.div_ceil(BULK) as u64;
+                    }
+                    sent.push((req, p));
+                    req += 1;
+                    tx.send(Frame::new(req, &Msg::Pong, b"between")).unwrap();
+                    sent.push((req, b"between".to_vec()));
+                }
+            }
+            for (req, p) in &sent {
+                let (h, _, got) = b.read_request().await.unwrap();
+                assert_eq!(h.req, *req, "frames arrive in the order they were queued");
+                assert!(
+                    got[..] == p[..],
+                    "request {req}: {} bytes arrived changed",
+                    p.len()
+                );
+                if p.len() >= 16 << 10 {
+                    assert_eq!(
+                        got.as_ptr() as usize % 4096,
+                        0,
+                        "a large payload is block-aligned"
+                    );
+                }
+            }
+            assert_eq!(
+                verbs_of(&b).moved(),
+                (reads, 0),
+                "the answerer read the large ones"
+            );
+            assert_eq!(
+                verbs_of(&a).moved(),
+                (0, 0),
+                "the caller starts no read and no write"
+            );
+            // Answerer to caller: (what the request expects, what comes).
+            let (answers, rx) = channel::<Frame>();
+            let out = b.clone();
+            spawn(async move { out.write_from(rx).await });
+            let mut writes = 0;
+            for (expect, n, written) in [
+                (2 * BULK + 5, 2 * BULK + 5, true),
+                (BULK, 70_000, true),
+                (64 << 10, 64 << 10, true),
+                (BULK, 0, false),
+                (BULK, 100, false),
+                // More than the request named room for, and none named.
+                (64 << 10, BULK + 10, false),
+                (0, 300_000, false),
+            ] {
+                req += 1;
+                tx.send(Frame::new(req, &Msg::Ping, &[]).expecting(expect))
+                    .unwrap();
+                let (h, _, _) = b.read_request().await.unwrap();
+                assert_eq!(h.req, req);
+                let p = bytes(req, n);
+                answers
+                    .send(Frame::shared(req, &Msg::Pong, &IoBuf::from(p.clone())))
+                    .unwrap();
+                let (h, msg, got) = a.read_frame().await.unwrap();
+                assert_eq!((h.req, msg), (req, Msg::Pong));
+                assert!(got == p, "answer {req}: {n} bytes arrived changed");
+                if written {
+                    writes += n.div_ceil(BULK) as u64;
+                }
+            }
+            assert_eq!(
+                verbs_of(&b).moved(),
+                (reads, writes),
+                "the answerer wrote those with room named"
+            );
+            assert_eq!(verbs_of(&a).moved(), (0, 0));
+            assert_eq!(
+                probe::faults(&name),
+                before,
+                "nothing went wrong on the wire"
+            );
+            drop((a, b, tx, answers));
+            settled(dev).await;
+            assert_eq!(
+                probe::side(dev, false),
+                Some(probe::IDLE),
+                "the caller's side has all its buffers back"
+            );
+            assert_eq!(
+                probe::side(dev, true),
+                Some(probe::IDLE),
+                "and the answerer's"
+            );
+        });
+    }
+
+    /// Many sessions share a side's receive buffers: each is promised
+    /// its window of them, all exchange frames at once, and past what the
+    /// side can promise a session is left on its connection rather than
+    /// let in. No receive finds the queue empty.
+    #[test]
+    fn sessions_share_a_sides_receive_buffers_within_their_windows() {
+        block_on(async {
+            let _port = probe::PORT.lock();
+            let Some((name, port)) = verbs::any_device() else {
+                return eprintln!("{NO_PORT}");
+            };
+            let dev = (name.as_str(), port);
+            let before = probe::faults(&name);
+            let mut pairs = Vec::new();
+            while let Some(pair) = verbs_pair_or_none().await {
+                pairs.push(pair);
+                assert!(
+                    pairs.len() <= verbs::MAX_SESSIONS,
+                    "sessions are let in without end"
+                );
+            }
+            // Both ends are on this thread: half the device's sessions.
+            assert_eq!(pairs.len(), verbs::MAX_SESSIONS / 2);
+            let promised = pairs.len() * verbs::SESSION_RECVS;
+            assert!(promised <= verbs::SRQ_RECVS);
+            assert_eq!(probe::side(dev, true).unwrap().2, promised);
+            assert_eq!(probe::side(dev, false).unwrap().2, promised);
+            // Every session sends a burst past its window, both ways.
+            let mut done = Vec::new();
+            for (k, (a, b)) in pairs.iter().enumerate() {
+                let (a, b) = (a.clone(), b.clone());
+                done.push(spawn(async move {
+                    let (tx, rx) = channel::<Frame>();
+                    let out = a.clone();
+                    spawn(async move { out.write_from(rx).await });
+                    let (back, rx) = channel::<Frame>();
+                    let out = b.clone();
+                    spawn(async move { out.write_from(rx).await });
+                    let n = 40u64;
+                    for req in 1..=n {
+                        tx.send(Frame::new(
+                            req,
+                            &Msg::Ping,
+                            &bytes(k as u64 * 1000 + req, 3000),
+                        ))
+                        .unwrap();
+                    }
+                    for req in 1..=n {
+                        let (h, _, p) = b.read_request().await.unwrap();
+                        assert_eq!(h.req, req);
+                        assert!(p[..] == bytes(k as u64 * 1000 + req, 3000)[..]);
+                        back.send(Frame::new(req, &Msg::Pong, &p[..500])).unwrap();
+                    }
+                    for req in 1..=n {
+                        let (h, _, p) = a.read_frame().await.unwrap();
+                        assert_eq!(h.req, req);
+                        assert!(p == bytes(k as u64 * 1000 + req, 3000)[..500]);
+                    }
+                }));
+            }
+            for d in done {
+                d.await;
+            }
+            assert_eq!(
+                probe::faults(&name),
+                before,
+                "no receive found the queue empty"
+            );
+            drop(pairs);
+            settled(dev).await;
+            assert_eq!(probe::side(dev, false), Some(probe::IDLE));
+            assert_eq!(probe::side(dev, true), Some(probe::IDLE));
+        });
+    }
+
+    /// A session that ends with chunks on their way to it, or come and
+    /// not yet looked at, loses none of the shared queue's buffers: after
+    /// many such ends, as many sessions as ever fill their windows at
+    /// once and no receive finds the queue empty.
+    #[test]
+    fn sessions_that_end_with_chunks_unread_lose_no_receive_buffer() {
+        block_on(async {
+            let _port = probe::PORT.lock();
+            let Some((name, port)) = verbs::any_device() else {
+                return eprintln!("{NO_PORT}");
+            };
+            let dev = (name.as_str(), port);
+            let before = probe::faults(&name);
+            // More ends than the queue has buffers, a window lost at each
+            // would empty it.
+            for round in 0..(2 * verbs::SRQ_RECVS / verbs::WINDOW as usize) as u64 {
+                let (a, b) = verbs_pair().await.expect("a port");
+                let (tx, rx) = channel::<Frame>();
+                let out = a.clone();
+                spawn(async move { out.write_from(rx).await });
+                for req in 1..=verbs::WINDOW as u64 {
+                    tx.send(Frame::new(req, &Msg::Ping, &bytes(round + req, 2000)))
+                        .unwrap();
+                }
+                // Now and then the chunks are let through first; else the
+                // session ends while they are on their way.
+                if round % 3 == 0 {
+                    b.read_request().await.unwrap();
+                } else if round % 3 == 1 {
+                    hyperstor_reactor::yield_now().await;
+                }
+                drop((a, b, tx));
+                if round % 64 == 63 {
+                    settled(dev).await;
+                }
+            }
+            settled(dev).await;
+            assert_eq!(probe::side(dev, true), Some(probe::IDLE));
+            let mut pairs = Vec::new();
+            while let Some(pair) = verbs_pair_or_none().await {
+                pairs.push(pair);
+            }
+            assert_eq!(pairs.len(), verbs::MAX_SESSIONS / 2);
+            let mut writers = Vec::new();
+            for (a, _) in &pairs {
+                let (tx, rx) = channel::<Frame>();
+                let out = a.clone();
+                spawn(async move { out.write_from(rx).await });
+                for req in 1..=2 * verbs::WINDOW as u64 {
+                    tx.send(Frame::new(req, &Msg::Ping, &bytes(req, 2000)))
+                        .unwrap();
+                }
+                writers.push(tx);
+            }
+            for (_, b) in &pairs {
+                for req in 1..=2 * verbs::WINDOW as u64 {
+                    let (h, _, p) = b.read_request().await.unwrap();
+                    assert_eq!(h.req, req);
+                    assert!(p[..] == bytes(req, 2000)[..]);
+                }
+            }
+            assert_eq!(
+                probe::faults(&name),
+                before,
+                "no receive found the queue empty"
+            );
+        });
+    }
+
+    /// What an answerer registers can't be reached from the other end
+    /// (D13), whatever the other end knows of it, and of a caller's
+    /// memory only what it lends: a read or a write of anything else is
+    /// refused by the other end's device and breaks the session that
+    /// tried, the buffer aimed at isn't written and none of its bytes
+    /// come out. What a caller lends is read and written by its answerer,
+    /// which is how large payloads go.
+    #[test]
+    fn an_answerers_memory_cannot_be_reached_from_the_other_end() {
+        block_on(async {
+            let _port = probe::PORT.lock();
+            let Some((name, port)) = verbs::any_device() else {
+                return eprintln!("{NO_PORT}");
+            };
+            let dev = (name.as_str(), port);
+            let refused = |v: &verbs::Verbs| {
+                let v = v.clone();
+                async move {
+                    for _ in 0..500 {
+                        if let Some(e) = v.error() {
+                            return e.to_string();
+                        }
+                        hyperstor_reactor::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    panic!("the device let it through");
+                }
+            };
+            // A refusal: the other end's queue pair takes no such request,
+            // its memory isn't registered for it, or it gives no answer.
+            let refusal = |why: &str| {
+                use verbs::sys::*;
+                [
+                    IBV_WC_REM_INV_REQ_ERR,
+                    IBV_WC_REM_ACCESS_ERR,
+                    IBV_WC_RETRY_EXC_ERR,
+                ]
+                .iter()
+                .any(|s| why.ends_with(&format!("status {s}")))
+            };
+            // Who tries (the caller's end, or the answerer's), whose side
+            // the buffer aimed at is on (the answerer's, or the caller's),
+            // and which buffer (a bulk buffer, or a chunk buffer).
+            for (caller_tries, answerers, bulk) in [
+                // An answerer's buffers, from the caller's end.
+                (true, true, true),
+                (true, true, false),
+                // What this host lends when it calls, through a queue
+                // pair it answers with.
+                (true, false, true),
+                // A caller's buffers it doesn't lend, from the answerer's
+                // end, through the queue pair that does take its reads.
+                (false, false, false),
+            ] {
+                for write in [false, true] {
+                    let (a, b) = verbs_pair().await.expect("a port");
+                    let target = probe::buffer_of(dev, answerers, bulk).expect("the side");
+                    probe::fill(target, 0x5a);
+                    let end = verbs_of(if caller_tries { &a } else { &b });
+                    let into = match write {
+                        true => {
+                            assert!(end.write_raw(target, 0xee));
+                            None
+                        }
+                        false => Some(end.read_raw(target).expect("posted")),
+                    };
+                    let why = refused(end).await;
+                    let case = format!(
+                        "caller tries {caller_tries}, answerer's {answerers}, bulk {bulk}, write {write}"
+                    );
+                    assert!(refusal(&why), "{case}: {why}");
+                    assert!(probe::holds(target, 0x5a), "{case}: the buffer was written");
+                    if let Some(into) = into {
+                        assert!(probe::holds(into, 0), "{case}: its bytes came out");
+                    }
+                }
+            }
+            // The one way in: what a caller lends, from its answerer.
+            let (a, b) = verbs_pair().await.expect("a port");
+            let target = probe::buffer_of(dev, false, true).expect("the side");
+            probe::fill(target, 0x5a);
+            let into = verbs_of(&b).read_raw(target).expect("posted");
+            hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                probe::holds(into, 0x5a),
+                "the answerer reads what the caller lends"
+            );
+            assert!(verbs_of(&b).write_raw(target, 0xee));
+            hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+            assert!(probe::holds(target, 0xee), "and writes it");
+            assert_eq!((verbs_of(&a).error(), verbs_of(&b).error()), (None, None));
+        });
+    }
+
+    /// A session broken in the middle of large payloads leaves nothing
+    /// held: its reads fail, its writer ends, and both sides have all
+    /// their buffers back.
+    #[test]
+    fn a_session_broken_mid_transfer_gives_everything_back() {
+        block_on(async {
+            let _port = probe::PORT.lock();
+            let Some((name, port)) = verbs::any_device() else {
+                return eprintln!("{NO_PORT}");
+            };
+            let dev = (name.as_str(), port);
+            for cut in [1, 3, 9] {
+                let (a, b) = verbs_pair().await.expect("a port");
+                let (tx, rx) = channel::<Frame>();
+                let out = a.clone();
+                let writing = spawn(async move { out.write_from(rx).await });
+                for req in 1..=12u64 {
+                    let p = IoBuf::from(bytes(req, 4 * BULK + 123));
+                    tx.send(Frame::shared(req, &Msg::Ping, &p).expecting(2 * BULK))
+                        .unwrap();
+                }
+                for req in 1..=cut {
+                    assert_eq!(b.read_request().await.unwrap().0.req, req);
+                }
+                b.shutdown();
+                assert!(b.read_request().await.is_err() || b.read_request().await.is_err());
+                writing.await;
+                assert!(a.read_frame().await.is_err());
+                drop((a, b, tx));
+                settled(dev).await;
+                assert_eq!(
+                    probe::side(dev, false),
+                    Some(probe::IDLE),
+                    "cut after {cut}"
+                );
+                assert_eq!(probe::side(dev, true), Some(probe::IDLE), "cut after {cut}");
+            }
+        });
+    }
+
     #[test]
     fn verbs_carry_frames_whole_and_in_order() {
         block_on(async {
+            let _port = probe::PORT.lock();
             let Some((a, b)) = verbs_pair().await else {
                 return eprintln!("{NO_PORT}");
             };
@@ -264,6 +721,7 @@ mod tests {
     #[test]
     fn a_shut_down_verbs_session_fails_its_reads_and_ends_its_writer() {
         block_on(async {
+            let _port = probe::PORT.lock();
             let Some((a, b)) = verbs_pair().await else {
                 return eprintln!("{NO_PORT}");
             };
