@@ -440,7 +440,8 @@ each choice are in 02-benchmarks.md (2026-11-27 and 2026-11-28) and
   today's checkpoint directory and pages are (D269). Which, is settled
   with the node format.
 - **Buffer pool** (D411, D442: 256 MiB a device by default, `hyperstord
-  --index-cache-mib`). Pages are cached in frames found through a
+  --index-cache-mib`; without the option, sized from the device's data,
+  D454). Pages are cached in frames found through a
   page table (page number to frame); inner nodes stay resident and
   leaves and CRC pages are evicted by use, within a memory budget per
   device. Opening a shard reads its superblock and root; log replay
