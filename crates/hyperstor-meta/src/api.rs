@@ -4787,8 +4787,8 @@ pub fn tls_from_dir(dir: &std::path::Path, cluster: u128) -> Result<Tls, String>
     })
 }
 
-/// Serves the cluster API on `listener` from a new thread with its own
-/// single-threaded tokio runtime, over TLS when `tls` is given, and on
+/// Serves the cluster API on `listener`, and on each of `more` too (D455),
+/// from a new thread with its own single-threaded tokio runtime, over TLS when `tls` is given, and on
 /// the local socket `unix` if given. `map_address` is reported to clients
 /// as where the map service listens. With `signing`, this member signs
 /// joins and renewals (§23.4.2). Long operations are kept in `store`
@@ -4797,6 +4797,7 @@ pub fn tls_from_dir(dir: &std::path::Path, cluster: u128) -> Result<Tls, String>
 #[allow(clippy::too_many_arguments)]
 pub fn spawn(
     listener: std::net::TcpListener,
+    more: Vec<std::net::TcpListener>,
     unix: Option<std::os::unix::net::UnixListener>,
     tx: Sender<Admin>,
     map_address: SocketAddr,
@@ -4870,6 +4871,18 @@ pub fn spawn(
                     u.set_nonblocking(true).expect("nonblocking");
                     let u = tokio::net::UnixListener::from_std(u).expect("unix listener");
                     tokio::spawn(serve_local(u, service.clone()));
+                }
+                // The same API on each further address (D455): another
+                // network's clients reach it there.
+                for l in more {
+                    l.set_nonblocking(true).expect("nonblocking");
+                    let l = tokio::net::TcpListener::from_std(l).expect("listener");
+                    tokio::spawn(metrics::serve(
+                        l,
+                        config.clone(),
+                        service.clone(),
+                        api.clone(),
+                    ));
                 }
                 // The RPCs and `GET /metrics` (D234) on the one port.
                 metrics::serve(listener, config, service, api).await
