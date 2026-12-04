@@ -2308,6 +2308,22 @@ impl ShardState {
                     return false;
                 }
                 metrics::ShardMetrics::add(&self.metrics.peer_pushes, 1);
+                // Every copy recovery replaces is logged (#546): rare, and
+                // it changes data on a device.
+                let digest = |d: Option<&u64>| match d {
+                    None => "missing".to_string(),
+                    Some(&DAMAGED) => "damaged".to_string(),
+                    Some(d) => format!("{d:016x}"),
+                };
+                eprintln!(
+                    "hyperstord: peering: pool {pool} PG {pg} (PG epoch {}): replaced device {}'s \
+                     copy of object {} with this primary's (digest {}, theirs {})",
+                    info.epoch,
+                    others[i - 1],
+                    object_text(&key),
+                    digest(mine),
+                    digest(m.get(&key))
+                );
             }
         }
         true
@@ -6393,6 +6409,7 @@ impl ShardState {
                 .cloned()
                 .collect()
         };
+        let deletes = keys.len();
         for batch in ours.chunks(DIGEST_BATCH) {
             for k in batch {
                 if theirs.get(k).copied() != self.digest(k).await {
@@ -6402,6 +6419,7 @@ impl ShardState {
             hyperstor_reactor::yield_now().await;
         }
         crate::diag!("keys {}.{} {}", pool, pg, target; "backfill of PG {pool}.{pg} to device {target}: {} objects differ (compared in {:?})", keys.len(), listed.elapsed());
+        let sent = keys.len();
         let mut inflight = Vec::new();
         let held = Held {
             st: self,
@@ -6447,6 +6465,20 @@ impl ShardState {
                 crate::diag!("push {}.{} {}", pool, pg, target; "backfill of PG {pool}.{pg} to device {target}: a push answered {:?}", r.as_ref().map(|(m, _)| m));
                 return false;
             }
+        }
+        // One line per pass that changed the target's copy (#546): a
+        // backfill may send millions of objects, too many to log each.
+        if sent > 0 || legacy {
+            eprintln!(
+                "hyperstord: backfill: pool {pool} PG {pg} (PG epoch {pg_epoch}): sent device \
+                 {target} {} object(s) whose copies differed and {deletes} delete(s){}",
+                sent - deletes,
+                if legacy {
+                    " after resetting its copy (a node from before digests)"
+                } else {
+                    ""
+                }
+            );
         }
         true
     }
@@ -7131,7 +7163,10 @@ impl ShardState {
             let v = match scrub_verdict(&second, &key) {
                 // Pull the majority's copy first; then it is this copy.
                 Verdict::Pull { from, fix } => {
-                    if self.repair_own(to, &key, others[from - 1]).await {
+                    if self
+                        .repair_own(to, &key, others[from - 1], "scrub: majority")
+                        .await
+                    {
                         Verdict::Repair(fix)
                     } else {
                         Verdict::Unresolved
@@ -7143,7 +7178,7 @@ impl ShardState {
                 Verdict::Agree | Verdict::Pull { .. } => {}
                 Verdict::Repair(members) => {
                     let devices: Vec<u32> = members.iter().map(|m| others[m - 1]).collect();
-                    if self.push_to(to, &key, &devices).await {
+                    if self.push_to(to, &key, &devices, "scrub: majority").await {
                         metrics::ShardMetrics::add(&self.metrics.scrub_repaired, 1);
                         d.repaired += 1;
                     }
@@ -7179,8 +7214,8 @@ impl ShardState {
     }
 
     /// Pushes this device's copy of `key` to each of `devices`; whether
-    /// every push landed.
-    async fn push_to(&self, to: Target, key: &ObjKey, devices: &[u32]) -> bool {
+    /// every push landed. Each is logged with `why` (#546).
+    async fn push_to(&self, to: Target, key: &ObjKey, devices: &[u32], why: &str) -> bool {
         let map = self.map();
         let mut ok = true;
         for d in devices {
@@ -7196,7 +7231,19 @@ impl ShardState {
                 ok = false;
                 continue;
             };
-            ok &= push_all(&conn, parts).await;
+            let landed = push_all(&conn, parts).await;
+            eprintln!(
+                "hyperstord: {why}: pool {} PG {}: {} device {d}'s copy of object {} with this primary's",
+                to.pool,
+                to.pg,
+                if landed {
+                    "replaced"
+                } else {
+                    "failed to replace"
+                },
+                object_text(key)
+            );
+            ok &= landed;
         }
         ok
     }
@@ -7325,7 +7372,11 @@ impl ShardState {
                 continue;
             }
             // Pull the copy with the holes first; then it is this copy.
-            if win != 0 && !self.repair_own(to, &key, device(win)).await {
+            if win != 0
+                && !self
+                    .repair_own(to, &key, device(win), "scrub: hole repair")
+                    .await
+            {
                 continue;
             }
             let push: Vec<u32> = fix
@@ -7333,7 +7384,7 @@ impl ShardState {
                 .filter(|i| *i != 0 && *i != win)
                 .map(device)
                 .collect();
-            if self.push_to(to, &key, &push).await {
+            if self.push_to(to, &key, &push, "scrub: hole repair").await {
                 metrics::ShardMetrics::add(&self.metrics.scrub_holes_repaired, 1);
                 out.repaired += 1;
             }
@@ -7388,7 +7439,7 @@ impl ShardState {
     /// list reaches it meanwhile, and first waits until every write
     /// accepted for the PG has been answered, so `from` has them all.
     /// Whether it was replaced.
-    async fn repair_own(&self, to: Target, key: &ObjKey, from: u32) -> bool {
+    async fn repair_own(&self, to: Target, key: &ObjKey, from: u32, why: &str) -> bool {
         // An EC member holds another shard, not a copy.
         if self.map().pools.get(&to.pool).map(|p| p.kind)
             != Some(hyperstor_meta::PoolKind::Replicated)
@@ -7405,12 +7456,16 @@ impl ShardState {
         self.exec_locks.borrow_mut().insert(key.clone());
         let r = self.fetch_into(to, key, from).await;
         self.exec_locks.borrow_mut().remove(key);
-        if r {
-            eprintln!(
-                "hyperstord: repaired this primary's copy of an object of PG {}.{} from device {from}",
-                to.pool, to.pg
-            );
-        }
+        // Logged either way (#546): a copy replaced, or one that should
+        // have been and wasn't.
+        eprintln!(
+            "hyperstord: {}: pool {} PG {}: {} this primary's copy of object {} with device {from}'s",
+            why,
+            to.pool,
+            to.pg,
+            if r { "replaced" } else { "failed to replace" },
+            object_text(key)
+        );
         r
     }
 
@@ -7698,7 +7753,10 @@ impl ShardState {
                 .filter(|d| *d != self.me && *d != NO_DEVICE)
                 .collect();
             for m in members {
-                if self.repair_own(to, &okey, m).await {
+                if self
+                    .repair_own(to, &okey, m, "read: a block failed its checksum")
+                    .await
+                {
                     r = self
                         .device_read(ReadKind::Client, |sh| sh.read_begin(&okey, off, len))
                         .await;
@@ -8001,6 +8059,18 @@ fn index_cache_cap(devices: u64) -> u64 {
         Some(t) => t / 8 / devices.max(1),
         None => 1 << 30,
     }
+}
+
+/// An object as the logs name it: its name in hex, namespace, version
+/// and, for a volume chunk, its lineage and chunk number.
+fn object_text(key: &ObjKey) -> String {
+    format!(
+        "{} (namespace {:?}, version {}{})",
+        hex(&key.name),
+        key.ns,
+        key.version,
+        chunk_of(key)
+    )
 }
 
 fn hex(b: &[u8]) -> String {

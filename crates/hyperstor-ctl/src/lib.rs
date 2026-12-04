@@ -442,8 +442,9 @@ fn found_text(r: &pb::PgScrubReport) -> String {
 }
 
 /// `hsctl scrub pgs` (28-scrub.md §31.8): each PG's last light and
-/// deep scrub, what the last found, and whether it is overdue. `now` in
-/// Unix seconds.
+/// deep scrub, what the last found, and whether it is overdue; and the
+/// last scrub that found something, when a later one found nothing
+/// (#546). `now` in Unix seconds.
 pub fn pg_scrubs_text(pool: u32, r: &pb::ListPgScrubsResponse, now: u64) -> String {
     let ago = |s: &pb::PgScrubReport| format!("{} ago", span_text(now.saturating_sub(s.at)));
     let mut o = String::new();
@@ -463,6 +464,17 @@ pub fn pg_scrubs_text(pool: u32, r: &pb::ListPgScrubsResponse, now: u64) -> Stri
         let mut found = last.map_or("-".to_string(), found_text);
         if pg.skipped >= 2 {
             found = format!("{found} (holes unchecked {} times running)", pg.skipped);
+        }
+        // An earlier scrub's finding that later ones no longer show (#546).
+        if let Some(f) = pg.finding.as_option()
+            && last.is_none_or(|l| l.at != f.at)
+        {
+            found = format!(
+                "{found}; earlier, {} scrub {}: {}",
+                if f.deep { "deep" } else { "light" },
+                ago(f),
+                found_text(f)
+            );
         }
         let _ = writeln!(
             o,
@@ -3078,6 +3090,31 @@ mod tests {
                         ..Default::default()
                     }
                     .into(),
+                    finding: pb::PgScrubReport {
+                        at: now - 2 * 86_400,
+                        damaged: 1,
+                        deep: true,
+                        ..Default::default()
+                    }
+                    .into(),
+                    ..Default::default()
+                },
+                // Its last scrub is its finding: shown once.
+                pb::PgScrubs {
+                    pg: 2,
+                    deep: pb::PgScrubReport {
+                        at: now - 60,
+                        unresolved: 1,
+                        ..Default::default()
+                    }
+                    .into(),
+                    finding: pb::PgScrubReport {
+                        at: now - 60,
+                        unresolved: 1,
+                        deep: true,
+                        ..Default::default()
+                    }
+                    .into(),
                     ..Default::default()
                 },
                 pb::PgScrubs {
@@ -3091,9 +3128,11 @@ mod tests {
         };
         let t = pg_scrubs_text(1, &pgs, now);
         assert!(
-            t.contains("1.0            3h ago     2d ago  -        -\n"),
+            t.contains("1.0            3h ago     2d ago  -        -; earlier, deep scrub 2d ago: 1 damaged\n"),
             "{t}"
         );
+        assert!(t.contains("1 unresolved\n"), "{t}");
+        assert!(!t.contains("earlier, deep scrub 60s"), "{t}");
         assert!(
             t.contains(
                 "1.1             never      never  light    - (holes unchecked 2 times running)"
