@@ -25,6 +25,11 @@ pub struct Walk {
     scratch: Overlay,
     out: HashMap<u32, (u64, u64)>,
     simple: Vec<Head>,
+    /// A slice also ends once it has run this long (I518): on a tree
+    /// device each object's blocks are counted from tree pages, read
+    /// synchronously on a cache miss, so a slice of [`SLICE`] objects
+    /// held the reactor for seconds. `None`: by count alone.
+    pub budget: Option<std::time::Duration>,
 }
 
 impl Default for Walk {
@@ -36,6 +41,7 @@ impl Default for Walk {
             scratch: Overlay::default(),
             out: HashMap::new(),
             simple: vec![Head::simple()],
+            budget: None,
         }
     }
 }
@@ -72,6 +78,7 @@ impl Walk {
             Some(k) => Bound::Excluded(k.clone()),
             None => Bound::Included(ObjKey::new(pool, pg, Namespace::Vol, Vec::new(), 0)),
         };
+        let started = self.budget.map(|b| (std::time::Instant::now(), b));
         let mut last: Option<&ObjKey> = None;
         let mut chunk: Option<[u8; 24]> = None;
         let mut group: Group<'_> = Vec::new();
@@ -82,7 +89,10 @@ impl Walk {
             let vol = (k.ns == Namespace::Vol)
                 .then(|| chunk_of(&k.name))
                 .flatten();
-            if n >= max && (vol.is_none() || vol.map(|v| v.0) != chunk) {
+            // Past the count, or the time (after at least one object, so
+            // each slice moves on); never inside a chunk's versions.
+            let over = n >= max || n > 0 && started.is_some_and(|(t, b)| t.elapsed() >= b);
+            if over && (vol.is_none() || vol.map(|v| v.0) != chunk) {
                 self.flush(chunk, &mut group, heads);
                 return last.cloned();
             }
@@ -164,6 +174,9 @@ impl Walk {
         v
     }
 }
+
+/// How long one slice of a node's walk may run (I518).
+pub const SLICE_TIME: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// A whole PG at once (tests and the benchmark).
 pub fn walk(index: &Index, pool: u32, pg: u32, slice: usize, heads: &Heads) -> Walk {
@@ -260,7 +273,7 @@ mod tests {
     /// into newer ones (a snapshot's delete), deleted (a branch dropped),
     /// across branches (clones, rollbacks) and lineages, beside other
     /// namespaces and PGs; walked in slices of every size, against a
-    /// recount block by block, and D155's sum.
+    /// recount block by block, and D155's sum; and in slices cut by time.
     #[test]
     fn the_walk_matches_a_recount_block_by_block() {
         for seed in 0..40u64 {
@@ -372,6 +385,18 @@ mod tests {
                 assert_eq!(w.branches(), want, "seed {seed} slice {slice}");
                 assert_eq!(w.blocks, total, "seed {seed} slice {slice}");
             }
+            // Slices cut by time (I518): with no time at all, each moves
+            // on by an object or a chunk's versions, and the sums hold.
+            let mut w = Walk {
+                budget: Some(std::time::Duration::ZERO),
+                ..Default::default()
+            };
+            let mut after = None;
+            while let Some(k) = w.step(sh.index(), 1, 2, after.as_ref(), 1000, &heads) {
+                after = Some(k);
+            }
+            assert_eq!(w.branches(), want, "seed {seed} by time");
+            assert_eq!(w.blocks, total, "seed {seed} by time");
         }
     }
 }
