@@ -745,6 +745,11 @@ impl Cluster {
     /// into a new scratch root, starts it from what was installed, and
     /// waits for health ok.
     pub fn all_in_one(name: &str, nodes: u32) -> Cluster {
+        Cluster::all_in_one_with(name, nodes, &[])
+    }
+
+    /// [`Cluster::all_in_one`] with more `hyperstor-install` options.
+    pub fn all_in_one_with(name: &str, nodes: u32, more: &[&str]) -> Cluster {
         let scratch = Scratch::new(name);
         let root = scratch.path("root");
         let data = scratch.path("data");
@@ -777,7 +782,10 @@ impl Cluster {
                 &mgmt.to_string(),
                 "--s3-port",
                 &s3.to_string(),
-            ],
+            ]
+            .into_iter()
+            .chain(more.iter().copied())
+            .collect::<Vec<_>>(),
         );
         let cluster_id = std::fs::read_to_string(root.join("etc/hyperstor/cluster.txt"))
             .unwrap()
