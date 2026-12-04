@@ -108,6 +108,7 @@ pub struct ShardMetrics {
     /// those written back from the cache (D453).
     pub index_damage: AtomicU64,
     pub index_rewritten: AtomicU64,
+    pub index_checkpointed: AtomicU64,
     pub discarded_bytes: AtomicU64,
     pub discard_queued_bytes: AtomicU64,
     pub map_epoch: AtomicU64,
@@ -391,12 +392,18 @@ pub fn render(node: u32, shards: &[(u32, Arc<ShardMetrics>)]) -> String {
         "hyperstor_index_damage_total",
         "counter",
         "Index pages deep scrub found damaged or older than their parents name (D452), \
-         by what became of them: written back from the cache (D453), or the shard failed.",
+         by what became of them: written back from the cache, made unneeded by a \
+         checkpoint (D453), or the shard failed.",
         &|m| {
-            let (found, rewritten) = (g(&m.index_damage), g(&m.index_rewritten));
+            let (found, rewritten, checkpointed) = (
+                g(&m.index_damage),
+                g(&m.index_rewritten),
+                g(&m.index_checkpointed),
+            );
             vec![
                 ("rewritten", rewritten),
-                ("failed", found.saturating_sub(rewritten)),
+                ("checkpointed", checkpointed),
+                ("failed", found.saturating_sub(rewritten + checkpointed)),
             ]
         },
     );
@@ -583,6 +590,9 @@ mod tests {
         ));
         assert!(t.contains(
             "hyperstor_index_damage_total{node=\"4\",device=\"4001\",kind=\"failed\"} 0\n"
+        ));
+        assert!(t.contains(
+            "hyperstor_index_damage_total{node=\"4\",device=\"4001\",kind=\"checkpointed\"} 0\n"
         ));
         assert!(t.contains("hyperstor_discarded_bytes_total{node=\"4\",device=\"4000\"} 0\n"));
         assert!(t.contains(

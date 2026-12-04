@@ -1767,7 +1767,7 @@ fn convert_many(config: DeviceConfig, from: &str) {
     let t = std::time::Instant::now();
     let mut i = 0;
     while i < sh.index_scrub_list().len() {
-        assert!(!sh.scrub_index_page(i).unwrap());
+        assert!(sh.scrub_index_page(i).unwrap().is_none());
         i += 1;
     }
     eprintln!("scrubbed every page ({i}) in {:?}", t.elapsed());
@@ -2105,7 +2105,7 @@ fn a_format_5_device_converts_to_format_6() {
     // The value in overflow pages joined the list as its leaf was read,
     // and every link carries its page's checksum.
     assert!(i >= n + 5, "{i} pages scrubbed, {n} listed at the start");
-    assert!(six.index_scrub_list().iter().all(|l| l.1.is_some()));
+    assert!(six.index_scrub_list().iter().all(|l| l.want.is_some()));
     assert_eq!(six.stats().index_damage, 0);
 }
 
@@ -2144,8 +2144,8 @@ fn deep_scrub_makes_a_damaged_replaced_page_unneeded() {
         let held: Vec<u64> = sh
             .index_scrub_list()
             .iter()
-            .filter(|l| l.1.is_none())
-            .map(|l| l.0)
+            .filter(|l| l.want.is_none())
+            .map(|l| l.pno)
             .collect();
         assert!(!held.is_empty(), "pages the checkpoint names were replaced");
         // Every one of them damaged on the device.
@@ -2163,7 +2163,7 @@ fn deep_scrub_makes_a_damaged_replaced_page_unneeded() {
             }
             let st = sh.stats();
             assert!(
-                st.index_damage >= 1 && st.index_rewritten == st.index_damage,
+                st.index_damage >= 1 && st.index_checkpointed == st.index_damage,
                 "{st:?}"
             );
         }
@@ -2178,6 +2178,79 @@ fn deep_scrub_makes_a_damaged_replaced_page_unneeded() {
             Ok(())
         });
         assert_eq!(r.is_ok(), scrub, "{r:?}");
+    }
+}
+
+/// A page the pass listed as current that a write replaces before scrub
+/// reaches it is then named only by the last checkpoint, which recovery
+/// reads after a crash: found damaged, it is made unneeded by a
+/// checkpoint (D453), not passed over as moved on.
+#[test]
+fn deep_scrub_checks_a_page_replaced_after_the_pass_began() {
+    let (d, mut sh) = dev_with(100_000, Features::with_tree());
+    same_writes(&mut [&mut sh], 40, 1500);
+    sh.checkpoint().unwrap();
+    sh.index_scrub_start().unwrap();
+    let current: std::collections::BTreeSet<u64> = sh
+        .index_scrub_list()
+        .iter()
+        .filter(|l| l.want.is_some())
+        .map(|l| l.pno)
+        .collect();
+    // Writes after the list: leaves it named as current are replaced.
+    for o in 0..40 {
+        one(
+            &mut sh,
+            key(&format!("o{o}")),
+            vec![Op::Write {
+                off: 0,
+                data: block(9, 1).into(),
+                crcs: None,
+            }],
+        )
+        .unwrap();
+    }
+    let mut struck = 0;
+    for i in 0..sh.index_scrub_list().len() {
+        let p = sh.index_scrub_list()[i].pno;
+        if current.contains(&p) && sh.index_scrub_list()[i].want.is_some() {
+            let mut b = vec![0u8; BLOCK];
+            d.read(p * BLOCK as u64, &mut b).unwrap();
+            // Only pages the writes replaced: still on the device as the
+            // last checkpoint wrote them.
+            let mut now = vec![0u8; BLOCK];
+            d.read(p * BLOCK as u64, &mut now).unwrap();
+            if b[2] == 1 {
+                b[300] ^= 0xff;
+                d.write(p * BLOCK as u64, &b).unwrap();
+                struck += 1;
+            }
+        }
+    }
+    assert!(struck > 0);
+    let mut i = 0;
+    let mut repairs = Vec::new();
+    while i < sh.index_scrub_list().len() {
+        // A leaf damaged and still current with no cached copy would fail
+        // the shard; these are all in the cache or replaced.
+        repairs.push(sh.scrub_index_page(i).unwrap());
+        i += 1;
+    }
+    assert!(
+        repairs.contains(&Some(IndexRepair::Checkpointed)),
+        "{:?}",
+        sh.stats()
+    );
+    let st = sh.stats();
+    assert_eq!(st.index_damage, st.index_rewritten + st.index_checkpointed);
+    drop(sh);
+    // A crash: what the last checkpoint names opens and reads back.
+    let sh = reopen(&d);
+    for o in 0..40 {
+        assert_eq!(
+            sh.read(&key(&format!("o{o}")), 0, BLOCK as u64).unwrap()[0],
+            9
+        );
     }
 }
 
@@ -2197,12 +2270,20 @@ fn deep_scrub_of_a_changing_index_finds_no_damage() {
         }
         same_writes(&mut [&mut sh], 200, 8000);
         sh.checkpoint().unwrap();
-        for pass in 0..3u32 {
+        // HS_SCRUB_PASSES runs more, for a longer check.
+        let passes: u32 = std::env::var("HS_SCRUB_PASSES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3);
+        for pass in 0..passes {
             sh.index_scrub_start().unwrap();
             let mut i = 0;
             let mut x = 7u64 + pass as u64;
             while i < sh.index_scrub_list().len() {
-                assert!(!sh.scrub_index_page(i).unwrap(), "pass {pass} page {i}");
+                assert!(
+                    sh.scrub_index_page(i).unwrap().is_none(),
+                    "pass {pass} page {i}"
+                );
                 i += 1;
                 // Writes between pages, and now and then a checkpoint, so
                 // pages listed are replaced, freed and taken again.
@@ -2227,8 +2308,8 @@ fn deep_scrub_of_a_changing_index_finds_no_damage() {
         }
         let st = sh.stats();
         assert_eq!(
-            (st.index_damage, st.index_rewritten),
-            (0, 0),
+            (st.index_damage, st.index_rewritten, st.index_checkpointed),
+            (0, 0, 0),
             "cache {cache:?}"
         );
         sh.checkpoint().unwrap();
@@ -2262,7 +2343,7 @@ fn deep_scrub_finds_a_stale_index_page_only_with_child_checksums() {
         let before: std::collections::BTreeMap<u64, Vec<u8>> = sh
             .index_scrub_list()
             .iter()
-            .map(|l| (l.0, image(l.0)))
+            .map(|l| (l.pno, image(l.pno)))
             .collect();
         // More writes, so copy-on-write puts new pages where old ones were.
         same_writes(&mut [&mut sh], 40, 1500);
@@ -2273,7 +2354,7 @@ fn deep_scrub_finds_a_stale_index_page_only_with_child_checksums() {
         let pno = sh
             .index_scrub_list()
             .iter()
-            .map(|l| l.0)
+            .map(|l| l.pno)
             .find(|&p| {
                 before
                     .get(&p)
@@ -2293,7 +2374,7 @@ fn deep_scrub_finds_a_stale_index_page_only_with_child_checksums() {
         }
         sh.index_scrub_start().unwrap();
         let mut j = 0;
-        let r: Result<Vec<bool>, _> = std::iter::from_fn(|| {
+        let r: Result<Vec<Option<IndexRepair>>, _> = std::iter::from_fn(|| {
             (j < sh.index_scrub_list().len()).then(|| {
                 j += 1;
                 sh.scrub_index_page(j - 1)
@@ -2303,11 +2384,20 @@ fn deep_scrub_finds_a_stale_index_page_only_with_child_checksums() {
         let st = sh.stats();
         match (six, cached) {
             (false, _) => {
-                assert!(!r.unwrap().contains(&true), "format 5 can't tell");
+                assert!(
+                    r.unwrap().iter().all(|x| x.is_none()),
+                    "format 5 can't tell"
+                );
                 assert_eq!(st.index_damage, 0);
             }
             (true, true) => {
-                assert_eq!(r.unwrap().iter().filter(|&&x| x).count(), 1);
+                assert_eq!(
+                    r.unwrap()
+                        .iter()
+                        .filter(|x| **x == Some(IndexRepair::Rewritten))
+                        .count(),
+                    1
+                );
                 assert_eq!((st.index_damage, st.index_rewritten), (1, 1));
                 assert!(image(pno) == good, "written back as its parent names it");
                 sh.checkpoint().expect("the shard goes on");

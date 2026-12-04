@@ -947,6 +947,27 @@ impl MetaTree {
         Ok(out)
     }
 
+    /// The value-chain pages leaf `leaf` names, each with the checksum
+    /// its link records, the leaf and chains read checked (from the cache
+    /// where it holds them): what deep scrub looks a chain page up in.
+    pub fn chains_of(
+        &mut self,
+        leaf: u64,
+        want: Option<u32>,
+    ) -> Result<Vec<(u64, Option<u32>)>, EngineError> {
+        let p = self.cow.copy_sealed(leaf, want)?;
+        // Its number may have gone to another kind of page since: it then
+        // names no chain.
+        if page::parse(&p, leaf)?.kind != Kind::MetaLeaf {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for e in read_leaf(&p, leaf)? {
+            out.extend(self.chain(&e.val)?);
+        }
+        Ok(out)
+    }
+
     /// Page `pno` as it is on the device, checked against its own checksum
     /// and `want` (D452): deep scrub's read, past the cache. Returns the
     /// pages it links to that [`MetaTree::links_shallow`] leaves out: a

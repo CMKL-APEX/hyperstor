@@ -27,7 +27,7 @@ pub use device::{
 };
 pub use hyperstor_codec::IoBuf;
 pub use shard::{
-    CheckpointLayout, DEFER_MAX, DIGEST_CACHE_MIN, DigestPart, Digesting, IndexStats, MAX_READ,
-    OpenTimes, ReadPlan, Region, Round, Shard, ShardStats,
+    CheckpointLayout, DEFER_MAX, DIGEST_CACHE_MIN, DigestPart, Digesting, IndexPage, IndexRepair,
+    IndexStats, MAX_READ, OpenTimes, ReadPlan, Region, Round, Shard, ShardStats,
 };
 pub use types::{Committed, EngineError, Namespace, ObjKey, ObjStat, Op, OpError, OpList};

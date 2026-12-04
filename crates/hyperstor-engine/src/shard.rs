@@ -558,6 +558,27 @@ pub struct OpenTimes {
     pub records: u64,
 }
 
+/// A page of deep scrub's list over the index (D452): its page number,
+/// the checksum the link to it records (`None` for a page only the last
+/// checkpoint names, or where links keep none), whether it is the metadata
+/// tree's, and for a value-chain page the leaf that named its chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexPage {
+    pub pno: u64,
+    pub want: Option<u32>,
+    pub meta: bool,
+    pub leaf: Option<u64>,
+}
+
+/// What deep scrub did about a damaged index page (D453).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexRepair {
+    /// Written back to its place from the page cache.
+    Rewritten,
+    /// A page only the last checkpoint named, made unneeded by a new one.
+    Checkpointed,
+}
+
 /// Counters, for tests and status.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShardStats {
@@ -590,10 +611,11 @@ pub struct ShardStats {
     /// opened, each rewritten by a checkpoint (D269).
     pub checkpoint_damage: u64,
     /// Index pages deep scrub found damaged since opened (D452), and of
-    /// them those written over from the cache (D453); the others failed
-    /// the shard.
+    /// them those written over from the cache and those a checkpoint made
+    /// unneeded (D453); the others failed the shard.
     pub index_damage: u64,
     pub index_rewritten: u64,
+    pub index_checkpointed: u64,
     /// Freed blocks waiting for a discard, and blocks discarded since
     /// opened (D275).
     pub discard_queued_blocks: u64,
@@ -785,16 +807,18 @@ pub struct Shard {
     /// Deep scrub's list of the index's pages, each with the checksum its
     /// parent records and whether it is the metadata tree's (D452): made
     /// at the start of a pass.
-    index_scrub: Vec<(u64, Option<u32>, bool)>,
-    /// Of them, pages the trees have replaced since the last checkpoint,
-    /// which it still names: what recovery reads after a crash (D453).
-    index_held: std::collections::HashSet<u64>,
+    index_scrub: Vec<IndexPage>,
+    /// The current trees' links, page to (checksum, metadata tree's), as of
+    /// the checkpoint count beside them: what a page that fails its first
+    /// check is looked up in, made again only after a checkpoint.
+    index_now: (u64, HashMap<u64, (Option<u32>, bool)>),
     /// Damaged checkpoint pages and directories scrub found (D269).
     checkpoint_damage: u64,
     /// Index pages deep scrub found damaged (D452), and of them those it
-    /// wrote over from the cache (D453).
+    /// wrote over from the cache or made unneeded by a checkpoint (D453).
     index_damage: u64,
     index_rewritten: u64,
+    index_checkpointed: u64,
     /// Freed blocks to discard (D275); `None`: off.
     discards: Option<Discards>,
     /// Blocks discarded since opened.
@@ -1138,10 +1162,11 @@ impl Shard {
             ckpt_written: 0,
             directory_copy_read: false,
             index_scrub: Vec::new(),
-            index_held: std::collections::HashSet::new(),
+            index_now: (u64::MAX, HashMap::new()),
             checkpoint_damage: 0,
             index_damage: 0,
             index_rewritten: 0,
+            index_checkpointed: 0,
             discards: None,
             discarded: 0,
             checkpoint_slices: 0,
@@ -3291,58 +3316,76 @@ impl Shard {
         Ok(true)
     }
 
-    /// The pass's list of index pages (D452): each page, the checksum its
-    /// parent records, and whether it is the metadata tree's. For tests
-    /// and diagnostics.
-    pub fn index_scrub_list(&self) -> &[(u64, Option<u32>, bool)] {
+    /// The pass's list of index pages (D452). For tests and diagnostics.
+    pub fn index_scrub_list(&self) -> &[IndexPage] {
         &self.index_scrub
     }
 
     /// Starts a pass of deep scrub over the index (D452): lists every page
     /// of the trees with the checksum its parent records, reading only
-    /// inner pages, and returns how many. The metadata tree's value chains
-    /// join the list as scrub reads the leaves that name them, so it grows
-    /// during the pass ([`Shard::index_scrub_list`]). 0 for a shard
-    /// without trees. An inner page the listing reads from the device and
-    /// finds wrong wasn't cached, so it can't be written back: the shard
-    /// fails (D268).
+    /// inner pages, and the pages the last checkpoint names that the trees
+    /// have replaced since; returns how many. The metadata tree's value
+    /// chains join the list as scrub reads the leaves that name them, so
+    /// it grows during the pass ([`Shard::index_scrub_list`]). 0 for a
+    /// shard without trees. An inner page the listing reads from the
+    /// device and finds wrong wasn't cached, so it can't be written back:
+    /// the shard fails (D268).
     pub fn index_scrub_start(&mut self) -> Result<usize, EngineError> {
         self.check()?;
-        match self.index_links_shallow() {
-            Ok(l) => self.index_scrub = l,
-            Err(e @ EngineError::Corrupt(_)) => {
-                self.index_damage += 1;
-                self.poisoned = true;
-                return Err(e);
-            }
-            Err(e) => return Err(e),
-        }
+        let links = self.scrub_lookup(Self::current_links)?;
+        let mut list: Vec<IndexPage> = links
+            .iter()
+            .map(|(&pno, &(want, meta))| IndexPage {
+                pno,
+                want,
+                meta,
+                leaf: None,
+            })
+            .collect();
+        list.sort_by_key(|p| p.pno);
+        // No parent of the current trees records these; each is checked
+        // against its own checksum (D453).
+        list.extend(self.held_index_pages().into_iter().map(|pno| IndexPage {
+            pno,
+            want: None,
+            meta: false,
+            leaf: None,
+        }));
+        self.index_now = (self.checkpoints, links);
+        self.index_scrub = list;
         Ok(self.index_scrub.len())
     }
 
-    /// The pass's first list: every page but the metadata tree's value
-    /// chains, read from inner pages alone, which the cache keeps (D411),
-    /// so listing holds the shard without reading the device. Chains join
-    /// the list as scrub reads the leaves that name them.
-    fn index_links_shallow(&mut self) -> Result<Vec<(u64, Option<u32>, bool)>, EngineError> {
-        let mut out = Vec::new();
+    /// The current trees' links but their value chains: inner pages read,
+    /// which the cache keeps (D411), leaves named.
+    fn current_links(&mut self) -> Result<HashMap<u64, (Option<u32>, bool)>, EngineError> {
+        let mut out = HashMap::new();
         if let Some(t) = &self.tree {
-            out.extend(t.get().links()?.into_iter().map(|(p, w)| (p, w, false)));
+            out.extend(t.get().links()?.into_iter().map(|(p, w)| (p, (w, false))));
         }
         if let Some(m) = &self.meta {
             out.extend(
                 m.get()
                     .links_shallow()?
                     .into_iter()
-                    .map(|(p, w)| (p, w, true)),
+                    .map(|(p, w)| (p, (w, true))),
             );
         }
-        // The pages the last checkpoint names that the trees have replaced
-        // since: no parent of the current trees records them, so each is
-        // checked against its own checksum only.
-        self.index_held = self.held_index_pages().into_iter().collect();
-        out.extend(self.index_held.iter().map(|&p| (p, None, false)));
         Ok(out)
+    }
+
+    /// Runs a lookup scrub needs; an error from it (a page it read that
+    /// isn't what its parent names, or one that can't be read) is damage
+    /// that can't be written back: counted, and the shard fails (D268)
+    /// rather than scrub stopping with the damage unseen.
+    fn scrub_lookup<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        f(self).inspect_err(|_| {
+            self.index_damage += 1;
+            self.poisoned = true;
+        })
     }
 
     /// Pages replaced since the last checkpoint that it still names, both
@@ -3358,46 +3401,74 @@ impl Shard {
         out
     }
 
-    /// Every page with the checksum its parent records, value chains too.
-    fn index_links(&mut self) -> Result<Vec<(u64, Option<u32>, bool)>, EngineError> {
-        let mut out = Vec::new();
-        if let Some(t) = &self.tree {
-            out.extend(t.get().links()?.into_iter().map(|(p, w)| (p, w, false)));
+    /// What names page `entry.pno` now, with the checksum it records:
+    /// `None` if nothing does. A value-chain page is looked up in the
+    /// chains of the leaf that named it, if that leaf is still current;
+    /// any other in the current links, made again only once a checkpoint
+    /// has happened since they were.
+    fn named_now(&mut self, entry: &IndexPage) -> Result<Option<(Option<u32>, bool)>, EngineError> {
+        if self.index_now.0 != self.checkpoints {
+            self.index_now = (self.checkpoints, self.current_links()?);
         }
-        if let Some(m) = &self.meta {
-            out.extend(m.get().links()?.into_iter().map(|(p, w)| (p, w, true)));
-        }
-        Ok(out)
+        let Some(leaf) = entry.leaf else {
+            return Ok(self.index_now.1.get(&entry.pno).copied());
+        };
+        // Still the metadata tree's: its number may have gone to another
+        // page, of either tree, since.
+        let Some(&(want, true)) = self.index_now.1.get(&leaf) else {
+            return Ok(None);
+        };
+        let m = self
+            .meta
+            .clone()
+            .expect("a value chain is the metadata tree's");
+        let chains = m.get().chains_of(leaf, want)?;
+        Ok(chains
+            .into_iter()
+            .find(|c| c.0 == entry.pno)
+            .map(|(_, w)| (w, true)))
     }
 
     /// Reads page `i` of the pass [`Shard::index_scrub_start`] listed from
-    /// the device, past the cache, and checks it against its own checksum
-    /// and the one its parent records (D452). One that fails is looked up
-    /// again (the trees may have moved on since the list was made) and
-    /// read again. Damage that remains is written over from the cache
-    /// where the cache holds the page as its parent names it (D453), and
-    /// returns `true`; otherwise it fails the shard (D268), whose data is
-    /// rebuilt from the other copies, rather than wait for a read to meet
-    /// it. Past the list, nothing is read. The caller holds the shard
-    /// between commit rounds.
-    pub fn scrub_index_page(&mut self, i: usize) -> Result<bool, EngineError> {
+    /// the device, past the cache (D452, D453):
+    ///
+    /// - a page the last checkpoint names that the trees have replaced
+    ///   since is checked against its own checksum; damaged, a checkpoint
+    ///   written now makes it unneeded;
+    /// - any other against its own checksum and the one its parent records.
+    ///   One that fails is looked up again (the trees may have moved on
+    ///   since the list was made) and read again; damage that remains is
+    ///   written back from the cache where the cache holds the page as its
+    ///   parent names it, and otherwise fails the shard (D268), whose data
+    ///   the other copies rebuild.
+    ///
+    /// Returns the repair made, if any. Past the list, nothing is read.
+    /// The caller holds the shard between commit rounds.
+    pub fn scrub_index_page(&mut self, i: usize) -> Result<Option<IndexRepair>, EngineError> {
         self.check()?;
-        let Some(&(pno, want, meta)) = self.index_scrub.get(i) else {
-            return Ok(false);
+        let Some(&entry) = self.index_scrub.get(i) else {
+            return Ok(None);
         };
-        if self.index_held.contains(&pno) {
+        let pno = entry.pno;
+        // Replaced since the last checkpoint, now: listed so at the start
+        // or since.
+        if self.held_index_pages().contains(&pno) {
             return self.scrub_held_page(pno);
         }
-        if self.check_index_page(pno, want, meta).is_ok() {
-            return Ok(false);
+        if self.check_index_page(&entry).is_ok() {
+            return Ok(None);
         }
         // Still named so? Changed since the list, it is checked next pass.
-        let now = self.index_links()?;
-        let Some(&(_, want, meta)) = now.iter().find(|l| l.0 == pno) else {
-            return Ok(false);
+        let Some((want, meta)) = self.scrub_lookup(|sh| sh.named_now(&entry))? else {
+            return Ok(None);
         };
-        let Err(e) = self.check_index_page(pno, want, meta) else {
-            return Ok(false);
+        let now = IndexPage {
+            want,
+            meta,
+            ..entry
+        };
+        let Err(e) = self.check_index_page(&now) else {
+            return Ok(None);
         };
         self.index_damage += 1;
         let rewritten = match (meta, &self.tree, &self.meta) {
@@ -3405,49 +3476,50 @@ impl Shard {
             (true, _, Some(m)) => m.get().rewrite(pno, want),
             _ => Ok(false),
         };
-        if matches!(rewritten, Ok(true)) && self.check_index_page(pno, want, meta).is_ok() {
+        if matches!(rewritten, Ok(true)) && self.check_index_page(&now).is_ok() {
             self.index_rewritten += 1;
-            return Ok(true);
+            return Ok(Some(IndexRepair::Rewritten));
         }
         self.poisoned = true;
         Err(e)
     }
 
     /// A page the last checkpoint names that the trees have replaced since
-    /// (D453): read from the device against its own checksum. Damaged and
-    /// still named, it is made unneeded by a checkpoint written now, which
-    /// names the current trees instead, as a damaged checkpoint page is
-    /// (D269); returns `true` then.
-    fn scrub_held_page(&mut self, pno: u64) -> Result<bool, EngineError> {
+    /// (D453): read from the device against its own checksum. Damaged, it
+    /// is made unneeded by a checkpoint written now, which names the
+    /// current trees instead, as a damaged checkpoint page is (D269).
+    fn scrub_held_page(&mut self, pno: u64) -> Result<Option<IndexRepair>, EngineError> {
         let read = |sh: &Self| -> Result<(), EngineError> {
             let mut b = AlignedBuf::zeroed(BLOCK);
             sh.dev.read(pno * BLOCK as u64, &mut b)?;
             let seed = crc32c_append(crc32c(&sh.device_id.to_le_bytes()), &sh.shard.to_le_bytes());
             crate::tree::page::check(&b, pno, seed).map(|_| ())
         };
-        if read(self).is_ok() || !self.held_index_pages().contains(&pno) || read(self).is_ok() {
-            return Ok(false);
+        if read(self).is_ok() || read(self).is_ok() {
+            return Ok(None);
         }
         self.index_damage += 1;
         self.checkpoint()?;
-        self.index_rewritten += 1;
-        Ok(true)
+        self.index_checkpointed += 1;
+        Ok(Some(IndexRepair::Checkpointed))
     }
 
-    /// Checks page `pno` on the device; a metadata page found sound adds
-    /// the value-chain pages it names to the pass's list.
-    fn check_index_page(
-        &mut self,
-        pno: u64,
-        want: Option<u32>,
-        meta: bool,
-    ) -> Result<(), EngineError> {
-        match (meta, &self.tree, &self.meta) {
-            (false, Some(t), _) => t.get().check_on_device(pno, want),
+    /// Checks a page on the device; a metadata page found sound adds the
+    /// value-chain pages it names to the pass's list, each with the leaf
+    /// that named its chain.
+    fn check_index_page(&mut self, page: &IndexPage) -> Result<(), EngineError> {
+        match (page.meta, &self.tree, &self.meta) {
+            (false, Some(t), _) => t.get().check_on_device(page.pno, page.want),
             (true, _, Some(m)) => {
-                let more = m.get().check_on_device(pno, want)?;
+                let more = m.get().check_on_device(page.pno, page.want)?;
+                let leaf = page.leaf.or(Some(page.pno));
                 self.index_scrub
-                    .extend(more.into_iter().map(|(p, w)| (p, w, true)));
+                    .extend(more.into_iter().map(|(pno, want)| IndexPage {
+                        pno,
+                        want,
+                        meta: true,
+                        leaf,
+                    }));
                 Ok(())
             }
             _ => Ok(()),
@@ -4400,6 +4472,7 @@ impl Shard {
             checkpoint_damage: self.checkpoint_damage,
             index_damage: self.index_damage,
             index_rewritten: self.index_rewritten,
+            index_checkpointed: self.index_checkpointed,
             discard_queued_blocks: self.discards.as_ref().map_or(0, |d| {
                 [&d.next, &d.sealing, &d.ready]
                     .iter()

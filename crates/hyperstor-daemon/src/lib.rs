@@ -2542,6 +2542,7 @@ impl ShardState {
                 m.checkpoint_damage.store(st.checkpoint_damage, Relaxed);
                 m.index_damage.store(st.index_damage, Relaxed);
                 m.index_rewritten.store(st.index_rewritten, Relaxed);
+                m.index_checkpointed.store(st.index_checkpointed, Relaxed);
                 m.discarded_bytes
                     .store(st.discarded_blocks * block, Relaxed);
                 m.discard_queued_bytes
@@ -6854,26 +6855,31 @@ impl ShardState {
             let r = {
                 let mut sh = self.shard.get_mut().await;
                 if i < pages {
-                    sh.scrub_checkpoint_page(i)
-                        .map(|d| d.then(|| format!("checkpoint page {i} (D269)")))
+                    sh.scrub_checkpoint_page(i).map(|d| {
+                        d.then(|| format!("checkpoint page {i} was damaged; rewrote it (D269)"))
+                    })
                 } else if i < pages + index {
                     let j = i - pages;
-                    sh.scrub_index_page(j).map(|d| {
-                        d.then(|| {
-                            let pno = sh.index_scrub_list().get(j).map_or(0, |l| l.0);
-                            format!("index page {pno}, from the cache (D453)")
+                    let pno = sh.index_scrub_list().get(j).map_or(0, |l| l.pno);
+                    sh.scrub_index_page(j).map(|r| {
+                        r.map(|r| match r {
+                            hyperstor_engine::IndexRepair::Rewritten => format!(
+                                "index page {pno} was damaged; rewrote it from the cache (D453)"
+                            ),
+                            hyperstor_engine::IndexRepair::Checkpointed => format!(
+                                "index page {pno}, which only the last checkpoint named, was \
+                                 damaged; a checkpoint made it unneeded (D453)"
+                            ),
                         })
                     })
                 } else {
-                    sh.scrub_checkpoint_directory()
-                        .map(|d| d.then(|| "checkpoint directory (D269)".to_string()))
+                    sh.scrub_checkpoint_directory().map(|d| {
+                        d.then(|| "checkpoint directory was damaged; rewrote it (D269)".to_string())
+                    })
                 }
             };
             match r {
-                Ok(Some(what)) => eprintln!(
-                    "hyperstord: device {}: {what} was damaged; rewrote it",
-                    self.me
-                ),
+                Ok(Some(what)) => eprintln!("hyperstord: device {}: {what}", self.me),
                 Ok(None) => {}
                 Err(e) => {
                     // The shard is failed or full: its owner reports it.

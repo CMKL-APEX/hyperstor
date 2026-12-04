@@ -2094,8 +2094,8 @@ fn damaged_index_pages_are_written_back_from_the_cache() {
     std::thread::sleep(std::time::Duration::from_secs(3));
     assert_eq!(
         load(&c, 0, |m| &m.index_damage),
-        load(&c, 0, |m| &m.index_rewritten),
-        "every damaged page was written back"
+        load(&c, 0, |m| &m.index_rewritten) + load(&c, 0, |m| &m.index_checkpointed),
+        "every damaged page was written back, or made unneeded by a checkpoint"
     );
     c.kill(0);
     c.restart(0);
@@ -2119,7 +2119,10 @@ fn damaged_index_pages_are_written_back_from_the_cache() {
     sh.index_scrub_start().unwrap();
     let mut i = 0;
     while i < sh.index_scrub_list().len() {
-        assert!(!sh.scrub_index_page(i).unwrap(), "page {i} still damaged");
+        assert!(
+            sh.scrub_index_page(i).unwrap().is_none(),
+            "page {i} still damaged"
+        );
         i += 1;
     }
     assert_eq!(sh.stats().index_damage, 0);
