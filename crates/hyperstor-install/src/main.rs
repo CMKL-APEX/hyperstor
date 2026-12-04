@@ -3797,6 +3797,22 @@ fn files(s: &Settings, p: &Plan) -> Vec<(String, String, u32)> {
         ));
     }
     if let Some(listen) = &p.meta {
+        // The map service on the API's extra addresses too (D457), at the
+        // map port: a storage host on another network reaches both there.
+        let listen = match listen.parse::<std::net::SocketAddr>() {
+            Ok(own) if !own.ip().is_unspecified() => std::iter::once(own)
+                .chain(
+                    p.api_more
+                        .iter()
+                        .filter_map(|a| a.parse::<std::net::SocketAddr>().ok())
+                        .map(|a| std::net::SocketAddr::new(a.ip(), own.port()))
+                        .filter(|a| *a != own),
+                )
+                .map(|a| a.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+            _ => listen.clone(),
+        };
         out.extend([
             (
                 "/etc/hyperstor/meta.env".to_string(),
@@ -7639,13 +7655,19 @@ mod tests {
             (s, p, env)
         };
         let (_, p, env) = host("meta", "");
-        assert!(env.unwrap().contains("--api 10.0.0.12:8850 "));
+        let env = env.unwrap();
+        assert!(env.contains("--api 10.0.0.12:8850 ") && env.contains("--listen 10.0.0.12:8849 "));
         assert!(p.server_ips.iter().all(|ip| ip.to_string() == "10.0.0.12"));
         // The member's own address isn't listed twice.
         let (s, p, env) = host("meta", "10.1.0.12,10.0.0.12,10.2.0.12");
         let env = env.unwrap();
         assert!(
             env.contains("--api 10.0.0.12:8850,10.1.0.12:8850,10.2.0.12:8850 "),
+            "{env}"
+        );
+        // The map service on them too, at the map port (D457).
+        assert!(
+            env.contains("--listen 10.0.0.12:8849,10.1.0.12:8849,10.2.0.12:8849 "),
             "{env}"
         );
         for ip in ["10.1.0.12", "10.2.0.12"] {

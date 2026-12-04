@@ -45,17 +45,21 @@ struct MetaMember {
     refuse: u32,
     /// The member's store, while it runs.
     db: Option<Arc<hyperstor_meta::store::Db>>,
+    /// Another address it serves the map on (D457).
+    more: Option<SocketAddr>,
 }
 
 impl MetaMember {
     fn start(&mut self, all: &[Member], seed: &ClusterMap) {
         let (me, all, seed, dir) = (self.member, all.to_vec(), seed.clone(), self.dir.clone());
+        let more = self.more;
         let refuse = std::mem::take(&mut self.refuse);
         let (stop, mut stop_rx) = channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         self.thread = Some(std::thread::spawn(move || {
             let raft_l = std::net::TcpListener::bind(me.raft).unwrap();
             let map_l = std::net::TcpListener::bind(me.map).unwrap();
+            let more_l = more.map(|a| std::net::TcpListener::bind(a).unwrap());
             let (to_reactor, from_raft) = channel();
             let r = replica::spawn(
                 replica::Config {
@@ -94,7 +98,14 @@ impl MetaMember {
                 };
                 let meta = Meta::replicated(seed, LEASE, commits);
                 meta.keep_timestamps(db.clone());
+                meta.keep_map_addresses(db.clone(), me.map, more.into_iter().collect());
                 meta.keep_scrubs(db);
+                if let Some(l) = more_l {
+                    spawn(hyperstor_meta::serve(
+                        hyperstor_reactor::net::TcpListener::from_std(l),
+                        meta.clone(),
+                    ));
+                }
                 spawn(meta.clone().scrub_writer(Duration::from_millis(200)));
                 spawn(meta.clone().follow(from_raft));
                 spawn(meta.clone().liveness(DOWN_AFTER));
@@ -140,8 +151,20 @@ impl Group {
     /// [`Group::start`] with each member refusing its first `refuse` map
     /// commits.
     fn start_refusing(storage_nodes: u32, refuse: u32) -> Group {
+        Self::start_with(storage_nodes, refuse, false)
+    }
+
+    /// [`Group::start_refusing`], each member also serving the map on
+    /// 127.0.0.2 when `more`, a network of the map (D457).
+    fn start_with(storage_nodes: u32, refuse: u32, more: bool) -> Group {
         let root = tempfile::tempdir().unwrap();
         let mut seed = ClusterMap::new(1);
+        if more {
+            seed.networks.insert(
+                "seg".into(),
+                hyperstor_meta::NetworkDef::parse("data", true, "subnet 127.0.0.2/32").unwrap(),
+            );
+        }
         let node_addrs: Vec<SocketAddr> = (0..storage_nodes).map(|_| free_addr()).collect();
         for (n, a) in node_addrs.iter().enumerate() {
             seed.add_node(n as u32, &[*a], 0);
@@ -168,6 +191,10 @@ impl Group {
                 thread: None,
                 refuse,
                 db: None,
+                more: more.then(|| {
+                    let p = free_addr().port();
+                    ([127, 0, 0, 2], p).into()
+                }),
             })
             .collect();
         for m in &mut members {
@@ -632,5 +659,59 @@ fn scrub_records_survive_the_group_restarting() {
             .all(|a| a.1 == 0 && a.2 == 0),
         "the others never scrubbed: {ages:?}"
     );
+    g.stop();
+}
+
+/// D457: members serve the map on another address too, and a follower
+/// reached there redirects to the leader's address on that network, as
+/// the leader recorded it; reached at its own address, to the leader's
+/// own. A client that knows only the other addresses follows them.
+#[test]
+fn redirects_name_the_leaders_address_on_the_callers_network() {
+    let g = Group::start_with(0, 0, true);
+    let maps = g.maps();
+    let more: Vec<SocketAddr> = g.members.iter().map(|m| m.more.unwrap()).collect();
+    let l = wait_leader(&maps, Duration::from_secs(10));
+    let f = (l + 1) % maps.len();
+    let redirect = |at: SocketAddr| -> String {
+        std::thread::spawn(move || {
+            block_on(async move {
+                let c = hyperstor_rpc::Conn::connect(at).await.unwrap();
+                match c
+                    .call(&hyperstor_proto::Msg::Heartbeat { node: 999 }, &[])
+                    .await
+                    .unwrap()
+                {
+                    (
+                        hyperstor_proto::Msg::Error {
+                            code: hyperstor_proto::Code::NotLeader,
+                            detail,
+                            ..
+                        },
+                        _,
+                    ) => detail,
+                    (m, _) => panic!("{m:?}"),
+                }
+            })
+        })
+        .join()
+        .unwrap()
+    };
+    assert_eq!(redirect(maps[f]), maps[l].to_string());
+    // The leader's row reaches the follower through the group.
+    let t = Instant::now();
+    while redirect(more[f]) != more[l].to_string() {
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "{}",
+            redirect(more[f])
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(redirect(maps[f]), maps[l].to_string(), "still the own");
+    let t1 = with_client(more.clone(), 5, async move |cl| {
+        cl.timestamp().await.unwrap()
+    });
+    assert!(t1 > 0);
     g.stop();
 }

@@ -673,6 +673,8 @@ tests = [
     "hyperstor_install::tests::vhost_reactors_run_on_the_cpus_glidex_reserves",
     "hyperstor_install::tests::the_api_is_served_on_more_addresses_when_asked",
     "manage::the_api_is_served_on_the_addresses_asked_for",
+    "meta_group::redirects_name_the_leaders_address_on_the_callers_network",
+    "hyperstor_meta::member_maps::tests::the_leaders_address_on_the_callers_network_is_picked",
 ]
 
 [[milestone.item]]
