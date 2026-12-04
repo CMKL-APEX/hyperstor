@@ -50,8 +50,22 @@ fn meta_keys_fit(list: &OpList) -> bool {
     })
 }
 
-/// The trees' page caches' default budget per shard: 256 MiB (D442).
+/// The trees' page caches' default budget per shard: 256 MiB (D442), and
+/// the least a budget sized from the data gets (D454).
 pub const INDEX_CACHE: u64 = 256 << 20;
+
+/// A shard's index cache sized from the data it holds (D454): one byte per
+/// [`INDEX_CACHE_SHARE`] bytes in use, so that the on-device index, about
+/// half that (a 4-byte checksum per 4 KiB block, and the leaves that map
+/// the blocks), fits with room for the pages a round changes. At least
+/// [`INDEX_CACHE`], at most `cap` (when `cap` is larger), in whole MiB.
+pub fn index_cache_for(used_bytes: u64, cap: u64) -> u64 {
+    let want = (used_bytes / INDEX_CACHE_SHARE).div_ceil(1 << 20) << 20;
+    want.min(cap).max(INDEX_CACHE)
+}
+
+/// Bytes in use per byte of index cache sized from the data (D454).
+pub const INDEX_CACHE_SHARE: u64 = 512;
 
 /// Pages a shard with a tree keeps ready for a round's changes.
 const TREE_RESERVE: u64 = 1024;
@@ -1874,6 +1888,11 @@ impl Shard {
     /// Sets how much memory the trees' page caches may hold (HS22 X4,
     /// D442): clean pages beyond it are evicted, and when dirty pages fill
     /// half of it a checkpoint starts, writing them so they can be.
+    /// The trees' page caches' budget now, in bytes.
+    pub fn index_cache(&self) -> u64 {
+        self.index_cache
+    }
+
     pub fn set_index_cache(&mut self, bytes: u64) {
         self.index_cache = bytes.max(64 * BLOCK as u64);
         let (frames, meta_frames) = self.cache_frames();
@@ -4465,6 +4484,22 @@ mod tests {
     use super::*;
     use crate::dev::MemDev;
     use crate::types::Namespace;
+
+    /// D454: a cache sized from the data in use, a 512th of it in whole
+    /// MiB, never below the 256 MiB default nor above the cap; a cap below
+    /// the default leaves the default.
+    #[test]
+    fn the_index_cache_is_sized_from_the_data() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        assert_eq!(index_cache_for(0, 8 * GIB), INDEX_CACHE);
+        assert_eq!(index_cache_for(100 * GIB, 8 * GIB), INDEX_CACHE);
+        // The pilot's converted device: ~460 GiB in use, a ~460 MB index.
+        assert_eq!(index_cache_for(460 * GIB, 8 * GIB), 920 * MIB);
+        assert_eq!(index_cache_for(460 * GIB + 512, 8 * GIB), 921 * MIB);
+        assert_eq!(index_cache_for(16 * 1024 * GIB, 8 * GIB), 8 * GIB);
+        assert_eq!(index_cache_for(460 * GIB, 128 * MIB), INDEX_CACHE);
+    }
 
     fn key(i: u64) -> ObjKey {
         ObjKey::new(1, 1, Namespace::Vol, format!("o{i:03}").into_bytes(), 0)

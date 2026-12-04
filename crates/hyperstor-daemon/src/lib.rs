@@ -244,7 +244,9 @@ pub struct NodeConfig {
     /// it from a member (D190); zero: [`READ_TIMEOUT`].
     pub read_timeout: Duration,
     /// Bytes each device's on-device index may cache (HS22, D442); zero:
-    /// [`hyperstor_engine::shard::INDEX_CACHE`]. Only devices with the
+    /// sized from the data each device holds (D454,
+    /// [`hyperstor_engine::shard::index_cache_for`]), up to an eighth of the
+    /// host's memory shared among the node's devices. Only devices with the
     /// on-device index use it.
     pub index_cache: u64,
     /// How often each device reports its load to the map service (D218);
@@ -505,6 +507,7 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
     let mut all_metrics = Vec::new();
     // Devices still opening: the node heartbeats once none is (I188).
     let opening = Arc::new(std::sync::atomic::AtomicUsize::new(cfg.shards.len()));
+    let device_count = cfg.shards.len().max(1) as u64;
     let mut endpoints: std::collections::BTreeMap<u32, Vec<std::net::TcpListener>> =
         std::collections::BTreeMap::new();
     for (d, l) in cfg.endpoints {
@@ -554,9 +557,13 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
             Duration::ZERO => READ_TIMEOUT,
             t => t,
         };
-        let index_cache = match cfg.index_cache {
-            0 => hyperstor_engine::shard::INDEX_CACHE,
-            b => b,
+        // A set budget, or none: sized from the data, within this cap (D454).
+        let (index_cache, index_cache_cap) = match cfg.index_cache {
+            0 => (
+                hyperstor_engine::shard::INDEX_CACHE,
+                Some(index_cache_cap(device_count)),
+            ),
+            b => (b, None),
         };
         let perf_every = match cfg.perf_every {
             Duration::ZERO => std::env::var("HS_PERF_MS")
@@ -632,6 +639,8 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
                         // Before any commit: the free space is queued too.
                         st.shard.get_mut().await.set_discard(discard);
                         st.shard.get_mut().await.set_index_cache(index_cache);
+                        st.index_cache_cap.set(index_cache_cap);
+                        st.size_index_cache().await;
                         let l = TcpListener::from_std(sh.listener);
                         let udp = if no_udp {
                             Err(std::io::Error::other("test hook"))
@@ -749,6 +758,9 @@ struct ShardState {
     path_rng: RefCell<rand::rngs::SmallRng>,
     /// `NodeConfig::read_timeout`, resolved.
     read_timeout: Cell<Duration>,
+    /// The most the index cache may be sized to from the data (D454);
+    /// `None` when `--index-cache-mib` set it.
+    index_cache_cap: Cell<Option<u64>>,
     /// Reads in a row that took over `read_timeout` (D190).
     read_timeouts: Cell<u32>,
     /// What the device is, reported with its space (D178).
@@ -1639,6 +1651,7 @@ impl ShardState {
                 hyperstor_client::random_u64(),
             )),
             read_timeout: Cell::new(READ_TIMEOUT),
+            index_cache_cap: Cell::new(None),
             read_timeouts: Cell::new(0),
             kind: Cell::new(hyperstor_meta::DeviceKind::File),
             format,
@@ -2505,12 +2518,49 @@ impl ShardState {
         Ok(())
     }
 
+    /// Sizes the on-device index's cache from the data the device holds
+    /// (D454), unless `--index-cache-mib` set it: on open, then as the
+    /// data grows or shrinks by an eighth. Logged when it changes.
+    async fn size_index_cache(&self) {
+        let Some(cap) = self.index_cache_cap.get() else {
+            return;
+        };
+        let mut sh = self.shard.get_mut().await;
+        if !sh.has_tree() {
+            return;
+        }
+        let st = sh.stats();
+        let used = st.data_blocks.saturating_sub(st.free_blocks) * hyperstor_engine::BLOCK as u64;
+        let (now, want) = (
+            sh.index_cache(),
+            hyperstor_engine::shard::index_cache_for(used, cap),
+        );
+        if want.abs_diff(now) < now / 8 {
+            return;
+        }
+        sh.set_index_cache(want);
+        drop(sh);
+        eprintln!(
+            "hyperstord: device {}: index cache {} MiB, sized from {} GiB in use (at most {} MiB)",
+            self.me,
+            want >> 20,
+            used >> 30,
+            cap.max(hyperstor_engine::shard::INDEX_CACHE) >> 20
+        );
+    }
+
     /// Copies the engine's counters into the admin port's gauges, once a
-    /// second: `stats()` is constant-time (I37).
+    /// second: `stats()` is constant-time (I37). Once a minute, sizes the
+    /// index cache (D454).
     async fn gauges(self: Rc<Self>) {
         use std::sync::atomic::Ordering::Relaxed;
         let block = hyperstor_engine::BLOCK as u64;
+        let mut tick = 0u64;
         loop {
+            tick += 1;
+            if tick.is_multiple_of(60) {
+                self.size_index_cache().await;
+            }
             {
                 let st = self.shard.get().await.stats();
                 let m = &self.metrics;
@@ -7933,6 +7983,24 @@ fn chunk_of(key: &ObjKey) -> String {
     let lineage = u128::from_be_bytes(key.name[..16].try_into().unwrap_or_default());
     let chunk = u64::from_be_bytes(key.name[16..24].try_into().unwrap_or_default());
     format!(", lineage {lineage:032x} chunk {chunk}")
+}
+
+/// The most a device's index cache is sized to from its data (D454): an
+/// eighth of the host's memory, shared among the node's `devices`; 1 GiB
+/// each if the host's memory can't be read.
+fn index_cache_cap(devices: u64) -> u64 {
+    let total = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|m| {
+            m.lines()
+                .find_map(|l| l.strip_prefix("MemTotal:"))
+                .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+        })
+        .map(|kib| kib << 10);
+    match total {
+        Some(t) => t / 8 / devices.max(1),
+        None => 1 << 30,
+    }
 }
 
 fn hex(b: &[u8]) -> String {

@@ -82,7 +82,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const USAGE: &str = "usage: hyperstor-install check|install|uninstall|root-backup|root-restore|format-device|convert-device [--all-in-one] [--cluster FILE] [--join API] [--token-file F] [--token T] [--address IP] [--reactors N] [--rack R] [--role R] [--node N] [--map ADDR] [--members LIST] [--member-id N] [--raft-port P] [--force] [--nodes N] [--size-gib G] [--data-dir DIR] [--api-port P] [--map-port P] [--node-port P] [--admin-port P] [--mgmt-port P] [--root DIR] [--no-start] [--json] [--out FILE] [--in FILE] [--passphrase-file F] [--remove-key] [--ui DIR] [--libblkid-deb DIR] [--mgmt-listen all|loopback] [--endpoints auto|off] [--client-networks auto|none|NAME,...] [--web-tls DIR] [--mgmt-hosts NAME,...] [--mgmt-proxy-ca FILE] [--mgmt-trusted-proxies CIDR,...] [--mgmt-proxy-only on|off] [--tailscale-cert] [--no-tailscale-cert] [--vhost] [--no-vhost] [--vhost-user NAME]... [--vhost-cpus auto|LIST] [--s3] [--no-s3] [--s3-port P] [--s3-tls DIR] [--s3-realm NAME] [--s3-domain NAME] [--device PATH]... [--device-address IP:PORT] [--remove-device ID]... [--path P] [--id D] [--force-format] [--index runs|tree]";
+const USAGE: &str = "usage: hyperstor-install check|install|uninstall|root-backup|root-restore|format-device|convert-device [--all-in-one] [--cluster FILE] [--join API] [--token-file F] [--token T] [--address IP] [--reactors N] [--rack R] [--role R] [--node N] [--map ADDR] [--members LIST] [--member-id N] [--raft-port P] [--force] [--nodes N] [--size-gib G] [--data-dir DIR] [--api-port P] [--map-port P] [--node-port P] [--admin-port P] [--mgmt-port P] [--root DIR] [--no-start] [--json] [--out FILE] [--in FILE] [--passphrase-file F] [--remove-key] [--ui DIR] [--libblkid-deb DIR] [--mgmt-listen all|loopback] [--endpoints auto|off] [--client-networks auto|none|NAME,...] [--web-tls DIR] [--mgmt-hosts NAME,...] [--mgmt-proxy-ca FILE] [--mgmt-trusted-proxies CIDR,...] [--mgmt-proxy-only on|off] [--tailscale-cert] [--no-tailscale-cert] [--vhost] [--no-vhost] [--vhost-user NAME]... [--vhost-cpus auto|LIST] [--index-cache-mib auto|N] [--s3] [--no-s3] [--s3-port P] [--s3-tls DIR] [--s3-realm NAME] [--s3-domain NAME] [--device PATH]... [--device-address IP:PORT] [--remove-device ID]... [--path P] [--id D] [--force-format] [--index runs|tree]";
 
 const BINARIES: [&str; 8] = [
     "hyperstor-meta",
@@ -173,6 +173,10 @@ struct Settings {
     /// The CPUs `hyperstor-vhost`'s reactors run on (D290): `auto`, the
     /// host CPUs glidex reserves; or a CPU list, one reactor per CPU.
     vhost_cpus: String,
+    /// Each storage device's index cache in MiB (D454): `auto`, sized by
+    /// `hyperstord` from the device's data; or a number, passed as
+    /// `--index-cache-mib`.
+    index_cache_mib: String,
     /// The operator's own web certificate's directory (`web.crt`,
     /// `web.key`, kept current by their ACME client, D109); empty: the
     /// cluster CA's (D108).
@@ -242,6 +246,7 @@ impl Settings {
             endpoints: "auto".into(),
             client_networks: "auto".into(),
             vhost_cpus: "auto".into(),
+            index_cache_mib: "auto".into(),
             web_tls: String::new(),
             tailscale_cert: false,
             mgmt_hosts: String::new(),
@@ -329,6 +334,7 @@ impl Settings {
                 "endpoints" => self.endpoints = v.to_string(),
                 "client_networks" => self.client_networks = v.to_string(),
                 "vhost_cpus" => self.vhost_cpus = v.to_string(),
+                "index_cache_mib" => self.index_cache_mib = v.to_string(),
                 "web_tls" => self.web_tls = v.to_string(),
                 "tailscale_cert" => self.tailscale_cert = v == "true",
                 "mgmt_hosts" => self.mgmt_hosts = v.to_string(),
@@ -421,6 +427,10 @@ impl Settings {
             String::new()
         } else {
             format!("vhost_cpus = {}\n", self.vhost_cpus)
+        } + &if self.index_cache_mib == "auto" {
+            String::new()
+        } else {
+            format!("index_cache_mib = {}\n", self.index_cache_mib)
         } + &if self.s3
             || self.all_in_one
             || self.s3_port != DEFAULT_S3_PORT
@@ -626,6 +636,7 @@ fn main() {
             "--endpoints" => "endpoints",
             "--client-networks" => "client_networks",
             "--vhost-cpus" => "vhost_cpus",
+            "--index-cache-mib" => "index_cache_mib",
             "--web-tls" => "web_tls",
             "--mgmt-hosts" => "mgmt_hosts",
             "--mgmt-proxy-ca" => "mgmt_proxy_ca",
@@ -663,6 +674,8 @@ fn main() {
             }
             // CPUs as the kernel lists them (`0,16,32-33`).
             "vhost_cpus" => v == "auto" || cpu_list_ok(&v),
+            // MiB, as hyperstord takes it (D442, D454).
+            "index_cache_mib" => v == "auto" || v.parse::<u64>().is_ok_and(|n| n >= 1),
             // Empty: back to the cluster CA's certificate.
             "web_tls" | "s3_tls" | "mgmt_proxy_ca" => v.is_empty() || v.starts_with('/'),
             // A realm's name (D248); empty: back to "default".
@@ -3936,6 +3949,11 @@ fn files(s: &Settings, p: &Plan) -> Vec<(String, String, u32)> {
         }
         if let Some(api) = node_api(s, p) {
             more.push(format!(" --api {api} --identity /etc/hyperstor/pki"));
+        }
+        // Without it, hyperstord sizes each device's cache from its data
+        // (D454).
+        if s.index_cache_mib != "auto" {
+            more.push(format!(" --index-cache-mib {}", s.index_cache_mib));
         }
         out.push((
             format!("/etc/hyperstor/node-{n}.env"),
@@ -7538,6 +7556,43 @@ mod tests {
         t.apply(&s.save());
         assert_eq!(t.vhost_cpus, "16,48");
         assert!(!Settings::defaults().save().contains("vhost_cpus"));
+    }
+
+    /// D454: a storage host's devices' index cache is hyperstord's own
+    /// sizing unless `--index-cache-mib` is given; given, it reaches every
+    /// node's arguments and is kept across runs until set back to `auto`.
+    #[test]
+    fn the_index_cache_is_passed_to_each_node_and_kept() {
+        let node_envs = |s: &Settings| -> Vec<String> {
+            let p = plan(Path::new("/nonexistent"), s, None);
+            files(s, &p)
+                .into_iter()
+                .filter(|x| x.0.contains("/node-") && x.0.ends_with(".env"))
+                .map(|x| x.1)
+                .collect()
+        };
+        let mut s = Settings::defaults();
+        s.all_in_one = true;
+        let envs = node_envs(&s);
+        assert!(!envs.is_empty());
+        assert!(
+            envs.iter().all(|e| !e.contains("--index-cache-mib")),
+            "{envs:?}"
+        );
+        s.index_cache_mib = "1024".into();
+        let envs = node_envs(&s);
+        assert!(
+            envs.iter().all(|e| e.contains(" --index-cache-mib 1024")),
+            "{envs:?}"
+        );
+        let mut t = Settings::defaults();
+        t.apply(&s.save());
+        assert_eq!(t.index_cache_mib, "1024");
+        assert!(!Settings::defaults().save().contains("index_cache_mib"));
+        s.index_cache_mib = "auto".into();
+        let mut t2 = Settings::defaults();
+        t2.apply(&s.save());
+        assert_eq!(t2.index_cache_mib, "auto");
     }
 
     /// D289: this host's clients reach storage on the networks its storage

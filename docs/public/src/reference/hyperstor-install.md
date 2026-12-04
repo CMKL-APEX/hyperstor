@@ -69,6 +69,7 @@ usage: hyperstor-install check|install|uninstall|root-backup|root-restore|format
 | `--s3-tls DIR` | | The site's certificate for the gateway, `DIR/s3.crt` (the chain) and `DIR/s3.key`, readable by the `hyperstor` user; empty: its own certificate from the cluster CA, which names this host's names and addresses. Saved |
 | `--vhost-user NAME` | | A user who may use `hyperstor-vhost` (glidex's, say): attach volumes through its control socket, each volume's socket then theirs. Name every user hypervisors run as. Repeat for more; given at all, it replaces the saved list. Saved |
 | `--vhost-cpus auto\|LIST` | `auto` | The CPUs `hyperstor-vhost`'s reactors run on, one reactor per CPU. `auto`: the CPUs glidex reserves for the host (`cluster.node_reserved.cpu_list` in `/etc/glidex/control-plane.json`), the first of each NUMA node; without that list, the first CPU of each node, which is what glidex reserves by default. A list (`0,16,32`) is passed as given. Saved |
+| `--index-cache-mib auto\|N` | `auto` | A storage host's devices' index cache, in MiB, passed to each node as `hyperstord --index-cache-mib`. `auto`: hyperstord sizes each device's from its data. Kept across runs, like the other settings, until set back to `auto` |
 | `--path P` | | `format-device`: the device to format |
 | `--id D` | | `format-device`: its device id (`N × 1000 + i`, as `hsctl device add` gave it) |
 | `--force-format` | off | `format-device` and `--device`: format over another system's signature |
