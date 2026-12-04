@@ -490,6 +490,56 @@ fn a_take_back_the_cluster_cant_serve_yet_is_tried_again() {
     svc.stop();
 }
 
+/// A take-back of a volume still held under this node's own label is
+/// tried again, not dropped (I510). On the pilot, a primary that had just
+/// restarted timed the old lease afresh, and the take-over's wait ran out
+/// before the lease did. Here another service of the same node keeps the
+/// lease alive across the restart, longer than a take-over waits; once it
+/// lets go, the volume is taken back and served.
+#[test]
+fn a_take_back_of_its_own_lease_still_running_is_tried_again() {
+    let c = Cluster::all_in_one("vhost-ownlease", 3);
+    let a = volume(&c, "16M");
+    let attach = |svc: &Service, take: &str| {
+        svc.ctl(serde_json::json!({"id": 1, "op": "attach", "args": {
+            "volume": a, "serial": "disk-under-test", "take": take, "holder": "node-s"}}))
+    };
+    let mut svc = Service::start(&c, "vhost-own", &[]);
+    let r = attach(&svc, "attach");
+    let sa = PathBuf::from(r["ok"]["socket"].as_str().unwrap_or_else(|| panic!("{r}")));
+    let data = pattern(13, 64 << 10);
+    let mut g = Guest::connect(&sa, true);
+    g.write(0, &data);
+    drop(g);
+    svc.pause();
+    // The same node's lease, held and renewed by another service.
+    let other = Service::start(&c, "vhost-own2", &[]);
+    let r = attach(&other, "take_over");
+    assert!(r.get("ok").is_some(), "{r}");
+    let t = std::time::Instant::now();
+    svc.resume();
+    assert!(
+        t.elapsed().as_secs() >= 25,
+        "answered before giving up waiting"
+    );
+    let l = svc.ctl(serde_json::json!({"id": 1, "op": "list"}));
+    let disks = l["ok"]["disks"].as_array().unwrap_or_else(|| panic!("{l}"));
+    assert_eq!(disks.len(), 1, "still being taken back: {l}");
+    assert_eq!(disks[0]["taking_back"], true, "{l}");
+    std::thread::scope(|s| {
+        let guest = s.spawn(|| Guest::connect(&sa, true).read(0, data.len() as u32));
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert!(!guest.is_finished(), "served while the other holds it");
+        let d = other.ctl(serde_json::json!({"id": 2, "op": "detach", "args": {"volume": a}}));
+        assert!(d.get("ok").is_some(), "{d}");
+        assert!(guest.join().unwrap() == data, "served once taken back");
+    });
+    let l = svc.ctl(serde_json::json!({"id": 3, "op": "list"}));
+    assert_eq!(l["ok"]["disks"][0]["taking_back"], false, "{l}");
+    other.stop();
+    svc.stop();
+}
+
 /// A detach is refused while a hypervisor is connected (04-decisions.md
 /// D256): the guest keeps its disk. Once the hypervisor hangs up, or with
 /// `force`, it goes.
