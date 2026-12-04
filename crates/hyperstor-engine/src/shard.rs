@@ -2402,7 +2402,16 @@ impl Shard {
     ) -> Result<Round, EngineError> {
         self.check()?;
         assert!(!self.in_flight, "a commit round is already in flight");
-        self.top_up_tree_pages()?;
+        // Short of room for the reserve: nothing has changed yet, and each
+        // list asks for its pages before it is planned, so those that
+        // can't have them are refused (I513), not the shard failed.
+        match self.top_up_tree_pages() {
+            Ok(()) | Err(EngineError::NoSpace) => {}
+            Err(e) => {
+                self.poisoned = true;
+                return Err(e);
+            }
+        }
         match self
             .commit_round(lists)
             .and_then(|r| self.tree_error().map(|()| r))
@@ -2571,8 +2580,19 @@ impl Shard {
                 break;
             }
             // The trees' pages this list may take: a value of a few MiB
-            // takes more than the reserve holds between rounds.
-            self.top_up_tree_pages_for(self.tree_bytes(list))?;
+            // takes more than the reserve holds between rounds. Without
+            // room for them the list is refused before any of it is
+            // planned, and the round goes on (I513): failing the shard
+            // over a full device took every PG on it down.
+            match self.top_up_tree_pages_for(self.tree_bytes(list)) {
+                Ok(()) => {}
+                Err(EngineError::NoSpace) => {
+                    lists.pop_front();
+                    results.push(Err(OpError::NoSpace));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
             let list = lists.pop_front().unwrap();
             let mut others = Vec::new();
             match self.plan(list, &mut fx, &mut writes, &mut others) {
