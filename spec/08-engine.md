@@ -407,7 +407,7 @@ commit round, is in (I482, D444); X4c, converting through the cluster
 with `hsctl device upgrade --index tree`, is in (I483, D445); format 5,
 checksums in the leaves and the conversion from format 4, is in (I496,
 D449, D450 and D451); format 6, child checksums in every link, with deep
-scrub of the index and the conversion from formats 3 to 5, is in (I512,
+scrub of the index and the conversion from formats 3 to 5, is in (I513,
 D452). Designed, not built; the measurements behind
 each choice are in 02-benchmarks.md (2026-11-27 and 2026-11-28) and
 05-decision-log.md points 368–373.
@@ -494,7 +494,8 @@ each choice are in 02-benchmarks.md (2026-11-27 and 2026-11-28) and
     then the shard opens as it was. The pilot's format-4 devices wait
     for format 6 rather than converting to 5 first.
 - **Buffer pool** (D411, D442: 256 MiB a device by default, `hyperstord
-  --index-cache-mib`). Pages are cached in frames found through a
+  --index-cache-mib`; without the option, sized from the device's data,
+  D454). Pages are cached in frames found through a
   page table (page number to frame); inner nodes stay resident and
   leaves and CRC pages are evicted by use, within a memory budget per
   device. Opening a shard reads its superblock and root; log replay

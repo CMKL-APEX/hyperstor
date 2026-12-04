@@ -158,7 +158,8 @@ fn main() {
             })
             .unwrap_or(hyperstor_daemon::READ_TIMEOUT.as_millis() as u64),
     );
-    // HS22 (D442): the on-device index's page cache per device, in MiB.
+    // HS22 (D442): the on-device index's page cache per device, in MiB;
+    // without it, sized from each device's data (D454).
     let index_cache = get("--index-cache-mib")
         .map(|s| {
             s.parse::<u64>()
