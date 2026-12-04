@@ -113,9 +113,9 @@ data and keeps its match:
 | `name` | e.g. `mgmt`, `ib`, `eth100` |
 | `kind` | `control` or `data` (D206) |
 | `trusted` | D25: plaintext after the handshake, or TLS throughout |
-| `transports` | `tcp`, `roce`, `ib` (13-protocol.md §13.2). `tcp` always: every session starts on it. `roce` isn't built yet (I513) |
+| `transports` | `tcp`, `roce`, `ib` (13-protocol.md §13.2). `tcp` always: every session starts on it. `roce` isn't built yet (I521) |
 | `match` | how a port is recognised as on it: a subnet, or an InfiniBand subnet prefix |
-| `traffic_class` | DSCP and PFC priority on RoCE, service level on InfiniBand (D31). So far the service level, 0 to 15, of a network that lists `ib` (I514) |
+| `traffic_class` | DSCP and PFC priority on RoCE, service level on InfiniBand (D31). So far the service level, 0 to 15, of a network that lists `ib` (I522) |
 
 A **fabric** is what two ports must share to reach each other directly:
 the same InfiniBand subnet prefix and subnet manager, or the same IP

@@ -671,6 +671,8 @@ tests = [
     "hyperstor_vhost::numa::tests::the_first_cpu_of_each_node_with_cpus_is_the_default",
     "hyperstor_vhost::numa::tests::cpu_lists_parse_and_bad_ones_say_why",
     "hyperstor_install::tests::vhost_reactors_run_on_the_cpus_glidex_reserves",
+    "hyperstor_install::tests::the_api_is_served_on_more_addresses_when_asked",
+    "manage::the_api_is_served_on_the_addresses_asked_for",
 ]
 
 [[milestone.item]]
@@ -1017,7 +1019,7 @@ tests = [
 
 [[milestone.item]]
 what = "A shared receive queue per reactor, and flow control by credits returned in every reply"
-spec = ["13-protocol.md §13.2", "I505", "I511"]
+spec = ["13-protocol.md §13.2", "I505", "I519"]
 status = "done"
 tests = [
     "hyperstor_rpc::transport::tests::sessions_share_a_sides_receive_buffers_within_their_windows",
@@ -1026,7 +1028,7 @@ tests = [
 
 [[milestone.item]]
 what = "Payloads: inline SENDs for small messages, headers from registered buffers, data by RDMA reads and writes that only the server starts; no server rkey leaves the server"
-spec = ["13-protocol.md §13.2", "D13", "I512"]
+spec = ["13-protocol.md §13.2", "D13", "I520"]
 status = "done"
 tests = [
     "hyperstor_rpc::transport::tests::large_payloads_go_by_the_answerers_reads_and_writes",
@@ -1038,7 +1040,7 @@ tests = [
 
 [[milestone.item]]
 what = "Transports per network in the map (`tcp`, `roce`, `ib`), RDMA to a peer when both have it on a common network, TCP otherwise"
-spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "I513"]
+spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "I521"]
 status = "partial"
 tests = [
     "hyperstor_map::network_tests::a_networks_transports_say_which_sessions_may_move_to_rdma",
@@ -1048,7 +1050,7 @@ tests = [
 
 [[milestone.item]]
 what = "A traffic class per network set on every queue pair: DSCP and PFC priority on RoCE, a service level on InfiniBand"
-spec = ["13-protocol.md §13.2", "D31", "I514"]
+spec = ["13-protocol.md §13.2", "D31", "I522"]
 status = "partial"
 tests = [
     "hyperstor_rpc::transport::tests::a_sessions_queue_pairs_carry_its_networks_service_level",
@@ -1911,10 +1913,14 @@ tests = [
 
 [[milestone.item]]
 what = "X4: a memory budget with eviction, the head map for long version chains, and the pilot's devices converted"
-spec = ["08-engine.md §7.6", "D415", "D442", "D443", "D445", "D449", "D450", "D451"]
+spec = ["08-engine.md §7.6", "D415", "D442", "D443", "D445", "D449", "D450", "D451", "D454"]
 status = "partial"
 tests = [
     "engine::a_small_index_cache_evicts_and_checkpoints_and_loses_nothing",
+    "hyperstor_engine::shard::tests::the_index_cache_is_sized_from_the_data",
+    "hyperstor_install::tests::the_index_cache_is_passed_to_each_node_and_kept",
+    "engine::deleting_large_objects_on_the_tree_stays_within_the_reserve",
+    "engine::a_full_tree_device_refuses_the_list_not_the_shard",
     "hyperstor_engine::tree::pool::tests::pages_being_written_are_not_evicted_until_written",
     "hyperstor_map::port_tests::devices_to_convert_to_the_tree_travel_only_while_asked",
     "hyperstor_meta::tests::devices_convert_to_the_tree_until_they_report_format_5",
@@ -2398,13 +2404,15 @@ tests = [
 
 [[milestone.item]]
 what = "Scrub reports per PG kept through Raft, each pass from the PG scrubbed longest ago and deep by each PG's age; health warns of overdue and unchecked PGs and fails on damage; GetScrubStatus, ListPgScrubs, hsctl scrub status and scrub pgs"
-spec = ["28-scrub.md §31.4", "28-scrub.md §31.5", "28-scrub.md §31.8", "D227", "D228", "I265"]
+spec = ["28-scrub.md §31.4", "28-scrub.md §31.5", "28-scrub.md §31.8", "D227", "D228", "I265", "I511"]
 status = "done"
 tests = [
     "manage::scrub_status_and_pgs_are_shown",
     "cluster::scrub_reports_are_kept_per_pg",
     "meta_group::scrub_records_survive_the_group_restarting",
     "hyperstor_meta::scrubs::tests::records_round_trip_and_survive_in_the_store",
+    "hyperstor_meta::scrubs::tests::the_last_finding_is_kept_after_clean_scrubs",
+    "manage::recovery_logs_the_copies_it_changes",
     "hyperstor_meta::scrubs::tests::overdue_unchecked_and_damaged",
     "hyperstor_meta::scrubs::tests::health_names_pools_and_pgs_and_records_follow_the_map",
     "hyperstor_meta::api::tests::scrub_status_and_health_from_the_records",

@@ -921,6 +921,10 @@ message PgScrubs {
   string overdue = 5;
   // Scrubs running that skipped the hole check.
   uint32 skipped = 6;
+  // The last scrub that found copies differing, damage or holes, kept
+  // after later scrubs find nothing (#546); absent if none has. Its
+  // `deep` says which kind it was.
+  PgScrubReport finding = 7;
 }
 
 // What one scrub of a PG did and found (28-scrub.md §31.4).
@@ -941,6 +945,8 @@ message PgScrubReport {
   uint32 holes_repaired = 9 [json_name = "holes_repaired"];
   // Why the hole check was skipped; empty when it ran.
   string holes_skipped = 10 [json_name = "holes_skipped"];
+  // Whether it was a deep scrub; set on `finding` only.
+  bool deep = 11;
 }
 
 message SetScrubSettingsRequest {

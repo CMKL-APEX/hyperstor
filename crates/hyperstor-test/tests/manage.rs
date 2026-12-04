@@ -2188,6 +2188,48 @@ fn a_killed_node_is_reported_and_comes_back() {
     c.ctl(&["io-test", "--mib", "4"]).ok();
 }
 
+/// #546: recovery logs each copy it changes. Objects written while a node
+/// was down are brought to its copies when it comes back, by peering (a
+/// line per object) or backfill (a line per PG), and those lines name the
+/// pool, PG and target device.
+#[test]
+fn recovery_logs_the_copies_it_changes() {
+    let mut c = Cluster::all_in_one("recoverylog", 3);
+    let made = c
+        .ctl(&["create-volume", "--size", "8M", "--name", "logged"])
+        .ok();
+    let id = made.out.split_whitespace().nth(1).unwrap().to_string();
+    let src = c.scratch.path("logged.raw");
+    std::fs::write(&src, vec![1u8; 4 << 20]).unwrap();
+    c.ctl(&["write-volume", "--id", &id, "--file", src.to_str().unwrap()])
+        .ok();
+    c.kill_node(2);
+    wait_for("node 2 down", 20, || {
+        c.ctl(&["status"]).has("node(s) down: 2").then_some(())
+    });
+    std::fs::write(&src, vec![2u8; 4 << 20]).unwrap();
+    c.ctl(&["write-volume", "--id", &id, "--file", src.to_str().unwrap()])
+        .ok();
+    c.start_node(2);
+    wait_for("every PG clean with node 2 back", 120, || {
+        c.settled().then_some(())
+    });
+    let logs: String = (0..3).map(|n| c.node_log(n)).collect();
+    let peering = logs.lines().any(|l| {
+        l.contains("peering: pool ")
+            && l.contains("replaced device ")
+            && l.contains("copy of object ")
+            && l.contains("lineage ")
+    });
+    let backfill = logs
+        .lines()
+        .any(|l| l.contains("backfill: pool ") && l.contains(" PG ") && l.contains("sent device "));
+    assert!(
+        peering || backfill,
+        "no recovery line in the nodes' logs:\n{logs}"
+    );
+}
+
 /// A node that comes back isn't reported silent again (D40): its peers
 /// forget its old silence, so it goes down once, for the kill, and stays
 /// up after. The map service says why each change happened.
@@ -2611,4 +2653,30 @@ fn a_scrub_started_now_finishes_as_an_operation() {
     assert!(cache.has("cache pool"), "{}", cache.out);
     c.ctl(&["scrub", "status", "--deep"]).expect(2);
     c.ctl(&["scrub", "start"]).expect(2);
+}
+
+/// D455: `hyperstor-install --api-addresses` serves the cluster API on more
+/// addresses, each named in its certificate, so a client on another
+/// network reaches it there over mutual TLS; an address not asked for
+/// isn't served.
+#[test]
+fn the_api_is_served_on_the_addresses_asked_for() {
+    let c = Cluster::all_in_one_with("apiaddrs", 3, &["--api-addresses", "127.0.0.2"]);
+    let port = c.api.rsplit_once(':').unwrap().1.to_string();
+    let env = std::fs::read_to_string(c.root.join("etc/hyperstor/meta.env")).unwrap();
+    assert!(
+        env.contains(&format!("--api 127.0.0.1:{port},127.0.0.2:{port} ")),
+        "{env}"
+    );
+    assert!(
+        c.meta_log().contains(&format!("127.0.0.2:{port}")),
+        "{}",
+        c.meta_log()
+    );
+    let at = |addr: &str| ctl_at(&c.bin, &format!("{addr}:{port}"), &c.pki(), &["status"]);
+    let other = at("127.0.0.2");
+    assert!(other.has("health"), "{}", other.out);
+    assert!(at("127.0.0.1").has("health"));
+    // Not asked for: nothing listens there.
+    assert_ne!(at("127.0.0.3").code, 0);
 }

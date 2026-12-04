@@ -134,6 +134,12 @@ for its device (`--read-timeout-ms`) is served from another copy, and
 counted in `hyperstor_read_timeouts_total`; three in a row fail the
 device the same way (`3 reads in a row took over 2000 ms`).
 
+Any other error that stops a device's commits fails it too, for example
+damaged index pages (`Corrupt`). The node logs the first one with its
+text and kind (`device D failed: … (Corrupt(…))`). Before December
+2026, only I/O errors were logged that way, and other failures showed
+only `shard failed earlier and must be reopened`.
+
 If the device is broken, replace it, format the new one (a block device
 with `hyperstor-install format-device`; a file is formatted by the node)
 and start the node again, then bring it back in with `hsctl in
@@ -146,7 +152,11 @@ Past the `full` threshold (95 % by default) a device refuses new data,
 and its pools are `full`: new volumes, clones and snapshots in them are
 refused. Overwrites, deletes and discards still work, so space can
 always be freed. A VM's disk holds a write refused for space for up to a
-minute before the guest sees an I/O error. See
+minute before the guest sees an I/O error. A device with the on-device
+index also refuses a write when it hasn't the free space for the index
+pages the write needs, and goes on serving; it used to fail the whole
+device. On such a device, a delete also needs a few index pages, so free
+space before the device is completely full. See
 [Full devices](pools-and-devices.md#full-devices).
 
 ## Cache pools
@@ -211,6 +221,21 @@ answer, runs a version from before the check, or the PG changed while
 checking. A pass that found no holes but counted unchecked PGs hasn't
 looked at them; they are checked on a later pass.
 
+Every change recovery or repair makes to a copy is logged by the
+storage node that makes it (since #546), so a copy that changed can be
+traced:
+
+| Log line begins | What changed |
+|---|---|
+| `peering: pool P PG N` | A copy that differed from the primary's when the PG peered was replaced with the primary's: one line per object, with both digests |
+| `backfill: pool P PG N` | A device was brought up to date: one line per pass, with how many objects were sent and deleted |
+| `scrub: majority` | Scrub replaced a copy outvoted by the others |
+| `scrub: hole repair` | Scrub replaced a copy with zeros where another has holes |
+| `read: a block failed its checksum` | The primary replaced its own copy after a read failed |
+
+Each per-object line names the object, its volume chunk, and the device
+whose copy was replaced, or says it `failed to replace` it.
+
 ### What scrub found, and when
 
 The map service keeps, for each PG, what its last light and its last
@@ -229,7 +254,9 @@ hsctl scrub pgs --pool P [--overdue]
 ago was last scrubbed (`OLDEST`) and scrubbed deep (`DEEPEST`), the PGs
 overdue, unchecked, damaged or inconsistent, and what the last week's
 scrubs found. `scrub pgs` lists each PG's last light and deep scrub and
-what the newer one found. Both are up to a minute behind: the leader
+what the newer one found; when an earlier scrub found something the
+newer ones didn't (copies that differed, damage, holes), it adds that
+one, how long ago, and what it found. The JSON has it as `finding`. Both are up to a minute behind: the leader
 writes the records once a minute.
 
 `hsctl status` warns or fails for:

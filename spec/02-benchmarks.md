@@ -3652,11 +3652,11 @@ the map service; without, none.
 - These are virtual machines, with memory devices: the shape should
   hold, the numbers want confirming on bare metal with NVMe.
 
-## 2026-12-02: A shared receive queue and RDMA reads and writes against TCP over IPoIB (HS6, I512)
+## 2026-12-02: A shared receive queue and RDMA reads and writes against TCP over IPoIB (HS6, I520)
 
-Question: with a reactor's sessions on one shared receive queue (I511)
+Question: with a reactor's sessions on one shared receive queue (I519)
 and payloads larger than a chunk moved by RDMA reads and writes that the
-answerer starts (I512), do sessions on queue pairs still do what the
+answerer starts (I520), do sessions on queue pairs still do what the
 chunks alone did (2026-12-01, I505), and what do large transfers get?
 
 The same two guests, cluster, volume and `fio` commands as on
@@ -3693,7 +3693,7 @@ the map service.
   limit.** About 1.1 GiB/s of the 23 GiB/s it has. The client used a
   whole core at 1 MiB both ways (0.90 and 0.97 of one, `hyperstor-ublk`
   with one reactor), and each end still copies a payload once between
-  the frame's buffer and the registered one (I512), on top of the
+  the frame's buffer and the registered one (I520), on top of the
   copies into and out of the device files on tmpfs. What RDMA reads and
   writes took away is the 63 chunks a megabyte went in; what remains is
   the copy at each end and a client on one core.
