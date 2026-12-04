@@ -1315,6 +1315,14 @@ pub fn pg_scrubs_pb(
         }
         .into(),
         skipped: r.skipped.into(),
+        finding: r
+            .finding
+            .as_ref()
+            .map(|(deep, s)| pb::PgScrubReport {
+                deep: *deep,
+                ..scrub_report_pb(s)
+            })
+            .into(),
         ..Default::default()
     }
 }
