@@ -673,6 +673,8 @@ tests = [
     "hyperstor_install::tests::vhost_reactors_run_on_the_cpus_glidex_reserves",
     "hyperstor_install::tests::the_api_is_served_on_more_addresses_when_asked",
     "manage::the_api_is_served_on_the_addresses_asked_for",
+    "hyperstor_install::tests::a_joined_storage_host_uses_the_api_given",
+    "join::a_joined_storage_host_is_given_its_api_addresses",
 ]
 
 [[milestone.item]]
