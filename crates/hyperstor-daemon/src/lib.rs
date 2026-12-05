@@ -297,6 +297,37 @@ pub struct KvJobs {
 /// peers' pings.
 const DIGEST_BATCH: usize = 64;
 
+/// Yields once the reactor has run [`space::SLICE_TIME`] since the last
+/// yield (I519): per-object loops over the index (digests, holds,
+/// backfill's comparison) pace themselves by time, not by a count of
+/// objects. On a tree device an object's runs and checksums come from
+/// tree pages, read synchronously on a cache miss, so [`DIGEST_BATCH`]
+/// objects could hold the reactor for seconds, past a device's lease.
+/// At most every [`DIGEST_BATCH`] objects regardless.
+struct Pacer {
+    since: std::time::Instant,
+    objects: usize,
+}
+
+impl Pacer {
+    fn new() -> Pacer {
+        Pacer {
+            since: std::time::Instant::now(),
+            objects: 0,
+        }
+    }
+
+    /// After each object: yields when its time or count is up.
+    async fn pace(&mut self) {
+        self.objects += 1;
+        if self.objects >= DIGEST_BATCH || self.since.elapsed() >= space::SLICE_TIME {
+            hyperstor_reactor::yield_now().await;
+            self.since = std::time::Instant::now();
+            self.objects = 0;
+        }
+    }
+}
+
 /// Times a push's read on the ring is planned again because a write to
 /// its object was queued while it waited for the device (I257); then it
 /// reads holding the reactor, as before.
@@ -5243,28 +5274,23 @@ impl ShardState {
         (Msg::HoldsOk, encode_holds(&entries))
     }
 
-    /// [`Self::holds`] of this device, from the index, in batches of
-    /// [`DIGEST_BATCH`] objects with a yield between.
+    /// [`Self::holds`] of this device, from the index, paced by
+    /// [`Pacer`].
     async fn local_holds(&self, pool: u32, pg: u32) -> Vec<(ObjKey, HeldBlocks)> {
         let keys = self.shard.get().await.list_pg(pool, pg);
         let mut out = Vec::with_capacity(keys.len());
-        for batch in keys.chunks(DIGEST_BATCH) {
-            {
-                let sh = self.shard.get().await;
-                for k in batch {
-                    if let Some((digest, blocks)) = sh.held(k) {
-                        out.push((k.clone(), HeldBlocks { digest, blocks }));
-                    }
-                }
+        let mut pacer = Pacer::new();
+        for k in &keys {
+            if let Some((digest, blocks)) = self.shard.get().await.held(k) {
+                out.push((k.clone(), HeldBlocks { digest, blocks }));
             }
-            hyperstor_reactor::yield_now().await;
+            pacer.pace().await;
         }
         out
     }
 
     /// This device's digests of a PG; [`DAMAGED`] for objects a deep scrub
-    /// found damaged. In batches of [`DIGEST_BATCH`] objects with a yield
-    /// between (I183), and a large object's digest in parts (I188), so
+    /// found damaged. Paced by [`Pacer`] (I183, I519), and a large object's digest in parts (I188), so
     /// that pings and heartbeats get through. An
     /// object written meanwhile is digested as its batch finds it: scrub
     /// looks twice before it repairs, and backfill sends what differs,
@@ -5272,19 +5298,19 @@ impl ShardState {
     async fn local_digests(&self, pool: u32, pg: u32) -> Vec<(ObjKey, u64)> {
         let keys = self.shard.get().await.list_pg(pool, pg);
         let mut out = Vec::with_capacity(keys.len());
-        for batch in keys.chunks(DIGEST_BATCH) {
-            for k in batch {
-                let Some(d) = self.digest(k).await else {
-                    continue;
-                };
-                let d = match d {
-                    _ if self.damaged.borrow().contains(k) => DAMAGED,
-                    DAMAGED => DAMAGED + 1,
-                    d => d,
-                };
-                out.push((k.clone(), d));
-            }
-            hyperstor_reactor::yield_now().await;
+        let mut pacer = Pacer::new();
+        for k in &keys {
+            let d = self.digest(k).await;
+            pacer.pace().await;
+            let Some(d) = d else {
+                continue;
+            };
+            let d = match d {
+                _ if self.damaged.borrow().contains(k) => DAMAGED,
+                DAMAGED => DAMAGED + 1,
+                d => d,
+            };
+            out.push((k.clone(), d));
         }
         out
     }
@@ -6403,8 +6429,7 @@ impl ShardState {
         self.drained().await;
         #[cfg(hs_diag)]
         let listed = std::time::Instant::now();
-        // Compared in batches with a yield between, as `local_digests`
-        // digests (I183). A key that changes meanwhile is compared as its
+        // Compared paced by time, as `local_digests` digests (I183, I519). A key that changes meanwhile is compared as its
         // batch finds it; live writes reach this target anyway.
         let ours = self.shard.get().await.list_pg(pool, pg);
         let mut keys: BTreeSet<ObjKey> = {
@@ -6416,13 +6441,12 @@ impl ShardState {
                 .collect()
         };
         let deletes = keys.len();
-        for batch in ours.chunks(DIGEST_BATCH) {
-            for k in batch {
-                if theirs.get(k).copied() != self.digest(k).await {
-                    keys.insert(k.clone());
-                }
+        let mut pacer = Pacer::new();
+        for k in &ours {
+            if theirs.get(k).copied() != self.digest(k).await {
+                keys.insert(k.clone());
             }
-            hyperstor_reactor::yield_now().await;
+            pacer.pace().await;
         }
         crate::diag!("keys {}.{} {}", pool, pg, target; "backfill of PG {pool}.{pg} to device {target}: {} objects differ (compared in {:?})", keys.len(), listed.elapsed());
         let sent = keys.len();
@@ -8209,6 +8233,49 @@ async fn push_all(conn: &Conn, parts: Vec<(Msg, Vec<u8>)>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Verdict, verdict};
+
+    /// I519: a loop paced by [`Pacer`] lets other tasks run once it has
+    /// held the reactor for a slice's time, and after [`DIGEST_BATCH`]
+    /// cheap objects regardless.
+    #[test]
+    fn the_pacer_yields_by_time_and_by_count() {
+        use super::{DIGEST_BATCH, Pacer, space, spawn};
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::time::Duration;
+        hyperstor_reactor::block_on(async {
+            let ticks = Rc::new(Cell::new(0u32));
+            let t = ticks.clone();
+            let stop = Rc::new(Cell::new(false));
+            let s = stop.clone();
+            spawn(async move {
+                while !s.get() {
+                    t.set(t.get() + 1);
+                    hyperstor_reactor::yield_now().await;
+                }
+            });
+            hyperstor_reactor::yield_now().await;
+            // Slow objects: a yield after each.
+            let mut p = Pacer::new();
+            for _ in 0..3 {
+                let before = ticks.get();
+                std::thread::sleep(space::SLICE_TIME + Duration::from_millis(1));
+                p.pace().await;
+                assert!(ticks.get() > before, "the other task ran");
+            }
+            // Cheap objects: one yield in DIGEST_BATCH.
+            let mut p = Pacer::new();
+            let before = ticks.get();
+            for _ in 0..DIGEST_BATCH - 1 {
+                p.pace().await;
+            }
+            assert!(ticks.get() <= before + 1, "{} {before}", ticks.get());
+            p.pace().await;
+            assert!(ticks.get() > before);
+            stop.set(true);
+            hyperstor_reactor::yield_now().await;
+        });
+    }
 
     /// Checksummed writes are checked whole (D279), and a node of the
     /// protocol before reads a list with one as malformed.
