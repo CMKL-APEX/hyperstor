@@ -278,6 +278,43 @@ roll back, if you need to, before converting. The map service refuses
 the command while any device asked hasn't reported its format, which
 nodes before v0.0.8 never do.
 
+## Converting devices to the on-device index
+
+The on-device index keeps a device's block maps and object metadata in
+trees on the device instead of in memory, so the index is no longer
+bounded by the host's memory (see
+[the on-device index](../developer-guide/data-path.md#the-on-device-index)).
+It is opt-in while it is finished. New devices get it with
+`hyperstor-install format-device --index tree`; existing ones are
+converted through the cluster:
+
+```sh
+hsctl nodes                                # FORMAT of each device
+hsctl device upgrade --all --index tree    # or --device 2001
+```
+
+Each node converts its devices the next time it starts, so restart the
+storage service on each node in turn, letting the cluster recover
+between nodes. `nodes` shows `2>6` (or `4>6`, `5>6`) for a device asked
+and not yet converted, and `6` once it is. Format 6 is the index's final
+layout: checksums in its leaves, and in every link between its pages, so
+the index checks itself and deep scrub can repair it (see
+[deep scrub of the index](../developer-guide/data-path.md#deep-scrub-of-the-index)).
+A device of format 3, 4 or 5 is converted again, to 6.
+
+- **The device is out of service while it converts.** Converting
+  rewrites the device's whole index into free space, then switches with
+  one checkpoint: 155,000 fragmented objects take about 23 s in memory,
+  and a pilot drive's conversion to format 4 took about 2.5 minutes, so
+  expect minutes per drive. A conversion cut short by a crash is simply run again at the
+  next start; until it is written, the device opens as it was.
+- **Upgrade every node first.** Builds without format 6 refuse a device
+  that has it (`the device uses features this build doesn't have …:
+  upgrade hyperstord`), so convert only once every node runs a build
+  that has it, and you won't go back.
+- **It is one-way.** There is no conversion back to block maps in
+  memory.
+
 ## Splitting a pool's PGs
 
 A pool's PG count doubles in place: each PG splits into itself and

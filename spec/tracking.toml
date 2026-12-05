@@ -1911,7 +1911,7 @@ tests = [
     "engine::a_full_tree_device_refuses_the_list_not_the_shard",
     "hyperstor_engine::tree::pool::tests::pages_being_written_are_not_evicted_until_written",
     "hyperstor_map::port_tests::devices_to_convert_to_the_tree_travel_only_while_asked",
-    "hyperstor_meta::tests::devices_convert_to_the_tree_until_they_report_format_5",
+    "hyperstor_meta::tests::devices_convert_to_the_tree_until_they_report_format_6",
     "cluster::devices_convert_to_the_tree_at_their_nodes_next_start",
     "hyperstor_engine::tree::map::tests::single_block_rewrites_change_leaves_in_place",
     "engine::an_object_with_many_keys_converts_to_the_tree",
@@ -1924,6 +1924,27 @@ tests = [
     "hyperstor_engine::tree::mapleaf::tests::ranges_carry_their_checksums_in_format_5",
     "hyperstor_engine::tree::mapleaf::tests::two_longest_ranges_with_checksums_fit_a_leaf",
     "hyperstor_engine::tree::mapleaf::tests::fragmented_stretches_stay_packed_in_format_5",
+]
+
+[[milestone.item]]
+what = "Format 6: every link to an index page carries the page's checksum (a Merkle tree): block-map and metadata trees, the bitmap's radix pages and overflow chains; the device flag and superblock; deep scrub of the index; the conversion from formats 3 to 5"
+spec = ["08-engine.md §7.6", "28-scrub.md §31.2", "D452", "D453"]
+status = "done"
+tests = [
+    "hyperstor_engine::tree::inner::tests::a_childs_checksum_changes_in_place_and_leaves_the_rest",
+    "hyperstor_engine::tree::map::tests::a_tree_with_child_checksums_matches_a_model_across_crashes",
+    "hyperstor_engine::tree::map::tests::a_stale_leaf_in_its_place_is_refused_with_child_checksums",
+    "hyperstor_engine::tree::meta::tests::a_metadata_tree_with_child_checksums_matches_a_model_across_crashes",
+    "hyperstor_engine::tree::meta::tests::a_stale_overflow_page_is_refused_with_child_checksums",
+    "engine::a_format_5_device_converts_to_format_6",
+    "engine::deep_scrub_finds_a_stale_index_page_only_with_child_checksums",
+    "hyperstor_engine::tree::map::tests::a_long_run_mapped_at_once_splits_an_inner_node_into_many",
+    "engine::deep_scrub_of_a_changing_index_finds_no_damage",
+    "engine::deep_scrub_makes_a_damaged_replaced_page_unneeded",
+    "engine::deep_scrub_checks_a_page_replaced_after_the_pass_began",
+    "engine::deep_scrub_reads_the_values_of_a_leaf_changed_since_the_checkpoint",
+    "cluster::damaged_index_pages_are_written_back_from_the_cache",
+    "crash::a_format_5_device_converted_to_format_6_while_power_fails_keeps_every_change",
 ]
 
 [[milestone]]

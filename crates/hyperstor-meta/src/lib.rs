@@ -111,9 +111,9 @@ pub enum ScrubRefused {
 /// The longest a cache pool's PGs may wait for a down member (D189).
 /// Why: past an hour, the node is better taken out, and its PGs' reads
 /// keep missing meanwhile.
-/// The on-device index's final layout (D449, D451): devices asked with
-/// `--index tree` convert until they report it.
-const INDEX_FORMAT: u8 = 5;
+/// The on-device index's final layout (D449, D451, D452): devices asked
+/// with `--index tree` convert until they report it.
+const INDEX_FORMAT: u8 = 6;
 
 pub const CACHE_GRACE_MAX: u32 = 3600;
 
@@ -2982,7 +2982,7 @@ impl Meta {
 
     /// Asks devices to convert to the on-device index at their node's next
     /// start (HS22 X4c, D445): as [`Meta::upgrade_devices`], devices
-    /// that report format 5 (the index's final layout, D449) are done
+    /// that report format 6 (the index's final layout, D452) are done
     /// already.
     pub fn upgrade_devices_to_tree(&self, devices: &[u32], all: bool) -> Result<Upgraded, String> {
         if !self.leads() {
@@ -7816,17 +7816,18 @@ mod tests {
         assert_eq!(m.device_formats().get(&rest[0]), Some(&2));
     }
 
-    /// HS22 X4c (D445, D451): devices asked to convert to the on-device
-    /// index are those not yet at format 5; one that reports 5 leaves the
-    /// list, and the v0.0.8 request for a device stays apart from it.
+    /// HS22 X4c (D445, D451, D452): devices asked to convert to the
+    /// on-device index are those not yet at format 6; one that reports 6
+    /// leaves the list, and the v0.0.8 request for a device stays apart
+    /// from it.
     #[test]
-    fn devices_convert_to_the_tree_until_they_report_format_5() {
+    fn devices_convert_to_the_tree_until_they_report_format_6() {
         use hyperstor_proto::Msg;
         let m = Meta::new(map());
         let devices: Vec<u32> = m.map.borrow().devices.keys().copied().collect();
         let report = |device: u32, format: u8| m.handle(Ok(Msg::DeviceFormat { device, format }));
         let (first, rest) = devices.split_first().unwrap();
-        report(*first, 5);
+        report(*first, 6);
         let err = m.upgrade_devices_to_tree(&[], true).unwrap_err();
         assert!(err.contains("hasn't reported its format"), "{err}");
         for d in rest {
@@ -7836,13 +7837,13 @@ mod tests {
         assert_eq!((asked.as_slice(), done.as_slice()), (rest, &[*first][..]));
         assert_eq!(m.map.borrow().tree_upgrades.len(), rest.len());
         assert!(m.map.borrow().upgrades.is_empty());
-        // At format 3 (block maps in the tree) and 4 (checksums in a
-        // table) still asked; at 5, done.
-        report(rest[0], 3);
-        assert!(m.map.borrow().tree_upgrades.contains(&rest[0]));
-        report(rest[0], 4);
-        assert!(m.map.borrow().tree_upgrades.contains(&rest[0]));
-        report(rest[0], 5);
+        // At format 3 (block maps in the tree), 4 (checksums in a table)
+        // and 5 (no checksums in the links) still asked; at 6, done.
+        for f in [3, 4, 5] {
+            report(rest[0], f);
+            assert!(m.map.borrow().tree_upgrades.contains(&rest[0]), "{f}");
+        }
+        report(rest[0], 6);
         assert!(!m.map.borrow().tree_upgrades.contains(&rest[0]));
     }
 

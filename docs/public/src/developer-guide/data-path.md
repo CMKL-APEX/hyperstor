@@ -157,7 +157,18 @@ shard:   [super A][super B][log ring ... mirror A][mirror B][data area]
   v0.0.8 refuse a device that has it. New devices get it. A device
   formatted before keeps the first format, and works as before, until an
   operator converts it once every node runs v0.0.8; until then, rolling
-  back is possible.
+  back is possible. The [on-device index](#the-on-device-index) adds
+  formats 3 to 6, each with its own flag; `hsctl nodes` shows each
+  device's:
+
+  | Format | What it adds |
+  |---|---|
+  | 1 | The first shard format |
+  | 2 | v0.0.8's: chained log records, mirrored superblocks, 64-bit block maps |
+  | 3 | Block maps in a copy-on-write tree on the device |
+  | 4 | Object metadata in a second tree; ranges' checksums in a table by physical block |
+  | 5 | Every block's checksum in the tree's leaves, beside its mapping; no table |
+  | 6 | Every link between index pages carries the checksum of the page it names (a Merkle tree) |
 - The **data area** holds extents. Every 4 KiB block in an extent has its
   own CRC32C, kept in the index and carried on the wire unchanged from
   the client to the device and back: with a volume's writes, and in
@@ -256,17 +267,89 @@ opening takes about 0.3 s plus 4.5 ms per MiB replayed.
 
 ### The index
 
-Each object's block map starts as a list of **runs** (extents). When a
-chunk gets fragmented by random overwrites, it switches to a **dense
-map**: 8 bytes per block (a 32-bit physical block and its CRC), and back
-to runs when it compacts again.
+On a device formatted as before, each object's block map lives in memory.
+It starts as a list of **runs** (extents). When a chunk gets fragmented
+by random overwrites, it switches to a **dense map**: 8 bytes per block
+(a 32-bit physical block and its CRC), and back to runs when it
+compacts again.
 
 **Why:** after random overwrites, run maps cost about 33 GiB of memory
-per TiB of data; dense maps cap it at 2 GiB per TiB. A copy-on-write
-B+tree on the device, which pages the index out of memory, is planned
-for when index memory calls for it; paged checkpoints already write only
-what changed (see [decisions](decisions.md#the-index)). Snapshots don't wait for it: they
-are versions of chunk objects ([volumes](volumes.md#snapshots-and-clones)).
+per TiB of data; dense maps cap it at 2 GiB per TiB. Paged checkpoints
+write only what changed (see [decisions](decisions.md#the-index)).
+Snapshots don't depend on the index: they are versions of chunk objects
+([volumes](volumes.md#snapshots-and-clones)).
+
+### The on-device index
+
+A device formatted with `hyperstor-install format-device --index tree`,
+or converted with `hsctl device upgrade --index tree`, keeps its index on
+the device instead (opt-in while it is finished). Each shard has two
+copy-on-write trees of 4 KiB pages in its data area:
+
+- a **block-map tree**, keyed by object and logical block. Its leaves
+  hold ranges (a run of logical blocks on a run of physical ones, up to
+  496 blocks) and, for fragmented stretches, packed entries (one 32-bit
+  offset per block). Every mapped block's CRC32C sits in the leaf beside
+  its mapping, so a read or a digest gets its checksums with the leaf;
+- a **metadata tree** of byte keys, holding each object's record,
+  attributes and key–value entries; values over 1 KiB go to chains of
+  overflow pages.
+
+Free space is a bitmap in pages under radix pages. Pages are cached in a
+page pool, sized from the device's data unless set (`hyperstord
+--index-cache-mib`); inner pages stay in it.
+
+**Commits and checkpoints.** The log stays the write-ahead log: a commit
+changes pages only in memory. A checkpoint writes the changed pages to
+new places, with the commit round's writes, then a superblock naming the
+new roots; the pages it replaced are freed once that is durable, so a
+crash at any point leaves the last checkpoint whole. **Why not commit
+the tree per write:** it would multiply metadata writes 30–100 times.
+
+**Checksums of pages.** Every page carries a CRC32C seeded with its page
+number and the shard's salt, so damage and a page written to the wrong
+place are caught when it is read. From format 6, **every link to a page
+also carries the checksum that page was sealed with**: inner entries,
+radix pages, overflow links, and the superblock for each tree's top page.
+A checkpoint seals changed pages from the leaves up, each parent
+recording its children's checksums before it is sealed itself; nothing
+is hashed twice. A page read from the device that wasn't sealed with what
+its parent records is damage. **Why:** a page's own checksum can't tell
+an older page of the same shard, left where a newer write was lost, from
+the right one: it was sealed for that place. The tree would then read
+stale mappings, and the data blocks they name could still pass their own
+checksums. With the parent's record the index checks itself, as ZFS's
+block pointers make its trees do. It costs 4 bytes per link, 1–3 % on
+the engine's benchmarks, and no extra reads.
+
+**Damage.** A page that fails its checks refuses the shard, and the
+other copies rebuild its data, unless deep scrub finds it first (below).
+
+### Deep scrub of the index
+
+Once per the shortest deep scrub period of a device's pools, each node
+reads its device's own index, one page at a time spread over the period,
+from the device rather than its cache:
+
+- **Paged checkpoints** (devices formatted as before): each page and the
+  directory, kept twice, against their checksums; a damaged one is
+  rewritten by a checkpoint at once.
+- **The on-device index** (format 6): every page of both trees against
+  its own checksum and the one its parent records. The list a pass works
+  from is built from inner pages alone, which stay cached, so starting a
+  pass reads nothing from the device; value chains join it as their
+  leaves are read. A page that fails is looked up again, since writes
+  move pages while the pass runs, and read again. Damage that remains is
+  **written back from the cache** where the node holds that page as its
+  parent names it (the same bytes in the same place, so the tree doesn't
+  change), and otherwise the shard fails.
+- **Pages only the last checkpoint still names** (replaced since, but
+  what recovery would read after a crash) are read against their own
+  checksums; a damaged one is made unneeded by a checkpoint written at
+  once.
+
+Each finding is logged and counted (`hyperstor_index_damage_total`,
+`hyperstor_checkpoint_damage_total`).
 
 ### Content digests
 

@@ -2116,3 +2116,27 @@ B, keep each range's checksums in its leaf.
 | # | Point | Answer | Result |
 |---|---|---|---|
 | 391 | A or B: B (recommended) — with the index eight times its cache, a tenth of the pages for digests, 2.5× the 1 MiB reads and up to 2.2× the batched small writes; even with the index cached, digests 1.5× faster; A keeps the format and spends RAM | B | D449; D450 and D451 drafted for review |
+
+## The on-device index: checksums of child pages (2026-12-03)
+
+Asked after reviewing read-time verification and scrub: should the
+index's pages form a Merkle tree, as ZFS's do? Options compared: A,
+each link to an index page carries the page's checksum (the index
+checks itself); B, a digest tree per PG for scrub and recovery (no new
+integrity, faster comparisons; waits on G21); C, a cryptographic tree
+over the data (tamper evidence; 8× the checksum bytes, slower hashing,
+and every write updating hashes up to the root).
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 392 | A (recommended), B or C: A closes the one gap pages' own checksums leave, an older page of the same shard where a newer write was lost, for 4 bytes a link and no extra I/O; B only speeds comparisons; C costs index cache and write throughput for a threat we don't plan for | A; and hold D451's L3, the pilot's conversion to format 5, so its devices convert once, to 6 | D452; I520 |
+
+## The on-device index: what deep scrub does with a damaged page (2026-12-04)
+
+Asked after format 6 was built (I520): deep scrub failed the shard for
+any index page it found damaged or stale, even one the node still held
+in its page cache as the tree names it.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 393 | Write the page back from the cache where it is cached, and fail the shard only without a copy; or always fail the shard (as built first) | Write it back | D453 |

@@ -1661,9 +1661,11 @@ impl ShardState {
             );
         }
         // 1, 2 (v0.0.8's), 3 (block maps in the tree, X2's layout), 4 (both
-        // trees, ranges' checksums in a table) or 5 (the on-device index's
-        // final layout, checksums in the leaves, D449).
+        // trees, ranges' checksums in a table), 5 (checksums in the leaves,
+        // D449) or 6 (the on-device index's final layout, its links with
+        // their pages' checksums, D452).
         let format = match (shard.has_meta_tree(), shard.has_tree(), shard.is_v2()) {
+            (true, _, _) if shard.has_child_crcs() => 6,
             (true, _, _) if shard.has_leaf_crcs() => 5,
             (true, _, _) => 4,
             (false, true, _) => 3,
@@ -2624,6 +2626,9 @@ impl ShardState {
                 m.commits.store(st.commits, Relaxed);
                 m.checkpoints.store(st.checkpoints, Relaxed);
                 m.checkpoint_damage.store(st.checkpoint_damage, Relaxed);
+                m.index_damage.store(st.index_damage, Relaxed);
+                m.index_rewritten.store(st.index_rewritten, Relaxed);
+                m.index_checkpointed.store(st.index_checkpointed, Relaxed);
                 m.discarded_bytes
                     .store(st.discarded_blocks * block, Relaxed);
                 m.discard_queued_bytes
@@ -6893,47 +6898,92 @@ impl ShardState {
         }
     }
 
-    /// Reads this device's checkpoint pages, then its directory, once per
-    /// the shortest deep scrub period of the pools (D269): one page at a
-    /// time, spread over the period, so a pass costs about one read of the
-    /// index. A damaged one is rewritten at once by a checkpoint, so a
-    /// restart never meets it. `every`: the test hook of
-    /// `NodeConfig::scrub_interval`.
+    /// Reads this device's checkpoint pages, its index's pages, then its
+    /// checkpoint directory, once per the shortest deep scrub period of
+    /// the pools (D269, D452): one page at a time, spread over the period,
+    /// so a pass costs about one read of the index. A damaged checkpoint
+    /// page is rewritten at once by a checkpoint, so a restart never meets
+    /// it; a damaged index page, or one that isn't the page its parent
+    /// names, is written over from the cache where the cache holds it
+    /// (D453), and otherwise fails the shard (D268). `every`: the test hook
+    /// of `NodeConfig::scrub_interval`.
     async fn checkpoint_scrub(self: Rc<Self>, every: Duration) {
         let mut i = 0usize;
+        // The index's pages in this pass, listed as it starts, and the
+        // checkpoint pages before them, counted then, so a checkpoint
+        // mid-pass doesn't move where the index's pages start.
+        let mut index = 0usize;
+        let mut pages = 0usize;
         loop {
             let Some(period) = checkpoint_scrub_period(&self.map(), every) else {
                 sleep(SCRUB_RECHECK).await;
                 continue;
             };
-            let pages = self.shard.get().await.stats().checkpoint_pages as usize;
-            sleep(period / (pages as u32).saturating_add(1)).await;
+            if i == 0 {
+                pages = self.shard.get().await.stats().checkpoint_pages as usize;
+                let r = self.shard.get_mut().await.index_scrub_start();
+                match r {
+                    Ok(n) => index = n,
+                    Err(e) => {
+                        self.scrub_stopped(&e).await;
+                        return;
+                    }
+                }
+            }
+            // The list grows as scrub reads leaves that name value chains.
+            index = index.max(self.shard.get().await.index_scrub_list().len());
+            sleep(period / ((pages + index) as u32).saturating_add(1)).await;
             let r = {
                 let mut sh = self.shard.get_mut().await;
                 if i < pages {
-                    sh.scrub_checkpoint_page(i)
-                        .map(|d| d.then(|| format!("page {i}")))
+                    sh.scrub_checkpoint_page(i).map(|d| {
+                        d.then(|| format!("checkpoint page {i} was damaged; rewrote it (D269)"))
+                    })
+                } else if i < pages + index {
+                    let j = i - pages;
+                    let pno = sh.index_scrub_list().get(j).map_or(0, |l| l.pno);
+                    sh.scrub_index_page(j).map(|r| {
+                        r.map(|r| match r {
+                            hyperstor_engine::IndexRepair::Rewritten => format!(
+                                "index page {pno} was damaged; rewrote it from the cache (D453)"
+                            ),
+                            hyperstor_engine::IndexRepair::Checkpointed => format!(
+                                "index page {pno}, which only the last checkpoint named, was \
+                                 damaged; a checkpoint made it unneeded (D453)"
+                            ),
+                        })
+                    })
                 } else {
-                    sh.scrub_checkpoint_directory()
-                        .map(|d| d.then(|| "directory".to_string()))
+                    sh.scrub_checkpoint_directory().map(|d| {
+                        d.then(|| "checkpoint directory was damaged; rewrote it (D269)".to_string())
+                    })
                 }
             };
             match r {
-                Ok(Some(what)) => eprintln!(
-                    "hyperstord: device {}: checkpoint {what} was damaged; rewrote it (D269)",
-                    self.me
-                ),
+                Ok(Some(what)) => eprintln!("hyperstord: device {}: {what}", self.me),
                 Ok(None) => {}
                 Err(e) => {
-                    // The shard is failed or full: its owner reports it.
-                    eprintln!(
-                        "hyperstord: device {}: checkpoint scrub stopped: {e}",
-                        self.me
-                    );
+                    self.scrub_stopped(&e).await;
                     return;
                 }
             }
-            i = if i < pages { i + 1 } else { 0 };
+            i = if i < pages + index { i + 1 } else { 0 };
+        }
+    }
+
+    /// Checkpoint and index scrub stopped on `e`. Where it failed the shard
+    /// (damage it couldn't repair, D268, D453), the device is marked
+    /// failed, so its heartbeat reports it and its PGs' other copies
+    /// rebuild its data now, not when a client's I/O meets it; otherwise
+    /// (a full device) the shard's own calls report what they meet.
+    async fn scrub_stopped(&self, e: &EngineError) {
+        eprintln!(
+            "hyperstord: device {}: checkpoint scrub stopped: {e}",
+            self.me
+        );
+        if self.shard.get().await.is_failed() && !self.failed.get() {
+            eprintln!("hyperstord: device {} failed: {e} ({e:?})", self.me);
+            self.failed.set(true);
         }
     }
 
