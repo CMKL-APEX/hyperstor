@@ -59,7 +59,8 @@ design is split by topic, with section numbers kept across files.
   D165: reads off the reactor's thread first (G43 found reads on a slow
   device still hold it), then checkpoint slices and deferred writes; the rest of
   §11.1 (adaptive polling, reactors per NUMA node); zone or FDP placement for write-once pools (D105, G23);
-  the on-device index (D43, D44) when index RAM calls for it; cache-pool expiry and eviction and priority classes
+  the pilot's devices converted to the on-device index (HS22, D43, D44; built and opt-in, its final
+  layout format 6, D452, D453), on the owner's go; cache-pool expiry and eviction and priority classes
   (HS10b, D45, D46).
   Administration (installer, API, CLI, UI, security) is designed in
   `spec/19-administration.md`, milestones AD0–AD4; AD3 is done (trash,

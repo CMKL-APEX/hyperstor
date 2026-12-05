@@ -408,9 +408,10 @@ with `hsctl device upgrade --index tree`, is in (I483, D445); format 5,
 checksums in the leaves and the conversion from format 4, is in (I496,
 D449, D450 and D451); format 6, child checksums in every link, with deep
 scrub of the index and the conversion from formats 3 to 5, is in (I520,
-D452). Designed, not built; the measurements behind
-each choice are in 02-benchmarks.md (2026-11-27 and 2026-11-28) and
-05-decision-log.md points 368–373.
+D452, D453). What isn't listed (the Bε-tree's buffered nodes, D416)
+is designed, not built; the measurements behind each choice are in
+02-benchmarks.md (2026-11-27 and 2026-11-28, 2026-12-03) and
+05-decision-log.md points 368–373 and 391–393.
 
 - **Nodes** are 4 KiB pages. Inner nodes hold (key, child page) entries,
   a key being an object and a logical block; from format 6, (key, child
@@ -426,7 +427,7 @@ each choice are in 02-benchmarks.md (2026-11-27 and 2026-11-28) and
   (at most 496 blocks) carries them after its physical block, so an
   object's checksums come with its leaves, in logical order. Format-4
   devices keep them for ranges in a checksum table by physical block
-  (D434, replaced), until converted to format 5 (D451).
+  (D434, replaced), until converted (D451; to format 6, D452).
   Our CRC32C stays the checksum on every device; where a drive offers
   NVMe protection information (4096+8), the drive inserts and checks it
   as an extra check inside the drive (D418, G40).
@@ -439,9 +440,10 @@ each choice are in 02-benchmarks.md (2026-11-27 and 2026-11-28) and
   hash chain (D266, D267). Pages and blocks the checkpoint frees are
   reused once its root is durable (as D275's discards).
 - **Damage.** A damaged inner node would lose a subtree, and D268 fails
-  the shard; inner nodes are written twice or read by deep scrub, as
-  today's checkpoint directory and pages are (D269). Which, is settled
-  with the node format.
+  the shard. Settled with format 6: pages aren't written twice; every
+  link carries its page's checksum, and deep scrub reads every page
+  against it and writes a damaged one back from the cache where it can
+  (D452, D453; below).
 - **Child checksums** (D452, format 6). Every page's own checksum is
   seeded with its page number and the shard's salt, so damage and a
   page written to the wrong place fail. An older page of the same shard
@@ -477,15 +479,23 @@ each choice are in 02-benchmarks.md (2026-11-27 and 2026-11-28) and
     pages alone, which the cache keeps (D411), so making it holds the
     shard without reading the device; a metadata leaf's value chains
     join the list as scrub reads the leaf, and an overflow page's next
-    as it reads that page. A page that fails is looked up
-    again (the trees may have moved on) and read again. Damage that
+    as it reads that page. A page that fails is looked up again, since
+    the trees may have moved on: in a map of the current links made
+    from inner pages, rebuilt only after a checkpoint, or for a
+    value-chain page in the chains of the leaf that named it, if that
+    page is still a current metadata leaf. An error from the lookup is
+    damage too, and fails the shard. Still named, the page is read
+    again. Damage that
     remains is written over from the page cache where it holds the page
     as its parent names it (D453): the same bytes, in the same place, so
     the tree doesn't change. Without such a copy, the shard fails (D268)
     and the other copies rebuild its data. Pages the trees replaced
     since the last checkpoint, which it still names and recovery would
     read after a crash, are read against their own checksums; a damaged
-    one is made unneeded by a checkpoint written at once (D453).
+    one is made unneeded by a checkpoint written at once (D453). Each
+    step asks the trees which pages those are now, so a page replaced
+    after the list was made is checked as one, and a page number reused
+    since gets its parent's check.
     Before format 6, a tree shard's index pages weren't scrubbed at all:
     D269's read covers paged checkpoints only.
   - **Conversion:** formats 3, 4 and 5 convert as 4 converted to 5

@@ -3670,6 +3670,10 @@ HS_BENCH_SECS=5 HS_BENCH_OBJECTS=2048 HS_BENCH_INDEX=tree [HS_BENCH_CHILD_CRCS=1
   HS_INDEX_CACHE_MIB={4,256} hyperstor-bench engine <file> 16
 ```
 
+(The prototype's switch, `HS_BENCH_CHILD_CRCS`, is gone with it: format 6
+as built is `HS_BENCH_INDEX=tree`, format 5 `tree5`, as in the next
+section.)
+
 On the file (8 GiB of 4 MiB objects, as 2026-12-03 above), ops/s for
 run 1 / run 2, and index pages read / written per operation where
 they differ from 0:

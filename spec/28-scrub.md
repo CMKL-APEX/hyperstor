@@ -123,7 +123,9 @@ minute. They are not part of the published map.
   than at PG 0. A restart then can't keep the last PGs from being
   scrubbed.
 
-The device counters stay for Prometheus, unchanged.
+The device counters stay for Prometheus, unchanged. Each device also
+scrubs its own index and counts what it finds damaged there
+(`hyperstor_index_damage_total`; D452, D453; 08-engine.md §7.6).
 
 ### 31.5 Health (D228)
 
