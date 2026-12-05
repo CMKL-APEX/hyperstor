@@ -385,7 +385,7 @@ fn roots(root_pem: &str) -> Result<Arc<rustls::RootCertStore>, String> {
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// A server that presents `chain` and requires every client to present a
@@ -1096,6 +1096,15 @@ mod tests {
         server: rustls::ServerConfig,
         ip: &str,
     ) -> Result<(), rustls::Error> {
+        connect(client, server, ip).map(|_| ())
+    }
+
+    /// As [`handshake`], returning both ends once it has finished.
+    fn connect(
+        client: rustls::ClientConfig,
+        server: rustls::ServerConfig,
+        ip: &str,
+    ) -> Result<(rustls::ClientConnection, rustls::ServerConnection), rustls::Error> {
         let name = rustls::pki_types::ServerName::IpAddress(ip.parse::<IpAddr>().unwrap().into());
         let mut c = rustls::ClientConnection::new(Arc::new(client), name)?;
         let mut s = rustls::ServerConnection::new(Arc::new(server))?;
@@ -1119,10 +1128,62 @@ mod tests {
             }
             c.process_new_packets()?;
             if !c.is_handshaking() && !s.is_handshaking() {
-                return Ok(());
+                return Ok((c, s));
             }
         }
         panic!("handshake didn't finish");
+    }
+
+    /// Every handshake agrees its keys by hybrid X25519 + ML-KEM-768
+    /// (D458), so recorded traffic stays safe from a later quantum
+    /// computer; a peer that offers only X25519 (a build from before D458)
+    /// still connects, by X25519.
+    #[test]
+    fn handshakes_agree_keys_by_ml_kem() {
+        let root = new_root("42").unwrap();
+        let ca = new_intermediate(&root, "42").unwrap();
+        let leaf = issue(
+            &ca,
+            &admin(),
+            &["127.0.0.1".parse().unwrap()],
+            &["localhost".into()],
+            LEAF_DAYS,
+        )
+        .unwrap();
+        let group =
+            |c: &rustls::ClientConnection| c.negotiated_key_exchange_group().unwrap().name();
+        let pq = rustls::NamedGroup::X25519MLKEM768;
+        let server = || server_config(&leaf.cert, &leaf.key, &root.cert).unwrap();
+        let (c, s) = connect(
+            client_config(&leaf.cert, &leaf.key, &root.cert).unwrap(),
+            server(),
+            "127.0.0.1",
+        )
+        .unwrap();
+        assert_eq!(group(&c), pq, "the cluster API and the map service");
+        assert_eq!(s.negotiated_key_exchange_group().unwrap().name(), pq);
+        let data = || data_client_config(&leaf.cert, &leaf.key, &root.cert).unwrap();
+        let data_server = data_server_config(&leaf.cert, &leaf.key, &root.cert).unwrap();
+        let (c, _) = connect(data(), data_server, "127.0.0.1").unwrap();
+        assert_eq!(group(&c), pq, "the data path");
+        // mgmt's web side, reached as a joining host reaches the API: by
+        // the root's fingerprint, the root sent in the chain.
+        let with_root = format!("{}{}", leaf.cert, root.cert);
+        let web = web_server_config(&with_root, &leaf.key).unwrap();
+        let pin = pinned_client_config(&fingerprint(&root.cert).unwrap()).unwrap();
+        let (c, _) = connect(pin, web, "127.0.0.1").unwrap();
+        assert_eq!(group(&c), pq, "mgmt's web side");
+        // An older peer, X25519 only.
+        let mut old = rustls::crypto::aws_lc_rs::default_provider();
+        old.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+        let old_client = rustls::ClientConfig::builder_with_provider(Arc::new(old))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots(&root.cert).unwrap())
+            .with_client_auth_cert(certs(&leaf.cert).unwrap(), key(&leaf.key).unwrap())
+            .unwrap();
+        let (c, _) = connect(old_client, server(), "127.0.0.1").unwrap();
+        assert_eq!(group(&c), rustls::NamedGroup::X25519);
     }
 
     #[test]

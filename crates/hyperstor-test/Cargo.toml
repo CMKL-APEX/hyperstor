@@ -26,7 +26,7 @@ glidex-tls = { workspace = true, features = ["test-util"] }
 glidex-trust = { workspace = true, features = ["fake"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net"] }
 # HTTPS to hyperstor-mgmt, verified against the cluster's root (D108).
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 libc.workspace = true
 # The hypervisor's side of vhost-user, for hyperstor-vhost's tests.
 vhost = { version = "=0.18.0", features = ["vhost-user-frontend"] }

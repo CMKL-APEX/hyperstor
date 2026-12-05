@@ -1806,6 +1806,12 @@ tests = [
     "cluster::sessions_stay_encrypted_on_networks_not_marked_trusted",
 ]
 
+
+[[milestone.item]]
+what = "Post-quantum key exchange: every TLS connection (cluster API, map service, data path, mgmt, S3) agrees its keys by hybrid X25519 + ML-KEM-768 on rustls' aws-lc-rs provider, X25519 with older peers"
+spec = ["D458", "I521"]
+status = "done"
+tests = ["hyperstor_pki::tests::handshakes_agree_keys_by_ml_kem"]
 [[milestone.item]]
 what = "T3: the installer loads the kernel's `tls` module and checks it (`ktls`); `--encrypt on` refused until every node that is up keeps an encrypted session (D414, I463); G69's cost is measured (I462)"
 spec = ["30-data-path-tls.md §33.10", "30-data-path-tls.md §33.11", "G69", "D407", "D414", "I462", "I463"]
