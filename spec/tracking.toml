@@ -677,6 +677,7 @@ tests = [
     "hyperstor_meta::member_maps::tests::the_leaders_address_on_the_callers_network_is_picked",
     "hyperstor_install::tests::a_joined_storage_host_uses_the_api_given",
     "join::a_joined_storage_host_is_given_its_api_addresses",
+    "hyperstor_install::tests::a_node_on_a_data_network_reaches_others_on_it",
 ]
 
 [[milestone.item]]
