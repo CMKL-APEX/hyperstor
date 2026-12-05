@@ -240,7 +240,7 @@ usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt U
 | `--host H` | | `realm host`: the host, by the name it gives (`hyperstor-vhost` and `hyperstor-ublk` `--host`, default its hostname), or an S3 gateway by its certificate's name |
 | `--client C` | | `realm client`, `realm client-tokens`: the management client, by the name in its `mgmt` certificate (`token create --role mgmt --name`) |
 | `--all` | off | `device upgrade`: every device |
-| `--index runs\|tree` | `runs` | `device upgrade`: what to convert to: v0.0.8's shard format (`runs`) or the on-device index (`tree`) |
+| `--index runs\|tree` | `runs` | `device upgrade`: what to convert to: v0.0.8's shard format (`runs`) or the on-device index (`tree`, format 6) |
 | `--exclusive` | off | `claim port`: storage leaves the port; else it may stay, in its traffic class |
 | `--lending L` | | `port lending`: `off`, `idle`, `always` or `default` |
 | `--mode M` | | `data-tls set`: `off`, `allow` or `require` |

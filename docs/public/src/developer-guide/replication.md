@@ -374,6 +374,11 @@ When a client's read finds a damaged block on the primary, the primary
 fetches the object from another copy, replaces its own and serves the
 read, holding writes to that object meanwhile.
 
+Besides the PGs' copies, each device also scrubs its own index once per
+deep period: its checkpoint pages, or, on the on-device index, every page
+against the checksum its parent records (see
+[deep scrub of the index](data-path.md#deep-scrub-of-the-index)).
+
 ## How it is tested
 
 | Test | What it shows |

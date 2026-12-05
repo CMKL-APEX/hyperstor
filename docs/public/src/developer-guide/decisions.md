@@ -275,7 +275,9 @@ hand on a real kernel device slowed with `dm-delay`.
 |---|---|
 | **Dense block maps now** (built) | Caps index memory at 8 bytes per block, whatever the fragmentation |
 | **Fuzzy checkpoints**, then **paged checkpoints** (both built) | A large shard rewrote its whole index on every checkpoint. Paged checkpoints write only the 128 KiB pages changed since the last, so their cost follows the rate of change: 16× less when a hundredth of the chunks change. Smaller pages helped little until 16 KiB, which cost a quarter more for disks written all over |
-| **Copy-on-write B+tree on the device** (planned) | Cheap snapshots and clones, the index no longer bounded by memory; it keeps the log as its write-ahead log, because committing a tree per write costs 30–100× the metadata writes |
+| **Copy-on-write B+tree on the device** (built, opt-in: `--index tree`) | The index no longer bounded by memory; it keeps the log as its write-ahead log, because committing a tree per write costs 30–100× the metadata writes. Checksums sit in the leaves beside the mappings (format 5): a separate table by physical block made reads and digests read many more pages once the index outgrew its cache |
+| **Child checksums in every link** (built, format 6) | A page's own checksum misses an older page of the same shard left where a newer write was lost; with the parent recording each child's checksum, the index checks itself, as ZFS's trees do. 4 bytes a link, 1–3 % on benchmarks. Deep scrub reads every page against its parent, and writes a damaged one back from the cache where it can |
+| Cryptographic hashes for the index or the data | Rejected for now: no threat we plan for is a storage node that lies; 32-byte hashes would take 8× the checksums' room in the leaves, and every write would update hashes up to a root. Tamper evidence, if needed, belongs with the client |
 | LSM tree | Rejected: compaction spikes, and merged reads suit point lookups poorly |
 | Background defragmentation | Rejected: write amplification |
 
@@ -377,9 +379,10 @@ comes after the filesystem.
 
 ## Decisions still open
 
-- Erasure-coded pools, the NVMe-oF and GPU-direct front ends, the
-  on-device index and the key–value layer are designed but not built;
-  their details may change as they are.
+- Erasure-coded pools, the NVMe-oF and GPU-direct front ends and the
+  key–value layer are designed but not built; their details may change
+  as they are. The on-device index is built and opt-in while it is
+  finished (memory budget, conversion of the pilot's devices).
 - Encryption at rest, and the NFS and pNFS design beyond the settled
   direction above, are not built.
 - Several choices wait for measurements on real hardware: io_uring
