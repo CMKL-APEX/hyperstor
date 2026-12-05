@@ -2140,3 +2140,18 @@ in its page cache as the tree names it.
 | # | Point | Answer | Result |
 |---|---|---|---|
 | 393 | Write the page back from the cache where it is cached, and fail the shard only without a copy; or always fail the shard (as built first) | Write it back | D453 |
+
+## Quantum-safe keys: the TLS key exchange (2026-12-05)
+
+Asked whether the cluster's keys are quantum safe. As built,
+certificates are ECDSA P-256 and every TLS handshake agrees its keys by
+X25519 or a NIST curve on rustls' `ring` provider: none is safe from a
+quantum computer, and key exchange matters now, since recorded traffic
+can be decrypted later. Symmetric keys (AES-256-GCM, ChaCha20-Poly1305,
+HMAC-SHA256) are. rustls 0.23.48 offers hybrid X25519 + ML-KEM-768
+only on aws-lc-rs, which every binary already links; rcgen 0.14.11 and
+rustls-webpki 0.103.17 also make and verify ML-DSA certificates there.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 394 | Move TLS to the aws-lc-rs provider for hybrid ML-KEM key exchange now (recommended), and ML-DSA certificates later with a new root once their identifiers are final; or keep `ring` | aws-lc-rs now; ML-DSA later | D458 |
