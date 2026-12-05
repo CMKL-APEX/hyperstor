@@ -6909,26 +6909,27 @@ impl ShardState {
     /// of `NodeConfig::scrub_interval`.
     async fn checkpoint_scrub(self: Rc<Self>, every: Duration) {
         let mut i = 0usize;
-        // The index's pages in this pass, listed as it starts.
+        // The index's pages in this pass, listed as it starts, and the
+        // checkpoint pages before them, counted then, so a checkpoint
+        // mid-pass doesn't move where the index's pages start.
         let mut index = 0usize;
+        let mut pages = 0usize;
         loop {
             let Some(period) = checkpoint_scrub_period(&self.map(), every) else {
                 sleep(SCRUB_RECHECK).await;
                 continue;
             };
             if i == 0 {
-                match self.shard.get_mut().await.index_scrub_start() {
+                pages = self.shard.get().await.stats().checkpoint_pages as usize;
+                let r = self.shard.get_mut().await.index_scrub_start();
+                match r {
                     Ok(n) => index = n,
                     Err(e) => {
-                        eprintln!(
-                            "hyperstord: device {}: checkpoint scrub stopped: {e}",
-                            self.me
-                        );
+                        self.scrub_stopped(&e).await;
                         return;
                     }
                 }
             }
-            let pages = self.shard.get().await.stats().checkpoint_pages as usize;
             // The list grows as scrub reads leaves that name value chains.
             index = index.max(self.shard.get().await.index_scrub_list().len());
             sleep(period / ((pages + index) as u32).saturating_add(1)).await;
@@ -6962,15 +6963,27 @@ impl ShardState {
                 Ok(Some(what)) => eprintln!("hyperstord: device {}: {what}", self.me),
                 Ok(None) => {}
                 Err(e) => {
-                    // The shard is failed or full: its owner reports it.
-                    eprintln!(
-                        "hyperstord: device {}: checkpoint scrub stopped: {e}",
-                        self.me
-                    );
+                    self.scrub_stopped(&e).await;
                     return;
                 }
             }
             i = if i < pages + index { i + 1 } else { 0 };
+        }
+    }
+
+    /// Checkpoint and index scrub stopped on `e`. Where it failed the shard
+    /// (damage it couldn't repair, D268, D453), the device is marked
+    /// failed, so its heartbeat reports it and its PGs' other copies
+    /// rebuild its data now, not when a client's I/O meets it; otherwise
+    /// (a full device) the shard's own calls report what they meet.
+    async fn scrub_stopped(&self, e: &EngineError) {
+        eprintln!(
+            "hyperstord: device {}: checkpoint scrub stopped: {e}",
+            self.me
+        );
+        if self.shard.get().await.is_failed() && !self.failed.get() {
+            eprintln!("hyperstord: device {} failed: {e} ({e:?})", self.me);
+            self.failed.set(true);
         }
     }
 

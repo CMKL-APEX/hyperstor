@@ -972,16 +972,20 @@ impl MetaTree {
     /// and `want` (D452): deep scrub's read, past the cache. Returns the
     /// pages it links to that [`MetaTree::links_shallow`] leaves out: a
     /// leaf's values' first overflow pages, an overflow page's next, each
-    /// with its checksum where links keep them.
+    /// with its checksum where links keep them. A page changed since the
+    /// last checkpoint isn't on the device yet: its links are read from
+    /// the cache, since the pages they name (an object's values, say,
+    /// under a record rewritten on every write) may be.
     pub fn check_on_device(
         &mut self,
         pno: u64,
         want: Option<u32>,
     ) -> Result<Vec<(u64, Option<u32>)>, EngineError> {
-        let Some(p) = self.cow.check_on_device(pno, want)? else {
-            return Ok(Vec::new());
+        let p = match self.cow.check_on_device(pno, want)? {
+            Some(p) => p[..PAGE].to_vec(),
+            None => self.cow.copy_of(pno)?,
         };
-        let p = &p[..PAGE];
+        let p = &p[..];
         let crcs = self.child_crcs;
         Ok(match page::parse(p, pno)?.kind {
             Kind::MetaLeaf => read_leaf(p, pno)?

@@ -2254,6 +2254,61 @@ fn deep_scrub_checks_a_page_replaced_after_the_pass_began() {
     }
 }
 
+/// A metadata leaf changed since the last checkpoint isn't on the device
+/// yet, but the value chains it names may be: an object's large value
+/// under a record rewritten on every write. Deep scrub takes the leaf's
+/// links from the cache and still reads those overflow pages (D452), so
+/// one damaged on the device is found and written back.
+#[test]
+fn deep_scrub_reads_the_values_of_a_leaf_changed_since_the_checkpoint() {
+    let (d, mut sh) = dev_with(100_000, Features::with_tree());
+    let big: Vec<u8> = (0..30_000u32).map(|i| (i * 13) as u8).collect();
+    one(
+        &mut sh,
+        key("o1"),
+        vec![Op::KvPut(b"big".to_vec(), big.clone())],
+    )
+    .unwrap();
+    sh.checkpoint().unwrap();
+    // The record changes: its leaf is a fresh copy until the next
+    // checkpoint, the value's overflow pages unchanged on the device.
+    one(
+        &mut sh,
+        key("o1"),
+        vec![Op::Write {
+            off: 0,
+            data: block(3, 1).into(),
+            crcs: None,
+        }],
+    )
+    .unwrap();
+    // Every overflow page on the device damaged (freed ones harmless).
+    let mut struck = 0;
+    let mut b = vec![0u8; BLOCK];
+    for p in 0..100_000u64 {
+        d.read(p * BLOCK as u64, &mut b).unwrap();
+        if b[..3] == [b'H', b'X', 8] {
+            b[500] ^= 0xff;
+            d.write(p * BLOCK as u64, &b).unwrap();
+            struck += 1;
+        }
+    }
+    assert!(struck >= 7, "{struck} overflow pages");
+    sh.index_scrub_start().unwrap();
+    let mut i = 0;
+    while i < sh.index_scrub_list().len() {
+        sh.scrub_index_page(i).unwrap();
+        i += 1;
+    }
+    let st = sh.stats();
+    assert!(st.index_damage >= 7, "{st:?}");
+    assert_eq!(st.index_damage, st.index_rewritten, "{st:?}");
+    sh.checkpoint().unwrap();
+    drop(sh);
+    let sh = reopen(&d);
+    assert_eq!(sh.kv_get(&key("o1"), b"big"), Some(&big[..]));
+}
+
 /// Deep scrub of the index while the trees keep changing (D452): between
 /// the list a pass starts with and the read of each page, writes and
 /// checkpoints move pages, free them and reuse their places for others,

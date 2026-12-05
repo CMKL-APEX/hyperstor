@@ -214,6 +214,19 @@ struct Ckpt {
 impl Super {
     fn encode(&self) -> AlignedBuf {
         let mut e = Enc::with_capacity(BLOCK);
+        // One superblock names both trees' format: a block-map tree with
+        // link checksums beside a metadata tree without (or the reverse) is
+        // read wrongly whichever it names, so it is never written. A
+        // conversion builds both before the checkpoint that names them.
+        if let Some(t) = &self.tree
+            && let Some(m) = &t.meta
+        {
+            assert_eq!(
+                t.root.child_crcs, m.child_crcs,
+                "shard {}: the trees' formats differ",
+                self.shard
+            );
+        }
         let six = self
             .tree
             .is_some_and(|t| t.meta.is_some() && t.root.inline && t.root.child_crcs);
@@ -1364,8 +1377,9 @@ impl Shard {
     /// are in free space. The tree keeps its checksums in its leaves
     /// (format 5, D449) and its links their pages' checksums (format 6,
     /// D452); a shard of format 3, 4 or 5 gets a new block-map tree built
-    /// from its old one (D451), and one of format 5 a new metadata tree
-    /// too, whose old pages are freed once the new ones are named.
+    /// from its old one (D451) and a new metadata tree (format 3's first),
+    /// both built beside the old ones, whose pages are freed once the new
+    /// ones are named.
     pub fn convert_to_tree(&mut self) -> Result<(), EngineError> {
         self.check()?;
         if self.meta.is_some() && self.has_child_crcs() {
@@ -2449,6 +2463,11 @@ impl Shard {
             }
         }
         Ok(None)
+    }
+
+    /// Whether the shard has failed (D268): every call now refuses.
+    pub fn is_failed(&self) -> bool {
+        self.poisoned
     }
 
     fn check(&self) -> Result<(), EngineError> {
