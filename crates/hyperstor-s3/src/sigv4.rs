@@ -11,7 +11,7 @@
 //!   key, and S3 clients disagree on a default.
 
 use crate::dates;
-use ring::{digest, hmac};
+use aws_lc_rs::{digest, hmac};
 
 pub const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 /// How far a request's time may be from ours (S3's 15 minutes).

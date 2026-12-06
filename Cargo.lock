@@ -1135,8 +1135,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-auth"
-version = "0.2.2"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.2#d495dd6e0369909d33ec13e37847a6a28f7c89b9"
+version = "0.2.4"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.4#1ad47cb3670fc72112f2954b706e651196367ef6"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -1155,8 +1155,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-authd"
-version = "0.2.2"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.2#d495dd6e0369909d33ec13e37847a6a28f7c89b9"
+version = "0.2.4"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.4#1ad47cb3670fc72112f2954b706e651196367ef6"
 dependencies = [
  "libc",
  "libloading",
@@ -1171,8 +1171,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-ops"
-version = "0.2.2"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.2#d495dd6e0369909d33ec13e37847a6a28f7c89b9"
+version = "0.2.4"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.4#1ad47cb3670fc72112f2954b706e651196367ef6"
 dependencies = [
  "glidex-raftstore",
  "redb",
@@ -1183,8 +1183,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-raftstore"
-version = "0.2.2"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.2#d495dd6e0369909d33ec13e37847a6a28f7c89b9"
+version = "0.2.4"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.4#1ad47cb3670fc72112f2954b706e651196367ef6"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1203,8 +1203,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-tls"
-version = "0.2.2"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.2#d495dd6e0369909d33ec13e37847a6a28f7c89b9"
+version = "0.2.4"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.4#1ad47cb3670fc72112f2954b706e651196367ef6"
 dependencies = [
  "arc-swap",
  "http",
@@ -1214,6 +1214,7 @@ dependencies = [
  "libc",
  "nix 0.32.0",
  "rcgen",
+ "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
  "serde_json",
@@ -1228,8 +1229,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-topology"
-version = "0.2.2"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.2#d495dd6e0369909d33ec13e37847a6a28f7c89b9"
+version = "0.2.4"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.4#1ad47cb3670fc72112f2954b706e651196367ef6"
 dependencies = [
  "nix 0.32.0",
  "serde",
@@ -1237,8 +1238,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-trust"
-version = "0.2.2"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.2#d495dd6e0369909d33ec13e37847a6a28f7c89b9"
+version = "0.2.4"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.4#1ad47cb3670fc72112f2954b706e651196367ef6"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -1503,6 +1504,7 @@ dependencies = [
 name = "hyperstor-ctl"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "buffa",
  "connectrpc",
  "http",
@@ -1513,7 +1515,6 @@ dependencies = [
  "hyperstor-pki",
  "hyperstor-reactor",
  "libc",
- "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -1657,6 +1658,7 @@ dependencies = [
 name = "hyperstor-mgmt"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "buffa",
  "cedar-policy",
  "connectrpc",
@@ -1671,7 +1673,6 @@ dependencies = [
  "hyperstor-api",
  "hyperstor-pki",
  "libc",
- "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -1685,8 +1686,8 @@ dependencies = [
 name = "hyperstor-pki"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "rcgen",
- "ring",
  "rustls",
  "rustls-native-certs",
  "time",
@@ -1735,6 +1736,7 @@ dependencies = [
 name = "hyperstor-s3"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.23.1",
  "connectrpc",
  "crc32c",
@@ -1754,7 +1756,6 @@ dependencies = [
  "libc",
  "md-5",
  "rand 0.10.3",
- "ring",
  "rustls",
  "thiserror 2.0.21",
  "tokio",
@@ -2995,8 +2996,8 @@ version = "0.14.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8774e05a7d0de114588e6a28fe7e71694b82614ed569d86d8b389dfbc98b8ad8"
 dependencies = [
+ "aws-lc-rs",
  "pem",
- "ring",
  "rustls-pki-types",
  "time",
  "x509-parser",
@@ -3194,7 +3195,6 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -4544,12 +4544,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202"
 dependencies = [
  "asn1-rs",
+ "aws-lc-rs",
  "data-encoding",
  "der-parser",
  "lazy_static",
  "nom",
  "oid-registry",
- "ring",
  "rusticata-macros",
  "thiserror 2.0.21",
  "time",

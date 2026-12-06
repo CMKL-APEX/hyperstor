@@ -142,6 +142,14 @@ storage nodes one at a time, as for the upgrade. Converting is
 only once you won't go back; the details are in
 [Pools and devices](pools-and-devices.md#converting-devices-to-v008s-format).
 
+## Converting devices to the on-device index
+
+Devices can also be converted to the on-device index, format 6
+(`hsctl device upgrade --all --index tree`), the same way: once every
+node runs a build that has it, then a restart of each node in turn. It is
+one-way too. See
+[Pools and devices](pools-and-devices.md#converting-devices-to-the-on-device-index).
+
 ## Going back
 
 Until devices are converted, going back to the previous build is the
@@ -157,6 +165,10 @@ converted devices.
 - **A node refuses a device** with `the device has format version N,
   newer than this build reads`: an older build met a converted device.
   Install v0.0.8 or later on that host.
+- **A node refuses a device** with `the device uses features this build
+  doesn't have`: an older build met a device converted to, or formatted
+  with, the on-device index (format 6 needs a build that has it). Install
+  that build on the host.
 - **Health stays degraded** after a host: wait for recovery to end
   (`hsctl status --wait`) before the next host; with two copies
   down at once, PGs of pools whose `min` is 2 stop taking writes.

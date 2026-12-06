@@ -21,13 +21,13 @@ pub use align::{AlignedBuf, BLOCK, WriteBuf};
 pub use blockmap::DensePolicy;
 pub use dev::{BlockDev, FaultDev, FileDev, MemDev, UringDev, WriteFault};
 pub use device::{
-    DeviceConfig, DeviceInfo, Features, INCOMPAT_LEAF_CRCS, INCOMPAT_META_TREE, INCOMPAT_SHARD_V2,
-    INCOMPAT_TREE_INDEX, convert_to_tree, format, info as device_info, open, record_cluster,
-    upgrade,
+    DeviceConfig, DeviceInfo, Features, INCOMPAT_CHILD_CRCS, INCOMPAT_LEAF_CRCS,
+    INCOMPAT_META_TREE, INCOMPAT_SHARD_V2, INCOMPAT_TREE_INDEX, convert_to_tree, format,
+    info as device_info, open, record_cluster, upgrade,
 };
 pub use hyperstor_codec::IoBuf;
 pub use shard::{
-    CheckpointLayout, DEFER_MAX, DIGEST_CACHE_MIN, DigestPart, Digesting, IndexStats, MAX_READ,
-    OpenTimes, ReadPlan, Region, Round, Shard, ShardStats,
+    CheckpointLayout, DEFER_MAX, DIGEST_CACHE_MIN, DigestPart, Digesting, IndexPage, IndexRepair,
+    IndexStats, MAX_READ, OpenTimes, ReadPlan, Region, Round, Shard, ShardStats,
 };
 pub use types::{Committed, EngineError, Namespace, ObjKey, ObjStat, Op, OpError, OpList};

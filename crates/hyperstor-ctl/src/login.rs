@@ -43,7 +43,7 @@ pub fn directory_tls(pin: Option<&str>) -> Result<Arc<rustls::ClientConfig>, Str
             if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err("--directory-pin: a certificate's SHA-256 is 64 hex digits".into());
             }
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             Ok(Arc::new(
                 rustls::ClientConfig::builder_with_provider(provider.clone())
                     .with_safe_default_protocol_versions()
@@ -73,11 +73,12 @@ impl rustls::client::danger::ServerCertVerifier for Pinned {
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let got: String = ring::digest::digest(&ring::digest::SHA256, end_entity.as_ref())
-            .as_ref()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let got: String =
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, end_entity.as_ref())
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
         if got == self.pin {
             Ok(rustls::client::danger::ServerCertVerified::assertion())
         } else {

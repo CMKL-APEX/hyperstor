@@ -68,9 +68,9 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   encrypted (D405). The map service answers `Error` and never asks:
   control traffic stays on TCP (D206). A caller asks, and a storage
   node agrees, only where the map lists `ib` for the network of the
-  address the caller dialled (§13.2; 26-networks.md §29.3, I521); the
-  queue pairs then send at that network's service level (D31, I522).
-- **Large payloads on a moved session** (version 15, D13, I520). Between
+  address the caller dialled (§13.2; 26-networks.md §29.3, I525); the
+  queue pairs then send at that network's service level (D31, I526).
+- **Large payloads on a moved session** (version 15, D13, I524). Between
   peers of version 15 a chunk's first eight bytes also say how many of
   the peer's named buffers this end has read, and, in a frame's first
   chunk, how many buffers it names (address, length and key, 16 bytes

@@ -1108,7 +1108,7 @@ pub const DELETE_ELEMENTS: usize = 2 + MAX_DELETE * 8;
 /// A small body (CreateBucket's), whole, checked as a PUT's is.
 async fn small_body(
     signed: sigv4::Signed,
-    signing: ring::hmac::Key,
+    signing: aws_lc_rs::hmac::Key,
     body: Incoming,
 ) -> Result<Vec<u8>, ApiError> {
     read_body(signed, signing, None, None, body, SMALL_BODY).await
@@ -1118,7 +1118,7 @@ async fn small_body(
 /// a checksum, as S3 requires of DeleteObjects; checked against it.
 async fn checked_body(
     signed: sigv4::Signed,
-    signing: ring::hmac::Key,
+    signing: aws_lc_rs::hmac::Key,
     h: &HeaderMap,
     body: Incoming,
     max: usize,
@@ -1209,7 +1209,7 @@ where
 /// A body, whole, of at most `max` bytes, checked as a PUT's is.
 async fn read_body(
     signed: sigv4::Signed,
-    signing: ring::hmac::Key,
+    signing: aws_lc_rs::hmac::Key,
     checksum: Option<(Algorithm, Option<String>)>,
     md5: Option<[u8; 16]>,
     mut body: Incoming,
@@ -2370,7 +2370,7 @@ async fn put_object(
     key: Vec<u8>,
     tenant: u32,
     signed: sigv4::Signed,
-    signing: ring::hmac::Key,
+    signing: aws_lc_rs::hmac::Key,
     req: http::Request<Incoming>,
     part: Option<(u128, u32)>,
 ) -> Result<Response<Body>, ApiError> {

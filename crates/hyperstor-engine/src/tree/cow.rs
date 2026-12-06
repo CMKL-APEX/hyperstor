@@ -55,6 +55,48 @@ impl Cow {
         self.pool.get(pno)
     }
 
+    /// The frame of page `pno`, refused if read from the device and not
+    /// sealed with `want` (D452, [`Pool::get_sealed`]).
+    pub fn read_sealed(&mut self, pno: u64, want: Option<u32>) -> Result<FrameId, EngineError> {
+        self.pool.get_sealed(pno, want)
+    }
+
+    /// Bytes of page `pno`, copied, refused if read from the device and
+    /// not sealed with `want` (D452).
+    pub fn copy_sealed(&mut self, pno: u64, want: Option<u32>) -> Result<Vec<u8>, EngineError> {
+        let f = self.pool.get_sealed(pno, want)?;
+        Ok(self.pool.page(f)[..PAGE].to_vec())
+    }
+
+    /// Page `pno` on the device checked against `want` (D452,
+    /// [`Pool::check_on_device`]); a page written since the last
+    /// checkpoint isn't there yet, and passes.
+    pub fn check_on_device(
+        &mut self,
+        pno: u64,
+        want: Option<u32>,
+    ) -> Result<Option<crate::AlignedBuf>, EngineError> {
+        if self.fresh.contains(&pno) {
+            return Ok(None);
+        }
+        self.pool.check_on_device(pno, want)
+    }
+
+    /// Page `pno` written back to its place from the cache (D453,
+    /// [`Pool::rewrite`]); whether it was.
+    pub fn rewrite(&mut self, pno: u64, want: Option<u32>) -> Result<bool, EngineError> {
+        if self.fresh.contains(&pno) {
+            return Ok(false);
+        }
+        self.pool.rewrite(pno, want)
+    }
+
+    /// Whether page `pno` was written since the last checkpoint: changed,
+    /// so sealed again at the next one.
+    pub fn is_fresh(&self, pno: u64) -> bool {
+        self.fresh.contains(&pno)
+    }
+
     /// Page `pno` to change: itself if written since the last checkpoint,
     /// else a copy at a new page, `pno` retired. Returns the page to use.
     pub fn writable(&mut self, pno: u64) -> Result<(u64, FrameId), EngineError> {

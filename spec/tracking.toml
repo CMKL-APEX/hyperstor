@@ -673,6 +673,12 @@ tests = [
     "hyperstor_install::tests::vhost_reactors_run_on_the_cpus_glidex_reserves",
     "hyperstor_install::tests::the_api_is_served_on_more_addresses_when_asked",
     "manage::the_api_is_served_on_the_addresses_asked_for",
+    "meta_group::redirects_name_the_leaders_address_on_the_callers_network",
+    "hyperstor_meta::member_maps::tests::the_leaders_address_on_the_callers_network_is_picked",
+    "hyperstor_install::tests::a_joined_storage_host_uses_the_api_given",
+    "join::a_joined_storage_host_is_given_its_api_addresses",
+    "hyperstor_install::tests::a_node_on_a_data_network_reaches_others_on_it",
+    "hyperstor_daemon::tests::the_pacer_yields_by_time_and_by_count",
 ]
 
 [[milestone.item]]
@@ -1019,7 +1025,7 @@ tests = [
 
 [[milestone.item]]
 what = "A shared receive queue per reactor, and flow control by credits returned in every reply"
-spec = ["13-protocol.md §13.2", "I505", "I519"]
+spec = ["13-protocol.md §13.2", "I505", "I523"]
 status = "done"
 tests = [
     "hyperstor_rpc::transport::tests::sessions_share_a_sides_receive_buffers_within_their_windows",
@@ -1028,7 +1034,7 @@ tests = [
 
 [[milestone.item]]
 what = "Payloads: inline SENDs for small messages, headers from registered buffers, data by RDMA reads and writes that only the server starts; no server rkey leaves the server"
-spec = ["13-protocol.md §13.2", "D13", "I520"]
+spec = ["13-protocol.md §13.2", "D13", "I524"]
 status = "done"
 tests = [
     "hyperstor_rpc::transport::tests::large_payloads_go_by_the_answerers_reads_and_writes",
@@ -1040,7 +1046,7 @@ tests = [
 
 [[milestone.item]]
 what = "Transports per network in the map (`tcp`, `roce`, `ib`), RDMA to a peer when both have it on a common network, TCP otherwise"
-spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "I521"]
+spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "I525"]
 status = "partial"
 tests = [
     "hyperstor_map::network_tests::a_networks_transports_say_which_sessions_may_move_to_rdma",
@@ -1050,7 +1056,7 @@ tests = [
 
 [[milestone.item]]
 what = "A traffic class per network set on every queue pair: DSCP and PFC priority on RoCE, a service level on InfiniBand"
-spec = ["13-protocol.md §13.2", "D31", "I522"]
+spec = ["13-protocol.md §13.2", "D31", "I526"]
 status = "partial"
 tests = [
     "hyperstor_rpc::transport::tests::a_sessions_queue_pairs_carry_its_networks_service_level",
@@ -1818,6 +1824,12 @@ tests = [
     "cluster::sessions_stay_encrypted_on_networks_not_marked_trusted",
 ]
 
+
+[[milestone.item]]
+what = "Post-quantum key exchange: every TLS connection (cluster API, map service, data path, mgmt, S3) agrees its keys by hybrid X25519 + ML-KEM-768 on rustls' aws-lc-rs provider, X25519 with older peers"
+spec = ["D458", "I521"]
+status = "done"
+tests = ["hyperstor_pki::tests::handshakes_agree_keys_by_ml_kem"]
 [[milestone.item]]
 what = "T3: the installer loads the kernel's `tls` module and checks it (`ktls`); `--encrypt on` refused until every node that is up keeps an encrypted session (D414, I463); G69's cost is measured (I462)"
 spec = ["30-data-path-tls.md §33.10", "30-data-path-tls.md §33.11", "G69", "D407", "D414", "I462", "I463"]
@@ -1923,7 +1935,7 @@ tests = [
     "engine::a_full_tree_device_refuses_the_list_not_the_shard",
     "hyperstor_engine::tree::pool::tests::pages_being_written_are_not_evicted_until_written",
     "hyperstor_map::port_tests::devices_to_convert_to_the_tree_travel_only_while_asked",
-    "hyperstor_meta::tests::devices_convert_to_the_tree_until_they_report_format_5",
+    "hyperstor_meta::tests::devices_convert_to_the_tree_until_they_report_format_6",
     "cluster::devices_convert_to_the_tree_at_their_nodes_next_start",
     "hyperstor_engine::tree::map::tests::single_block_rewrites_change_leaves_in_place",
     "engine::an_object_with_many_keys_converts_to_the_tree",
@@ -1936,6 +1948,27 @@ tests = [
     "hyperstor_engine::tree::mapleaf::tests::ranges_carry_their_checksums_in_format_5",
     "hyperstor_engine::tree::mapleaf::tests::two_longest_ranges_with_checksums_fit_a_leaf",
     "hyperstor_engine::tree::mapleaf::tests::fragmented_stretches_stay_packed_in_format_5",
+]
+
+[[milestone.item]]
+what = "Format 6: every link to an index page carries the page's checksum (a Merkle tree): block-map and metadata trees, the bitmap's radix pages and overflow chains; the device flag and superblock; deep scrub of the index; the conversion from formats 3 to 5"
+spec = ["08-engine.md §7.6", "28-scrub.md §31.2", "D452", "D453"]
+status = "done"
+tests = [
+    "hyperstor_engine::tree::inner::tests::a_childs_checksum_changes_in_place_and_leaves_the_rest",
+    "hyperstor_engine::tree::map::tests::a_tree_with_child_checksums_matches_a_model_across_crashes",
+    "hyperstor_engine::tree::map::tests::a_stale_leaf_in_its_place_is_refused_with_child_checksums",
+    "hyperstor_engine::tree::meta::tests::a_metadata_tree_with_child_checksums_matches_a_model_across_crashes",
+    "hyperstor_engine::tree::meta::tests::a_stale_overflow_page_is_refused_with_child_checksums",
+    "engine::a_format_5_device_converts_to_format_6",
+    "engine::deep_scrub_finds_a_stale_index_page_only_with_child_checksums",
+    "hyperstor_engine::tree::map::tests::a_long_run_mapped_at_once_splits_an_inner_node_into_many",
+    "engine::deep_scrub_of_a_changing_index_finds_no_damage",
+    "engine::deep_scrub_makes_a_damaged_replaced_page_unneeded",
+    "engine::deep_scrub_checks_a_page_replaced_after_the_pass_began",
+    "engine::deep_scrub_reads_the_values_of_a_leaf_changed_since_the_checkpoint",
+    "cluster::damaged_index_pages_are_written_back_from_the_cache",
+    "crash::a_format_5_device_converted_to_format_6_while_power_fails_keeps_every_change",
 ]
 
 [[milestone]]

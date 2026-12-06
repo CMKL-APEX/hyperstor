@@ -297,6 +297,37 @@ pub struct KvJobs {
 /// peers' pings.
 const DIGEST_BATCH: usize = 64;
 
+/// Yields once the reactor has run [`space::SLICE_TIME`] since the last
+/// yield (I519): per-object loops over the index (digests, holds,
+/// backfill's comparison) pace themselves by time, not by a count of
+/// objects. On a tree device an object's runs and checksums come from
+/// tree pages, read synchronously on a cache miss, so [`DIGEST_BATCH`]
+/// objects could hold the reactor for seconds, past a device's lease.
+/// At most every [`DIGEST_BATCH`] objects regardless.
+struct Pacer {
+    since: std::time::Instant,
+    objects: usize,
+}
+
+impl Pacer {
+    fn new() -> Pacer {
+        Pacer {
+            since: std::time::Instant::now(),
+            objects: 0,
+        }
+    }
+
+    /// After each object: yields when its time or count is up.
+    async fn pace(&mut self) {
+        self.objects += 1;
+        if self.objects >= DIGEST_BATCH || self.since.elapsed() >= space::SLICE_TIME {
+            hyperstor_reactor::yield_now().await;
+            self.since = std::time::Instant::now();
+            self.objects = 0;
+        }
+    }
+}
+
 /// Times a push's read on the ring is planned again because a write to
 /// its object was queued while it waited for the device (I257); then it
 /// reads holding the reactor, as before.
@@ -1630,9 +1661,11 @@ impl ShardState {
             );
         }
         // 1, 2 (v0.0.8's), 3 (block maps in the tree, X2's layout), 4 (both
-        // trees, ranges' checksums in a table) or 5 (the on-device index's
-        // final layout, checksums in the leaves, D449).
+        // trees, ranges' checksums in a table), 5 (checksums in the leaves,
+        // D449) or 6 (the on-device index's final layout, its links with
+        // their pages' checksums, D452).
         let format = match (shard.has_meta_tree(), shard.has_tree(), shard.is_v2()) {
+            (true, _, _) if shard.has_child_crcs() => 6,
             (true, _, _) if shard.has_leaf_crcs() => 5,
             (true, _, _) => 4,
             (false, true, _) => 3,
@@ -2599,6 +2632,9 @@ impl ShardState {
                 m.commits.store(st.commits, Relaxed);
                 m.checkpoints.store(st.checkpoints, Relaxed);
                 m.checkpoint_damage.store(st.checkpoint_damage, Relaxed);
+                m.index_damage.store(st.index_damage, Relaxed);
+                m.index_rewritten.store(st.index_rewritten, Relaxed);
+                m.index_checkpointed.store(st.index_checkpointed, Relaxed);
                 m.discarded_bytes
                     .store(st.discarded_blocks * block, Relaxed);
                 m.discard_queued_bytes
@@ -5296,28 +5332,23 @@ impl ShardState {
         (Msg::HoldsOk, encode_holds(&entries))
     }
 
-    /// [`Self::holds`] of this device, from the index, in batches of
-    /// [`DIGEST_BATCH`] objects with a yield between.
+    /// [`Self::holds`] of this device, from the index, paced by
+    /// [`Pacer`].
     async fn local_holds(&self, pool: u32, pg: u32) -> Vec<(ObjKey, HeldBlocks)> {
         let keys = self.shard.get().await.list_pg(pool, pg);
         let mut out = Vec::with_capacity(keys.len());
-        for batch in keys.chunks(DIGEST_BATCH) {
-            {
-                let sh = self.shard.get().await;
-                for k in batch {
-                    if let Some((digest, blocks)) = sh.held(k) {
-                        out.push((k.clone(), HeldBlocks { digest, blocks }));
-                    }
-                }
+        let mut pacer = Pacer::new();
+        for k in &keys {
+            if let Some((digest, blocks)) = self.shard.get().await.held(k) {
+                out.push((k.clone(), HeldBlocks { digest, blocks }));
             }
-            hyperstor_reactor::yield_now().await;
+            pacer.pace().await;
         }
         out
     }
 
     /// This device's digests of a PG; [`DAMAGED`] for objects a deep scrub
-    /// found damaged. In batches of [`DIGEST_BATCH`] objects with a yield
-    /// between (I183), and a large object's digest in parts (I188), so
+    /// found damaged. Paced by [`Pacer`] (I183, I519), and a large object's digest in parts (I188), so
     /// that pings and heartbeats get through. An
     /// object written meanwhile is digested as its batch finds it: scrub
     /// looks twice before it repairs, and backfill sends what differs,
@@ -5325,19 +5356,19 @@ impl ShardState {
     async fn local_digests(&self, pool: u32, pg: u32) -> Vec<(ObjKey, u64)> {
         let keys = self.shard.get().await.list_pg(pool, pg);
         let mut out = Vec::with_capacity(keys.len());
-        for batch in keys.chunks(DIGEST_BATCH) {
-            for k in batch {
-                let Some(d) = self.digest(k).await else {
-                    continue;
-                };
-                let d = match d {
-                    _ if self.damaged.borrow().contains(k) => DAMAGED,
-                    DAMAGED => DAMAGED + 1,
-                    d => d,
-                };
-                out.push((k.clone(), d));
-            }
-            hyperstor_reactor::yield_now().await;
+        let mut pacer = Pacer::new();
+        for k in &keys {
+            let d = self.digest(k).await;
+            pacer.pace().await;
+            let Some(d) = d else {
+                continue;
+            };
+            let d = match d {
+                _ if self.damaged.borrow().contains(k) => DAMAGED,
+                DAMAGED => DAMAGED + 1,
+                d => d,
+            };
+            out.push((k.clone(), d));
         }
         out
     }
@@ -6166,6 +6197,7 @@ impl ShardState {
         heads: &hyperstor_proto::space::Heads,
     ) -> (u64, Vec<hyperstor_proto::space::BranchBlocks>) {
         let mut w = space::Walk::default();
+        w.budget = Some(space::SLICE_TIME);
         let mut after = None;
         loop {
             let next = w.step(
@@ -6455,8 +6487,7 @@ impl ShardState {
         self.drained().await;
         #[cfg(hs_diag)]
         let listed = std::time::Instant::now();
-        // Compared in batches with a yield between, as `local_digests`
-        // digests (I183). A key that changes meanwhile is compared as its
+        // Compared paced by time, as `local_digests` digests (I183, I519). A key that changes meanwhile is compared as its
         // batch finds it; live writes reach this target anyway.
         let ours = self.shard.get().await.list_pg(pool, pg);
         let mut keys: BTreeSet<ObjKey> = {
@@ -6468,13 +6499,12 @@ impl ShardState {
                 .collect()
         };
         let deletes = keys.len();
-        for batch in ours.chunks(DIGEST_BATCH) {
-            for k in batch {
-                if theirs.get(k).copied() != self.digest(k).await {
-                    keys.insert(k.clone());
-                }
+        let mut pacer = Pacer::new();
+        for k in &ours {
+            if theirs.get(k).copied() != self.digest(k).await {
+                keys.insert(k.clone());
             }
-            hyperstor_reactor::yield_now().await;
+            pacer.pace().await;
         }
         crate::diag!("keys {}.{} {}", pool, pg, target; "backfill of PG {pool}.{pg} to device {target}: {} objects differ (compared in {:?})", keys.len(), listed.elapsed());
         let sent = keys.len();
@@ -6921,47 +6951,92 @@ impl ShardState {
         }
     }
 
-    /// Reads this device's checkpoint pages, then its directory, once per
-    /// the shortest deep scrub period of the pools (D269): one page at a
-    /// time, spread over the period, so a pass costs about one read of the
-    /// index. A damaged one is rewritten at once by a checkpoint, so a
-    /// restart never meets it. `every`: the test hook of
-    /// `NodeConfig::scrub_interval`.
+    /// Reads this device's checkpoint pages, its index's pages, then its
+    /// checkpoint directory, once per the shortest deep scrub period of
+    /// the pools (D269, D452): one page at a time, spread over the period,
+    /// so a pass costs about one read of the index. A damaged checkpoint
+    /// page is rewritten at once by a checkpoint, so a restart never meets
+    /// it; a damaged index page, or one that isn't the page its parent
+    /// names, is written over from the cache where the cache holds it
+    /// (D453), and otherwise fails the shard (D268). `every`: the test hook
+    /// of `NodeConfig::scrub_interval`.
     async fn checkpoint_scrub(self: Rc<Self>, every: Duration) {
         let mut i = 0usize;
+        // The index's pages in this pass, listed as it starts, and the
+        // checkpoint pages before them, counted then, so a checkpoint
+        // mid-pass doesn't move where the index's pages start.
+        let mut index = 0usize;
+        let mut pages = 0usize;
         loop {
             let Some(period) = checkpoint_scrub_period(&self.map(), every) else {
                 sleep(SCRUB_RECHECK).await;
                 continue;
             };
-            let pages = self.shard.get().await.stats().checkpoint_pages as usize;
-            sleep(period / (pages as u32).saturating_add(1)).await;
+            if i == 0 {
+                pages = self.shard.get().await.stats().checkpoint_pages as usize;
+                let r = self.shard.get_mut().await.index_scrub_start();
+                match r {
+                    Ok(n) => index = n,
+                    Err(e) => {
+                        self.scrub_stopped(&e).await;
+                        return;
+                    }
+                }
+            }
+            // The list grows as scrub reads leaves that name value chains.
+            index = index.max(self.shard.get().await.index_scrub_list().len());
+            sleep(period / ((pages + index) as u32).saturating_add(1)).await;
             let r = {
                 let mut sh = self.shard.get_mut().await;
                 if i < pages {
-                    sh.scrub_checkpoint_page(i)
-                        .map(|d| d.then(|| format!("page {i}")))
+                    sh.scrub_checkpoint_page(i).map(|d| {
+                        d.then(|| format!("checkpoint page {i} was damaged; rewrote it (D269)"))
+                    })
+                } else if i < pages + index {
+                    let j = i - pages;
+                    let pno = sh.index_scrub_list().get(j).map_or(0, |l| l.pno);
+                    sh.scrub_index_page(j).map(|r| {
+                        r.map(|r| match r {
+                            hyperstor_engine::IndexRepair::Rewritten => format!(
+                                "index page {pno} was damaged; rewrote it from the cache (D453)"
+                            ),
+                            hyperstor_engine::IndexRepair::Checkpointed => format!(
+                                "index page {pno}, which only the last checkpoint named, was \
+                                 damaged; a checkpoint made it unneeded (D453)"
+                            ),
+                        })
+                    })
                 } else {
-                    sh.scrub_checkpoint_directory()
-                        .map(|d| d.then(|| "directory".to_string()))
+                    sh.scrub_checkpoint_directory().map(|d| {
+                        d.then(|| "checkpoint directory was damaged; rewrote it (D269)".to_string())
+                    })
                 }
             };
             match r {
-                Ok(Some(what)) => eprintln!(
-                    "hyperstord: device {}: checkpoint {what} was damaged; rewrote it (D269)",
-                    self.me
-                ),
+                Ok(Some(what)) => eprintln!("hyperstord: device {}: {what}", self.me),
                 Ok(None) => {}
                 Err(e) => {
-                    // The shard is failed or full: its owner reports it.
-                    eprintln!(
-                        "hyperstord: device {}: checkpoint scrub stopped: {e}",
-                        self.me
-                    );
+                    self.scrub_stopped(&e).await;
                     return;
                 }
             }
-            i = if i < pages { i + 1 } else { 0 };
+            i = if i < pages + index { i + 1 } else { 0 };
+        }
+    }
+
+    /// Checkpoint and index scrub stopped on `e`. Where it failed the shard
+    /// (damage it couldn't repair, D268, D453), the device is marked
+    /// failed, so its heartbeat reports it and its PGs' other copies
+    /// rebuild its data now, not when a client's I/O meets it; otherwise
+    /// (a full device) the shard's own calls report what they meet.
+    async fn scrub_stopped(&self, e: &EngineError) {
+        eprintln!(
+            "hyperstord: device {}: checkpoint scrub stopped: {e}",
+            self.me
+        );
+        if self.shard.get().await.is_failed() && !self.failed.get() {
+            eprintln!("hyperstord: device {} failed: {e} ({e:?})", self.me);
+            self.failed.set(true);
         }
     }
 
@@ -8261,6 +8336,49 @@ async fn push_all(conn: &Conn, parts: Vec<(Msg, Vec<u8>)>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Verdict, verdict};
+
+    /// I519: a loop paced by [`Pacer`] lets other tasks run once it has
+    /// held the reactor for a slice's time, and after [`DIGEST_BATCH`]
+    /// cheap objects regardless.
+    #[test]
+    fn the_pacer_yields_by_time_and_by_count() {
+        use super::{DIGEST_BATCH, Pacer, space, spawn};
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::time::Duration;
+        hyperstor_reactor::block_on(async {
+            let ticks = Rc::new(Cell::new(0u32));
+            let t = ticks.clone();
+            let stop = Rc::new(Cell::new(false));
+            let s = stop.clone();
+            spawn(async move {
+                while !s.get() {
+                    t.set(t.get() + 1);
+                    hyperstor_reactor::yield_now().await;
+                }
+            });
+            hyperstor_reactor::yield_now().await;
+            // Slow objects: a yield after each.
+            let mut p = Pacer::new();
+            for _ in 0..3 {
+                let before = ticks.get();
+                std::thread::sleep(space::SLICE_TIME + Duration::from_millis(1));
+                p.pace().await;
+                assert!(ticks.get() > before, "the other task ran");
+            }
+            // Cheap objects: one yield in DIGEST_BATCH.
+            let mut p = Pacer::new();
+            let before = ticks.get();
+            for _ in 0..DIGEST_BATCH - 1 {
+                p.pace().await;
+            }
+            assert!(ticks.get() <= before + 1, "{} {before}", ticks.get());
+            p.pace().await;
+            assert!(ticks.get() > before);
+            stop.set(true);
+            hyperstor_reactor::yield_now().await;
+        });
+    }
 
     /// Checksummed writes are checked whole (D279), and a node of the
     /// protocol before reads a list with one as malformed.

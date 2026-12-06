@@ -109,6 +109,9 @@ thread_local! {
     /// [`Cluster::start`] formats its devices in the first shard format,
     /// as before v0.0.8 (D274).
     static FIRST_FORMAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`Cluster::start`] formats its devices with the on-device index's
+    /// final layout (format 6, D452).
+    static TREE_FORMAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Devices that run as `hyperstord --no-discard` names them (D275).
     static NO_DISCARD: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
     /// How often [`Cluster::start`]'s primaries walk their PGs and its map
@@ -643,13 +646,20 @@ impl Cluster {
                         .map(|(i, l)| {
                             let id = n as u32 * 1000 + i as u32;
                             let mem: Arc<dyn BlockDev> = Arc::new(MemDev::new(256 << 20));
-                            if FIRST_FORMAT.with(|f| f.get()) {
+                            let features = if FIRST_FORMAT.with(|f| f.get()) {
+                                Some(hyperstor_engine::Features::default())
+                            } else if TREE_FORMAT.with(|f| f.get()) {
+                                Some(hyperstor_engine::Features::with_tree())
+                            } else {
+                                None
+                            };
+                            if let Some(features) = features {
                                 hyperstor_engine::format(
                                     &mem,
                                     &hyperstor_engine::DeviceConfig {
                                         device_id: id as u128,
                                         shards: 1,
-                                        features: hyperstor_engine::Features::default(),
+                                        features,
                                         ..Default::default()
                                     },
                                 )
@@ -1084,7 +1094,7 @@ fn devices_convert_at_their_nodes_next_start() {
 
 /// HS22 X4c (D445): devices convert to the on-device index only when asked,
 /// each at its node's next start, in a rolling restart that keeps serving;
-/// what they held reads back the same, and they report format 4.
+/// what they held reads back the same, and they report format 6 (D452).
 #[test]
 fn devices_convert_to_the_tree_at_their_nodes_next_start() {
     let mut c = Cluster::start(4, 1);
@@ -1142,7 +1152,7 @@ fn devices_convert_to_the_tree_at_their_nodes_next_start() {
     let t = std::time::Instant::now();
     loop {
         let (f, asked) = (formats(&c), tree_asked(&c));
-        if f.values().all(|&f| f == 5) && asked.is_empty() {
+        if f.values().all(|&f| f == 6) && asked.is_empty() {
             break;
         }
         assert!(
@@ -2001,6 +2011,122 @@ fn scrub_repairs_a_copy_the_others_outvote() {
     let (_, devs) = c.stop();
     let chunks: Vec<(u128, u64)> = (0..4u64).map(|c| (1, c)).collect();
     copies_agree(&map, devs, &chunks);
+}
+
+/// Deep scrub of the on-device index in a running cluster (D452, D453):
+/// on format-6 devices, each node's checkpoint scrub reads its index's
+/// pages and finds nothing in a sound one; leaves then damaged on node 0's
+/// device under its running engine, which holds them in its page cache,
+/// are found and written back from it, so the node starts again and every
+/// copy agrees.
+#[test]
+fn damaged_index_pages_are_written_back_from_the_cache() {
+    TREE_FORMAT.with(|f| f.set(true));
+    let mut c = Cluster::start_with(
+        3,
+        1,
+        LEASE,
+        DOWN_AFTER,
+        std::time::Duration::ZERO,
+        std::time::Duration::from_millis(100),
+    );
+    let meta = c.meta_addr;
+    let v = pattern(97, 8 * CHUNK as usize);
+    let vc = v.clone();
+    std::thread::spawn(move || {
+        block_on(async move {
+            let cl = Client::connect(meta, 5).await.unwrap();
+            cl.write(POOL, 1, 0, vc).await.unwrap();
+            wait_backfilled(&cl).await;
+        })
+    })
+    .join()
+    .unwrap();
+    let load =
+        |c: &Cluster,
+         n: usize,
+         f: fn(&hyperstor_daemon::metrics::ShardMetrics) -> &std::sync::atomic::AtomicU64| {
+            f(&c.nodes[n].as_ref().unwrap().metrics[0].1).load(std::sync::atomic::Ordering::Relaxed)
+        };
+    // A few passes over sound indexes (each 0.7 s: deep every 7 scrubs of
+    // 0.1 s): nothing found.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    for n in 0..3 {
+        assert_eq!(load(&c, n, |m| &m.index_damage), 0, "node {n}");
+    }
+    // Small writes to another volume until the log has called for
+    // checkpoints, which put the trees on the devices (until then their
+    // pages are only in memory): volume 1's leaves are then on the device,
+    // unchanged since, and in each node's cache.
+    std::thread::spawn(move || {
+        block_on(async move {
+            let cl = Client::connect(meta, 7).await.unwrap();
+            for i in 0..5_000u64 {
+                let off = (i * 7919 % 2048) * 4096;
+                cl.write(POOL, 2, off, vec![(i % 251) as u8; 4096])
+                    .await
+                    .unwrap();
+            }
+        })
+    })
+    .join()
+    .unwrap();
+    // Every block-map leaf on node 0's device ("HX", kind 1): its index's
+    // leaves, and freed ones (harmless). Each fails its own checksum now.
+    let dev = c.faulty[&0].clone();
+    let mut struck = 0;
+    let mut block = AlignedBuf::zeroed(4096);
+    for b in 0..dev.len() / 4096 {
+        dev.read(b * 4096, &mut block).unwrap();
+        if block[..3] == [b'H', b'X', 1] {
+            block[100] ^= 0xff;
+            dev.write(b * 4096, &block).unwrap();
+            struck += 1;
+        }
+    }
+    assert!(struck > 0, "the device has index leaves");
+    let t = std::time::Instant::now();
+    while load(&c, 0, |m| &m.index_rewritten) == 0 {
+        assert!(t.elapsed().as_secs() < 20, "scrub never found the leaves");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // Passes enough for every damaged leaf.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert_eq!(
+        load(&c, 0, |m| &m.index_damage),
+        load(&c, 0, |m| &m.index_rewritten) + load(&c, 0, |m| &m.index_checkpointed),
+        "every damaged page was written back, or made unneeded by a checkpoint"
+    );
+    c.kill(0);
+    c.restart(0);
+    c.assert_alive();
+    let vr = v.clone();
+    std::thread::spawn(move || {
+        block_on(async move {
+            let cl = Client::connect(meta, 6).await.unwrap();
+            wait_all_up(&cl).await;
+            assert!(cl.read(POOL, 1, 0, vr.len() as u64).await.unwrap() == vr);
+        })
+    })
+    .join()
+    .unwrap();
+    let (_, devs) = c.stop();
+    // Node 0's index is whole again: every page, read from the device past
+    // a fresh cache, is the page its parent names.
+    let d = devs.iter().find(|(id, _)| *id == 0).unwrap().1.clone();
+    let mut sh = hyperstor_engine::open(&d).unwrap().1.pop().unwrap();
+    assert!(sh.has_child_crcs());
+    sh.index_scrub_start().unwrap();
+    let mut i = 0;
+    while i < sh.index_scrub_list().len() {
+        assert!(
+            sh.scrub_index_page(i).unwrap().is_none(),
+            "page {i} still damaged"
+        );
+        i += 1;
+    }
+    assert_eq!(sh.stats().index_damage, 0);
+    sh.check_tree_space().unwrap();
 }
 
 /// Deep scrub (09-replication.md §8.5): a block damaged on a replica's

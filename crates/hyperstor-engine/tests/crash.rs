@@ -308,6 +308,7 @@ thread_local! {
     /// Runs format devices of format 4: both trees, ranges' checksums in
     /// the table (D434), before D449.
     static FORMAT_4: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FORMAT_5: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The block-map policy each open applies (the dense-map test forces
     /// dense maps for every object with more than one run).
     static POLICY: std::cell::Cell<Option<DensePolicy>> = const { std::cell::Cell::new(None) };
@@ -373,6 +374,7 @@ fn run(seed: u64) -> usize {
                 if TREE.with(|f| f.get())
                     || X2_LAYOUT.with(|f| f.get())
                     || FORMAT_4.with(|f| f.get())
+                    || FORMAT_5.with(|f| f.get())
                 {
                     24
                 } else {
@@ -389,7 +391,11 @@ fn run(seed: u64) -> usize {
                 f
             } else if FORMAT_4.with(|f| f.get()) {
                 let mut f = Features::with_tree();
-                f.incompat &= !INCOMPAT_LEAF_CRCS;
+                f.incompat &= !(INCOMPAT_LEAF_CRCS | INCOMPAT_CHILD_CRCS);
+                f
+            } else if FORMAT_5.with(|f| f.get()) {
+                let mut f = Features::with_tree();
+                f.incompat &= !INCOMPAT_CHILD_CRCS;
                 f
             } else {
                 Features::current()
@@ -511,7 +517,7 @@ fn run(seed: u64) -> usize {
             }
         }
         if CONVERT.with(|c| c.get())
-            && !device_info(&d).unwrap().features.leaf_crcs()
+            && !device_info(&d).unwrap().features.child_crcs()
             && rng.random_bool(0.5)
         {
             if rng.random_bool(0.6) {
@@ -520,7 +526,7 @@ fn run(seed: u64) -> usize {
             match convert_to_tree(&d) {
                 Ok((info, shards)) => {
                     assert!(info.features.tree());
-                    assert!(shards.iter().all(|s| s.has_tree() && s.has_leaf_crcs()));
+                    assert!(shards.iter().all(|s| s.has_tree() && s.has_child_crcs()));
                     CONVERTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 Err(_) => {
@@ -613,8 +619,12 @@ fn run_seeds(label: &str) {
     );
     if runs >= 100 {
         // With metadata trees (X3) a checkpoint writes no pages and ends
-        // in the round it starts: there is no "during".
-        if !TREE.with(|t| t.get()) {
+        // in the round it starts: there is no "during". Formats 4 and 5
+        // have them from the start (the counter is the process's, so in
+        // a full run other tests' crashes hid this).
+        let meta_trees =
+            TREE.with(|t| t.get()) || FORMAT_4.with(|f| f.get()) || FORMAT_5.with(|f| f.get());
+        if !meta_trees {
             assert!(mid > 50, "crashes during fuzzy checkpoints were exercised");
         }
         assert!(discarded > 0, "freed blocks were discarded");
@@ -680,7 +690,22 @@ fn a_format_4_device_converted_to_format_5_while_power_fails_keeps_every_change(
     run_seeds("format 4 converted");
     let done = CONVERTED.load(std::sync::atomic::Ordering::Relaxed);
     let crashed = CONVERT_CRASHED.load(std::sync::atomic::Ordering::Relaxed);
-    eprintln!("conversions to format 5: {done} done, {crashed} interrupted by power loss");
+    eprintln!("conversions to format 6: {done} done, {crashed} interrupted by power loss");
+    assert!(done > 50 && crashed > 50, "conversions were exercised");
+}
+
+/// D452: format-5 devices converted to format 6 (new trees whose links
+/// carry their pages' checksums) during recovery, power lost at random
+/// points: every change survives, and a shard not yet switched opens as
+/// format 5.
+#[test]
+fn a_format_5_device_converted_to_format_6_while_power_fails_keeps_every_change() {
+    FORMAT_5.with(|c| c.set(true));
+    CONVERT.with(|c| c.set(true));
+    run_seeds("format 5 converted");
+    let done = CONVERTED.load(std::sync::atomic::Ordering::Relaxed);
+    let crashed = CONVERT_CRASHED.load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!("conversions to format 6: {done} done, {crashed} interrupted by power loss");
     assert!(done > 50 && crashed > 50, "conversions were exercised");
 }
 

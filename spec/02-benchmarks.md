@@ -3652,11 +3652,167 @@ the map service; without, none.
 - These are virtual machines, with memory devices: the shape should
   hold, the numbers want confirming on bare metal with NVMe.
 
-## 2026-12-02: A shared receive queue and RDMA reads and writes against TCP over IPoIB (HS6, I520)
+## 2026-12-03: Child checksums in the index's inner nodes (D452, I520)
 
-Question: with a reactor's sessions on one shared receive queue (I519)
+Question: what does making the index a Merkle tree cost, each inner
+entry carrying its child's checksum (28 bytes instead of 24, 145
+entries a node instead of 170), each page read from the device checked
+against it, and each checkpoint sealing its changed pages from the
+leaves up?
+
+Host: one AMD EPYC 7742 (ext4 on md RAID of data-center NVMe, shared
+with other sessions). The prototype covers the block-map tree only
+(I520); format 5 with and without it, alternating, two runs each:
+
+```sh
+HS_BENCH_SECS=2 HS_BENCH_INDEX=tree [HS_BENCH_CHILD_CRCS=1] hyperstor-bench mem
+HS_BENCH_SECS=5 HS_BENCH_OBJECTS=2048 HS_BENCH_INDEX=tree [HS_BENCH_CHILD_CRCS=1] \
+  HS_INDEX_CACHE_MIB={4,256} hyperstor-bench engine <file> 16
+```
+
+(The prototype's switch, `HS_BENCH_CHILD_CRCS`, is gone with it: format 6
+as built is `HS_BENCH_INDEX=tree`, format 5 `tree5`, as in the next
+section.)
+
+On the file (8 GiB of 4 MiB objects, as 2026-12-03 above), ops/s for
+run 1 / run 2, and index pages read / written per operation where
+they differ from 0:
+
+| Test | Without, 4 MiB cache | With, 4 MiB | Without, 256 MiB | With, 256 MiB |
+|---|---|---|---|---|
+| 4 KiB overwrites, batch 1 | 2,781 / 2,792 (0.85 / 1.51) | 2,772 / 2,677 (0.85 / 1.57) | 5,668 / 5,746 | 5,793 / 5,553 |
+| 4 KiB overwrites, batch 32 | 5,040 / 5,007 (0.84 / 1.50) | 5,003 / 4,952 (0.84 / 1.54) | 33,624 / 33,992 | 33,739 / 33,413 |
+| 4 KiB overwrites, batch 128 | 5,219 / 5,152 (0.84 / 1.37) | 5,139 / 5,090 (0.84 / 1.39) | 63,344 / 63,458 | 63,582 / 62,602 |
+| 64 KiB overwrites, batch 32 | 3,906 / 3,884 | 3,816 / 3,852 | 10,398 / 11,062 | 10,564 / 9,725 |
+| 4 KiB random reads, QD1 | 2,849 / 2,827 (0.84) | 2,836 / 2,834 (0.84) | 4,998 / 4,978 | 5,009 / 4,994 |
+| 1 MiB random reads, QD1 | 965 / 955 (0.86) | 965 / 951 (0.85) | 864 / 861 | 866 / 857 |
+| Digest of an object, ops/s | 2,507 / 2,500 (1.88) | 2,517 / 2,428 | 11,542 / 11,853 | 11,593 / 11,676 |
+| Checkpoint at the end, ms | 5 / 6 | 6 / 4 | 115 / 116 | 119 / 121 |
+
+On memory (CPU alone), ops/s, run 1 / run 2 of the suite, then four
+more alternating runs of the overwrites alone (`HS_BENCH_ONLY="4 KiB
+overwrites, batch"`):
+
+| Test | Without | With |
+|---|---|---|
+| 4 KiB overwrites, batch 1 | 162,576 / 162,839; 164,486, 161,969, 155,882, 164,738 | 145,700 / 160,934; 163,448, 163,289, 148,276, 162,388 |
+| 4 KiB overwrites, batch 8 | 232,843 / 238,454; 236,723, 226,646, 227,261, 234,582 | 189,445 / 182,979; 235,613, 230,534, 197,734, 230,349 |
+| 4 KiB overwrites, batch 32 | 228,984 / 199,010; 232,409, 227,037, 232,745, 233,182 | 226,305 / 213,905; 232,996, 229,696, 232,360, 227,365 |
+| 4 KiB random reads, QD1 | 350,093 / 356,707 | 346,188 / 351,573 |
+| 1 MiB random reads, QD1 | 6,886 / 6,972 | 6,888 / 6,925 |
+| Digest of an object, ops/s | 27,504 / 26,726 | 26,114 / 26,792 |
+
+1. **On a device, the cost is within the drive's noise**, with the
+   index 8× its cache or fully cached: reads read the same 0.84 index
+   pages each (the check compares a stored value, with no hashing),
+   and writes write 2–4% more pages (1.54–1.57 against 1.50–1.51 at
+   batches 1 and 32): fewer entries a node make a few more inner pages.
+2. **On memory, reads and digests are unchanged** (within 1–3%).
+3. **4 KiB overwrites at batch 8 ran 15–20% slower in three of six
+   runs with child checksums, and in none of six without**; the other
+   three were within 2%. Profiled below: it was scheduling on the
+   shared host, not the checksums.
+4. The checkpoint with the index cached took 3% longer (119–121
+   against 115–116 ms), the walk that seals children first.
+
+### The batch-8 slowdown, profiled
+
+`perf` isn't open to us on this host (`perf_event_paranoid` 4), so by
+measurement: the same test on memory, alternating, pinned or not, and
+two switches in a build made for it (not kept) that each skip one part
+of the prototype: the leaf's check in a descent (one more page-table
+lookup per descent) and the checkpoint's walk that seals children
+first. Median ops/s of 4 KiB overwrites at batch 8:
+
+| Runs | Without | With | Without the leaf's check | Without the seal walk |
+|---|---|---|---|---|
+| Overwrites alone, one core (`taskset -c 40`), 8 each | 216,900 | 216,200 | — | — |
+| Overwrites alone, not pinned, 10 each | 211,400 | 211,900 (one at 194,137) | — | — |
+| Overwrites alone, 8 cores of one NUMA node, 10 each | 214,000 | 215,600 | — | — |
+| Overwrites alone, one NUMA node, 6 each | 237,418 | 236,939 | 235,904 | 236,150 |
+| The whole suite, one NUMA node, 5 each | 235,328 | 233,156 | 234,960 | 234,199 |
+
+1. **The 15–20% dips were the host's scheduling, not the checksums:**
+   every one came from a run not pinned, on a host shared with other
+   sessions; in 35 pinned runs with child checksums none fell more
+   than 2% below its set's median.
+2. **What is left is at most 1%, within the runs' spread** (the
+   whole suite: 233,156 against 235,328, ranges 230,709–235,608 and
+   233,909–237,803); at batch 1 the variants are within 0.3%. Most of
+   it goes with the leaf's check, a second page-table lookup for a
+   page its caller looks up again next; a descent that returns the
+   leaf's frame removes it, for format 6.
+
+
+### Format 6 as built (D452, I520)
+
+The same host and suite with every tree's links carrying checksums
+(block-map and metadata trees, the bitmap, overflow chains), against
+format 5, both pinned to 8 cores of one NUMA node (`taskset -c
+40-47`), alternating: `HS_BENCH_INDEX=tree5` and `tree` (format 6).
+Memory, five runs each, medians in ops/s:
+
+| Test | Format 5 | Format 6 |
+|---|---|---|
+| 4 KiB overwrites, batch 1 | 161,866 | 160,840 (−0.6%) |
+| 4 KiB overwrites, batch 8 | 233,441 | 229,867 (−1.5%) |
+| 4 KiB overwrites, batch 32 / 128 | 230,730 / 227,601 | 230,634 / 227,255 |
+| 64 KiB overwrites, batch 1 / 32 | 42,351 / 49,516 | 42,275 / 49,235 |
+| 4 KiB / 1 MiB random reads, QD1 | 355,803 / 6,957 | 353,816 / 6,979 |
+| Digest of an object | 27,446 | 27,498 |
+| Opening, ms | 20–22 | 19–21 |
+
+The file, two runs each, medians, and index pages read / written per
+operation where they differ from 0:
+
+| Test | Format 5, 4 MiB cache | Format 6, 4 MiB | Format 5, 256 MiB | Format 6, 256 MiB |
+|---|---|---|---|---|
+| 4 KiB overwrites, batch 1 | 2,730 (0.85 / 1.50) | 2,763 (0.85 / 1.58) | 5,830 | 5,820 |
+| 4 KiB overwrites, batch 32 | 5,007 (0.84 / 1.51) | 4,996 (0.84 / 1.53) | 33,369 | 33,116 |
+| 4 KiB overwrites, batch 128 | 5,177 (0.84 / 1.36) | 5,162 (0.84 / 1.40) | 63,179 | 62,690 |
+| 64 KiB overwrites, batch 32 | 3,836 | 3,791 | 8,453 (8,408, 8,498) | 8,202 (8,571, 7,833) |
+| 4 KiB random reads, QD1 | 2,860 (0.83) | 2,842 (0.83) | 4,990 | 4,998 |
+| 128 KiB random reads, QD1 | 1,729 | 1,692 | 2,268 | 2,274 |
+| 1 MiB random reads, QD1 | 947 | 939 | 863 | 864 |
+| Digest of an object | 2,413 | 2,492 | 11,200 | 11,288 |
+| Checkpoint at the end, ms | 2 | 3–6 | 117–118 | 119–120 |
+| Opening, ms | 490–542 | 485–516 | 617–629 | 595–605 |
+
+1. **Every test is within 1–3% of format 5**, either way; the largest
+   gap in favour of format 5, 64 KiB writes at batch 32 with the index
+   cached, is within its own runs' spread (7,833–8,571).
+2. **Small writes write 1–5% more index pages** with the index 8× its
+   cache (1.58 against 1.50 at batch 1): fewer entries a node.
+3. **Reads read the same pages**, and opening, which reads the bitmap
+   to build free space, takes as long: its pages are checked against
+   their parents' records with no hashing beyond each page's own.
+
+### Converting to format 6, and deep scrub's list (D452, D453, I520)
+
+`HS_CONVERT_OBJECTS=155000 cargo test --release -p hyperstor-engine
+--test engine many_fragmented_objects_convert -- --ignored --nocapture`:
+155,000 objects of ten one-block runs each (1.55 million runs) on a
+memory device, the same host:
+
+| From | Converted in | Index pages | Listing them after opening | Device reads to list | Reading every page |
+|---|---|---|---|---|---|
+| Format 5 | 22.8 s | 20,677 | 0.5 ms | 0 | 38 ms |
+| Format 2 (block maps in memory) | 22.9 s | 20,681 | 0.7 ms | 0 | 39 ms |
+
+1. **Converting to format 6 takes as long from format 5 as from format
+   2**: both build the two trees whole. The pilot's device 2 took about
+   156 s to convert to format 4 (I489, I490), so expect about as long a
+   stop per device.
+2. **Deep scrub's list holds the shard for under a millisecond** and
+   reads nothing from the device: it is made from inner pages, which
+   opening leaves in the cache. Reading the pages is spread over the
+   deep period, one a step.
+
+## 2026-12-02: A shared receive queue and RDMA reads and writes against TCP over IPoIB (HS6, I524)
+
+Question: with a reactor's sessions on one shared receive queue (I523)
 and payloads larger than a chunk moved by RDMA reads and writes that the
-answerer starts (I520), do sessions on queue pairs still do what the
+answerer starts (I524), do sessions on queue pairs still do what the
 chunks alone did (2026-12-01, I505), and what do large transfers get?
 
 The same two guests, cluster, volume and `fio` commands as on
@@ -3693,7 +3849,7 @@ the map service.
   limit.** About 1.1 GiB/s of the 23 GiB/s it has. The client used a
   whole core at 1 MiB both ways (0.90 and 0.97 of one, `hyperstor-ublk`
   with one reactor), and each end still copies a payload once between
-  the frame's buffer and the registered one (I520), on top of the
+  the frame's buffer and the registered one (I524), on top of the
   copies into and out of the device files on tmpfs. What RDMA reads and
   writes took away is the 63 chunks a megabyte went in; what remains is
   the copy at each end and a client on one core.

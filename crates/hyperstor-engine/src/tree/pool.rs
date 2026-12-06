@@ -45,6 +45,8 @@ struct Frame {
     /// Taken by [`Pool::take_dirty`] and not yet known written: kept, so
     /// nothing reads the page back from the device before it is there.
     writing: bool,
+    /// Sealed by [`Pool::seal`] since its last change: written as it is.
+    sealed: bool,
 }
 
 /// Counters, for tests and gauges.
@@ -149,6 +151,15 @@ impl Pool {
 
     /// The frame holding page `pno`, read and checked if it isn't cached.
     pub fn get(&mut self, pno: u64) -> Result<FrameId, EngineError> {
+        self.get_sealed(pno, None)
+    }
+
+    /// [`Pool::get`], and where the page is read from the device and
+    /// `want` is given, refused unless it was sealed with that checksum:
+    /// the one its parent recorded (D452). A page whose write was lost
+    /// leaves an older page there, which passes its own checksum but not
+    /// this. A cached page was checked when read, or is the tree's own.
+    pub fn get_sealed(&mut self, pno: u64, want: Option<u32>) -> Result<FrameId, EngineError> {
         if let Some(&f) = self.table.get(&pno) {
             self.frames[f].used = true;
             self.stats.hits += 1;
@@ -159,7 +170,16 @@ impl Pool {
             .dev
             .read(pno * PAGE as u64, &mut self.frames[f].buf[..PAGE])
             .map_err(EngineError::from)
-            .and_then(|()| page::check(&self.frames[f].buf[..PAGE], pno, self.seed).map(|_| ()));
+            .and_then(|()| page::check(&self.frames[f].buf[..PAGE], pno, self.seed).map(|_| ()))
+            .and_then(|()| match want {
+                Some(w) if page::sealed_with(&self.frames[f].buf[..PAGE]) != w => {
+                    Err(EngineError::Corrupt(format!(
+                        "index page {pno}: not the page its parent names (sealed {:08x}, named {w:08x})",
+                        page::sealed_with(&self.frames[f].buf[..PAGE])
+                    )))
+                }
+                _ => Ok(()),
+            });
         if let Err(e) = r {
             self.empty.push(f);
             return Err(e);
@@ -167,6 +187,61 @@ impl Pool {
         self.stats.reads += 1;
         self.install(f, pno, false);
         Ok(FrameId(f))
+    }
+
+    /// Reads page `pno` from the device, past the cache, and checks it
+    /// against its own checksum and `want`, the one its parent records
+    /// (D452): deep scrub's read. A page changed and not yet written isn't
+    /// on the device yet, and passes. Returns the page read, `None` for
+    /// one not on the device yet.
+    pub fn check_on_device(
+        &mut self,
+        pno: u64,
+        want: Option<u32>,
+    ) -> Result<Option<AlignedBuf>, EngineError> {
+        if let Some(&f) = self.table.get(&pno) {
+            let fr = &self.frames[f];
+            if fr.dirty || fr.writing {
+                return Ok(None);
+            }
+        }
+        let mut buf = AlignedBuf::zeroed(PAGE);
+        self.dev
+            .read(pno * PAGE as u64, &mut buf[..PAGE])
+            .map_err(EngineError::from)?;
+        page::check(&buf[..PAGE], pno, self.seed)?;
+        match want {
+            Some(w) if page::sealed_with(&buf[..PAGE]) != w => Err(EngineError::Corrupt(format!(
+                "index page {pno}: not the page its parent names (sealed {:08x}, named {w:08x})",
+                page::sealed_with(&buf[..PAGE])
+            ))),
+            _ => Ok(Some(buf)),
+        }
+    }
+
+    /// Writes page `pno` back to its place from the cache, where the cache
+    /// holds it as last written or read and checked, sealed with `want`
+    /// (D453): what deep scrub does for a page it found damaged on the
+    /// device. The bytes are those its parent's record names, so the tree
+    /// doesn't change. Returns whether it was written; not where the page
+    /// isn't cached, or is changed and not yet written.
+    pub fn rewrite(&mut self, pno: u64, want: Option<u32>) -> Result<bool, EngineError> {
+        let Some(&f) = self.table.get(&pno) else {
+            return Ok(false);
+        };
+        let fr = &self.frames[f];
+        if fr.dirty || fr.writing {
+            return Ok(false);
+        }
+        let pg = &fr.buf[..PAGE];
+        if want.is_some_and(|w| page::sealed_with(pg) != w)
+            || page::check(pg, pno, self.seed).is_err()
+        {
+            return Ok(false);
+        }
+        self.dev.write(pno * PAGE as u64, pg)?;
+        self.dev.flush()?;
+        Ok(true)
     }
 
     /// A new, zeroed page `pno`, dirty: a copy-on-write tree writes each
@@ -192,7 +267,23 @@ impl Pool {
         }
         fr.dirty = true;
         fr.used = true;
+        fr.sealed = false;
         &mut fr.buf[..PAGE]
+    }
+
+    /// Seals the dirty page in frame `f` now and returns its checksum,
+    /// for its parent to record (D452); it is written as sealed unless
+    /// changed again.
+    pub fn seal(&mut self, f: FrameId) -> u32 {
+        let fr = &mut self.frames[f.0];
+        assert!(fr.dirty, "only a changed page is sealed again");
+        let c = page::seal(
+            &mut fr.buf[..PAGE],
+            fr.pno.expect("a frame in use"),
+            self.seed,
+        );
+        fr.sealed = true;
+        c
     }
 
     /// The header of the page in frame `f`, as written into it.
@@ -235,7 +326,9 @@ impl Pool {
         let mut at = Vec::new();
         for (i, fr) in self.frames.iter_mut().enumerate() {
             if let (Some(pno), true) = (fr.pno, fr.dirty) {
-                page::seal(&mut fr.buf[..PAGE], pno, seed);
+                if !fr.sealed {
+                    page::seal(&mut fr.buf[..PAGE], pno, seed);
+                }
                 at.push((i, pno));
             }
         }
@@ -264,7 +357,9 @@ impl Pool {
         let mut out = Vec::new();
         for fr in self.frames.iter_mut() {
             if let (Some(pno), true) = (fr.pno, fr.dirty) {
-                page::seal(&mut fr.buf[..PAGE], pno, seed);
+                if !fr.sealed {
+                    page::seal(&mut fr.buf[..PAGE], pno, seed);
+                }
                 out.push((pno * PAGE as u64, AlignedBuf::from_slice(&fr.buf[..PAGE])));
                 fr.dirty = false;
                 fr.writing = true;
@@ -296,6 +391,7 @@ impl Pool {
         fr.used = true;
         fr.pins = 0;
         fr.writing = false;
+        fr.sealed = false;
         self.table.insert(pno, f);
     }
 
@@ -316,6 +412,7 @@ impl Pool {
                 pins: 0,
                 used: false,
                 writing: false,
+                sealed: false,
             });
             return Ok(self.frames.len() - 1);
         }
@@ -347,6 +444,7 @@ impl Pool {
             pins: 0,
             used: false,
             writing: false,
+            sealed: false,
         });
         Ok(self.frames.len() - 1)
     }

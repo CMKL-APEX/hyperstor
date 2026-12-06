@@ -1680,13 +1680,31 @@ fn a_run_of_gigabytes_converts_to_the_tree() {
 #[test]
 #[ignore = "takes minutes and GiB of memory: cargo test --release -- --ignored --nocapture"]
 fn many_fragmented_objects_convert_to_the_tree() {
+    convert_many(cfg(1, None), "from format 2");
+}
+
+/// The same from format 5 to 6 (D452): both trees built again, with their
+/// links' checksums; how long a pilot device's conversion takes.
+#[test]
+#[ignore = "takes minutes and GiB of memory: cargo test --release -- --ignored --nocapture"]
+fn many_fragmented_objects_convert_from_format_5_to_6() {
+    convert_many(
+        DeviceConfig {
+            features: format_5(),
+            ..cfg(1, None)
+        },
+        "from format 5",
+    );
+}
+
+fn convert_many(config: DeviceConfig, from: &str) {
     let objects: u64 = std::env::var("HS_CONVERT_OBJECTS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(20_000);
     let per = 10u64;
     let d = dev(objects * per * 2 + 300_000);
-    format(&d, &cfg(1, None)).unwrap();
+    format(&d, &config).unwrap();
     let mut sh = open(&d).unwrap().1.pop().unwrap();
     let t = std::time::Instant::now();
     for o in 0..objects {
@@ -1714,9 +1732,12 @@ fn many_fragmented_objects_convert_to_the_tree() {
     drop(sh);
     let t = std::time::Instant::now();
     let (_, mut shards) = convert_to_tree(&d).unwrap();
-    eprintln!("converted in {:?}", t.elapsed());
-    let sh = shards.pop().unwrap();
-    assert!(sh.has_meta_tree());
+    eprintln!("converted {from} in {:?}", t.elapsed());
+    let mut sh = shards.pop().unwrap();
+    assert!(sh.has_meta_tree() && sh.has_child_crcs());
+    let t = std::time::Instant::now();
+    let n = sh.index_scrub_start().unwrap();
+    eprintln!("deep scrub listed {n} index pages in {:?}", t.elapsed());
     for o in [0, objects / 2, objects - 1] {
         let r = sh
             .read(
@@ -1729,8 +1750,27 @@ fn many_fragmented_objects_convert_to_the_tree() {
     }
     drop(sh);
     let t = std::time::Instant::now();
-    let _ = reopen(&d);
+    let mut sh = reopen(&d);
     eprintln!("opened again in {:?}", t.elapsed());
+    // What a pass of deep scrub holds the shard for to list the index,
+    // its cache as opening left it, and what reading every page takes.
+    let t = std::time::Instant::now();
+    let reads = sh.index_cache_stats().1;
+    let n = sh.index_scrub_start().unwrap();
+    let read = sh.index_cache_stats().1 - reads;
+    eprintln!(
+        "after opening, listed {n} index pages in {:?}, reading {read} from the device",
+        t.elapsed()
+    );
+    // Only inner pages are read to list, about one in a hundred.
+    assert!(read * 50 < n as u64, "{read} pages read to list {n}");
+    let t = std::time::Instant::now();
+    let mut i = 0;
+    while i < sh.index_scrub_list().len() {
+        assert!(sh.scrub_index_page(i).unwrap().is_none());
+        i += 1;
+    }
+    eprintln!("scrubbed every page ({i}) in {:?}", t.elapsed());
 }
 
 /// An object whose keys and values take thousands of metadata pages (a
@@ -1896,8 +1936,16 @@ fn runs_read_from_the_tree_match_the_runs_before_converting() {
 /// The features of a format-4 device: both trees, ranges' checksums in
 /// the table (D434).
 fn format_4() -> Features {
-    let mut f = Features::with_tree();
+    let mut f = format_5();
     f.incompat &= !INCOMPAT_LEAF_CRCS;
+    f
+}
+
+/// The features of a format-5 device: checksums in the leaves (D449),
+/// none in the links between pages (D452).
+fn format_5() -> Features {
+    let mut f = Features::with_tree();
+    f.incompat &= !INCOMPAT_CHILD_CRCS;
     f
 }
 
@@ -1953,16 +2001,19 @@ fn same_writes(shards: &mut [&mut Shard], objects: u64, writes: u64) {
     }
 }
 
-/// Format 5 keeps a range's checksums in its leaf (D449): objects written
-/// at random read back and digest as on a device without the tree and as
-/// on format 4, before and after reopening; its tree has no table pages.
+/// Format 5 keeps a range's checksums in its leaf (D449), and format 6
+/// also every link's page's checksum (D452): objects written at random
+/// read back and digest as on a device without the tree and as on format
+/// 4, before and after reopening; their trees have no table pages.
 #[test]
 fn format_5_reads_and_digests_as_runs_and_format_4() {
     let (_, mut runs) = dev_with(100_000, Features::current());
     let (_, mut four) = dev_with(100_000, format_4());
-    let (d5, mut five) = dev_with(100_000, Features::with_tree());
+    let (d5, mut five) = dev_with(100_000, format_5());
+    let (d6, mut six) = dev_with(100_000, Features::with_tree());
     assert!(five.has_leaf_crcs() && !four.has_leaf_crcs());
-    same_writes(&mut [&mut runs, &mut four, &mut five], 40, 3000);
+    assert!(six.has_child_crcs() && !five.has_child_crcs());
+    same_writes(&mut [&mut runs, &mut four, &mut five, &mut six], 40, 3000);
     let check = |five: &Shard| {
         for o in 0..40 {
             let k = key(&format!("o{o}"));
@@ -1974,12 +2025,452 @@ fn format_5_reads_and_digests_as_runs_and_format_4() {
         }
         five.check_tree_space().unwrap();
     };
-    check(&five);
+    for (d, mut sh, six) in [(d5, five, false), (d6, six, true)] {
+        check(&sh);
+        sh.checkpoint().unwrap();
+        drop(sh);
+        let sh = reopen(&d);
+        assert!(sh.has_leaf_crcs());
+        assert_eq!(sh.has_child_crcs(), six);
+        check(&sh);
+    }
+}
+
+/// A format-5 device converts to format 6 (D452): new trees whose links
+/// carry their pages' checksums, built from the old ones with object
+/// numbers, metadata and a value in overflow pages kept; the old trees'
+/// pages are free again; the data reads and digests as before, after
+/// reopening too; converting again changes nothing; deep scrub then reads
+/// every page of the new trees and finds them all as their parents name
+/// them.
+#[test]
+fn a_format_5_device_converts_to_format_6() {
+    let (_, mut runs) = dev_with(100_000, Features::current());
+    let (d, mut five) = dev_with(100_000, format_5());
+    same_writes(&mut [&mut runs, &mut five], 40, 2000);
+    let big: Vec<u8> = (0..20_000u32).map(|i| (i * 7) as u8).collect();
+    for sh in [&mut runs, &mut five] {
+        one(
+            sh,
+            key("o3"),
+            vec![
+                Op::KvPut(b"k".to_vec(), b"v".to_vec()),
+                Op::KvPut(b"big".to_vec(), big.clone()),
+                Op::SetAttr(b"a".to_vec(), b"1".to_vec()),
+            ],
+        )
+        .unwrap();
+    }
     five.checkpoint().unwrap();
+    let free5 = five.stats().free_blocks;
     drop(five);
-    let five = reopen(&d5);
-    assert!(five.has_leaf_crcs());
-    check(&five);
+    let (info, mut shards) = convert_to_tree(&d).unwrap();
+    assert!(info.features.child_crcs());
+    let six = shards.pop().unwrap();
+    assert!(six.has_child_crcs() && six.has_leaf_crcs());
+    let check = |six: &Shard| {
+        for o in 0..40 {
+            let k = key(&format!("o{o}"));
+            assert_eq!(six.digest(&k), runs.digest(&k), "object {o}");
+            let a = runs.read(&k, 0, 1024 * BLOCK as u64).unwrap();
+            let b = six.read(&k, 0, 1024 * BLOCK as u64).unwrap();
+            assert!(a[..] == b[..], "object {o} reads the same");
+        }
+        assert_eq!(six.kv_get(&key("o3"), b"k"), Some(&b"v"[..]));
+        assert_eq!(six.kv_get(&key("o3"), b"big"), Some(&big[..]));
+        six.check_tree_space().unwrap();
+    };
+    check(&six);
+    // The old trees went back to free space: the new ones are about as
+    // large (a few more inner pages for 4 bytes a link).
+    let free6 = six.stats().free_blocks;
+    assert!(free6 + 400 >= free5, "free {free5} before, {free6} after");
+    drop(six);
+    let mut six = reopen(&d);
+    assert!(six.has_child_crcs());
+    check(&six);
+    let (_, mut again) = {
+        drop(six);
+        convert_to_tree(&d).unwrap()
+    };
+    six = again.pop().unwrap();
+    check(&six);
+    let n = six.index_scrub_start().unwrap();
+    assert!(n > 10, "{n} index pages");
+    let mut i = 0;
+    while i < six.index_scrub_list().len() {
+        six.scrub_index_page(i).unwrap();
+        i += 1;
+    }
+    // The value in overflow pages joined the list as its leaf was read,
+    // and every link carries its page's checksum.
+    assert!(i >= n + 5, "{i} pages scrubbed, {n} listed at the start");
+    assert!(six.index_scrub_list().iter().all(|l| l.want.is_some()));
+    assert_eq!(six.stats().index_damage, 0);
+}
+
+/// Pages the trees replaced since the last checkpoint are still what it
+/// names, and what recovery reads after a crash; no current page links to
+/// them. Deep scrub reads them against their own checksums, and one found
+/// damaged is made unneeded by a checkpoint written at once (D453), so
+/// the shard reopens and reads back: without that, the reopen meets the
+/// damage.
+#[test]
+fn deep_scrub_makes_a_damaged_replaced_page_unneeded() {
+    for scrub in [false, true] {
+        let (d, mut sh) = dev_with(100_000, Features::with_tree());
+        same_writes(&mut [&mut sh], 40, 1500);
+        sh.checkpoint().unwrap();
+        // Changes after the checkpoint: pages it names are replaced.
+        one(
+            &mut sh,
+            key("o3"),
+            vec![Op::SetAttr(b"a".to_vec(), b"2".to_vec())],
+        )
+        .unwrap();
+        for o in 0..40 {
+            one(
+                &mut sh,
+                key(&format!("o{o}")),
+                vec![Op::Write {
+                    off: 0,
+                    data: block(7, 1).into(),
+                    crcs: None,
+                }],
+            )
+            .unwrap();
+        }
+        sh.index_scrub_start().unwrap();
+        let held: Vec<u64> = sh
+            .index_scrub_list()
+            .iter()
+            .filter(|l| l.want.is_none())
+            .map(|l| l.pno)
+            .collect();
+        assert!(!held.is_empty(), "pages the checkpoint names were replaced");
+        // Every one of them damaged on the device.
+        for &p in &held {
+            let mut b = vec![0u8; BLOCK];
+            d.read(p * BLOCK as u64, &mut b).unwrap();
+            b[200] ^= 0xff;
+            d.write(p * BLOCK as u64, &b).unwrap();
+        }
+        if scrub {
+            let mut i = 0;
+            while i < sh.index_scrub_list().len() {
+                sh.scrub_index_page(i).unwrap();
+                i += 1;
+            }
+            let st = sh.stats();
+            assert!(
+                st.index_damage >= 1 && st.index_checkpointed == st.index_damage,
+                "{st:?}"
+            );
+        }
+        // A crash: what the last checkpoint names is opened.
+        drop(sh);
+        let r = open(&d).and_then(|(_, mut v)| {
+            let sh = v.pop().unwrap();
+            for o in 0..40 {
+                let b = sh.read(&key(&format!("o{o}")), 0, BLOCK as u64)?;
+                assert_eq!(b[0], 7, "object {o}");
+            }
+            Ok(())
+        });
+        assert_eq!(r.is_ok(), scrub, "{r:?}");
+    }
+}
+
+/// A page the pass listed as current that a write replaces before scrub
+/// reaches it is then named only by the last checkpoint, which recovery
+/// reads after a crash: found damaged, it is made unneeded by a
+/// checkpoint (D453), not passed over as moved on.
+#[test]
+fn deep_scrub_checks_a_page_replaced_after_the_pass_began() {
+    let (d, mut sh) = dev_with(100_000, Features::with_tree());
+    same_writes(&mut [&mut sh], 40, 1500);
+    sh.checkpoint().unwrap();
+    sh.index_scrub_start().unwrap();
+    let current: std::collections::BTreeSet<u64> = sh
+        .index_scrub_list()
+        .iter()
+        .filter(|l| l.want.is_some())
+        .map(|l| l.pno)
+        .collect();
+    // Writes after the list: leaves it named as current are replaced.
+    for o in 0..40 {
+        one(
+            &mut sh,
+            key(&format!("o{o}")),
+            vec![Op::Write {
+                off: 0,
+                data: block(9, 1).into(),
+                crcs: None,
+            }],
+        )
+        .unwrap();
+    }
+    let mut struck = 0;
+    for i in 0..sh.index_scrub_list().len() {
+        let p = sh.index_scrub_list()[i].pno;
+        if current.contains(&p) && sh.index_scrub_list()[i].want.is_some() {
+            let mut b = vec![0u8; BLOCK];
+            d.read(p * BLOCK as u64, &mut b).unwrap();
+            // Only pages the writes replaced: still on the device as the
+            // last checkpoint wrote them.
+            let mut now = vec![0u8; BLOCK];
+            d.read(p * BLOCK as u64, &mut now).unwrap();
+            if b[2] == 1 {
+                b[300] ^= 0xff;
+                d.write(p * BLOCK as u64, &b).unwrap();
+                struck += 1;
+            }
+        }
+    }
+    assert!(struck > 0);
+    let mut i = 0;
+    let mut repairs = Vec::new();
+    while i < sh.index_scrub_list().len() {
+        // A leaf damaged and still current with no cached copy would fail
+        // the shard; these are all in the cache or replaced.
+        repairs.push(sh.scrub_index_page(i).unwrap());
+        i += 1;
+    }
+    assert!(
+        repairs.contains(&Some(IndexRepair::Checkpointed)),
+        "{:?}",
+        sh.stats()
+    );
+    let st = sh.stats();
+    assert_eq!(st.index_damage, st.index_rewritten + st.index_checkpointed);
+    drop(sh);
+    // A crash: what the last checkpoint names opens and reads back.
+    let sh = reopen(&d);
+    for o in 0..40 {
+        assert_eq!(
+            sh.read(&key(&format!("o{o}")), 0, BLOCK as u64).unwrap()[0],
+            9
+        );
+    }
+}
+
+/// A metadata leaf changed since the last checkpoint isn't on the device
+/// yet, but the value chains it names may be: an object's large value
+/// under a record rewritten on every write. Deep scrub takes the leaf's
+/// links from the cache and still reads those overflow pages (D452), so
+/// one damaged on the device is found and written back.
+#[test]
+fn deep_scrub_reads_the_values_of_a_leaf_changed_since_the_checkpoint() {
+    let (d, mut sh) = dev_with(100_000, Features::with_tree());
+    let big: Vec<u8> = (0..30_000u32).map(|i| (i * 13) as u8).collect();
+    one(
+        &mut sh,
+        key("o1"),
+        vec![Op::KvPut(b"big".to_vec(), big.clone())],
+    )
+    .unwrap();
+    sh.checkpoint().unwrap();
+    // The record changes: its leaf is a fresh copy until the next
+    // checkpoint, the value's overflow pages unchanged on the device.
+    one(
+        &mut sh,
+        key("o1"),
+        vec![Op::Write {
+            off: 0,
+            data: block(3, 1).into(),
+            crcs: None,
+        }],
+    )
+    .unwrap();
+    // Every overflow page on the device damaged (freed ones harmless).
+    let mut struck = 0;
+    let mut b = vec![0u8; BLOCK];
+    for p in 0..100_000u64 {
+        d.read(p * BLOCK as u64, &mut b).unwrap();
+        if b[..3] == [b'H', b'X', 8] {
+            b[500] ^= 0xff;
+            d.write(p * BLOCK as u64, &b).unwrap();
+            struck += 1;
+        }
+    }
+    assert!(struck >= 7, "{struck} overflow pages");
+    sh.index_scrub_start().unwrap();
+    let mut i = 0;
+    while i < sh.index_scrub_list().len() {
+        sh.scrub_index_page(i).unwrap();
+        i += 1;
+    }
+    let st = sh.stats();
+    assert!(st.index_damage >= 7, "{st:?}");
+    assert_eq!(st.index_damage, st.index_rewritten, "{st:?}");
+    sh.checkpoint().unwrap();
+    drop(sh);
+    let sh = reopen(&d);
+    assert_eq!(sh.kv_get(&key("o1"), b"big"), Some(&big[..]));
+}
+
+/// Deep scrub of the index while the trees keep changing (D452): between
+/// the list a pass starts with and the read of each page, writes and
+/// checkpoints move pages, free them and reuse their places for others,
+/// and metadata grows value chains. None of that is damage: every page is
+/// looked up again before it is counted, so a busy shard's pass finds
+/// nothing, with its cache as large as the index or small enough that
+/// pages come and go.
+#[test]
+fn deep_scrub_of_a_changing_index_finds_no_damage() {
+    for cache in [None, Some(64 * BLOCK as u64)] {
+        let (_, mut sh) = dev_with(300_000, Features::with_tree());
+        if let Some(c) = cache {
+            sh.set_index_cache(c);
+        }
+        same_writes(&mut [&mut sh], 200, 8000);
+        sh.checkpoint().unwrap();
+        // HS_SCRUB_PASSES runs more, for a longer check.
+        let passes: u32 = std::env::var("HS_SCRUB_PASSES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3);
+        for pass in 0..passes {
+            sh.index_scrub_start().unwrap();
+            let mut i = 0;
+            let mut x = 7u64 + pass as u64;
+            while i < sh.index_scrub_list().len() {
+                assert!(
+                    sh.scrub_index_page(i).unwrap().is_none(),
+                    "pass {pass} page {i}"
+                );
+                i += 1;
+                // Writes between pages, and now and then a checkpoint, so
+                // pages listed are replaced, freed and taken again.
+                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let o = (x >> 33) % 200;
+                let ops = if i % 7 == 0 {
+                    // A value long enough for overflow pages, replaced.
+                    vec![Op::KvPut(b"big".to_vec(), vec![(i % 251) as u8; 9_000])]
+                } else {
+                    vec![Op::Write {
+                        off: ((x >> 40) % 1000) * BLOCK as u64,
+                        data: block((i % 251) as u8, 1 + (x >> 50) as usize % 8).into(),
+                        crcs: None,
+                    }]
+                };
+                one(&mut sh, key(&format!("o{o}")), ops).unwrap();
+                if i % 10 == 0 {
+                    sh.checkpoint().unwrap();
+                }
+            }
+            assert!(i > 300, "pass {pass}: {i} pages");
+        }
+        let st = sh.stats();
+        assert_eq!(
+            (st.index_damage, st.index_rewritten, st.index_checkpointed),
+            (0, 0, 0),
+            "cache {cache:?}"
+        );
+        sh.checkpoint().unwrap();
+        sh.check_tree_space().unwrap();
+    }
+}
+
+/// Deep scrub of the index (D452, D453): an index page whose last write
+/// was lost leaves an older page of the same shard in its place, sealed
+/// for that place. On format 5 deep scrub passes it, as reads would. On
+/// format 6 the checksum its parent records refuses it: where the cache
+/// holds the page as its parent names it, scrub writes it back and the
+/// shard goes on; where it doesn't, the shard fails (D268) rather than
+/// read stale mappings.
+#[test]
+fn deep_scrub_finds_a_stale_index_page_only_with_child_checksums() {
+    for (features, six, cached) in [
+        (format_5(), false, true),
+        (Features::with_tree(), true, true),
+        (Features::with_tree(), true, false),
+    ] {
+        let (d, mut sh) = dev_with(100_000, features);
+        same_writes(&mut [&mut sh], 40, 1500);
+        sh.checkpoint().unwrap();
+        sh.index_scrub_start().unwrap();
+        let image = |pno: u64| {
+            let mut b = vec![0u8; BLOCK];
+            d.read(pno * BLOCK as u64, &mut b).unwrap();
+            b
+        };
+        let before: std::collections::BTreeMap<u64, Vec<u8>> = sh
+            .index_scrub_list()
+            .iter()
+            .map(|l| (l.pno, image(l.pno)))
+            .collect();
+        // More writes, so copy-on-write puts new pages where old ones were.
+        same_writes(&mut [&mut sh], 40, 1500);
+        sh.checkpoint().unwrap();
+        sh.index_scrub_start().unwrap();
+        // A leaf (named, not read, by the listing), so that without the
+        // cache only scrub's own read meets it.
+        let pno = sh
+            .index_scrub_list()
+            .iter()
+            .map(|l| l.pno)
+            .find(|&p| {
+                before
+                    .get(&p)
+                    .is_some_and(|b| *b != image(p) && b[2] == 1 && image(p)[2] == 1)
+            })
+            .expect("a leaf written again in place of an older one");
+        let good = image(pno);
+        if !cached {
+            // A restart since: opening reads no block-map leaf, so the
+            // node's memory doesn't hold it.
+            drop(sh);
+            d.write(pno * BLOCK as u64, &before[&pno]).unwrap();
+            sh = reopen(&d);
+        } else {
+            // Its last write was lost: the older page is still there.
+            d.write(pno * BLOCK as u64, &before[&pno]).unwrap();
+        }
+        sh.index_scrub_start().unwrap();
+        let mut j = 0;
+        let r: Result<Vec<Option<IndexRepair>>, _> = std::iter::from_fn(|| {
+            (j < sh.index_scrub_list().len()).then(|| {
+                j += 1;
+                sh.scrub_index_page(j - 1)
+            })
+        })
+        .collect();
+        let st = sh.stats();
+        match (six, cached) {
+            (false, _) => {
+                assert!(
+                    r.unwrap().iter().all(|x| x.is_none()),
+                    "format 5 can't tell"
+                );
+                assert_eq!(st.index_damage, 0);
+            }
+            (true, true) => {
+                assert_eq!(
+                    r.unwrap()
+                        .iter()
+                        .filter(|x| **x == Some(IndexRepair::Rewritten))
+                        .count(),
+                    1
+                );
+                assert_eq!((st.index_damage, st.index_rewritten), (1, 1));
+                assert!(image(pno) == good, "written back as its parent names it");
+                sh.checkpoint().expect("the shard goes on");
+                drop(sh);
+                let sh = reopen(&d);
+                sh.check_tree_space().unwrap();
+            }
+            (true, false) => {
+                let e = r.expect_err("format 6 refuses the stale page");
+                assert!(
+                    e.to_string().contains("not the page its parent names"),
+                    "{e}"
+                );
+                assert_eq!((st.index_damage, st.index_rewritten), (1, 0));
+                assert!(sh.checkpoint().is_err(), "the shard has failed");
+            }
+        }
+    }
 }
 
 /// A format-4 device converts to format 5 (D451): a new block-map tree
@@ -2007,9 +2498,9 @@ fn a_format_4_device_converts_to_format_5() {
     let free4 = four.stats().free_blocks;
     drop(four);
     let (info, mut shards) = convert_to_tree(&d).unwrap();
-    assert!(info.features.leaf_crcs());
+    assert!(info.features.leaf_crcs() && info.features.child_crcs());
     let five = shards.pop().unwrap();
-    assert!(five.has_leaf_crcs() && five.has_meta_tree());
+    assert!(five.has_leaf_crcs() && five.has_meta_tree() && five.has_child_crcs());
     let check = |five: &Shard| {
         for o in 0..40 {
             let k = key(&format!("o{o}"));

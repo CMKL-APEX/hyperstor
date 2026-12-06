@@ -82,7 +82,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const USAGE: &str = "usage: hyperstor-install check|install|uninstall|root-backup|root-restore|format-device|convert-device [--all-in-one] [--cluster FILE] [--join API] [--token-file F] [--token T] [--address IP] [--reactors N] [--rack R] [--role R] [--node N] [--map ADDR] [--members LIST] [--member-id N] [--raft-port P] [--force] [--nodes N] [--size-gib G] [--data-dir DIR] [--api-port P] [--map-port P] [--node-port P] [--admin-port P] [--mgmt-port P] [--root DIR] [--no-start] [--json] [--out FILE] [--in FILE] [--passphrase-file F] [--remove-key] [--ui DIR] [--libblkid-deb DIR] [--mgmt-listen all|loopback] [--endpoints auto|off] [--client-networks auto|none|NAME,...] [--web-tls DIR] [--mgmt-hosts NAME,...] [--mgmt-proxy-ca FILE] [--mgmt-trusted-proxies CIDR,...] [--mgmt-proxy-only on|off] [--tailscale-cert] [--no-tailscale-cert] [--vhost] [--no-vhost] [--vhost-user NAME]... [--vhost-cpus auto|LIST] [--index-cache-mib auto|N] [--api-addresses IP,...] [--s3] [--no-s3] [--s3-port P] [--s3-tls DIR] [--s3-realm NAME] [--s3-domain NAME] [--device PATH]... [--device-address IP:PORT] [--remove-device ID]... [--path P] [--id D] [--force-format] [--index runs|tree]";
+const USAGE: &str = "usage: hyperstor-install check|install|uninstall|root-backup|root-restore|format-device|convert-device [--all-in-one] [--cluster FILE] [--join API] [--token-file F] [--token T] [--address IP] [--reactors N] [--rack R] [--role R] [--node N] [--map ADDR] [--members LIST] [--member-id N] [--raft-port P] [--force] [--nodes N] [--size-gib G] [--data-dir DIR] [--api-port P] [--map-port P] [--node-port P] [--admin-port P] [--mgmt-port P] [--root DIR] [--no-start] [--json] [--out FILE] [--in FILE] [--passphrase-file F] [--remove-key] [--ui DIR] [--libblkid-deb DIR] [--mgmt-listen all|loopback] [--endpoints auto|off] [--client-networks auto|none|NAME,...] [--web-tls DIR] [--mgmt-hosts NAME,...] [--mgmt-proxy-ca FILE] [--mgmt-trusted-proxies CIDR,...] [--mgmt-proxy-only on|off] [--tailscale-cert] [--no-tailscale-cert] [--vhost] [--no-vhost] [--vhost-user NAME]... [--vhost-cpus auto|LIST] [--index-cache-mib auto|N] [--api-addresses IP,...] [--api IP:PORT,...] [--s3] [--no-s3] [--s3-port P] [--s3-tls DIR] [--s3-realm NAME] [--s3-domain NAME] [--device PATH]... [--device-address IP:PORT] [--remove-device ID]... [--path P] [--id D] [--force-format] [--index runs|tree]";
 
 const BINARIES: [&str; 8] = [
     "hyperstor-meta",
@@ -178,6 +178,12 @@ struct Settings {
     /// named in the API's certificate, so clients on another network can
     /// reach it there.
     api_addresses: String,
+    /// A joined storage host's cluster API addresses, given by the
+    /// operator (D456): `IP:PORT`s, comma-separated, the first used for
+    /// renewals; empty to use the one it joined through and follow the
+    /// members. Given, the host also keeps its map addresses (`map`) as
+    /// given rather than as the members advertise them.
+    api: String,
     /// Each storage device's index cache in MiB (D454): `auto`, sized by
     /// `hyperstord` from the device's data; or a number, passed as
     /// `--index-cache-mib`.
@@ -253,6 +259,7 @@ impl Settings {
             vhost_cpus: "auto".into(),
             index_cache_mib: "auto".into(),
             api_addresses: String::new(),
+            api: String::new(),
             web_tls: String::new(),
             tailscale_cert: false,
             mgmt_hosts: String::new(),
@@ -342,6 +349,7 @@ impl Settings {
                 "vhost_cpus" => self.vhost_cpus = v.to_string(),
                 "index_cache_mib" => self.index_cache_mib = v.to_string(),
                 "api_addresses" => self.api_addresses = v.to_string(),
+                "api" => self.api = v.to_string(),
                 "web_tls" => self.web_tls = v.to_string(),
                 "tailscale_cert" => self.tailscale_cert = v == "true",
                 "mgmt_hosts" => self.mgmt_hosts = v.to_string(),
@@ -442,6 +450,10 @@ impl Settings {
             String::new()
         } else {
             format!("api_addresses = {}\n", self.api_addresses)
+        } + &if self.api.is_empty() {
+            String::new()
+        } else {
+            format!("api = {}\n", self.api)
         } + &if self.s3
             || self.all_in_one
             || self.s3_port != DEFAULT_S3_PORT
@@ -649,6 +661,7 @@ fn main() {
             "--vhost-cpus" => "vhost_cpus",
             "--index-cache-mib" => "index_cache_mib",
             "--api-addresses" => "api_addresses",
+            "--api" => "api",
             "--web-tls" => "web_tls",
             "--mgmt-hosts" => "mgmt_hosts",
             "--mgmt-proxy-ca" => "mgmt_proxy_ca",
@@ -694,6 +707,15 @@ fn main() {
                     || v.split(',').all(|a| {
                         a.parse::<std::net::IpAddr>()
                             .is_ok_and(|ip| !ip.is_unspecified())
+                    })
+            }
+            // A joined storage host's APIs (D456); empty: back to the one
+            // it joined through.
+            "api" => {
+                v.is_empty()
+                    || v.split(',').all(|a| {
+                        a.parse::<std::net::SocketAddr>()
+                            .is_ok_and(|a| !a.ip().is_unspecified())
                     })
             }
             // Empty: back to the cluster CA's certificate.
@@ -749,6 +771,11 @@ fn main() {
     );
     if s.all_in_one && !s3_said {
         s.s3 = true;
+    }
+    // A joined storage host's addresses, as the operator gives them (D456).
+    let storage_joined = s.role == "storage" && root.join("etc/hyperstor/pki/node.crt").exists();
+    if given.contains_key("api") || given.contains_key("map") && storage_joined {
+        pin_addresses(&root, &mut s, given.contains_key("map"));
     }
 
     // --device, its options and --remove-device belong to install only.
@@ -1942,6 +1969,8 @@ fn plan(root: &Path, s: &Settings, cluster_file: Option<String>) -> Plan {
 fn node_api(s: &Settings, p: &Plan) -> Option<String> {
     if p.meta.is_some() && !p.api.is_empty() {
         Some(p.api.clone())
+    } else if !s.join.is_empty() && s.role == "storage" && !s.api.is_empty() {
+        Some(s.api.clone())
     } else if !s.join.is_empty() && s.role == "storage" {
         Some(api_candidates(&s.join, &p.map, s.api_port).join(","))
     } else {
@@ -3178,6 +3207,10 @@ fn demote_apis(
 /// list stays as installed: the group knows its members, and the list
 /// only forms a new group. Nothing when no API answers.
 fn follow_members(root: &Path, s: &mut Settings, p: &mut Plan) {
+    // Addresses the operator gave (D456) stay as given.
+    if s.role == "storage" && !s.api.is_empty() {
+        return;
+    }
     let (who, first) = if s.role == "storage" && !s.join.is_empty() {
         ("node", s.join.clone())
     } else if p.meta.is_some() && s.member_id.is_some() {
@@ -3222,6 +3255,41 @@ fn follow_members(root: &Path, s: &mut Settings, p: &mut Plan) {
         s.join = api;
     }
     p.map = list;
+}
+
+/// `--api` and `--map` on a joined storage host (D456): the APIs its
+/// node and services use, the first also for renewals, and the map
+/// service's addresses, kept as given rather than followed. `--api ""`
+/// goes back to following the members. Refused elsewhere: a member's
+/// API is its own (`--api-addresses` adds more), and a host that hasn't
+/// joined gets them from its join.
+fn pin_addresses(root: &Path, s: &mut Settings, map_given: bool) {
+    let joined = s.role == "storage"
+        && !s.join.is_empty()
+        && s.node.is_some()
+        && root.join("etc/hyperstor/pki/node.crt").exists();
+    if !joined {
+        fail(if s.role == "storage" {
+            "--api and --map are for a storage host that has joined: join first with --join API"
+        } else {
+            "--api is for a joined storage host; a map service member takes --api-addresses"
+        });
+    }
+    if s.api.is_empty() {
+        if map_given {
+            fail(
+                "--map on a storage host needs --api: without it the host follows the members' addresses",
+            );
+        }
+        println!("Following the map service's members for the API and map addresses again.");
+        return;
+    }
+    // The first, for renewals and the other calls that take one.
+    s.join = s.api.split(',').next().unwrap_or_default().to_string();
+    println!(
+        "Using the cluster API at {} and the map service at {}, as given.",
+        s.api, s.map
+    );
 }
 
 /// Creates the `hyperstor` system user and its group, the services' own,
@@ -3558,6 +3626,7 @@ fn keep_endpoints(root: &Path, s: &Settings, p: &mut Plan) {
     if !joined || s.endpoints == "off" {
         for node in &mut p.nodes {
             serve_mapped_endpoints(node, &status);
+            own_networks(node, &networks);
         }
         return;
     }
@@ -3642,6 +3711,28 @@ fn keep_endpoints(root: &Path, s: &Settings, p: &mut Plan) {
                 if !node.networks.contains(&net) {
                     node.networks.push(net);
                 }
+            }
+        }
+        own_networks(node, &networks);
+    }
+}
+
+/// I517 (D215, D289): `node` reaches others on each data network one of its devices'
+/// own addresses is on, too. No endpoint is proposed for such a device
+/// on that network (its address is already there), so without this a
+/// host whose devices sit on a data network got no `--networks` and
+/// dialled peers at their primary addresses, off that network.
+fn own_networks(node: &mut NodePlan, networks: &[hyperstor_fabric::model::Network]) {
+    for a in &node.shards {
+        for n in networks.iter().filter(|n| n.kind.carries_data()) {
+            let on = match &n.matches {
+                hyperstor_fabric::model::NetMatch::Subnet { net, prefix } => {
+                    hyperstor_fabric::model::in_subnet(a.ip(), *net, *prefix)
+                }
+                hyperstor_fabric::model::NetMatch::IbSubnet(_) => false,
+            };
+            if on && !node.networks.contains(&n.name) {
+                node.networks.push(n.name.clone());
             }
         }
     }
@@ -3797,6 +3888,22 @@ fn files(s: &Settings, p: &Plan) -> Vec<(String, String, u32)> {
         ));
     }
     if let Some(listen) = &p.meta {
+        // The map service on the API's extra addresses too (D457), at the
+        // map port: a storage host on another network reaches both there.
+        let listen = match listen.parse::<std::net::SocketAddr>() {
+            Ok(own) if !own.ip().is_unspecified() => std::iter::once(own)
+                .chain(
+                    p.api_more
+                        .iter()
+                        .filter_map(|a| a.parse::<std::net::SocketAddr>().ok())
+                        .map(|a| std::net::SocketAddr::new(a.ip(), own.port()))
+                        .filter(|a| *a != own),
+                )
+                .map(|a| a.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+            _ => listen.clone(),
+        };
         out.extend([
             (
                 "/etc/hyperstor/meta.env".to_string(),
@@ -7615,6 +7722,81 @@ mod tests {
         assert!(!Settings::defaults().save().contains("vhost_cpus"));
     }
 
+    /// D456: a joined storage host's `--api` as given goes to its node
+    /// whole, and is kept across runs; none, the API it joined through
+    /// and the members'.
+    #[test]
+    fn a_joined_storage_host_uses_the_api_given() {
+        let mut s = Settings::defaults();
+        s.role = "storage".into();
+        s.node = Some(3);
+        s.address = "10.0.0.5".into();
+        s.join = "10.0.0.11:8850".into();
+        s.map = "10.0.0.11:8849,10.0.0.12:8849".into();
+        let env = |s: &Settings| {
+            let p = plan(Path::new("/nonexistent"), s, None);
+            files(s, &p)
+                .into_iter()
+                .find(|x| x.0 == "/etc/hyperstor/node-3.env")
+                .unwrap()
+                .1
+        };
+        assert!(
+            env(&s).contains("--api 10.0.0.11:8850,10.0.0.12:8850 "),
+            "{}",
+            env(&s)
+        );
+        s.api = "10.1.0.11:8850,10.1.0.12:8850".into();
+        s.map = "10.1.0.11:8849,10.1.0.12:8849".into();
+        let e = env(&s);
+        assert!(
+            e.contains("--meta 10.1.0.11:8849,10.1.0.12:8849 ")
+                && e.contains("--api 10.1.0.11:8850,10.1.0.12:8850 "),
+            "{e}"
+        );
+        let mut t = Settings::defaults();
+        t.apply(&s.save());
+        assert_eq!(t.api, s.api);
+        assert!(!Settings::defaults().save().contains("api ="));
+    }
+
+    /// I517: a node whose device addresses are on a data network reaches
+    /// others on it, though no endpoint is proposed there; networks it
+    /// has no address on, and control-only ones, aren't added.
+    #[test]
+    fn a_node_on_a_data_network_reaches_others_on_it() {
+        let net = |name: &str, kind: &str, subnet: &str| {
+            hyperstor_fabric::model::Network::from_parts(
+                name,
+                kind,
+                true,
+                &format!("subnet {subnet}"),
+            )
+            .unwrap()
+        };
+        let networks = [
+            net("fast", "data", "10.1.0.0/24"),
+            net("other", "data", "10.2.0.0/24"),
+            net("ctl", "control", "10.1.0.0/16"),
+        ];
+        let mut node = NodePlan {
+            n: 2,
+            shards: vec![
+                "10.1.0.4:9102".parse().unwrap(),
+                "10.1.0.4:9103".parse().unwrap(),
+            ],
+            ids: vec![2002, 2003],
+            paths: vec![None, None],
+            admin: "10.1.0.4:9200".into(),
+            endpoints: Vec::new(),
+            networks: Vec::new(),
+        };
+        own_networks(&mut node, &networks);
+        assert_eq!(node.networks, ["fast"]);
+        own_networks(&mut node, &networks);
+        assert_eq!(node.networks, ["fast"], "once");
+    }
+
     /// D455: a member's cluster API is served on more addresses when
     /// asked: each is in its `--api` after the member's own and named in
     /// the API's certificate; kept across runs; a storage-only host takes
@@ -7639,13 +7821,19 @@ mod tests {
             (s, p, env)
         };
         let (_, p, env) = host("meta", "");
-        assert!(env.unwrap().contains("--api 10.0.0.12:8850 "));
+        let env = env.unwrap();
+        assert!(env.contains("--api 10.0.0.12:8850 ") && env.contains("--listen 10.0.0.12:8849 "));
         assert!(p.server_ips.iter().all(|ip| ip.to_string() == "10.0.0.12"));
         // The member's own address isn't listed twice.
         let (s, p, env) = host("meta", "10.1.0.12,10.0.0.12,10.2.0.12");
         let env = env.unwrap();
         assert!(
             env.contains("--api 10.0.0.12:8850,10.1.0.12:8850,10.2.0.12:8850 "),
+            "{env}"
+        );
+        // The map service on them too, at the map port (D457).
+        assert!(
+            env.contains("--listen 10.0.0.12:8849,10.1.0.12:8849,10.2.0.12:8849 "),
             "{env}"
         );
         for ip in ["10.1.0.12", "10.2.0.12"] {

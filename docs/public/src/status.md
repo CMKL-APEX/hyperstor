@@ -281,6 +281,7 @@ covered by tests that run on every change.
 | T2: the addresses storage nodes serve without a certificate, reported to the leader and listed by `hsctl data-tls status` (`GetDataTls`) | Done |
 | T2: `mgmt` certificates refused on the data path once glidex passes `--identity` | Planned |
 | T3: sessions encrypted on networks not marked trusted, behind a cluster switch (map format 25): either end asks (`StartTlsOffer`, protocol version 12), and the rustls session moves to kernel TLS; plaintext connections from before are made again | Done |
+| Post-quantum key exchange: every TLS connection (cluster API, map service, data path, mgmt, S3) agrees its keys by hybrid X25519 + ML-KEM-768 on rustls' aws-lc-rs provider, X25519 with older peers | Done |
 | T3: the installer loads the kernel's `tls` module and checks it (`ktls`); `--encrypt on` refused until every node that is up keeps an encrypted session (D414, I463); G69's cost is measured (I462) | Done |
 
 ## HS21: Kubernetes CSI driver
@@ -303,6 +304,7 @@ covered by tests that run on every change.
 | X2: the tree in the shard behind a new incompatible format flag, with log replay into it, bitmap free space, 64-bit blocks and a conversion an operator asks for | Done |
 | X3: metadata trees for key-value tables and attributes, with variable-length keys | Done |
 | X4: a memory budget with eviction, the head map for long version chains, and the pilot's devices converted | In progress |
+| Format 6: every link to an index page carries the page's checksum (a Merkle tree): block-map and metadata trees, the bitmap's radix pages and overflow chains; the device flag and superblock; deep scrub of the index; the conversion from formats 3 to 5 | Done |
 
 ## AD0: Administration API, identities and CLI
 
