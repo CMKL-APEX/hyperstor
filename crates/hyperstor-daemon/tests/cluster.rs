@@ -2013,6 +2013,63 @@ fn scrub_repairs_a_copy_the_others_outvote() {
     copies_agree(&map, devs, &chunks);
 }
 
+/// Deep scrub that meets index damage it can't repair fails the shard
+/// (D268, D453), and the node reports the device failed at once, so its
+/// PGs' other copies rebuild its data, rather than when a client's I/O
+/// next meets it: node 0's leaves become bad blocks, which read back
+/// damaged even after scrub writes them again from its cache, and no
+/// client reads or writes after that.
+#[test]
+fn index_damage_scrub_cannot_repair_fails_the_device() {
+    TREE_FORMAT.with(|f| f.set(true));
+    let c = Cluster::start_with(
+        3,
+        1,
+        LEASE,
+        DOWN_AFTER,
+        std::time::Duration::ZERO,
+        std::time::Duration::from_millis(100),
+    );
+    let meta = c.meta_addr;
+    let v = pattern(98, 8 * CHUNK as usize);
+    let vc = v.clone();
+    with_client(meta, 5, move |cl| async move {
+        cl.write(POOL, 1, 0, vc).await.unwrap();
+        wait_backfilled(&cl).await;
+        // Small writes to another volume until the log has called for
+        // checkpoints, which put the trees on the devices.
+        for i in 0..5_000u64 {
+            let off = (i * 7919 % 2048) * 4096;
+            cl.write(POOL, 2, off, vec![(i % 251) as u8; 4096])
+                .await
+                .unwrap();
+        }
+    });
+    // Every block-map leaf on node 0's device ("HX", kind 1) a bad block.
+    let dev = c.faulty[&0].clone();
+    let mut bad = Vec::new();
+    let mut block = AlignedBuf::zeroed(4096);
+    for b in 0..dev.len() / 4096 {
+        dev.read(b * 4096, &mut block).unwrap();
+        if block[..3] == [b'H', b'X', 1] {
+            bad.push(b);
+        }
+    }
+    assert!(!bad.is_empty(), "the device has index leaves");
+    dev.set_bad_blocks(bad);
+    let vr = v.clone();
+    with_client(meta, 6, move |cl| async move {
+        wait_map(&cl, "device 0 failed", |m| m.failed.contains(&0)).await;
+        let m = cl.map();
+        assert!(m.nodes[&0].up, "the node is up; only its device failed");
+        wait_backfilled(&cl).await;
+        assert!(cl.read(POOL, 1, 0, vr.len() as u64).await.unwrap() == vr);
+    });
+    // Readable again for the end, which opens every device.
+    dev.set_bad_blocks([]);
+    c.stop();
+}
+
 /// Deep scrub of the on-device index in a running cluster (D452, D453):
 /// on format-6 devices, each node's checkpoint scrub reads its index's
 /// pages and finds nothing in a sound one; leaves then damaged on node 0's

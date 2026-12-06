@@ -274,13 +274,19 @@ impl CommitDelays {
 }
 
 /// A device that can be made slow (every read, write and flush takes
-/// `delay` more, blocking its reactor as a hung disk does) or fail (every
-/// call returns an I/O error, as a dead disk does).
+/// `delay` more, blocking its reactor as a hung disk does), fail (every
+/// call returns an I/O error, as a dead disk does), or have bad blocks
+/// (4 KiB blocks that read back with a byte changed, whatever is written
+/// to them, as a failing sector that returns wrong data does).
 pub struct FaultyDev {
     inner: Arc<dyn BlockDev>,
     delay_ms: AtomicU64,
     fail: AtomicBool,
+    bad: std::sync::Mutex<std::collections::BTreeSet<u64>>,
 }
+
+/// The byte a bad block's reads change.
+const BAD_BYTE: usize = 100;
 
 impl FaultyDev {
     pub fn new(inner: Arc<dyn BlockDev>) -> Arc<Self> {
@@ -288,7 +294,29 @@ impl FaultyDev {
             inner,
             delay_ms: AtomicU64::new(0),
             fail: AtomicBool::new(false),
+            bad: Default::default(),
         })
+    }
+
+    /// Makes 4 KiB blocks `blocks` (by number) read back damaged from now
+    /// on, writes to them taking no effect on what is read; empty heals.
+    pub fn set_bad_blocks(&self, blocks: impl IntoIterator<Item = u64>) {
+        *self.bad.lock().unwrap() = blocks.into_iter().collect();
+    }
+
+    /// Damages, in `buf` read from `off`, the bad blocks it holds.
+    fn spoil(&self, off: u64, buf: &mut [u8]) {
+        let bad = self.bad.lock().unwrap();
+        if bad.is_empty() {
+            return;
+        }
+        let (first, end) = (off / 4096, (off + buf.len() as u64).div_ceil(4096));
+        for &b in bad.range(first..end) {
+            let at = (b * 4096 + BAD_BYTE as u64).checked_sub(off);
+            if let Some(byte) = at.and_then(|a| buf.get_mut(a as usize)) {
+                *byte ^= 0xff;
+            }
+        }
     }
 
     pub fn set_delay(&self, d: Duration) {
@@ -318,7 +346,9 @@ impl BlockDev for FaultyDev {
 
     fn read(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
         self.fault()?;
-        self.inner.read(off, buf)
+        self.inner.read(off, buf)?;
+        self.spoil(off, buf);
+        Ok(())
     }
 
     fn write(&self, off: u64, buf: &[u8]) -> io::Result<()> {
@@ -338,7 +368,11 @@ impl BlockDev for FaultyDev {
 
     fn read_batch(&self, reads: &mut [(u64, &mut [u8])]) -> io::Result<()> {
         self.fault()?;
-        self.inner.read_batch(reads)
+        self.inner.read_batch(reads)?;
+        for (off, buf) in reads.iter_mut() {
+            self.spoil(*off, buf);
+        }
+        Ok(())
     }
 
     fn discard(&self, off: u64, len: u64) -> io::Result<()> {
@@ -372,5 +406,24 @@ mod tests {
         d.set_failed(false);
         d.read(0, &mut b).unwrap();
         assert_eq!(b, [7; 4096]);
+    }
+
+    #[test]
+    fn a_bad_block_reads_back_damaged_whatever_is_written() {
+        let d = FaultyDev::new(Arc::new(hyperstor_engine::MemDev::new(1 << 20)));
+        d.write(0, &[7; 3 * 4096]).unwrap();
+        d.set_bad_blocks([1]);
+        let mut b = vec![0u8; 3 * 4096];
+        d.read(0, &mut b).unwrap();
+        assert_eq!(b[4096 + BAD_BYTE], !7);
+        assert!(b[..4096].iter().all(|&x| x == 7) && b[8192..].iter().all(|&x| x == 7));
+        // Written again: still read back damaged.
+        d.write(4096, &[9; 4096]).unwrap();
+        let mut one = vec![0u8; 4096];
+        d.read(4096, &mut one).unwrap();
+        assert_eq!(one[BAD_BYTE], !9);
+        d.set_bad_blocks([]);
+        d.read(4096, &mut one).unwrap();
+        assert!(one.iter().all(|&x| x == 9));
     }
 }
