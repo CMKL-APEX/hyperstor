@@ -28,7 +28,7 @@
 //! Integers are little-endian. The MAC is whole: unlike an NFS stateid
 //! (D133), a capability has no size to fit.
 
-use ring::hmac;
+use aws_lc_rs::hmac;
 
 /// The sealed form's version.
 const VERSION: u8 = 1;
@@ -54,8 +54,8 @@ impl SealingKey {
 
     /// A new random key with `id`.
     pub fn generate(id: u8) -> Result<SealingKey, String> {
-        let rng = ring::rand::SystemRandom::new();
-        let key: [u8; 32] = ring::rand::generate(&rng)
+        let rng = aws_lc_rs::rand::SystemRandom::new();
+        let key: [u8; 32] = aws_lc_rs::rand::generate(&rng)
             .map_err(|e| e.to_string())?
             .expose();
         Ok(SealingKey { id, key })
