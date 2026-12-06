@@ -234,8 +234,8 @@ fn leaf_params(
     // A random serial: rcgen's default is a hash of the key, which a
     // certificate renewed for the same key would share, and revocation
     // (D56) names certificates by serial.
-    let rng = ring::rand::SystemRandom::new();
-    let mut serial: [u8; 16] = ring::rand::generate(&rng).map_err(err)?.expose();
+    let rng = aws_lc_rs::rand::SystemRandom::new();
+    let mut serial: [u8; 16] = aws_lc_rs::rand::generate(&rng).map_err(err)?.expose();
     serial[0] &= 0x7f;
     p.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
     validity(&mut p, days);
@@ -314,9 +314,11 @@ pub fn parse_join_token(t: &str) -> Option<(&str, &str)> {
 
 pub fn fingerprint(pem: &str) -> Result<String, String> {
     let der = first_cert(pem)?;
-    Ok(hex(
-        ring::digest::digest(&ring::digest::SHA256, &der).as_ref()
-    ))
+    Ok(hex(aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA256,
+        &der,
+    )
+    .as_ref()))
 }
 
 fn hex(b: &[u8]) -> String {
@@ -325,7 +327,7 @@ fn hex(b: &[u8]) -> String {
 
 /// The SHA-256 of `bytes`, in hex: how join tokens are kept (D57).
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
+    hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes).as_ref())
 }
 
 /// The addresses and names the first certificate in `pem` is for, so a
@@ -480,7 +482,9 @@ impl rustls::client::danger::ServerCertVerifier for Pinned {
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         let root = intermediates
             .iter()
-            .find(|c| hex(ring::digest::digest(&ring::digest::SHA256, c).as_ref()) == self.pin)
+            .find(|c| {
+                hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, c).as_ref()) == self.pin
+            })
             .ok_or_else(|| {
                 rustls::Error::General(
                     "the server's chain has no root with the token's fingerprint".into(),
@@ -814,17 +818,17 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn backup_key(passphrase: &str, salt: &[u8]) -> Result<ring::aead::LessSafeKey, String> {
+fn backup_key(passphrase: &str, salt: &[u8]) -> Result<aws_lc_rs::aead::LessSafeKey, String> {
     let mut key = [0u8; 32];
-    ring::pbkdf2::derive(
-        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+    aws_lc_rs::pbkdf2::derive(
+        aws_lc_rs::pbkdf2::PBKDF2_HMAC_SHA256,
         std::num::NonZeroU32::new(BACKUP_ITERATIONS).expect("non-zero"),
         salt,
         passphrase.as_bytes(),
         &mut key,
     );
-    let k = ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &key).map_err(err)?;
-    Ok(ring::aead::LessSafeKey::new(k))
+    let k = aws_lc_rs::aead::UnboundKey::new(&aws_lc_rs::aead::AES_256_GCM, &key).map_err(err)?;
+    Ok(aws_lc_rs::aead::LessSafeKey::new(k))
 }
 
 /// The root CA, certificate and key, encrypted with `passphrase`, as the
@@ -840,9 +844,9 @@ pub fn root_backup(
     cluster: &str,
     passphrase: &str,
 ) -> Result<String, String> {
-    let rng = ring::rand::SystemRandom::new();
-    let salt: [u8; 16] = ring::rand::generate(&rng).map_err(err)?.expose();
-    let nonce: [u8; 12] = ring::rand::generate(&rng).map_err(err)?.expose();
+    let rng = aws_lc_rs::rand::SystemRandom::new();
+    let salt: [u8; 16] = aws_lc_rs::rand::generate(&rng).map_err(err)?.expose();
+    let nonce: [u8; 12] = aws_lc_rs::rand::generate(&rng).map_err(err)?.expose();
     let head = format!(
         "{BACKUP_MAGIC}\ncluster {cluster}\nfingerprint {}\nkdf pbkdf2-sha256 {BACKUP_ITERATIONS} {}\nnonce {}\n",
         fingerprint(&root.cert)?,
@@ -858,8 +862,8 @@ pub fn root_backup(
     .into_bytes();
     backup_key(passphrase, &salt)?
         .seal_in_place_append_tag(
-            ring::aead::Nonce::assume_unique_for_key(nonce),
-            ring::aead::Aad::from(head.as_bytes()),
+            aws_lc_rs::aead::Nonce::assume_unique_for_key(nonce),
+            aws_lc_rs::aead::Aad::from(head.as_bytes()),
             &mut data,
         )
         .map_err(err)?;
@@ -911,8 +915,8 @@ pub fn root_restore(text: &str, passphrase: &str) -> Result<Restored, String> {
     let head_len = text.find("\ndata ").ok_or_else(bad)? + 1;
     let plain = backup_key(passphrase, &salt)?
         .open_in_place(
-            ring::aead::Nonce::assume_unique_for_key(nonce),
-            ring::aead::Aad::from(&text.as_bytes()[..head_len]),
+            aws_lc_rs::aead::Nonce::assume_unique_for_key(nonce),
+            aws_lc_rs::aead::Aad::from(&text.as_bytes()[..head_len]),
             &mut ct,
         )
         .map_err(|_| "wrong passphrase, or the backup was changed".to_string())?;
@@ -952,9 +956,9 @@ pub struct ClusterKey([u8; 32]);
 
 impl ClusterKey {
     pub fn generate() -> Result<ClusterKey, String> {
-        let rng = ring::rand::SystemRandom::new();
+        let rng = aws_lc_rs::rand::SystemRandom::new();
         Ok(ClusterKey(
-            ring::rand::generate(&rng).map_err(err)?.expose(),
+            aws_lc_rs::rand::generate(&rng).map_err(err)?.expose(),
         ))
     }
 
@@ -973,23 +977,23 @@ impl ClusterKey {
         format!("{CLUSTER_KEY_MAGIC}\n{}\n", hex(&self.0))
     }
 
-    fn aead(&self) -> ring::aead::LessSafeKey {
-        let k = ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &self.0)
+    fn aead(&self) -> aws_lc_rs::aead::LessSafeKey {
+        let k = aws_lc_rs::aead::UnboundKey::new(&aws_lc_rs::aead::AES_256_GCM, &self.0)
             .expect("a 32-byte AES-256 key");
-        ring::aead::LessSafeKey::new(k)
+        aws_lc_rs::aead::LessSafeKey::new(k)
     }
 
     /// `plain` encrypted, bound to `context` (what it is, such as an S3
     /// key's id, so a sealed value can't be moved to another): a random
     /// nonce, then the ciphertext and its tag.
     pub fn seal(&self, context: &str, plain: &[u8]) -> Result<Vec<u8>, String> {
-        let rng = ring::rand::SystemRandom::new();
-        let nonce: [u8; 12] = ring::rand::generate(&rng).map_err(err)?.expose();
+        let rng = aws_lc_rs::rand::SystemRandom::new();
+        let nonce: [u8; 12] = aws_lc_rs::rand::generate(&rng).map_err(err)?.expose();
         let mut data = plain.to_vec();
         self.aead()
             .seal_in_place_append_tag(
-                ring::aead::Nonce::assume_unique_for_key(nonce),
-                ring::aead::Aad::from(context.as_bytes()),
+                aws_lc_rs::aead::Nonce::assume_unique_for_key(nonce),
+                aws_lc_rs::aead::Aad::from(context.as_bytes()),
                 &mut data,
             )
             .map_err(err)?;
@@ -1006,8 +1010,8 @@ impl ClusterKey {
         let plain = self
             .aead()
             .open_in_place(
-                ring::aead::Nonce::assume_unique_for_key(nonce.try_into().ok()?),
-                ring::aead::Aad::from(context.as_bytes()),
+                aws_lc_rs::aead::Nonce::assume_unique_for_key(nonce.try_into().ok()?),
+                aws_lc_rs::aead::Aad::from(context.as_bytes()),
                 &mut ct,
             )
             .ok()?;

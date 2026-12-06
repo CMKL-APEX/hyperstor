@@ -313,13 +313,14 @@ fn begun(v: &[u8]) -> Option<u64> {
 
 /// The key a login is sealed with: from the browser-binding cookie, which
 /// only the browser that began the login holds.
-fn sealer(browser: &str) -> ring::aead::LessSafeKey {
-    let k = ring::digest::digest(
-        &ring::digest::SHA256,
+fn sealer(browser: &str) -> aws_lc_rs::aead::LessSafeKey {
+    let k = aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA256,
         format!("hyperstor-mgmt oidc login\n{browser}").as_bytes(),
     );
-    ring::aead::LessSafeKey::new(
-        ring::aead::UnboundKey::new(&ring::aead::CHACHA20_POLY1305, k.as_ref()).expect("key"),
+    aws_lc_rs::aead::LessSafeKey::new(
+        aws_lc_rs::aead::UnboundKey::new(&aws_lc_rs::aead::CHACHA20_POLY1305, k.as_ref())
+            .expect("key"),
     )
 }
 
@@ -849,13 +850,13 @@ impl People {
         }
         let key = format!("{LOGIN}{}", sha256_hex(p.state.as_bytes()));
         let mut nonce = [0u8; 12];
-        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce)
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut nonce)
             .map_err(|_| Error::Unavailable("no random numbers".into()))?;
         let mut sealed = encode(p);
         sealer(&p.browser)
             .seal_in_place_append_tag(
-                ring::aead::Nonce::assume_unique_for_key(nonce),
-                ring::aead::Aad::from(key.as_bytes()),
+                aws_lc_rs::aead::Nonce::assume_unique_for_key(nonce),
+                aws_lc_rs::aead::Aad::from(key.as_bytes()),
                 &mut sealed,
             )
             .map_err(|_| Error::Unavailable("sealing a login".into()))?;
@@ -894,8 +895,8 @@ impl People {
         let mut sealed = sealed.to_vec();
         let plain = sealer(browser)
             .open_in_place(
-                ring::aead::Nonce::try_assume_unique_for_key(nonce).map_err(|_| other())?,
-                ring::aead::Aad::from(key.as_bytes()),
+                aws_lc_rs::aead::Nonce::try_assume_unique_for_key(nonce).map_err(|_| other())?,
+                aws_lc_rs::aead::Aad::from(key.as_bytes()),
                 &mut sealed,
             )
             .map_err(|_| other())?;

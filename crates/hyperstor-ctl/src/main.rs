@@ -4116,7 +4116,7 @@ fn certificate_pin(url: &str) -> Result<String, String> {
 
 /// Lower-case hex SHA-256 of `b`.
 fn sha256_hex(b: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, b)
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b)
         .as_ref()
         .iter()
         .map(|x| format!("{x:02x}"))

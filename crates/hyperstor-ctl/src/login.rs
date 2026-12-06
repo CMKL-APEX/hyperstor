@@ -73,11 +73,12 @@ impl rustls::client::danger::ServerCertVerifier for Pinned {
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let got: String = ring::digest::digest(&ring::digest::SHA256, end_entity.as_ref())
-            .as_ref()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let got: String =
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, end_entity.as_ref())
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
         if got == self.pin {
             Ok(rustls::client::danger::ServerCertVerified::assertion())
         } else {

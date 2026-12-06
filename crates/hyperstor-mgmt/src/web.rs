@@ -67,7 +67,7 @@ pub fn offer_pin(url: &str, cert: Option<&[u8]>, held: Option<&Held>) -> Result<
     }
     let cert = cert
         .ok_or("this hyperstor-mgmt serves no certificate of its own (--web-tls): give the pin")?;
-    Ok(ring::digest::digest(&ring::digest::SHA256, cert)
+    Ok(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cert)
         .as_ref()
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -205,7 +205,7 @@ mod tests {
     #[test]
     fn an_offer_pins_mgmt_s_own_certificate() {
         let der = b"a certificate's DER";
-        let want: String = ring::digest::digest(&ring::digest::SHA256, der)
+        let want: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, der)
             .as_ref()
             .iter()
             .map(|b| format!("{b:02x}"))

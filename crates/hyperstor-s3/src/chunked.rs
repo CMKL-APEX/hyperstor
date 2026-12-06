@@ -10,9 +10,9 @@
 //! and an empty line.
 
 use crate::sigv4::ChunkSigner;
+use aws_lc_rs::digest;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use ring::digest;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BodyError {
