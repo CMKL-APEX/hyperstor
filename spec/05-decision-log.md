@@ -2180,3 +2180,54 @@ copied in slices across rounds; C, staging buffers only.
 | # | Point | Answer | Result |
 |---|---|---|---|
 | 396 | A (recommended): checkpoints of tens of ms, protocol unchanged, more frequent checkpoints under heavy writes; B: same checkpoints as now, every round bounded, crash-critical changes and format 6's checksums sealed in slices; C: 6× cheaper, unbounded | A, after the format-6 conversions | D460 |
+
+## Reading the on-device index off the reactor (2026-12-07)
+
+Asked after the pilot's format-6 conversions (I530, I531): a page the
+index's cache doesn't hold is read in the reactor's own call, one at a
+time. The owner asked for the trade-offs between prefetching and
+resumable operations before deciding (33-index-io.md §36, hyperstor#571).
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 397 | A, prefetch then run (prediction, batched reads, a counted fallback, no tree rewrite); B1, restart a call on a miss (exact for read-only calls, commits need planning in two phases); B2, an async engine (complete, rewrites the trees and makes calls interleave); or the hybrid (recommended): B1 for read-only calls, A for commits | the hybrid | D462 |
+| 399 | Commits: prefetch each list's leaves (recommended), plan in two phases, or leave them synchronous; and allocation's bitmap pages: a counted fallback, predicted from the allocator, or kept cached (recommended) | prefetch; bitmap kept cached | D463 |
+| 400 | Pages read ahead: pinned up to a cap (recommended) or not; walks' read-ahead fixed and tunable (recommended), adaptive, or none; index reads on the reactor's ring with a cap per walk (recommended) or a ring or priority of their own; counters and a benchmark first (recommended) or build at once | as recommended | D464 |
+
+## Where `.meta` places (2026-12-07)
+
+The owner asked how `.meta`'s size is worked out and where it lives:
+06-metadata.md §4.2 said three copies on the fastest device class, the
+code (I73) every non-hard-disk device with copies following the hosts.
+Options: NVMe only, or the fastest kind spanning enough hosts; every
+flash device (as built, recommended); only the map service's hosts;
+and whether operators may narrow its classes or devices.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 401 | Every flash device on every host, copies min(3, nodes) (as built, recommended); NVMe only (may leave fewer hosts than copies); the map service's hosts only (no host to recover to with three members, load on few hosts); and an operator's narrowing of its classes or devices, now or later | As built; the spec follows the code; no narrowing for now | D465 |
+
+## The on-device index: formats 3 to 5 once format 6 exists (2026-12-07)
+
+Asked after the pilot's last format-4 devices were converted: can the
+earlier layouts be deprecated, and does format 6 always supersede them?
+Format 6 is as fast or faster wherever measured except with a 1 MiB
+cache (4 KiB reads) and a single 4 KiB write (about even), and adds
+checksums in every link and deep scrub of the index.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 398 | 1, deprecate: no new devices on them, a warning when one opens, docs (recommended now); 2, open them only to convert, converting on start; 3, remove them after a release that converts (recommended after v0.0.9) | 1 | D461 |
+
+## Key–value transactions, K2 (2026-12-07)
+
+Before building K2: how to check its histories under faults. Asked with
+pros and cons: the timestamp model (K1's checker, with outcomes unknown
+to their clients read from the primary afterwards); a black-box,
+Elle-style check of list-append histories; or both. Asked too how format
+6 bears on it: not on the checker, which sees only the transaction API,
+but on the devices the test runs on.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 402 | The timestamp model, run on both index layouts (recommended); Elle-style black-box; both | The timestamp model | D466 |

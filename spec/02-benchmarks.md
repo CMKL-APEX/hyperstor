@@ -3968,3 +3968,26 @@ No change past the runs' spread (1 MiB writes vary 704 to 963 on base alone). Tw
 dropped: running tasks woken by completions first in every pass (4 KiB QD32 writes about 18,500, 1 MiB QD4 writes about 650), and
 collecting the ready queue into a new vector each pass (4 KiB QD32 writes about 19,250 with the budget off).
 
+## 2026-12-07: Index pages one at a time against 32 at a time (#571, R0, I535)
+
+`HS_BENCH_SECS=1 HS_BENCH_OBJECTS=2048 HS_BENCH_INDEX=tree
+HS_INDEX_CACHE_MIB={4,256} HS_BENCH_ONLY="4 KiB overwrites, batch
+32;digest sweep;index pages" hyperstor-bench engine <file> 16`, on
+prism2 (development host, shared; ext4 on md RAID of data-center
+NVMe), format 6, O_DIRECT through io_uring. "Index pages" reads two
+disjoint random sets of the shard's index pages, one with a read at a
+time, as a cache miss on a reactor does today, the other 32 at a time.
+
+| Cache | One at a time | 32 at a time | Gain | Digest sweep, objects/s (p50) | Index pages read per object |
+|---|---|---|---|---|---|
+| 4 MiB (the index about 8× it) | 181 µs a page (5,524/s) | 10.2 µs a page (97,732/s) | 17.7× | 3,056 (387 µs) | 1.62 |
+| 256 MiB (the index cached) | 190 µs a page (5,254/s) | 11.2 µs a page (89,661/s) | 17.1× | 25,348 (39 µs) | 0 |
+
+1. **A cold walk is held by its reads, not its CPU**: 8× fewer
+   digests a second with the index 8× its cache, at 1.6 pages an
+   object.
+2. **Reading those pages 32 at a time is 17× faster a page** on this
+   drive: what read-ahead and prefetching (#571) can recover,
+   before any of it moves off the reactor. The pilot's own drives
+   are still to measure (hyperstor#571).
+

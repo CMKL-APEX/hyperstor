@@ -1181,9 +1181,14 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "K2: transactions across ranges: prewrite, primary commit, resolving locks, time-to-live, locks on reads; Jepsen-style histories checked for snapshot isolation under faults"
-spec = ["32-kv-transactions.md §35.4", "32-kv-transactions.md §35.5", "D425", "D427", "D432"]
-status = "planned"
+what = "K2: transactions across ranges and tables: prewrite by range, the primary's commit, the rest in the background; readers resolving locks (roll forward, undo, wait), writers resolving finished ones and conflicting on live ones; time-to-live renewed by the client, the 10-minute bound; locks on reads; histories under node, network and client faults checked against the timestamp model on both index layouts (D466)"
+spec = ["32-kv-transactions.md §35.4", "32-kv-transactions.md §35.5", "D425", "D427", "D432", "D466", "I538"]
+status = "done"
+tests = [
+    "cluster::kv_transactions_across_ranges_are_snapshot_isolated_under_faults",
+    "cluster::kv_transactions_across_ranges_are_snapshot_isolated_on_the_tree_index",
+    "hyperstor_kv::txn::tests::a_lock_round_trips_and_dies_with_its_time_to_live",
+]
 
 [[milestone.item]]
 what = "K3: old versions collected below the safe point, held back by snapshots"
@@ -2018,6 +2023,30 @@ what = "An index checkpoint stages at most about 8,192 dirty pages a tree, copie
 spec = ["D460", "I532", "08-engine.md §7.6"]
 status = "done"
 tests = ["hyperstor_engine::tree::pool::tests::staging_buffers_are_used_again_once_written"]
+
+[[milestone.item]]
+what = "Deep scrub of the index keeps its map of what names each page current from each checkpoint's changes, rather than walking the trees again after every checkpoint (I536)"
+spec = ["I536", "D453"]
+status = "done"
+tests = ["hyperstor_engine::shard::tests::scrubs_map_of_index_links_follows_checkpoints"]
+
+[[milestone.item]]
+what = "The index's page cache keeps inner pages while it can evict leaves (I537)"
+spec = ["I537", "D442"]
+status = "done"
+tests = ["hyperstor_engine::tree::pool::tests::inner_pages_stay_while_leaves_can_go"]
+
+[[milestone.item]]
+what = "Formats 3 to 5 of the on-device index are deprecated: a device on one logs it, with the command to convert, when it opens (D461)"
+spec = ["D461", "I534"]
+status = "done"
+tests = ["hyperstor_daemon::tests::earlier_index_formats_are_deprecated"]
+
+[[milestone.item]]
+what = "Index pages read in a reactor's own calls are counted and timed, by what it was doing (client and background reads, commits, walks, leaf sizing, usage), as metrics and in reactor-held lines (#571, R0)"
+spec = ["I535"]
+status = "done"
+tests = ["hyperstor_engine::shard::tests::index_reads_are_counted_with_their_time"]
 
 [[milestone]]
 id = "AD0"

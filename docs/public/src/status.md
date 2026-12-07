@@ -195,7 +195,7 @@ covered by tests that run on every change.
 | Feature | Status |
 |---|---|
 | K1: transactional tables (plain batches and reads refused on them), versions per key by commit timestamp, AssertKvEmpty, the leader's timestamp oracle (reserved through Raft, a new leader above the last reservation, clients batching and waiting through elections), transactions that read a snapshot with their own writes, scan across ranges at one timestamp, lock what they read, and commit in one operation on one range, with the primary's read marks (AssertReadsBefore, ForgetReads at a merge) | Done |
-| K2: transactions across ranges: prewrite, primary commit, resolving locks, time-to-live, locks on reads; Jepsen-style histories checked for snapshot isolation under faults | Planned |
+| K2: transactions across ranges and tables: prewrite by range, the primary's commit, the rest in the background; readers resolving locks (roll forward, undo, wait), writers resolving finished ones and conflicting on live ones; time-to-live renewed by the client, the 10-minute bound; locks on reads; histories under node, network and client faults checked against the timestamp model on both index layouts (D466) | Done |
 | K3: old versions collected below the safe point, held back by snapshots | Planned |
 | K4: async commit, if G73 calls for it | Planned |
 
@@ -311,6 +311,10 @@ covered by tests that run on every change.
 | Leaf sizing (D408's gauges) stops a slice once it has held the reactor 5 ms, so a device with a cold on-device index isn't held past its peers' ping deadline | Done |
 | Backfill backs off after a failure (200 ms doubling to 30 s) and runs at most 8 at once to a target; a device answers at most 4 light Digests and Holds at once, and one that waited past the caller's deadline is answered Busy | Done |
 | An index checkpoint stages at most about 8,192 dirty pages a tree, copied into a staging buffer used again (D460) | Done |
+| Deep scrub of the index keeps its map of what names each page current from each checkpoint's changes, rather than walking the trees again after every checkpoint (I536) | Done |
+| The index's page cache keeps inner pages while it can evict leaves (I537) | Done |
+| Formats 3 to 5 of the on-device index are deprecated: a device on one logs it, with the command to convert, when it opens (D461) | Done |
+| Index pages read in a reactor's own calls are counted and timed, by what it was doing (client and background reads, commits, walks, leaf sizing, usage), as metrics and in reactor-held lines (#571, R0) | Done |
 
 ## AD0: Administration API, identities and CLI
 

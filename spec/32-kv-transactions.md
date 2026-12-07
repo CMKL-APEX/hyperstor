@@ -7,11 +7,12 @@ the outline of 08-engine.md §7.5 (D35). Part of the hyperstor design;
 sections keep their numbers across documents, so `§N` in one document is
 the same section everywhere (see [README.md](README.md)).
 
-Status: **design; K1 built.** D425–D432 are settled with the owner
-(05-decision-log.md points 385–389; D425–D428 on 2026-11-28, D429–D432,
-taken while drafting, as written on 2026-12-02), and D446 (reads the
-primary tracks, §35.4; point 390, 2026-12-02). Host checks G73–G74 are
-to run.
+Status: **design; K1 and K2 built.** D425–D432 are settled with the
+owner (05-decision-log.md points 385–389; D425–D428 on 2026-11-28,
+D429–D432, taken while drafting, as written on 2026-12-02), D446 (reads
+the primary tracks, §35.4; point 390, 2026-12-02) and D466 (how K2's
+histories are checked; point 402, 2026-12-07). I538 (K2 as built) is
+open for review. Host checks G73–G74 are to run.
 
 ## 35. Key–value transactions
 
@@ -164,20 +165,33 @@ see. So:
   overtakes costs one more timestamp and operation; G73 measures how
   often.
 
+**A prewrite's span takes in its own `rollback`** (I538): it asserts
+`[slot 0, slot !s + 1)` empty, one slot past "no version after `s`", so a
+prewrite that lands late, after a reader undid its transaction, fails on
+the `rollback` at `!s`. No other transaction commits at `s`: timestamps
+are handed out once.
+
 **Resolving a lock** another transaction left on a key, as a reader or a
-writer meets it:
+writer meets it (a writer meets one when its assertion fails):
 
 - the primary has a version with the lock's start: committed; roll the
   key forward (§35.2);
 - the primary has a `rollback` with that start, or no lock and no
   version: undone; delete the lock (writing `rollback` on the primary
   first, if it had neither, so a late commit fails its assertion);
-- the primary still has its lock, within its time-to-live: wait (50 ms
-  steps, as for a split, D201), then look again;
-- past its time-to-live: undo it, as above.
+- the primary still has its lock, within its time-to-live: a reader
+  waits (50 ms steps, as for a split, D201), then looks again; a writer
+  conflicts instead (I538), so two writers that each locked a key the
+  other wants never wait on each other while both renew;
+- past its time-to-live: undo it, as above. Undoing a primary that has
+  neither lock nor version asserts it has no lock at all, so a prewrite
+  can't land between the look and the `rollback`.
 
 **Time-to-live** (D432): 3 s from the lock's start; a client whose
-transaction runs longer renews its primary's every second. No
+transaction runs longer renews its primary's every second. The lock
+records it as microseconds past the transaction's start, measured on the
+client's monotonic clock; a reader judges it against a fresh timestamp
+from the oracle, so no two clocks are compared (I538). No
 transaction runs past 10 minutes; the library aborts it. Why: a stopped
 client's locks stall readers for at most 3 s, and the bound lets old
 versions be collected (§35.6).
@@ -216,7 +230,7 @@ so a split between prewrite and commit costs one more hop.
 | Stage | What | Shows it |
 |---|---|---|
 | K1 | Transactional tables, `AssertKvEmpty`, the oracle, single-range transactions with the primary's read marks (D446) | A model of snapshot isolation over one range |
-| K2 | Several ranges: prewrite, primary commit, resolution, time-to-live, `lock` | Jepsen-style histories checked for snapshot isolation under node and client faults (17-milestones.md HS11b) |
+| K2 | Several ranges: prewrite, primary commit, resolution, time-to-live, `lock` | Histories under node and client faults checked against the model of snapshot isolation by timestamps, on both index layouts (D466; 17-milestones.md HS11b) |
 | K3 | Old versions: the safe point, collection, snapshots' timestamps | A model with collection running; bytes kept flat under steady churn (G74) |
 | K4 | Async commit, if G73 calls for it | The same histories |
 

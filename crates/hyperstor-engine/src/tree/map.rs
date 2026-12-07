@@ -997,6 +997,11 @@ impl MapTree {
         self.cow.held().collect()
     }
 
+    /// Pages replaced or dropped since the last checkpoint (I536).
+    pub fn retired_pages(&self) -> Vec<u64> {
+        self.cow.retired_pages().to_vec()
+    }
+
     /// Every page the tree and its checksum table use.
     pub fn pages(&mut self) -> Result<Vec<u64>, EngineError> {
         Ok(self.links()?.into_iter().map(|(p, _)| p).collect())

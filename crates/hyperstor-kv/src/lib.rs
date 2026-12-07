@@ -67,14 +67,15 @@ pub enum KvError {
     Transactional(String),
     #[error("table {0:?} isn't transactional")]
     NotTransactional(String),
-    /// A key is locked by a transaction in flight across ranges, which
-    /// this stage doesn't resolve (32-kv-transactions.md §35.4, K2).
-    #[error("a key is locked by a transaction in flight")]
-    Locked,
-    /// The transaction writes keys in more than one range, which this
-    /// stage doesn't commit (§35.7, K2).
-    #[error("the transaction's keys are in more than one range")]
-    SeveralRanges,
+    /// A transaction ran past the longest one may (10 minutes, D432):
+    /// its locks may be undone by then, and its snapshot's versions
+    /// collected (32-kv-transactions.md §35.4).
+    #[error("the transaction ran longer than a transaction may")]
+    TooLong,
+    /// A commit stopped short, as asked (`Txn::stop_after`, for tests).
+    #[doc(hidden)]
+    #[error("the commit stopped short, as asked")]
+    Stopped,
     /// A value in a transactional table is at most 64 KiB (D429).
     #[error("a value of {0} bytes; at most {max} in a transactional table", max = txn::MAX_VALUE)]
     TooLarge(usize),
@@ -633,6 +634,8 @@ pub struct Store {
     routes: RefCell<HashMap<u64, Routes>>,
     /// Ranges' attributes as last read.
     ranges: RefCell<HashMap<u128, Rc<Range>>>,
+    /// Tables by id, as a lock's primary names them (txn).
+    by_id: RefCell<HashMap<u64, Table>>,
 }
 
 /// Why a range was read: what it must serve.
@@ -650,6 +653,7 @@ impl Store {
             id,
             routes: RefCell::default(),
             ranges: RefCell::default(),
+            by_id: RefCell::default(),
         }
     }
 

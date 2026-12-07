@@ -161,6 +161,15 @@ impl ShardCell {
         self.cell.borrow()
     }
 
+    /// The shard now if no commit is in flight and nothing holds it to
+    /// change it, without waiting: for gauges that may skip a look.
+    pub fn peek(&self) -> Option<Ref<'_, Shard>> {
+        if self.busy.get() {
+            return None;
+        }
+        self.cell.try_borrow().ok()
+    }
+
     /// Takes the shard for a commit once none is in flight; until the
     /// returned guard drops, everyone else waits.
     pub async fn commit(&self) -> Committing<'_> {

@@ -94,10 +94,28 @@ that no single node sees every change (D28):
 
 ### 4.2 Volume metadata (the `.meta` pool)
 
-- `.meta` is created at cluster init: replicated, `size 3`,
-  `min_size 2`, failure domain `host`, 256 PGs by default, on the
-  fastest device class. It is a pool like any other: the same
-  placement, peering, recovery and scrub (07-placement.md §5, 09-replication.md §8).
+- `.meta` is pool 0, added by the map service when the cluster starts
+  (I73, D465): replicated, failure domain `host`, 256 PGs. It is a pool
+  like any other: the same placement, peering, recovery and scrub
+  (07-placement.md §5, 09-replication.md §8).
+- **Copies follow the hosts.** `size` is the number of storage nodes,
+  up to 3, and `min_size` 2 at three copies, else 1. The map service
+  raises them as hosts join and never lowers them; `SetPoolCopies`
+  refuses `.meta` (D287). Why: a one- or two-host trial still has a
+  `.meta`, and a cluster that grows gets three copies without an
+  operator's step.
+- **It places on every flash device of every host.** Its devices are
+  all those in placement, with a weight, that are not hard disks:
+  `nvme`, `ssd` and `file` alike (D178, D179), with no class set and
+  no preference between them. Its classes and devices can't be set
+  (24-pools-and-devices.md §27.4). Why: its traffic is control traffic,
+  which a disk's seek slows but a SATA SSD barely does; restricting it
+  to one kind (NVMe) could leave it fewer hosts than copies; and spread
+  over every host, a failed host's PGs are copied to the others and
+  header primaries share the load (D28). A write waits for its slowest
+  copy (09-replication.md §8.1), so a PG with a slow SSD copy commits
+  at that SSD's speed.
+- **The autoscaler never splits it** (D184); its 256 PGs stay as made.
 - **Objects** in it are small (a few KiB) and versioned. A change is a
   compare-and-set on the object's version, ordered by its PG primary and
   replicated like any write (09-replication.md §8.1), so it is durable on every in-sync
