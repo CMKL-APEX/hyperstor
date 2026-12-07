@@ -268,7 +268,9 @@ hsctl device upgrade --all        # or --device 2001
 Each node converts its devices the next time it starts, so restart the
 storage service on each node in turn, letting the cluster recover
 between nodes as for any upgrade. `nodes` shows `1>2` for a device asked
-and not yet converted, and `2` once it is. Converting rewrites the
+and not yet converted, and `2` once it is; the web UI's **Nodes** page
+shows the same in its **Format** column, with "→ 2 at next start" for a
+device asked. Converting rewrites the
 device's whole index once; a device without room for that stays in the
 first format, its data untouched, and its node says so in its log: free
 space and restart the node.
@@ -296,7 +298,8 @@ hsctl device upgrade --all --index tree    # or --device 2001
 Each node converts its devices the next time it starts, so restart the
 storage service on each node in turn, letting the cluster recover
 between nodes. `nodes` shows `2>6` (or `4>6`, `5>6`) for a device asked
-and not yet converted, and `6` once it is. Format 6 is the index's final
+and not yet converted, and `6` once it is (on the web UI's **Nodes**
+page, "→ 6 at next start" beside the format). Format 6 is the index's final
 layout: checksums in its leaves, and in every link between its pages, so
 the index checks itself and deep scrub can repair it (see
 [deep scrub of the index](../developer-guide/data-path.md#deep-scrub-of-the-index)).

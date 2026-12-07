@@ -120,6 +120,7 @@ covered by tests that run on every change.
 | VMs boot from volumes under Cloud Hypervisor and QEMU | Done |
 | Reactors per NUMA node: a disk on its guest's node's reactor, its connection and lease moved there | In progress |
 | Adaptive polling: a disk attached with `poll` has its queues polled while busy and for a window after, its reactor spinning | Done |
+| A reactor pass runs tasks for at most 10 ms before collecting completions, and the tasks completions woke run first in the next pass | Done |
 | Zero copy from guest memory | Planned |
 | A restarted service keeps its leases; hypervisors reconnect, and requests in flight run again | Done |
 | Only root, the service's user and those allowed (`--allow-uid`) connect to a volume's socket; the state file is never readable by others | Done |

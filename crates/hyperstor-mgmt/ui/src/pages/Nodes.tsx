@@ -1,5 +1,6 @@
 // Storage nodes and their devices: host name (D348), state, last heartbeat, the map
-// service member on the same host (D282); take a device
+// service member on the same host (D282), each device's shard format and
+// a conversion asked (D274, D445, D452); take a device
 // out and in, set its weight and class, add and remove devices, drain a
 // node (operators). Below, each device's load and drive (D220): the
 // matrix of the last minute, and one device's 15 minutes when picked.
@@ -9,7 +10,7 @@ import { DeviceMatrix, DevicePanel, useDevicePerf } from "../perf";
 import { cluster, members, nodes as nodeApi } from "../api";
 import { sameHost } from "../hosts";
 import type { PgMove } from "../gen/hyperstor/v1/admin_pb";
-import type { Node, RemoveDeviceResponse } from "../gen/hyperstor/v1/cluster_pb";
+import type { Device, Node, RemoveDeviceResponse } from "../gen/hyperstor/v1/cluster_pb";
 import { ActionDialog, Button, Card, ErrorText, Field, Pill, Space, Table, fmtBytes, input, td, useCan, usePoll } from "../ui";
 
 type Pending =
@@ -19,6 +20,33 @@ type Pending =
   | { kind: "class"; device: number; class: string }
   | { kind: "add" }
   | { kind: "remove"; device: number; plan: RemoveDeviceResponse; force: boolean };
+
+/** A device's shard format, as its node last reported it (D274): 1 and 2
+ * keep block maps in memory (2 is v0.0.8's), 3 to 6 the on-device index
+ * (6 its final layout, D452). A conversion asked shows where it goes, as
+ * `hsctl nodes` shows `2>6`; it happens at the node's next start. */
+function Format({ d }: { d: Device }) {
+  const to = d.treeAsked ? 6 : d.upgradeAsked ? 2 : null;
+  return (
+    <span className="flex items-center gap-2" data-testid={`device-${d.id}-format`}>
+      {d.format == null ? (
+        <span className="text-slate-500" title="Not reported yet">
+          –
+        </span>
+      ) : (
+        <>
+          <span className="font-mono">{d.format}</span>
+          <span className="text-xs text-slate-500">{d.format >= 3 ? "on-device index" : "maps in memory"}</span>
+        </>
+      )}
+      {to != null && (
+        <span title={`Converts to format ${to} at its node's next start`}>
+          <Pill tone="warn">→ {to} at next start</Pill>
+        </span>
+      )}
+    </span>
+  );
+}
 
 /** PG moves as `pool.pg: [before] → [after]`, the first 200. */
 function Moves({ moves }: { moves: PgMove[] }) {
@@ -100,7 +128,7 @@ export default function Nodes() {
         </p>
       )}
       {result && <p className="text-sm text-emerald-700 mb-2">{result}</p>}
-      <Table head={["Node", "Host", "Rack", "State", "Heard", "Map service", "Device", "Address", "Class", "Weight", "Space", "Placement", ""]}>
+      <Table head={["Node", "Host", "Rack", "State", "Heard", "Map service", "Device", "Address", "Class", "Weight", "Space", "Format", "Placement", ""]}>
         {(status.data?.nodes ?? []).flatMap((n) =>
           n.devices.map((d, i) => (
             <tr key={`${n.id}-${d.id}`} data-testid={`device-${d.id}`}>
@@ -122,6 +150,9 @@ export default function Nodes() {
               <td className={td}>{d.weight.toFixed(2)}</td>
               <td className={td}>
                 <Space total={d.totalBytes} free={d.freeBytes} testId={`device-${d.id}-space`} />
+              </td>
+              <td className={td}>
+                <Format d={d} />
               </td>
               <td className={td}>
                 <Pill tone={d.upIn ? "ok" : "warn"}>{d.upIn ? "in" : "out"}</Pill>
