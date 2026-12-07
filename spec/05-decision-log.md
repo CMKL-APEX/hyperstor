@@ -2206,3 +2206,16 @@ and whether operators may narrow its classes or devices.
 | # | Point | Answer | Result |
 |---|---|---|---|
 | 401 | Every flash device on every host, copies min(3, nodes) (as built, recommended); NVMe only (may leave fewer hosts than copies); the map service's hosts only (no host to recover to with three members, load on few hosts); and an operator's narrowing of its classes or devices, now or later | As built; the spec follows the code; no narrowing for now | D465 |
+
+## The on-device index: formats 3 to 5 once format 6 exists (2026-12-07)
+
+Asked after the pilot's last format-4 devices were converted: can the
+earlier layouts be deprecated, and does format 6 always supersede them?
+Format 6 is as fast or faster wherever measured except with a 1 MiB
+cache (4 KiB reads) and a single 4 KiB write (about even), and adds
+checksums in every link and deep scrub of the index.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 398 | 1, deprecate: no new devices on them, a warning when one opens, docs (recommended now); 2, open them only to convert, converting on start; 3, remove them after a release that converts (recommended after v0.0.9) | 1 | D461 |
+

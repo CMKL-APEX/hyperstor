@@ -2010,6 +2010,12 @@ status = "done"
 tests = ["hyperstor_engine::tree::pool::tests::inner_pages_stay_while_leaves_can_go"]
 
 [[milestone.item]]
+what = "Formats 3 to 5 of the on-device index are deprecated: a device on one logs it, with the command to convert, when it opens (D461)"
+spec = ["D461", "I534"]
+status = "done"
+tests = ["hyperstor_daemon::tests::earlier_index_formats_are_deprecated"]
+
+[[milestone.item]]
 what = "Index pages read in a reactor's own calls are counted and timed, by what it was doing (client and background reads, commits, walks, leaf sizing, usage), as metrics and in reactor-held lines (#571, R0)"
 spec = ["I535"]
 status = "done"
