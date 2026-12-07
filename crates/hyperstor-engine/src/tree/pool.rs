@@ -8,7 +8,8 @@
 //! memory budget across a device's trees comes with X4.
 
 use super::page::{self, Header, PAGE};
-use crate::{AlignedBuf, BlockDev, EngineError};
+use crate::{AlignedBuf, BlockDev, EngineError, WriteBuf};
+use hyperstor_codec::IoBuf;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
@@ -74,7 +75,18 @@ pub struct Pool {
     /// for them on every miss cost a third of a reactor's time on the
     /// pilot, with 65,536 frames (I490).
     empty: Vec<usize>,
+    /// The buffer [`Pool::take_dirty`] copies pages into, kept for the
+    /// next checkpoint once the writes sliced from it are dropped: memory
+    /// already touched copies a page in 0.18 µs, a new allocation took
+    /// 5.9 µs a page in faults (D460, I532).
+    staging: IoBuf,
 }
+
+/// Dirty pages past which a checkpoint is called for, whatever the pool's
+/// size (D460): with the cache's half alone, a large cache let 80,000
+/// pages build up, and the commit that staged them held its reactor for
+/// half a second.
+pub const DIRTY_CAP: usize = 8192;
 
 impl Pool {
     /// A pool of at most `capacity` frames over `dev`, for a tree whose
@@ -91,6 +103,7 @@ impl Pool {
             stats: PoolStats::default(),
             dirty: 0,
             empty: Vec::new(),
+            staging: IoBuf::default(),
         }
     }
 
@@ -129,10 +142,11 @@ impl Pool {
         self.capacity
     }
 
-    /// Whether dirty pages fill half the pool: time to write them (a
-    /// checkpoint), before nothing is left to evict.
+    /// Whether dirty pages fill half the pool, or number [`DIRTY_CAP`]:
+    /// time to write them (a checkpoint), before nothing is left to evict,
+    /// and while staging them stays short (D460).
     pub fn pressure(&self) -> bool {
-        self.dirty * 2 >= self.capacity
+        self.dirty * 2 >= self.capacity || self.dirty >= DIRTY_CAP
     }
 
     /// Pages dirty now.
@@ -351,20 +365,46 @@ impl Pool {
 
     /// Seals every dirty page and returns copies of them to write, by byte
     /// offset, marking them clean (HS22 X4b, D444): the caller writes them
-    /// with a commit round, before anything reads the pool again.
-    pub fn take_dirty(&mut self) -> Vec<(u64, AlignedBuf)> {
+    /// with a commit round, before anything reads the pool again. The
+    /// copies are slices of one staging buffer, used again by the next
+    /// call if nothing holds a slice of it any more (D460).
+    pub fn take_dirty(&mut self) -> Vec<(u64, WriteBuf)> {
         let seed = self.seed;
-        let mut out = Vec::new();
-        for fr in self.frames.iter_mut() {
+        let mut at = Vec::new();
+        for (i, fr) in self.frames.iter_mut().enumerate() {
             if let (Some(pno), true) = (fr.pno, fr.dirty) {
                 if !fr.sealed {
                     page::seal(&mut fr.buf[..PAGE], pno, seed);
                 }
-                out.push((pno * PAGE as u64, AlignedBuf::from_slice(&fr.buf[..PAGE])));
                 fr.dirty = false;
                 fr.writing = true;
+                at.push((pno, i));
             }
         }
+        let need = at.len() * PAGE;
+        if self.staging.len() < need || self.staging.get_mut().is_none() {
+            // Room for this many and a quarter more, so a slightly larger
+            // checkpoint next time needs no new buffer.
+            let pages = at.len() + at.len() / 4;
+            self.staging = IoBuf::from(AlignedBuf::zeroed(pages.max(1) * PAGE));
+        }
+        let buf = self
+            .staging
+            .get_mut()
+            .expect("the staging buffer is ours alone");
+        for (j, &(_, i)) in at.iter().enumerate() {
+            buf[j * PAGE..(j + 1) * PAGE].copy_from_slice(&self.frames[i].buf[..PAGE]);
+        }
+        let out: Vec<(u64, WriteBuf)> = at
+            .iter()
+            .enumerate()
+            .map(|(j, &(pno, _))| {
+                (
+                    pno * PAGE as u64,
+                    WriteBuf::Shared(self.staging.slice(j * PAGE..(j + 1) * PAGE)),
+                )
+            })
+            .collect();
         self.dirty = 0;
         self.stats.writes += out.len() as u64;
         if self.frames.len() > self.capacity {
@@ -526,6 +566,70 @@ mod tests {
         // Another tree's seed can't read it either.
         let mut other = Pool::new(dev, 2, 4);
         assert!(other.get(5).is_err());
+    }
+
+    /// D460: dirty pages are copied into one staging buffer, used again
+    /// for the next checkpoint once nothing holds its slices, and a new
+    /// one while they are still held; a pool past [`DIRTY_CAP`] dirty
+    /// pages calls for a checkpoint whatever its size.
+    #[test]
+    fn staging_buffers_are_used_again_once_written() {
+        let mut p = pool(64);
+        let dirty = |p: &mut Pool, from: u64| {
+            for pno in from..from + 3 {
+                let f = p.create(pno).unwrap();
+                fill(p, f, pno as u8);
+            }
+        };
+        dirty(&mut p, 1);
+        let w = p.take_dirty();
+        assert_eq!(w.len(), 3);
+        for (o, b) in &w {
+            assert_eq!(b.len(), PAGE);
+            assert_eq!(
+                b[HEADER],
+                (o / PAGE as u64) as u8,
+                "each slice holds its page"
+            );
+            assert!(
+                (b.as_ptr() as usize).is_multiple_of(crate::BLOCK),
+                "aligned"
+            );
+        }
+        let first = w[0].1.as_ptr();
+        // Still held: the next checkpoint's pages go elsewhere.
+        p.written();
+        dirty(&mut p, 10);
+        let held = p.take_dirty();
+        assert_ne!(
+            held[0].1.as_ptr(),
+            first,
+            "a held buffer isn't written over"
+        );
+        assert_eq!(w[0].1[HEADER], 1, "the held copy is unchanged");
+        // Dropped: the buffer is used again.
+        drop(w);
+        let second = held[0].1.as_ptr();
+        drop(held);
+        p.written();
+        dirty(&mut p, 20);
+        let again = p.take_dirty();
+        assert_eq!(again[0].1.as_ptr(), second, "used again");
+        assert_eq!(again[2].1[HEADER], 22);
+        // The cap: a large pool calls for a checkpoint at DIRTY_CAP pages.
+        let mut big = Pool::new(
+            Arc::new(MemDev::new((DIRTY_CAP as u64 + 8) * PAGE as u64)),
+            1,
+            4 * DIRTY_CAP,
+        );
+        for pno in 0..DIRTY_CAP as u64 - 1 {
+            let f = big.create(pno).unwrap();
+            fill(&mut big, f, 1);
+        }
+        assert!(!big.pressure());
+        let f = big.create(DIRTY_CAP as u64).unwrap();
+        fill(&mut big, f, 1);
+        assert!(big.pressure(), "{} dirty", big.dirty());
     }
 
     /// D444: pages handed out to be written with a round stay in the pool
