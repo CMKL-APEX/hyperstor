@@ -129,6 +129,32 @@ fn list_summary(list: &OpList, tree_bytes: u64) -> String {
     out.join(", ")
 }
 
+/// What one tree's staging changed in deep scrub's map (I536): whether it
+/// is the metadata tree, the pages it retired, and the links it wrote.
+type LinksDelta = (bool, Vec<u64>, Vec<(u64, Option<u32>)>);
+
+/// The links a checkpoint's staged pages make (I536): each page with the
+/// checksum its parent records for it where links keep them (format 6,
+/// D452), its seal; a metadata tree's value-chain pages are found from
+/// their leaves, not listed.
+fn written_links(
+    pages: &[(u64, crate::WriteBuf)],
+    meta: bool,
+    child_crcs: bool,
+) -> Vec<(u64, Option<u32>)> {
+    use crate::tree::page;
+    pages
+        .iter()
+        .filter_map(|(off, b)| {
+            let pno = off / page::PAGE as u64;
+            if meta && page::parse(b, pno).is_ok_and(|h| h.kind == page::Kind::Overflow) {
+                return None;
+            }
+            Some((pno, child_crcs.then(|| page::sealed_with(b))))
+        })
+        .collect()
+}
+
 const SUPER_MAGIC3: u64 = 0x4853_5348_5244_3033; // "HSSHRD03"
 /// A shard whose object metadata is in its metadata tree too (HS22 X3,
 /// D439): the superblock also names that tree's root.
@@ -887,6 +913,11 @@ pub struct Shard {
     /// the checkpoint count beside them: what a page that fails its first
     /// check is looked up in, made again only after a checkpoint.
     index_now: (u64, HashMap<u64, (Option<u32>, bool)>),
+    /// Checkpoints that staged the trees' pages: `index_now` is current
+    /// when its first element equals it (I536).
+    link_gen: u64,
+    /// Times deep scrub walked the trees for `index_now` (I536).
+    index_links_built: u64,
     /// Damaged checkpoint pages and directories scrub found (D269).
     checkpoint_damage: u64,
     /// Index pages deep scrub found damaged (D452), and of them those it
@@ -1238,6 +1269,8 @@ impl Shard {
             directory_copy_read: false,
             index_scrub: Vec::new(),
             index_now: (u64::MAX, HashMap::new()),
+            link_gen: 0,
+            index_links_built: 0,
             checkpoint_damage: 0,
             index_damage: 0,
             index_rewritten: 0,
@@ -1578,6 +1611,8 @@ impl Shard {
         let next = self.index.next_number;
         self.index.attach(new.clone(), next);
         self.tree = Some(new);
+        // New trees: deep scrub walks them again (I536).
+        self.link_gen += 1;
         Ok(pages)
     }
 
@@ -1617,6 +1652,8 @@ impl Shard {
             },
         ));
         self.meta = Some(m.clone());
+        // New trees: deep scrub walks them again (I536).
+        self.link_gen += 1;
         self.index.meta = Some(m.clone());
         let keys: Vec<ObjKey> = self.index.objects.keys().cloned().collect();
         for (i, k) in keys.iter().enumerate() {
@@ -3537,7 +3574,8 @@ impl Shard {
             meta: false,
             leaf: None,
         }));
-        self.index_now = (self.checkpoints, links);
+        self.index_links_built += 1;
+        self.index_now = (self.link_gen, links);
         self.index_scrub = list;
         Ok(self.index_scrub.len())
     }
@@ -3593,8 +3631,9 @@ impl Shard {
     /// any other in the current links, made again only once a checkpoint
     /// has happened since they were.
     fn named_now(&mut self, entry: &IndexPage) -> Result<Option<(Option<u32>, bool)>, EngineError> {
-        if self.index_now.0 != self.checkpoints {
-            self.index_now = (self.checkpoints, self.current_links()?);
+        if self.index_now.0 != self.link_gen {
+            self.index_links_built += 1;
+            self.index_now = (self.link_gen, self.current_links()?);
         }
         let Some(leaf) = entry.leaf else {
             return Ok(self.index_now.1.get(&entry.pno).copied());
@@ -3832,6 +3871,8 @@ impl Shard {
         } else {
             (todo, Vec::new())
         };
+        let child_crcs = self.has_child_crcs();
+        let mut links_delta: Vec<LinksDelta> = Vec::new();
         self.fuzzy = Some(Fuzzy {
             start_lsn: self.tail_lsn,
             start_chain: self.chain,
@@ -3845,7 +3886,9 @@ impl Shard {
             // writes, durable before the superblock that names them.
             tree_root: match &self.tree {
                 Some(t) => {
+                    let retired = t.get().retired_pages();
                     let (root, w) = t.get().stage();
+                    links_delta.push((false, retired, written_links(&w, false, child_crcs)));
                     self.staged_tree.extend(w);
                     Some(root)
                 }
@@ -3853,13 +3896,31 @@ impl Shard {
             },
             meta_root: match &self.meta {
                 Some(m) => {
+                    let retired = m.get().retired_pages();
                     let (root, w) = m.get().stage();
+                    links_delta.push((true, retired, written_links(&w, true, child_crcs)));
                     self.staged_tree.extend(w);
                     Some(root)
                 }
                 None => None,
             },
         });
+        // Deep scrub's map of what names each page, kept up to date with
+        // what this checkpoint changed rather than walked again (I536).
+        let current = self.index_now.0 == self.link_gen;
+        self.link_gen += 1;
+        if current {
+            let links = &mut self.index_now.1;
+            for (meta, retired, written) in links_delta {
+                for pno in retired {
+                    links.remove(&pno);
+                }
+                for (pno, want) in written {
+                    links.insert(pno, (want, meta));
+                }
+            }
+            self.index_now.0 = self.link_gen;
+        }
         Ok(())
     }
 
@@ -4960,6 +5021,43 @@ impl Fnv {
 #[cfg(test)]
 mod tests {
 
+    /// Deep scrub's map of what names each index page is kept current by
+    /// each checkpoint's changes (I536): it equals a walk of the trees
+    /// after random writes, deletes and key-value changes, and scrub's
+    /// steps between checkpoints never walk the trees again.
+    #[test]
+    fn scrubs_map_of_index_links_follows_checkpoints() {
+        for child_crcs in [true, false] {
+            let d: Arc<dyn BlockDev> = Arc::new(MemDev::new(60_000 * BLOCK as u64));
+            let mut features = crate::Features::with_tree();
+            if !child_crcs {
+                features.incompat &= !crate::device::INCOMPAT_CHILD_CRCS;
+            }
+            crate::format(
+                &d,
+                &crate::DeviceConfig {
+                    device_id: 7,
+                    cluster_id: 9,
+                    shards: 1,
+                    log_blocks: None,
+                    features,
+                },
+            )
+            .unwrap();
+            let mut sh = crate::open(&d).unwrap().1.pop().unwrap();
+            let key = |i: u64| ObjKey::new(1, 3, Namespace::Vol, format!("o{i}").into_bytes(), 0);
+            let mut x = 7u64;
+            let mut rnd = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x % n
+            };
+            for i in 0..600 {
+                sh.commit(vec![OpList {
+                    key: key(i),
+                    ops: vec![Op::Write {
+                        off: rnd(64) * BLOCK as u64,
     /// The index pages a shard reads in its caller's thread are counted,
     /// with their time (#571's counters, R0): none while the cache holds
     /// them, some once it doesn't.
@@ -4992,6 +5090,45 @@ mod tests {
                 .unwrap();
             }
             sh.checkpoint().unwrap();
+            let listed = sh.index_scrub_start().unwrap();
+            assert_eq!(sh.index_links_built, 1);
+            let mut step = 0;
+            for round in 0..30 {
+                for _ in 0..40 {
+                    let o = rnd(800);
+                    let ops = match rnd(4) {
+                        0 => vec![Op::Delete],
+                        1 => vec![Op::KvPut(
+                            format!("k{}", rnd(50)).into_bytes(),
+                            vec![2; if rnd(3) == 0 { 9000 } else { 300 }],
+                        )],
+                        _ => vec![Op::Write {
+                            off: rnd(64) * BLOCK as u64,
+                            data: vec![3; BLOCK * (1 + rnd(8) as usize)].into(),
+                            crcs: None,
+                        }],
+                    };
+                    let _ = sh.commit(vec![OpList { key: key(o), ops }]).unwrap();
+                }
+                sh.checkpoint().unwrap();
+                assert_eq!(sh.index_now.0, sh.link_gen, "round {round}: still current");
+                let walked: HashMap<u64, (Option<u32>, bool)> = sh.current_links().unwrap();
+                assert_eq!(
+                    sh.index_now.1, walked,
+                    "round {round}, child checksums {child_crcs}: kept as a walk finds it"
+                );
+                for _ in 0..10 {
+                    if step < listed {
+                        sh.scrub_index_page(step).unwrap();
+                        step += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                sh.index_links_built, 1,
+                "scrub never walked the trees again"
+            );
+        }
             let before = sh.index_reads();
             for i in 0..2000 {
                 sh.held(&key(i)).unwrap();

@@ -888,6 +888,11 @@ impl MetaTree {
         self.cow.held().collect()
     }
 
+    /// Pages replaced or dropped since the last checkpoint (I536).
+    pub fn retired_pages(&self) -> Vec<u64> {
+        self.cow.retired_pages().to_vec()
+    }
+
     /// Every page the tree uses: inner nodes, leaves and value chains.
     pub fn pages(&mut self) -> Result<Vec<u64>, EngineError> {
         Ok(self.links()?.into_iter().map(|(p, _)| p).collect())

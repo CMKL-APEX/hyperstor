@@ -1998,6 +1998,16 @@ status = "done"
 tests = ["hyperstor_engine::tree::pool::tests::staging_buffers_are_used_again_once_written"]
 
 [[milestone.item]]
+what = "Deep scrub of the index keeps its map of what names each page current from each checkpoint's changes, rather than walking the trees again after every checkpoint (I536)"
+spec = ["I536", "D453"]
+status = "done"
+tests = ["hyperstor_engine::shard::tests::scrubs_map_of_index_links_follows_checkpoints"]
+
+[[milestone.item]]
+what = "The index's page cache keeps inner pages while it can evict leaves (I537)"
+spec = ["I537", "D442"]
+status = "done"
+tests = ["hyperstor_engine::tree::pool::tests::inner_pages_stay_while_leaves_can_go"]
 what = "Index pages read in a reactor's own calls are counted and timed, by what it was doing (client and background reads, commits, walks, leaf sizing, usage), as metrics and in reactor-held lines (#571, R0)"
 spec = ["I535"]
 status = "done"

@@ -77,6 +77,10 @@ pub struct Pool {
     /// for them on every miss cost a third of a reactor's time on the
     /// pilot, with 65,536 frames (I490).
     empty: Vec<usize>,
+    /// When passing over inner pages last found nothing to evict (in
+    /// evictions so far): all pages are then alike for [`INNER_RETRY`]
+    /// more (I537).
+    inner_failed_at: Option<u64>,
     /// The buffer [`Pool::take_dirty`] copies pages into, kept for the
     /// next checkpoint once the writes sliced from it are dropped: memory
     /// already touched copies a page in 0.18 µs, a new allocation took
@@ -89,6 +93,20 @@ pub struct Pool {
 /// pages build up, and the commit that staged them held its reactor for
 /// half a second.
 pub const DIRTY_CAP: usize = 8192;
+
+/// Evictions after one that found only inner pages to take, before inner
+/// pages are passed over again (I537).
+const INNER_RETRY: u64 = 1024;
+
+/// Whether a cached page is an inner page of a tree: an inner node of
+/// either tree, or a radix page above checksum or bitmap pages. Its kind
+/// is the header's third byte (`page::parse`).
+fn is_inner(buf: &[u8]) -> bool {
+    matches!(
+        buf[2],
+        k if k == page::Kind::Inner as u8 || k == page::Kind::SlottedInner as u8 || k == page::Kind::Radix as u8
+    )
+}
 
 impl Pool {
     /// A pool of at most `capacity` frames over `dev`, for a tree whose
@@ -105,6 +123,7 @@ impl Pool {
             stats: PoolStats::default(),
             dirty: 0,
             empty: Vec::new(),
+            inner_failed_at: None,
             staging: IoBuf::default(),
         }
     }
@@ -461,22 +480,40 @@ impl Pool {
             });
             return Ok(self.frames.len() - 1);
         }
-        // Two turns: the first clears the use bits it passes.
-        for _ in 0..2 * self.frames.len() {
-            let f = self.hand;
-            self.hand = (self.hand + 1) % self.frames.len();
-            let fr = &mut self.frames[f];
-            if fr.pins > 0 || fr.dirty || fr.writing {
-                continue;
+        // Two turns: the first clears the use bits it passes. Inner pages
+        // are passed over while a leaf can go (D442: inner nodes stay
+        // resident, I537), unless that recently found none, as when the
+        // cache can't hold even the inner pages: then all pages alike, so
+        // a miss doesn't scan the whole pool every time.
+        let spare_inner = self
+            .inner_failed_at
+            .is_none_or(|at| self.stats.evictions >= at + INNER_RETRY);
+        for spare in [spare_inner, false] {
+            if !spare && spare_inner {
+                self.inner_failed_at = Some(self.stats.evictions);
             }
-            if fr.used {
-                fr.used = false;
-                continue;
+            for _ in 0..2 * self.frames.len() {
+                let f = self.hand;
+                self.hand = (self.hand + 1) % self.frames.len();
+                let fr = &mut self.frames[f];
+                if fr.pins > 0 || fr.dirty || fr.writing {
+                    continue;
+                }
+                if spare && is_inner(&fr.buf) {
+                    continue;
+                }
+                if fr.used {
+                    fr.used = false;
+                    continue;
+                }
+                let pno = fr.pno.take().expect("every frame is in use here");
+                self.table.remove(&pno);
+                self.stats.evictions += 1;
+                return Ok(f);
             }
-            let pno = fr.pno.take().expect("every frame is in use here");
-            self.table.remove(&pno);
-            self.stats.evictions += 1;
-            return Ok(f);
+            if !spare {
+                break;
+            }
         }
         // Every frame pinned or dirty: go past the budget for now rather
         // than fail a change; the shard's next round sees the pressure and
@@ -635,6 +672,44 @@ mod tests {
         let f = big.create(DIRTY_CAP as u64).unwrap();
         fill(&mut big, f, 1);
         assert!(big.pressure(), "{} dirty", big.dirty());
+    }
+
+    /// I537: inner pages stay cached while leaves can be evicted, and a
+    /// pool of nothing but inner pages still evicts them.
+    #[test]
+    fn inner_pages_stay_while_leaves_can_go() {
+        let mut p = pool(4);
+        let inner = |p: &mut Pool, pno: u64| {
+            let f = p.create(pno).unwrap();
+            Header::new(Kind::Inner, 1, 0, 1).put(p.page_mut(f));
+        };
+        inner(&mut p, 1);
+        for pno in 2..5 {
+            let f = p.create(pno).unwrap();
+            fill(&mut p, f, pno as u8);
+        }
+        p.flush().unwrap();
+        // Many leaves through a pool of four: the inner page stays.
+        for round in 0..5 {
+            for pno in 2..40 {
+                if round == 0 && pno >= 5 {
+                    let f = p.create(pno).unwrap();
+                    fill(&mut p, f, pno as u8);
+                    p.flush().unwrap();
+                } else {
+                    p.get(pno).unwrap();
+                }
+                assert!(p.table.contains_key(&1), "inner page kept, at leaf {pno}");
+            }
+        }
+        // Nothing but inner pages: they are evicted like any other.
+        let mut q = pool(2);
+        for pno in 1..4 {
+            inner(&mut q, pno);
+            q.flush().unwrap();
+        }
+        assert_eq!(q.cached().0, 2);
+        assert_eq!(q.stats().overflows, 0);
     }
 
     /// D444: pages handed out to be written with a round stay in the pool
