@@ -9,7 +9,7 @@
 use hyperstor_client::Client;
 use hyperstor_daemon::*;
 use hyperstor_engine::MemDev;
-use hyperstor_meta::{ClusterMap, NetKind, NetworkDef, Transports, replicated_pool};
+use hyperstor_meta::{ClusterMap, NetworkDef, Transports, replicated_pool};
 use hyperstor_reactor::{block_on, spawn};
 use hyperstor_rpc::verbs;
 use std::net::IpAddr;
@@ -22,13 +22,9 @@ const CHUNK: u32 = 1 << 20;
 
 /// Network `fast`: the one address the nodes listen on.
 fn fast(ip: IpAddr, transports: Transports, service_level: u8) -> NetworkDef {
-    NetworkDef {
-        kind: NetKind::Data,
-        trusted: true,
-        matches: format!("subnet {ip}/32"),
-        transports,
-        service_level,
-    }
+    NetworkDef::parse("data", true, &format!("subnet {ip}/32"))
+        .and_then(|d| d.carried_by(transports.names(), u32::from(service_level)))
+        .unwrap()
 }
 
 /// The port's counters of what must not happen on a session:

@@ -13,8 +13,9 @@
 //! its first fields are declared, and it is used behind a pointer only.
 //!
 //! The data-path calls (`ibv_post_send`, `ibv_post_recv`, `ibv_poll_cq`,
-//! `ibv_req_notify_cq`) are `static inline` in the header: calls through
-//! the context's table of operations, written the same way here.
+//! `ibv_req_notify_cq`) and those of memory windows (`ibv_alloc_mw`,
+//! `ibv_dealloc_mw`) are `static inline` in the header: calls through the
+//! context's table of operations, written the same way here.
 #![allow(non_camel_case_types)]
 
 use std::ffi::{c_char, c_int, c_uint, c_void};
@@ -24,6 +25,11 @@ use std::sync::OnceLock;
 pub const IBV_ACCESS_LOCAL_WRITE: c_int = 1;
 pub const IBV_ACCESS_REMOTE_WRITE: c_int = 2;
 pub const IBV_ACCESS_REMOTE_READ: c_int = 4;
+/// A registration memory windows may be bound to.
+pub const IBV_ACCESS_MW_BIND: c_int = 1 << 4;
+/// A window bound by a request on a queue pair, reachable through that
+/// queue pair only.
+pub const IBV_MW_TYPE_2: c_int = 2;
 pub const IBV_PORT_ACTIVE: c_uint = 4;
 pub const IBV_LINK_LAYER_INFINIBAND: u8 = 1;
 pub const IBV_QPT_RC: c_uint = 2;
@@ -49,6 +55,8 @@ pub const IBV_QP_DEST_QPN: c_int = 1 << 20;
 pub const IBV_WR_RDMA_WRITE: c_uint = 0;
 pub const IBV_WR_SEND: c_uint = 2;
 pub const IBV_WR_RDMA_READ: c_uint = 4;
+pub const IBV_WR_LOCAL_INV: c_uint = 7;
+pub const IBV_WR_BIND_MW: c_uint = 8;
 pub const IBV_SEND_SIGNALED: c_uint = 2;
 pub const IBV_SEND_INLINE: c_uint = 8;
 pub const IBV_WC_SUCCESS: c_uint = 0;
@@ -77,7 +85,11 @@ pub struct ibv_pd {
 /// others are the header's compatibility slots and calls never made here.
 #[repr(C)]
 pub struct ibv_context_ops {
-    _before: [usize; 11],
+    _compat: [usize; 7],
+    pub alloc_mw: Option<unsafe extern "C" fn(*mut ibv_pd, c_int) -> *mut ibv_mw>,
+    _bind_mw: usize,
+    pub dealloc_mw: Option<unsafe extern "C" fn(*mut ibv_mw) -> c_int>,
+    _create_cq: usize,
     pub poll_cq: unsafe extern "C" fn(*mut ibv_cq, c_int, *mut ibv_wc) -> c_int,
     pub req_notify_cq: unsafe extern "C" fn(*mut ibv_cq, c_int) -> c_int,
     _between: [usize; 7],
@@ -98,6 +110,16 @@ pub struct ibv_context {
     pub ops: ibv_context_ops,
     pub cmd_fd: c_int,
     pub async_fd: c_int,
+}
+
+/// `struct ibv_mw`: a memory window.
+#[repr(C)]
+pub struct ibv_mw {
+    pub context: *mut ibv_context,
+    pub pd: *mut ibv_pd,
+    pub rkey: u32,
+    pub handle: u32,
+    pub mw_type: c_int,
 }
 
 /// The start of `struct ibv_srq`.
@@ -188,9 +210,10 @@ pub struct ibv_sge {
     pub lkey: u32,
 }
 
-/// `struct ibv_send_wr`; of what follows `send_flags`, only an RDMA
-/// operation's remote address and key are named, and the rest (immediate
-/// data, the unions of other operations) is left zeroed.
+/// `struct ibv_send_wr`; of what follows `send_flags`, only the key a
+/// local invalidation names, an RDMA operation's remote address and key,
+/// and a memory window's binding are named, and the rest (the unions of
+/// other operations) is left zeroed.
 #[repr(C)]
 pub struct ibv_send_wr {
     pub wr_id: u64,
@@ -199,10 +222,20 @@ pub struct ibv_send_wr {
     pub num_sge: c_int,
     pub opcode: c_uint,
     pub send_flags: c_uint,
-    _imm_data: u32,
+    /// Immediate data, or the key `IBV_WR_LOCAL_INV` invalidates.
+    pub invalidate_rkey: u32,
     pub remote_addr: u64,
     pub rkey: u32,
-    _rest: [u32; 19],
+    _rest: [u32; 7],
+    /// `bind_mw`: the window, its new key, and its `ibv_mw_bind_info`.
+    pub bind_mw: *mut ibv_mw,
+    pub bind_rkey: u32,
+    _pad: u32,
+    pub bind_mr: *mut ibv_mr,
+    pub bind_addr: u64,
+    pub bind_length: u64,
+    pub bind_access: c_uint,
+    _pad2: u32,
 }
 
 #[repr(C)]
@@ -325,6 +358,8 @@ pub struct ibv_port_attr {
 // The header's sizes and offsets (see the module's note).
 const _: () = {
     assert!(size_of::<ibv_context_ops>() == 256);
+    assert!(offset_of!(ibv_context_ops, alloc_mw) == 56);
+    assert!(offset_of!(ibv_context_ops, dealloc_mw) == 72);
     assert!(offset_of!(ibv_context_ops, poll_cq) == 88);
     assert!(offset_of!(ibv_context_ops, req_notify_cq) == 96);
     assert!(offset_of!(ibv_context_ops, post_srq_recv) == 160);
@@ -343,6 +378,12 @@ const _: () = {
     assert!(size_of::<ibv_sge>() == 16 && offset_of!(ibv_sge, lkey) == 12);
     assert!(size_of::<ibv_send_wr>() == 128 && offset_of!(ibv_send_wr, send_flags) == 32);
     assert!(offset_of!(ibv_send_wr, remote_addr) == 40 && offset_of!(ibv_send_wr, rkey) == 48);
+    assert!(offset_of!(ibv_send_wr, invalidate_rkey) == 36);
+    assert!(offset_of!(ibv_send_wr, bind_mw) == 80 && offset_of!(ibv_send_wr, bind_rkey) == 88);
+    assert!(offset_of!(ibv_send_wr, bind_mr) == 96 && offset_of!(ibv_send_wr, bind_addr) == 104);
+    assert!(offset_of!(ibv_send_wr, bind_length) == 112);
+    assert!(offset_of!(ibv_send_wr, bind_access) == 120);
+    assert!(size_of::<ibv_mw>() == 32 && offset_of!(ibv_mw, rkey) == 16);
     assert!(offset_of!(ibv_qp_init_attr, srq) == 24);
     assert!(size_of::<ibv_recv_wr>() == 32 && offset_of!(ibv_recv_wr, num_sge) == 24);
     assert!(size_of::<ibv_qp_cap>() == 20);
@@ -539,4 +580,36 @@ pub unsafe fn poll_cq(cq: *mut ibv_cq, n: c_int, wc: *mut ibv_wc) -> c_int {
 pub unsafe fn req_notify_cq(cq: *mut ibv_cq, solicited_only: c_int) -> c_int {
     // SAFETY: as in `poll_cq`.
     unsafe { ((*(*cq).context).ops.req_notify_cq)(cq, solicited_only) }
+}
+
+/// `ibv_alloc_mw`: a window of type 2 in `pd`, or null where the device
+/// has none (the table's entry is empty) or none left.
+///
+/// # Safety
+/// As the C call: `ctx` is the open context `pd` was allocated in.
+#[inline]
+pub unsafe fn alloc_mw(ctx: *mut ibv_context, pd: *mut ibv_pd) -> *mut ibv_mw {
+    // SAFETY: an open context's table is the library's and outlives it;
+    // the rest is the caller's contract.
+    match unsafe { (*ctx).ops.alloc_mw } {
+        // SAFETY: as above.
+        Some(f) => unsafe { f(pd, IBV_MW_TYPE_2) },
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// `ibv_dealloc_mw`: the window is invalid from here, wherever it was
+/// bound.
+///
+/// # Safety
+/// As the C call: `mw` is a live window, deallocated once.
+#[inline]
+pub unsafe fn dealloc_mw(mw: *mut ibv_mw) -> c_int {
+    // SAFETY: a live window's context and its table are the library's
+    // and outlive it; the rest is the caller's contract.
+    match unsafe { (*(*mw).context).ops.dealloc_mw } {
+        // SAFETY: as above.
+        Some(f) => unsafe { f(mw) },
+        None => -1,
+    }
 }

@@ -829,20 +829,18 @@ pub fn networks_text(nets: &[pb::Network]) -> String {
     );
     for n in nets {
         // A service level is a network's on InfiniBand (D31).
-        let ib = n.transports.split(',').any(|t| t == "ib");
+        let transports = n.transports.as_deref().filter(|t| !t.is_empty());
+        let transports = transports.unwrap_or("tcp");
+        let ib = transports.split(',').any(|t| t == "ib");
         let _ = writeln!(
             o,
             "{:<16} {:<8} {:<8} {:<11} {:<3} {}",
             n.name,
             n.kind,
             if n.trusted { "yes" } else { "no" },
-            if n.transports.is_empty() {
-                "tcp"
-            } else {
-                &n.transports
-            },
+            transports,
             if ib {
-                n.service_level.to_string()
+                n.service_level.unwrap_or(0).to_string()
             } else {
                 "-".into()
             },

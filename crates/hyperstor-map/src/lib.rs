@@ -674,25 +674,24 @@ pub struct NetworkDef {
     /// Its traffic class on InfiniBand (D31): the service level its
     /// sessions' queue pairs send with.
     pub service_level: u8,
+    /// `matches`' subnet, read once: a client asks [`NetworkDef::contains`]
+    /// on every request (whether its session is encrypted, or moves).
+    subnet: Option<(std::net::IpAddr, u8)>,
 }
 
 impl NetworkDef {
     /// Whether `ip` is in the network's subnet (an InfiniBand network
     /// holds no IP address).
     pub fn contains(&self, ip: std::net::IpAddr) -> bool {
-        let Some(cidr) = self.matches.strip_prefix("subnet ") else {
-            return false;
-        };
-        let Some((net, len)) = cidr.split_once('/') else {
-            return false;
-        };
-        match (net.parse(), len.parse()) {
-            (Ok(net), Ok(len)) => {
-                ip.is_ipv4() == std::net::IpAddr::is_ipv4(&net)
-                    && hyperstor_fabric::model::in_subnet(ip, net, len)
-            }
-            _ => false,
-        }
+        self.subnet.is_some_and(|(net, len)| {
+            ip.is_ipv4() == net.is_ipv4() && hyperstor_fabric::model::in_subnet(ip, net, len)
+        })
+    }
+
+    /// The subnet a match `subnet IP/LEN` names.
+    fn subnet_of(matches: &str) -> Option<(std::net::IpAddr, u8)> {
+        let (net, len) = matches.strip_prefix("subnet ")?.split_once('/')?;
+        Some((net.parse().ok()?, len.parse().ok()?))
     }
 
     /// A network from its parts as the cluster file and `SetNetwork`
@@ -722,6 +721,7 @@ impl NetworkDef {
         Ok(NetworkDef {
             kind,
             trusted,
+            subnet: Self::subnet_of(&matches),
             matches,
             transports: Transports::TCP,
             service_level: 0,
@@ -2907,6 +2907,7 @@ impl ClusterMap {
                     NetworkDef {
                         kind,
                         trusted,
+                        subnet: NetworkDef::subnet_of(&matches),
                         matches,
                         transports: Transports::TCP,
                         service_level: 0,

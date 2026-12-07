@@ -11,12 +11,21 @@
 //! **Two sides.** The end that asked is the session's *caller*, the other
 //! its *answerer*. A reactor's use of a device has a side for each: its
 //! own protection domain, shared receive queue and registered buffers.
-//! What an answerer registers can be reached from this host only; a
-//! caller's bulk buffers can be read and written by the answerers it has
-//! sessions with. So no key to an answerer's memory exists that a caller
-//! could use, were it to guess one (D13), and a queue pair that answers a
-//! client is in another protection domain than the buffers this host
-//! lends when it calls its peers.
+//! What an answerer registers can be reached from this host only. So no
+//! key to an answerer's memory exists that a caller could use, were it to
+//! guess one (D13), and a queue pair that answers a client is in another
+//! protection domain than the buffers this host lends when it calls its
+//! peers.
+//!
+//! **Windows.** A caller's bulk buffers aren't reachable either, as
+//! registered: each has a memory window (type 2), bound to one session's
+//! queue pair with a key of its own while the buffer is lent to that
+//! session's answerer (to read) or named for an answer (to write), and
+//! invalidated before the buffer is used again. So an answerer reaches
+//! what was lent to it, through its own session, and nothing else: not
+//! the buffers lent to other peers (other volumes, other tenants of a
+//! client), not a buffer after it was given back. A device without
+//! windows lends nothing: large payloads go in chunks.
 //!
 //! **Chunks.** A frame goes as one or more `SEND`s, its chunks, each at
 //! most as large as a receive buffer of the peer. A chunk starts with a
@@ -56,13 +65,18 @@
 //! **Completions.** One completion queue for a reactor's sessions on a
 //! device, polled by one task: while completions come, and for the
 //! reactor's spin window after the last one, it polls and yields; then
-//! it asks the device for an event and sleeps on the completion channel.
+//! it asks the device for an event and sleeps on the completion channel,
+//! with no timer while a session is up (arming one and cancelling it on
+//! every wait costs more than the wait, one request at a time).
 //!
 //! **Ends.** A queue pair on a shared receive queue may still be taking
 //! receives when its session ends. It is moved to the error state and
 //! destroyed only after the device said it took its last one and the
 //! completion queue was emptied, so every receive buffer it used is
-//! posted again.
+//! posted again. The buffers it held go back then, not before: nothing
+//! of the device's can still be reading or writing them, and the windows
+//! bound to it are made anew. One that never connected is looked at
+//! again by the next [`prepare`] on the device.
 //!
 //! **Which sessions move** is the map's say (26-networks.md §29.3): those
 //! on a network whose transports list `ib`, as whoever opens or answers
@@ -112,9 +126,16 @@ const GRANT_AT: u32 = 2;
 pub const SESSION_RECVS: usize = (WINDOW + WINDOW / GRANT_AT + 1) as usize;
 /// Receive buffers a side posts to its shared receive queue.
 pub const SRQ_RECVS: usize = 2048;
+/// A session's sends that hold a chunk buffer with no completion asked
+/// for, at most: the next asks. One request at a time, a completion for
+/// each would wake the reactor once more a request, which costs more
+/// than the request (I523).
+const TX_UNSIGNALED: usize = 8;
 /// Buffers for chunks too long to send inline, shared by a side's
-/// sessions.
-const TX_SLOTS: usize = 256;
+/// sessions: what sessions that went quiet may keep (their sends with no
+/// completion asked for hold theirs until a later one completes), and as
+/// many again as were shared before.
+const TX_SLOTS: usize = 256 + MAX_SESSIONS * (TX_UNSIGNALED - 1);
 /// A bulk buffer: the largest piece one RDMA READ or WRITE moves.
 pub const BULK: usize = 1 << 20;
 /// Bulk buffers a side has.
@@ -151,6 +172,7 @@ const _: () = {
     // A signaled send is among the outstanding ones once the queue pair's
     // requests are all taken, so they come free.
     assert!(SIGNAL_EVERY <= SQ_DEPTH);
+    assert!(TX_UNSIGNALED as u64 <= SIGNAL_EVERY);
     // The completion queue holds both sides' receives and every request
     // its sessions can have outstanding.
     assert!(2 * SRQ_RECVS + MAX_SESSIONS * SQ_DEPTH as usize <= CQ_ENTRIES as usize);
@@ -484,7 +506,8 @@ struct Slots {
     size: usize,
     mr: *mut sys::ibv_mr,
     lkey: u32,
-    rkey: u32,
+    /// Registered for windows to be bound to it.
+    binds: bool,
     free: RefCell<Vec<u32>>,
     /// Tasks waiting for a buffer.
     waiting: RefCell<Vec<Waker>>,
@@ -507,7 +530,7 @@ impl Slots {
             return None;
         }
         // SAFETY: a registration the library just returned.
-        let (lkey, rkey) = unsafe { ((*mr).lkey, (*mr).rkey) };
+        let lkey = unsafe { (*mr).lkey };
         Some(Slots {
             lib,
             _mem: mem,
@@ -515,7 +538,7 @@ impl Slots {
             size,
             mr,
             lkey,
-            rkey,
+            binds: access & sys::IBV_ACCESS_MW_BIND != 0,
             free: RefCell::new((0..n as u32).rev().collect()),
             waiting: RefCell::new(Vec::new()),
         })
@@ -543,11 +566,12 @@ impl Slots {
         unsafe { self.ptr.add(i as usize * self.size) }
     }
 
-    fn desc(&self, i: u32, len: usize) -> Desc {
+    /// Buffer `i`'s first `len` bytes, under key `rkey`.
+    fn desc(&self, i: u32, len: usize, rkey: u32) -> Desc {
         Desc {
             addr: self.at(i) as u64,
             len: len as u32,
-            rkey: self.rkey,
+            rkey,
         }
     }
 }
@@ -590,15 +614,37 @@ struct Side {
     promised: Cell<usize>,
     /// Sessions whose reads wait for a bulk buffer.
     starved: RefCell<Vec<Weak<Inner>>>,
+    /// A caller's: each bulk buffer's window (the module's note). Empty
+    /// on the answering side, and where the device has none.
+    windows: Vec<Window>,
+    ctx: *mut sys::ibv_context,
     /// Last, so it goes after what was made in it.
     pd: Domain,
 }
 
+/// A bulk buffer's memory window: bound to one session's queue pair while
+/// the buffer is lent or named, under a key of its own.
+struct Window {
+    mw: Cell<*mut sys::ibv_mw>,
+    /// The key it was last bound with.
+    rkey: Cell<u32>,
+    /// Bound, and not known to be invalidated since.
+    bound: Cell<bool>,
+}
+
 impl Drop for Side {
     fn drop(&mut self) {
-        // SAFETY: the side's own queue, destroyed once, after its
-        // sessions' queue pairs (they hold the side).
-        unsafe { (self.lib.destroy_srq)(self.srq) };
+        // SAFETY: the side's own windows and queue, each released once,
+        // after its sessions' queue pairs (they hold the side) and before
+        // the registration they are bound to.
+        unsafe {
+            for w in &self.windows {
+                if !w.mw.get().is_null() {
+                    sys::dealloc_mw(w.mw.get());
+                }
+            }
+            (self.lib.destroy_srq)(self.srq)
+        };
     }
 }
 
@@ -612,17 +658,41 @@ impl Side {
         }
         let pd = Domain(lib, pd);
         let local = sys::IBV_ACCESS_LOCAL_WRITE;
-        // Only what a caller lends is reachable from the other end.
-        let lent = local | sys::IBV_ACCESS_REMOTE_READ | sys::IBV_ACCESS_REMOTE_WRITE;
         let rx = Slots::new(lib, pd.1, SRQ_RECVS, CHUNK, local)?;
         let tx = Slots::new(lib, pd.1, TX_SLOTS, CHUNK, local)?;
-        let bulk = Slots::new(
-            lib,
-            pd.1,
-            BULK_SLOTS,
-            BULK,
-            if answers { local } else { lent },
-        )?;
+        // Nothing is reachable from the other end as registered: what a
+        // caller lends is, through a window bound for it.
+        let bulk = match answers {
+            true => None,
+            false => Slots::new(lib, pd.1, BULK_SLOTS, BULK, local | sys::IBV_ACCESS_MW_BIND),
+        };
+        let bulk = match bulk {
+            Some(b) => b,
+            None => Slots::new(lib, pd.1, BULK_SLOTS, BULK, local)?,
+        };
+        let mut windows = Vec::new();
+        if !answers && bulk.binds {
+            for _ in 0..BULK_SLOTS {
+                // SAFETY: the open context the domain is of.
+                let mw = unsafe { sys::alloc_mw(dev.ctx, pd.1) };
+                if mw.is_null() {
+                    break;
+                }
+                windows.push(Window {
+                    mw: Cell::new(mw),
+                    // SAFETY: a window the library just returned.
+                    rkey: Cell::new(unsafe { (*mw).rkey }),
+                    bound: Cell::new(false),
+                });
+            }
+            if windows.len() < BULK_SLOTS {
+                // A device with too few lends nothing.
+                for w in windows.drain(..) {
+                    // SAFETY: a window just made, bound to nothing.
+                    unsafe { sys::dealloc_mw(w.mw.get()) };
+                }
+            }
+        }
         let mut init = sys::ibv_srq_init_attr {
             srq_context: null_mut(),
             max_wr: SRQ_RECVS as u32,
@@ -644,12 +714,45 @@ impl Side {
             bulk,
             promised: Cell::new(0),
             starved: RefCell::new(Vec::new()),
+            windows,
+            ctx: dev.ctx,
             pd,
         };
         // The buffers stay out of `rx`'s free list: each is posted, or on
         // its way back to being posted.
         side.rx.free.borrow_mut().clear();
         (0..SRQ_RECVS as u32).all(|i| side.post(i)).then_some(side)
+    }
+
+    /// Whether this side lends its bulk buffers: a caller's, with a
+    /// window for each.
+    fn lends(&self) -> bool {
+        !self.windows.is_empty()
+    }
+
+    /// Gives back bulk buffer `i` of a session whose queue pair is gone:
+    /// its window, if it may still be bound there, is made anew first, so
+    /// no key handed out for it reaches the buffer again. One whose
+    /// window can't be made again is kept out of use.
+    fn reclaim(&self, i: u32) {
+        if let Some(w) = self.windows.get(i as usize)
+            && w.bound.get()
+        {
+            // SAFETY: the window is this side's, released once here; a
+            // new one takes its place in the same domain.
+            let mw = unsafe {
+                sys::dealloc_mw(w.mw.get());
+                sys::alloc_mw(self.ctx, self.pd.1)
+            };
+            w.mw.set(mw);
+            w.bound.set(false);
+            if mw.is_null() {
+                return;
+            }
+            // SAFETY: a window the library just returned.
+            w.rkey.set(unsafe { (*mw).rkey });
+        }
+        self.bulk.give(i);
     }
 
     /// Posts receive buffer `i`.
@@ -681,6 +784,40 @@ struct Retired {
     since: Instant,
     /// The device said it took its last receive.
     last: bool,
+    /// The chunk buffers and bulk buffers it held, given back once it is
+    /// destroyed.
+    tx: Vec<u32>,
+    bulk: Vec<u32>,
+}
+
+/// A map by a number this host chose or a peer's request number: looked
+/// up on every completion and every frame, so hashed by a multiply, not
+/// SipHash. A peer that picks its request numbers to collide slows only
+/// its own session's maps.
+type Numbers<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<Mix>>;
+
+/// [`Numbers`]' hasher: the number times an odd constant.
+#[derive(Default)]
+struct Mix(u64);
+
+impl std::hash::Hasher for Mix {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(*b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(u64::from(n));
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0 ^ n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
 }
 
 /// How long a retired queue pair is kept when the device says nothing.
@@ -699,7 +836,7 @@ struct Device {
     mtu: u32,
     /// The side of the sessions this host calls, and of those it answers.
     sides: RefCell<[Option<Rc<Side>>; 2]>,
-    sessions: RefCell<HashMap<u32, Weak<Inner>>>,
+    sessions: RefCell<Numbers<u32, Weak<Inner>>>,
     retired: RefCell<Vec<Retired>>,
     polling: Cell<bool>,
     watching: Cell<bool>,
@@ -779,7 +916,7 @@ impl Device {
             gid: 0,
             mtu: 0,
             sides: RefCell::new([None, None]),
-            sessions: RefCell::new(HashMap::new()),
+            sessions: RefCell::new(Numbers::default()),
             retired: RefCell::new(Vec::new()),
             polling: Cell::new(false),
             watching: Cell::new(false),
@@ -894,10 +1031,20 @@ impl Device {
                     }
                     // SAFETY: the channel lives as long as the device.
                     let fd = unsafe { (*dev.chan).fd };
-                    // Retired queue pairs are looked at again in time.
+                    // While a session is up, its completions wake this
+                    // task, with no timer to arm and cancel on every
+                    // wait (the module's note); retired queue pairs are
+                    // the watcher's. With none, it looks again in time to
+                    // end.
                     let wait = hyperstor_reactor::fd::readable(fd);
-                    let woke = hyperstor_reactor::time::timeout(RETIRE_AFTER, wait).await;
-                    if matches!(woke, Ok(Err(_))) {
+                    let woke = if dev.sessions.borrow().is_empty() {
+                        hyperstor_reactor::time::timeout(RETIRE_AFTER, wait)
+                            .await
+                            .ok()
+                    } else {
+                        Some(wait.await)
+                    };
+                    if matches!(woke, Some(Err(_))) {
                         return dev.fail_all("waiting on the completion channel failed");
                     }
                     let mut events = 0;
@@ -958,15 +1105,18 @@ impl Device {
     /// Takes what the completion queue has now, at most a batch, and
     /// hands each completion to its session. None if polling failed.
     fn drain(&self) -> Option<usize> {
-        // SAFETY: zeroes are valid completions to overwrite.
-        let mut wcs: [sys::ibv_wc; 32] = unsafe { std::mem::zeroed() };
+        // Not zeroed: this runs on every turn of the poller's spin, and
+        // the device writes the entries it returns.
+        let mut wcs = [const { std::mem::MaybeUninit::<sys::ibv_wc>::uninit() }; 32];
         // SAFETY: the device's live queue, and room for 32.
-        let n = unsafe { sys::poll_cq(self.cq, 32, wcs.as_mut_ptr()) };
+        let n = unsafe { sys::poll_cq(self.cq, 32, wcs.as_mut_ptr().cast()) };
         if n < 0 {
             return None;
         }
         for wc in &wcs[..n as usize] {
-            self.completed(wc);
+            // SAFETY: the first `n` entries are the completions the
+            // device wrote.
+            self.completed(unsafe { wc.assume_init_ref() });
         }
         if n > 0 {
             // Bulk buffers may have come free for reads that waited.
@@ -1025,6 +1175,13 @@ impl Device {
             // SAFETY: a queue pair of this device, destroyed once.
             unsafe { (self.lib.destroy_qp)(r.qp) };
             r.side.promised.set(r.side.promised.get() - SESSION_RECVS);
+            // Nothing of the device's reads or writes them now.
+            for &i in &r.tx {
+                r.side.tx.give(i);
+            }
+            for &i in &r.bulk {
+                r.side.reclaim(i);
+            }
             false
         });
     }
@@ -1248,6 +1405,9 @@ enum Held {
     Tx(u32),
     /// The bulk buffer an RDMA WRITE reads from.
     Write(u32),
+    /// The invalidation of a lent or named bulk buffer's window: the
+    /// buffer is free once it completed.
+    Unbind(u32),
     /// An RDMA READ: the frame it is for (its place in the order of
     /// arrival), where in that frame's payload its bytes go, how many,
     /// and the bulk buffer they are read into.
@@ -1320,13 +1480,25 @@ struct Inner {
     /// A caller's bulk buffers named for the answerer to read, in order.
     lent: RefCell<VecDeque<u32>>,
     /// A caller's bulk buffers named for answers, by request.
-    landing: RefCell<HashMap<u64, Vec<u32>>>,
+    landing: RefCell<Numbers<u64, Vec<u32>>>,
     /// An answerer's view of them: where a request's answer may go.
-    targets: RefCell<HashMap<u64, Vec<Desc>>>,
+    targets: RefCell<Numbers<u64, Vec<Desc>>>,
+    /// A caller's bulk buffers done with whose windows wait to be
+    /// invalidated, and how many are on their way to being free (those,
+    /// and the invalidations posted).
+    unbinding: RefCell<VecDeque<u32>>,
+    freeing: Cell<usize>,
+    /// Sends holding a chunk buffer posted since one asked for its
+    /// completion.
+    tx_quiet: Cell<usize>,
     dead: RefCell<Option<RpcError>>,
     /// The session's frames go by the queue pair ([`connect`]): its end
     /// is then the connection's too.
     live: Cell<bool>,
+    /// The queue pair was asked to receive (ready to receive, or past):
+    /// one that never was took nothing from the shared queue and posted
+    /// nothing.
+    armed: Cell<bool>,
     reader: Cell<Option<Waker>>,
     writer: Cell<Option<Waker>>,
 }
@@ -1339,27 +1511,26 @@ impl Drop for Inner {
             let _ = self.tcp.shutdown();
             LIVE.fetch_sub(1, Ordering::Relaxed);
         }
-        // The queue pair stops: nothing of it is sent, read or written
-        // from here, so what it held goes back.
+        // The queue pair stops: nothing more of it is sent.
         // SAFETY: zeroes are a valid attribute structure to fill in.
         let mut a: sys::ibv_qp_attr = unsafe { std::mem::zeroed() };
         a.qp_state = sys::IBV_QPS_ERR;
         // SAFETY: the session's live queue pair.
         let stopped = unsafe { (self.dev.lib.modify_qp)(self.qp, &mut a, sys::IBV_QP_STATE) } == 0;
+        // What it held goes back once it is destroyed (the module's
+        // note): until then its requests may still be at the buffers.
+        let (mut tx, mut bulk) = (Vec::new(), Vec::new());
         for (_, h) in self.held.get_mut().drain(..) {
             match h {
                 Held::Nothing => {}
-                Held::Tx(i) => self.side.tx.give(i),
-                Held::Write(i) | Held::Read { slot: i, .. } => self.side.bulk.give(i),
+                Held::Tx(i) => tx.push(i),
+                Held::Write(i) | Held::Unbind(i) | Held::Read { slot: i, .. } => bulk.push(i),
             }
         }
-        for i in self.lent.get_mut().drain(..) {
-            self.side.bulk.give(i);
-        }
+        bulk.extend(self.lent.get_mut().drain(..));
+        bulk.extend(self.unbinding.get_mut().drain(..));
         for (_, slots) in self.landing.get_mut().drain() {
-            for i in slots {
-                self.side.bulk.give(i);
-            }
+            bulk.extend(slots);
         }
         if let Ok(mut s) = self.dev.sessions.try_borrow_mut() {
             s.remove(&self.qpn);
@@ -1367,11 +1538,29 @@ impl Drop for Inner {
         // It may still be taking receives from the shared queue: kept
         // until the device says it took its last (the module's note). One
         // that wouldn't stop has no more to give.
+        if !self.armed.get() {
+            // Never connected: nothing of it can be in flight, and it
+            // goes at once, so refused moves don't pile up (I523).
+            // SAFETY: the session's queue pair, destroyed once.
+            unsafe { (self.dev.lib.destroy_qp)(self.qp) };
+            self.side
+                .promised
+                .set(self.side.promised.get() - SESSION_RECVS);
+            for i in tx {
+                self.side.tx.give(i);
+            }
+            for i in bulk {
+                self.side.reclaim(i);
+            }
+            return;
+        }
         let retired = Retired {
             qp: self.qp,
             side: self.side.clone(),
             since: Instant::now(),
             last: !stopped,
+            tx,
+            bulk,
         };
         self.dev.retired.borrow_mut().push(retired);
     }
@@ -1429,7 +1618,6 @@ impl Inner {
         inline: bool,
         held: Held,
     ) -> bool {
-        let seq = self.posted.get();
         let mut sge = sys::ibv_sge {
             addr: addr as u64,
             length: len as u32,
@@ -1437,15 +1625,9 @@ impl Inner {
         };
         // SAFETY: zeroes are a valid request to fill in.
         let mut wr: sys::ibv_send_wr = unsafe { std::mem::zeroed() };
-        wr.wr_id = seq;
         wr.sg_list = &mut sge;
         wr.num_sge = 1;
         wr.opcode = opcode;
-        // What holds a buffer of the side's asks for its completion, so a
-        // session that goes quiet keeps none; the others ask now and then.
-        if !matches!(held, Held::Nothing) || (seq + 1).is_multiple_of(SIGNAL_EVERY) {
-            wr.send_flags |= sys::IBV_SEND_SIGNALED;
-        }
         if inline {
             wr.send_flags |= sys::IBV_SEND_INLINE;
         }
@@ -1453,12 +1635,40 @@ impl Inner {
             wr.remote_addr = d.addr;
             wr.rkey = d.rkey;
         }
+        // SAFETY: `sge` lives until the call returns; the memory at
+        // `addr` is copied by the call (`inline`) or is a registered
+        // buffer that `held` keeps until this request completed.
+        unsafe { self.post_wr(&mut wr, held) }
+    }
+
+    /// Posts `wr` (its `wr_id` and signalling set here), holding `held`
+    /// until it completed. False, with the session failed, if the device
+    /// refused it.
+    ///
+    /// # Safety
+    /// What `wr` points to stays valid during the call, and the memory it
+    /// names is registered and stays so until it completed.
+    unsafe fn post_wr(&self, wr: &mut sys::ibv_send_wr, held: Held) -> bool {
+        let seq = self.posted.get();
+        wr.wr_id = seq;
+        // What holds a bulk buffer asks for its completion, so a session
+        // that goes quiet keeps none, and one that holds a chunk buffer
+        // once [`TX_UNSIGNALED`] of them wait; the others ask now and
+        // then.
+        let chunk = matches!(held, Held::Tx(_));
+        if !matches!(held, Held::Nothing | Held::Tx(_))
+            || (seq + 1).is_multiple_of(SIGNAL_EVERY)
+            || (chunk && self.tx_quiet.get() + 1 >= TX_UNSIGNALED)
+        {
+            wr.send_flags |= sys::IBV_SEND_SIGNALED;
+            self.tx_quiet.set(0);
+        } else if chunk {
+            self.tx_quiet.set(self.tx_quiet.get() + 1);
+        }
         let mut bad = null_mut();
-        // SAFETY: the session's live queue pair; the request and its
-        // entry are read during the call only; the memory at `addr` is
-        // copied by the call (`inline`) or is a registered buffer that
-        // `held` keeps until this request completed.
-        let r = unsafe { sys::post_send(self.qp, &mut wr, &mut bad) };
+        // SAFETY: the session's live queue pair; the request is read
+        // during the call only; the rest is the caller's contract.
+        let r = unsafe { sys::post_send(self.qp, wr, &mut bad) };
         if r != 0 {
             // What it would have held goes back with the session's rest.
             self.held.borrow_mut().push_back((seq, held));
@@ -1472,6 +1682,66 @@ impl Inner {
         self.held.borrow_mut().push_back((seq, held));
         self.posted.set(seq + 1);
         true
+    }
+
+    /// Binds bulk buffer `i`'s window to this session's queue pair, for
+    /// its first `len` bytes to be read (`write` false) or written by the
+    /// peer, under a new key: the buffer's name for the peer. The caller
+    /// checked [`Inner::room`] and that the side [`Side::lends`]. The
+    /// chunk that names it goes after, on the same queue pair, so the
+    /// window is bound before the peer can know its key.
+    fn bind(&self, i: u32, len: usize, write: bool) -> Option<Desc> {
+        let w = &self.side.windows[i as usize];
+        let old = w.rkey.get();
+        // The key's low byte is the window's to change (ibv_inc_rkey).
+        let rkey = (old & !0xff) | (old.wrapping_add(1) & 0xff);
+        // SAFETY: zeroes are a valid request to fill in.
+        let mut wr: sys::ibv_send_wr = unsafe { std::mem::zeroed() };
+        wr.opcode = sys::IBV_WR_BIND_MW;
+        wr.bind_mw = w.mw.get();
+        wr.bind_rkey = rkey;
+        wr.bind_mr = self.side.bulk.mr;
+        wr.bind_addr = self.side.bulk.at(i) as u64;
+        wr.bind_length = len as u64;
+        wr.bind_access = if write {
+            sys::IBV_ACCESS_REMOTE_WRITE
+        } else {
+            sys::IBV_ACCESS_REMOTE_READ
+        } as u32;
+        // Taken as bound from here: if the session fails, its windows
+        // are made anew when its queue pair is gone.
+        w.rkey.set(rkey);
+        w.bound.set(true);
+        // SAFETY: the request names no memory of its own; the window and
+        // registration are the side's, which outlives the queue pair.
+        unsafe { self.post_wr(&mut wr, Held::Nothing) }.then(|| self.side.bulk.desc(i, len, rkey))
+    }
+
+    /// Bulk buffer `i`, lent or named, is done with: its window is
+    /// invalidated, and the buffer free once that completed.
+    fn unbind(&self, i: u32) {
+        self.freeing.set(self.freeing.get() + 1);
+        self.unbinding.borrow_mut().push_back(i);
+        self.flush_unbinds();
+    }
+
+    /// Posts the invalidations that wait, as far as the queue pair lets
+    /// it.
+    fn flush_unbinds(&self) {
+        while self.room() && self.dead.borrow().is_none() {
+            let Some(i) = self.unbinding.borrow_mut().pop_front() else {
+                return;
+            };
+            // SAFETY: zeroes are a valid request to fill in.
+            let mut wr: sys::ibv_send_wr = unsafe { std::mem::zeroed() };
+            wr.opcode = sys::IBV_WR_LOCAL_INV;
+            wr.invalidate_rkey = self.side.windows[i as usize].rkey.get();
+            // SAFETY: the request names no memory; the window is the
+            // side's.
+            if !unsafe { self.post_wr(&mut wr, Held::Unbind(i)) } {
+                return;
+            }
+        }
     }
 
     /// Sends one chunk: `pre` with the credits owed and the reads done,
@@ -1543,6 +1813,11 @@ impl Inner {
                 Held::Nothing => {}
                 Held::Tx(i) => self.side.tx.give(i),
                 Held::Write(i) => self.side.bulk.give(i),
+                Held::Unbind(i) => {
+                    self.side.windows[i as usize].bound.set(false);
+                    self.freeing.set(self.freeing.get() - 1);
+                    self.side.bulk.give(i);
+                }
                 Held::Read {
                     frame,
                     at,
@@ -1552,6 +1827,7 @@ impl Inner {
             }
         }
         Self::wake(&self.writer);
+        self.flush_unbinds();
         self.pump();
         self.tell();
     }
@@ -1631,13 +1907,13 @@ impl Inner {
                 .set(self.credits.get().saturating_add(pre.grant));
             Self::wake(&self.writer);
         }
-        // The peer read buffers this end named: they are free again.
+        // The peer read buffers this end named: their windows are
+        // closed, and they are free again once that is done.
         for _ in 0..pre.read {
             let Some(i) = self.lent.borrow_mut().pop_front() else {
                 return self.fail(protocol("the peer says it read buffers it wasn't lent"));
             };
-            self.side.bulk.give(i);
-            Self::wake(&self.writer);
+            self.unbind(i);
         }
         if len > PREFIX {
             let whole = self.asm.borrow_mut().push(&pre, &b[PREFIX..]);
@@ -1718,7 +1994,7 @@ impl Inner {
             }
         };
         for i in named.into_iter().flatten() {
-            self.side.bulk.give(i);
+            self.unbind(i);
         }
         Self::wake(&self.writer);
         self.inbox.borrow_mut().push_back(entry?);
@@ -1762,7 +2038,17 @@ pub fn prepare(
     };
     let dev = Device::get(&name, port)?;
     let side = dev.side(answers)?;
-    dev.busy();
+    if !dev.polling.get() {
+        // Queue pairs retired with no task of the device's running (they
+        // never connected: refused, or timed out): what they took goes
+        // back now, as far as the device has let go of them, and the
+        // rest goes as the device's tasks see it.
+        while dev.drain().is_some_and(|n| n > 0) {}
+        dev.reap();
+    }
+    if !dev.retired.borrow().is_empty() {
+        dev.run();
+    }
     let taken = dev.sessions.borrow().len() + dev.retired.borrow().len();
     if taken >= MAX_SESSIONS || side.promised.get() + SESSION_RECVS > SRQ_RECVS {
         return None;
@@ -1821,10 +2107,14 @@ pub fn prepare(
         reading: Cell::new(0),
         moved: Cell::new((0, 0)),
         lent: RefCell::new(VecDeque::new()),
-        landing: RefCell::new(HashMap::new()),
-        targets: RefCell::new(HashMap::new()),
+        landing: RefCell::new(Numbers::default()),
+        targets: RefCell::new(Numbers::default()),
+        unbinding: RefCell::new(VecDeque::new()),
+        freeing: Cell::new(0),
+        tx_quiet: Cell::new(0),
         dead: RefCell::new(None),
         live: Cell::new(false),
+        armed: Cell::new(false),
         reader: Cell::new(None),
         writer: Cell::new(None),
     });
@@ -1884,6 +2174,8 @@ pub fn connect(p: Pending, peer: &Params) -> Result<Verbs, RpcError> {
         | sys::IBV_QP_RQ_PSN
         | sys::IBV_QP_MAX_DEST_RD_ATOMIC
         | sys::IBV_QP_MIN_RNR_TIMER;
+    // From here it may take receives from the shared queue.
+    s.armed.set(true);
     s.modify(&mut a, mask, "RTR")?;
     // SAFETY: as above.
     let mut a: sys::ibv_qp_attr = unsafe { std::mem::zeroed() };
@@ -1980,30 +2272,40 @@ impl Verbs {
     async fn lend(&self, tail: &[u8]) -> Result<Vec<Desc>, RpcError> {
         let s = &self.0;
         let pieces = tail.len().div_ceil(BULK);
-        if pieces > MAX_DESCS {
+        if pieces > MAX_DESCS || !s.side.lends() {
             return Ok(Vec::new());
         }
+        // This session's buffers lent or on their way back.
+        let out = |s: &Inner| s.lent.borrow().len() + s.freeing.get();
         loop {
             if s.lent.borrow().len() + pieces <= RD_ATOMIC && s.side.bulk.spare() >= pieces {
                 break;
             }
-            if s.lent.borrow().is_empty() {
+            let before = out(s);
+            if before == 0 {
                 return Ok(Vec::new());
             }
-            // The answerer's word that it read some wakes the writer.
-            let before = s.lent.borrow().len();
-            self.until(|s| s.lent.borrow().len() < before).await?;
+            // One coming free (its window closed) wakes the writer.
+            self.until(|s| out(s) < before).await?;
         }
         let mut descs = Vec::with_capacity(pieces);
-        for piece in tail.chunks(BULK) {
-            let i = s.side.bulk.take().expect("counted above");
+        let slots: Vec<u32> = (0..pieces)
+            .map(|_| s.side.bulk.take().expect("counted above"))
+            .collect();
+        // Lent from here: a session that breaks gives them back with
+        // the rest.
+        s.lent.borrow_mut().extend(&slots);
+        for (piece, i) in tail.chunks(BULK).zip(slots) {
+            self.until(|s| s.room()).await?;
             // SAFETY: bulk buffer `i` is this session's alone until the
             // answerer said it read it; a piece is at most a buffer.
             unsafe {
                 std::ptr::copy_nonoverlapping(piece.as_ptr(), s.side.bulk.at(i), piece.len())
             };
-            s.lent.borrow_mut().push_back(i);
-            descs.push(s.side.bulk.desc(i, piece.len()));
+            match s.bind(i, piece.len(), false) {
+                Some(d) => descs.push(d),
+                None => return Err(s.broken().unwrap_or(RpcError::Closed)),
+            }
         }
         Ok(descs)
     }
@@ -2102,6 +2404,7 @@ impl Verbs {
         let pieces = f.expect.div_ceil(BULK);
         if s.bulk
             && s.caller
+            && s.side.lends()
             && f.expect + HEADER_LEN + MIN_CHUNK > room
             && pieces <= MAX_DESCS
             && s.side.bulk.spare() >= pieces
@@ -2110,15 +2413,17 @@ impl Verbs {
             let slots: Vec<u32> = (0..pieces)
                 .map(|_| s.side.bulk.take().expect("counted above"))
                 .collect();
-            landing = slots.iter().map(|i| s.side.bulk.desc(*i, BULK)).collect();
-            for i in s
-                .landing
-                .borrow_mut()
-                .insert(r, slots)
-                .into_iter()
-                .flatten()
-            {
-                s.side.bulk.give(i);
+            // Named from here: a session that breaks gives them back.
+            let before = s.landing.borrow_mut().insert(r, slots.clone());
+            for i in before.into_iter().flatten() {
+                s.unbind(i);
+            }
+            for i in slots {
+                self.until(|s| s.room()).await?;
+                match s.bind(i, BULK, true) {
+                    Some(d) => landing.push(d),
+                    None => return Err(s.broken().unwrap_or(RpcError::Closed)),
+                }
             }
         }
         let tail = if remote.is_empty() && !landed {
@@ -2289,15 +2594,25 @@ pub(crate) mod probe {
         (d.sessions.borrow().len(), d.retired.borrow().len())
     }
 
-    /// The name of the last buffer of a side's chunk buffers (which it
-    /// lends to nobody) or of its bulk buffers: what a peer would have to
-    /// know to reach it. The last, so no session of a test is using it.
+    /// The name of the last buffer of a side's chunk buffers or of its
+    /// bulk buffers, under the key of their registration: what a peer
+    /// would have to know to reach it as registered. The last, so no
+    /// session of a test is using it.
     pub(crate) fn buffer_of(dev: (&str, u8), answers: bool, bulk: bool) -> Option<Desc> {
         let d = Device::get(dev.0, dev.1)?;
         let s = d.side(answers)?;
         let slots = if bulk { &s.bulk } else { &s.tx };
         let last = if bulk { BULK_SLOTS } else { TX_SLOTS } as u32 - 1;
-        Some(slots.desc(last, 4096))
+        // SAFETY: the side's live registration.
+        let rkey = unsafe { (*slots.mr).rkey };
+        Some(slots.desc(last, 4096, rkey))
+    }
+
+    /// Whether a caller's side on `dev` lends through windows.
+    pub(crate) fn lends(dev: (&str, u8)) -> bool {
+        Device::get(dev.0, dev.1)
+            .and_then(|d| d.side(false))
+            .is_some_and(|s| s.lends())
     }
 
     /// Fills the buffer `at` names, on this host, with `byte`.
@@ -2330,6 +2645,26 @@ pub(crate) mod probe {
             a.ah_attr.sl
         }
 
+        /// A caller's end lends one of its bulk buffers to its answerer,
+        /// as for a payload of `len` bytes, filled with `byte`: its name
+        /// for the answerer. Given back when the session ends.
+        pub(crate) fn lend_raw(&self, len: usize, byte: u8) -> Option<Desc> {
+            let s = &self.0;
+            let slot = s.side.bulk.take()?;
+            s.lent.borrow_mut().push_back(slot);
+            fill(s.side.bulk.desc(slot, len, 0), byte);
+            s.bind(slot, len, false)
+        }
+
+        /// The caller's end is done with the buffer it lent first: its
+        /// window is closed, as when the answerer says it read it.
+        pub(crate) fn unlend_raw(&self) {
+            let s = &self.0;
+            if let Some(i) = s.lent.borrow_mut().pop_front() {
+                s.unbind(i);
+            }
+        }
+
         /// Tries what no session does: this end reading `from` itself
         /// (RDMA READ), into a bulk buffer of its side, zeroed first.
         /// The buffer's name, to look at what came. The session breaks
@@ -2337,7 +2672,7 @@ pub(crate) mod probe {
         pub(crate) fn read_raw(&self, from: Desc) -> Option<Desc> {
             let s = &self.0;
             let slot = s.side.bulk.take()?;
-            let into = s.side.bulk.desc(slot, from.len as usize);
+            let into = s.side.bulk.desc(slot, from.len as usize, 0);
             fill(into, 0);
             let to = (into.addr as *const u8, into.len as usize, s.side.bulk.lkey);
             s.post(
@@ -2357,7 +2692,7 @@ pub(crate) mod probe {
             let Some(slot) = s.side.bulk.take() else {
                 return false;
             };
-            let from = s.side.bulk.desc(slot, to.len as usize);
+            let from = s.side.bulk.desc(slot, to.len as usize, 0);
             fill(from, byte);
             let from = (from.addr as *const u8, from.len as usize, s.side.bulk.lkey);
             s.post(

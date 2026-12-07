@@ -1173,8 +1173,8 @@ pub fn status(
                 kind: n.kind.name().into(),
                 trusted: n.trusted,
                 matches: n.matches.clone(),
-                transports: n.transports.names().into(),
-                service_level: u32::from(n.service_level),
+                transports: Some(n.transports.names().into()),
+                service_level: Some(u32::from(n.service_level)),
                 ..Default::default()
             })
             .collect(),
@@ -2172,15 +2172,16 @@ impl ClusterService for Api {
         let name = net.map(|n| n.name.to_string()).unwrap_or_default();
         let target = match net {
             Some(n) if !req.remove => format!(
-                "network {name} {}{} transports {} service-level {} {}",
+                "network {name} {}{}{}{} {}",
                 n.kind,
                 if n.trusted { " trusted" } else { "" },
-                if n.transports.is_empty() {
-                    "tcp"
-                } else {
-                    n.transports
-                },
-                n.service_level,
+                n.transports
+                    .filter(|t| !t.is_empty())
+                    .map(|t| format!(" transports {t}"))
+                    .unwrap_or_default(),
+                n.service_level
+                    .map(|l| format!(" service-level {l}"))
+                    .unwrap_or_default(),
                 n.matches
             ),
             _ => format!("network {name} remove"),
@@ -2195,24 +2196,29 @@ impl ClusterService for Api {
                 "a network's name is 1 to 32 lowercase letters, digits and dashes, not {name:?}"
             )));
         }
-        let def = match net {
-            Some(n) if !req.remove => Some(
-                hyperstor_map::NetworkDef::parse(n.kind, n.trusted, n.matches)
-                    .and_then(|d| {
-                        let transports = if n.transports.is_empty() {
-                            "tcp"
-                        } else {
-                            n.transports
-                        };
-                        d.carried_by(transports, n.service_level)
-                    })
-                    .map_err(invalid)?,
+        // What isn't named of how its sessions go stays as it is: the
+        // map service fills it in from the network it has.
+        let (def, carriage) = match net {
+            Some(n) if !req.remove => (
+                Some(
+                    hyperstor_map::NetworkDef::parse(n.kind, n.trusted, n.matches)
+                        .map_err(invalid)?,
+                ),
+                crate::Carriage {
+                    transports: n.transports.filter(|t| !t.is_empty()).map(str::to_string),
+                    service_level: n.service_level,
+                },
             ),
-            _ => None,
+            _ => (None, crate::Carriage::default()),
         };
         let (reply, rx) = oneshot();
         self.tx
-            .send(Admin::SetNetwork { name, def, reply })
+            .send(Admin::SetNetwork {
+                name,
+                def,
+                carriage,
+                reply,
+            })
             .map_err(|_| ConnectError::unavailable("map service stopped"))?;
         let r = rx.recv().await;
         audit(

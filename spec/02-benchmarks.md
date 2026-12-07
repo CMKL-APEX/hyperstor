@@ -3859,3 +3859,70 @@ the map service.
   the wire's rate in two runs of five, which we did not chase on
   virtual machines: the numbers, and above all the large transfers, are
   to be taken on bare metal with NVMe.
+
+## 2026-12-07: HS6 on bare metal: queue pairs of #560 against #514's (I523–I525)
+
+The guests' numbers above, taken again on the hosts themselves, with
+#514's transport (main at 72b984be) beside this branch, after the review
+changes of I523–I525 (windows per lent buffer, a completion asked for
+every eighth chunk send, no timer on the poller's wait).
+
+- **Hosts:** prism2 (node 0, the map service on CPUs 56–57, the client
+  on CPU 54) and prism1 (node 1); `hyperstord --cpus 52` on each.
+  ConnectX-6, InfiniBand HDR 200 Gb/s through one switch; prism2's port
+  was a card otherwise passed through to guests, bound to `mlx5_core` for
+  the run. A scratch cluster, not the pilot's.
+- **Storage:** an 8 GiB file in `/dev/shm` on each node, as in the guests
+  (prism1's disk is shared with other work and capped 1 MiB writes in a
+  first run). Pool 1: two copies (`min 1`), 64 PGs, 4 MiB chunks,
+  failure domain host.
+- **Command:** `HS_BENCH_CPUS=54 HS_BENCH_SECS=10 hyperstor-bench remote
+  MAP`. #560: `network ibnet both trusted transports tcp|tcp,ib subnet
+  IB/LEN` in the cluster file; #514: no network, `HS_RDMA=1` or none.
+- **Method:** three rounds of the four, in a different order each round;
+  medians. Queue pairs in RTS during each run (`rdma res show qp`): 10 on
+  prism2 and 23 on prism1 in every RDMA run, 5 and 20 (those of other
+  work) in every TCP one.
+- **Plain verbs** between the two ports at 1 MiB (`ib_write_bw` and
+  `ib_read_bw -s 1048576 -D 8 -F`): 191 and 196 Gb/s. The half rate seen
+  between the guests was theirs.
+
+| Test (ops/s) | main TCP | #514 RDMA | #560 TCP | #560 `tcp,ib` | #560 vs #514 | #560: ib vs tcp | client CPU µs/op, #514 → #560 |
+|---|---|---|---|---|---|---|---|
+| 4 KiB random writes, QD1 | 4,818 | 8,816 | 4,718 | 8,553 | −3% | +81% | 16.2 → 17.5 |
+| 4 KiB random writes, QD32 | 16,474 | 46,817 | 16,428 | 44,774 | −4% | +173% | 7.1 → 9.2 |
+| 4 KiB random reads, QD1 | 11,448 | 18,974 | 11,991 | 18,776 | −1% | +57% | 16.7 → 17.1 |
+| 4 KiB random reads, QD32 | 38,743 | 100,325 | 38,776 | 96,915 | −3% | +150% | 7.1 → 8.2 |
+| 1 MiB writes, QD4 | 960 | 1,130 | 956 | 1,110 | −2% | +16% | 353 → 297 |
+| 1 MiB reads, QD1 | 1,008 | 1,490 | 1,023 | 1,364 | −8% | +33% | 227 → 194 |
+| 1 MiB reads, QD2 | 1,468 | 2,143 | 1,488 | 1,923 | −10% | +29% | 234 → 205 |
+| 1 MiB reads, QD4 | 2,030 | 2,381 | 2,019 | 2,266 | −5% | +12% | 279 → 260 |
+
+Latency, p50/p99 µs, #514 → #560: 4 KiB writes QD1 85/516 → 88/521,
+QD32 551/1,422 → 576/1,463; 4 KiB reads QD1 46/338 → 47/424, QD32
+274/1,477 → 289/1,571; 1 MiB writes QD4 3,408/6,910 → 3,525/6,864;
+1 MiB reads QD1 615/1,048 → 677/1,142, QD4 1,395/3,671 → 1,555/3,908.
+
+**Findings.**
+
+1. Against TCP on the same port, #560's queue pairs give +57% to +173%
+   at 4 KiB and +12% to +33% at 1 MiB, on bare metal as in the guests.
+2. Before the review changes, the client's CPU per 4 KiB write at QD1
+   was 31.2 µs against #514's 15.9: a completion asked for on every send
+   that held a chunk buffer woke the reactor once more a request, and the
+   poller's one-second timer was armed and cancelled on every wait
+   (io_uring timeout and cancel paths in the profile; 4.2 `io_uring_enter`
+   a write against 3.2). With a completion every eighth such send and no
+   timer, it is 17.5 µs.
+3. Small operations are within 1% to 4% of #514 in operations, with 2%
+   to 30% more client CPU an operation (most at QD32, where its window of
+   8 chunks a session, against #514's 96, grants credit back in more
+   chunks). A window of 16 took QD32 writes to 8.0 µs, for 97 sessions a
+   side instead of 157; left at 8.
+4. 1 MiB reads are 5% to 10% slower than #514's chunks, with 7% to 15%
+   less client CPU: the answer lands by RDMA WRITE in a bulk buffer, is
+   copied into a vector, then into the caller's buffer, and each read
+   binds and invalidates a window. 1 MiB writes are within 2%.
+5. The guests' 1.1 GiB/s at 1 MiB is about 2.4 GB/s here; plain verbs
+   carry 24 GB/s, so the copies and the client's one reactor are the
+   limit, not the link.

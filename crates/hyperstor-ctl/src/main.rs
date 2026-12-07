@@ -3004,8 +3004,9 @@ where
                         kind: a.kind.clone().unwrap_or_default(),
                         trusted: a.trusted,
                         matches: a.matches.clone().unwrap_or_default(),
-                        transports: a.transports.clone().unwrap_or_default(),
-                        service_level: a.service_level.unwrap_or(0),
+                        // Unnamed: as the network has them.
+                        transports: a.transports.clone(),
+                        service_level: a.service_level,
                         ..Default::default()
                     }
                     .into(),

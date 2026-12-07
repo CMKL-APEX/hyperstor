@@ -578,11 +578,14 @@ mod tests {
 
     /// What an answerer registers can't be reached from the other end
     /// (D13), whatever the other end knows of it, and of a caller's
-    /// memory only what it lends: a read or a write of anything else is
-    /// refused by the other end's device and breaks the session that
-    /// tried, the buffer aimed at isn't written and none of its bytes
-    /// come out. What a caller lends is read and written by its answerer,
-    /// which is how large payloads go.
+    /// memory only what it lends, to the session it lends it to: a read or
+    /// a write of anything else is refused by the other end's device and
+    /// breaks the session that tried, the buffer aimed at isn't written
+    /// and none of its bytes come out. That includes a caller's bulk
+    /// buffers under the key of their registration, a lent buffer from
+    /// another session's answerer that learnt its name, a write of a
+    /// buffer lent to be read, and a lent buffer once the caller is done
+    /// with it.
     #[test]
     fn an_answerers_memory_cannot_be_reached_from_the_other_end() {
         block_on(async {
@@ -625,6 +628,9 @@ mod tests {
                 // What this host lends when it calls, through a queue
                 // pair it answers with.
                 (true, false, true),
+                // A caller's bulk buffers as registered, from its own
+                // answerer's end: reachable only through a window.
+                (false, false, true),
                 // A caller's buffers it doesn't lend, from the answerer's
                 // end, through the queue pair that does take its reads.
                 (false, false, false),
@@ -652,20 +658,79 @@ mod tests {
                     }
                 }
             }
-            // The one way in: what a caller lends, from its answerer.
+            if !probe::lends(dev) {
+                return eprintln!("skipped the windows: the device has none");
+            }
+            // The one way in: what a caller lends, read by its answerer.
             let (a, b) = verbs_pair().await.expect("a port");
-            let target = probe::buffer_of(dev, false, true).expect("the side");
-            probe::fill(target, 0x5a);
-            let into = verbs_of(&b).read_raw(target).expect("posted");
+            let lent = verbs_of(&a).lend_raw(4096, 0x5a).expect("a window");
+            let into = verbs_of(&b).read_raw(lent).expect("posted");
             hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
             assert!(
                 probe::holds(into, 0x5a),
                 "the answerer reads what the caller lends"
             );
-            assert!(verbs_of(&b).write_raw(target, 0xee));
-            hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
-            assert!(probe::holds(target, 0xee), "and writes it");
             assert_eq!((verbs_of(&a).error(), verbs_of(&b).error()), (None, None));
+            // Not from another session's answerer, key and all.
+            let (_a2, b2) = verbs_pair().await.expect("a port");
+            let into2 = verbs_of(&b2).read_raw(lent).expect("posted");
+            let why = refused(verbs_of(&b2)).await;
+            assert!(refusal(&why), "another session: {why}");
+            assert!(
+                probe::holds(into2, 0),
+                "another session: its bytes came out"
+            );
+            // Not once the caller is done with it.
+            verbs_of(&a).unlend_raw();
+            hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+            let into3 = verbs_of(&b).read_raw(lent).expect("posted");
+            let why = refused(verbs_of(&b)).await;
+            assert!(refusal(&why), "given back: {why}");
+            assert!(probe::holds(into3, 0), "given back: its bytes came out");
+            // And a buffer lent to be read isn't written.
+            let (a3, b3) = verbs_pair().await.expect("a port");
+            let lent3 = verbs_of(&a3).lend_raw(4096, 0x5a).expect("a window");
+            assert!(verbs_of(&b3).write_raw(lent3, 0xee));
+            let why = refused(verbs_of(&b3)).await;
+            assert!(refusal(&why), "a write of what was lent to be read: {why}");
+            assert!(
+                probe::holds(lent3, 0x5a),
+                "a buffer lent to be read was written"
+            );
+        });
+    }
+
+    /// Queue pairs made for sessions that never moved (the other end
+    /// refused, or never answered) don't pile up: more of them than a
+    /// device takes sessions, one after another on a reactor with no
+    /// session there, and a session still moves, and nothing is held
+    /// once it is gone.
+    #[test]
+    fn queue_pairs_of_refused_moves_are_let_go() {
+        block_on(async {
+            let _port = probe::PORT.lock();
+            let Some((name, port)) = verbs::any_device() else {
+                return eprintln!("{NO_PORT}");
+            };
+            let dev = (name.as_str(), port);
+            verbs::set_enabled(true);
+            verbs::use_device(Some((&name, port)));
+            settled(dev).await;
+            let l = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = l.local_addr().unwrap();
+            let far = spawn(async move { l.accept().await.unwrap().0 });
+            let near = Rc::new(TcpStream::connect(addr).await.unwrap());
+            let _far = far.await;
+            for n in 0..2 * verbs::MAX_SESSIONS {
+                let made = verbs::prepare(&near, false, true, verbs::Class::default());
+                assert!(made.is_some(), "refused move {n}: no queue pair made");
+                drop(made);
+            }
+            let (a, b) = verbs_pair().await.expect("a session moves after them");
+            drop((a, b));
+            settled(dev).await;
+            assert_eq!(probe::side(dev, false), Some(probe::IDLE));
+            assert_eq!(probe::side(dev, true), Some(probe::IDLE));
         });
     }
 
