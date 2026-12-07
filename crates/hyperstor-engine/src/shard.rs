@@ -830,7 +830,7 @@ pub struct Shard {
     /// the next round, before the superblock that names them, and kept
     /// even when the checkpoint is abandoned, since the pages' cache has
     /// let them go.
-    staged_tree: Vec<(u64, AlignedBuf)>,
+    staged_tree: Vec<(u64, WriteBuf)>,
     /// A checkpoint ready to be named.
     sealing: Option<Seal>,
     salt: u32,
@@ -2835,9 +2835,13 @@ impl Shard {
         // checkpoint the round completes names it.
         let mut io: Vec<(u64, WriteBuf)> = std::mem::take(&mut self.staged)
             .into_iter()
-            .chain(std::mem::take(&mut self.staged_tree))
-            .chain(std::mem::take(&mut self.staged_ckpt))
             .map(|(at, b)| (at, b.into()))
+            .chain(std::mem::take(&mut self.staged_tree))
+            .chain(
+                std::mem::take(&mut self.staged_ckpt)
+                    .into_iter()
+                    .map(|(at, b)| (at, b.into())),
+            )
             .collect();
         let seal = self.sealing.take();
         if count == 0 {
@@ -3275,10 +3279,14 @@ impl Shard {
     /// a flush. A failure poisons the shard.
     fn write_staged(&mut self) -> Result<(), EngineError> {
         let mut writes = std::mem::take(&mut self.staged);
-        writes.append(&mut self.staged_tree);
         writes.append(&mut self.staged_ckpt);
+        let tree = std::mem::take(&mut self.staged_tree);
         let seal = self.sealing.take();
-        let io: Vec<(u64, &[u8])> = writes.iter().map(|(o, b)| (*o, &b[..])).collect();
+        let io: Vec<(u64, &[u8])> = writes
+            .iter()
+            .map(|(o, b)| (*o, &b[..]))
+            .chain(tree.iter().map(|(o, b)| (*o, &b[..])))
+            .collect();
         let mut r = if io.is_empty() {
             Ok(())
         } else {

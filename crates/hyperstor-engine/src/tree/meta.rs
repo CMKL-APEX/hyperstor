@@ -868,7 +868,7 @@ impl MetaTree {
 
     /// Ends a checkpoint interval without writing (D444): the root to
     /// record and the pages to write before it is.
-    pub fn stage(&mut self) -> (MetaRoot, Vec<(u64, crate::AlignedBuf)>) {
+    pub fn stage(&mut self) -> (MetaRoot, Vec<(u64, crate::WriteBuf)>) {
         self.seal_tree();
         let w = self.cow.stage();
         (self.root(), w)
