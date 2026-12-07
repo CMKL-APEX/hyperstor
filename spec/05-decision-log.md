@@ -2181,7 +2181,7 @@ copied in slices across rounds; C, staging buffers only.
 |---|---|---|---|
 | 396 | A (recommended): checkpoints of tens of ms, protocol unchanged, more frequent checkpoints under heavy writes; B: same checkpoints as now, every round bounded, crash-critical changes and format 6's checksums sealed in slices; C: 6× cheaper, unbounded | A, after the format-6 conversions | D460 |
 
-## Reading the on-device index off the reactor (2026-12-07, open)
+## Reading the on-device index off the reactor (2026-12-07)
 
 Asked after the pilot's format-6 conversions (I530, I531): a page the
 index's cache doesn't hold is read in the reactor's own call, one at a
@@ -2190,5 +2190,7 @@ resumable operations before deciding (33-index-io.md §36, hyperstor#571).
 
 | # | Point | Answer | Result |
 |---|---|---|---|
-| 397 | A, prefetch then run (prediction, batched reads, a counted fallback, no tree rewrite); B1, restart a call on a miss (exact for read-only calls, commits need planning in two phases); B2, an async engine (complete, rewrites the trees and makes calls interleave); or the hybrid (recommended): B1 for read-only calls, A for commits | open | |
+| 397 | A, prefetch then run (prediction, batched reads, a counted fallback, no tree rewrite); B1, restart a call on a miss (exact for read-only calls, commits need planning in two phases); B2, an async engine (complete, rewrites the trees and makes calls interleave); or the hybrid (recommended): B1 for read-only calls, A for commits | the hybrid | D462 |
+| 399 | Commits: prefetch each list's leaves (recommended), plan in two phases, or leave them synchronous; and allocation's bitmap pages: a counted fallback, predicted from the allocator, or kept cached (recommended) | prefetch; bitmap kept cached | D463 |
+| 400 | Pages read ahead: pinned up to a cap (recommended) or not; walks' read-ahead fixed and tunable (recommended), adaptive, or none; index reads on the reactor's ring with a cap per walk (recommended) or a ring or priority of their own; counters and a benchmark first (recommended) or build at once | as recommended | D464 |
 

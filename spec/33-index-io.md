@@ -3,10 +3,11 @@
 Part of the hyperstor design. Section numbers are global across the
 design documents (see [README.md](README.md)).
 
-**Status: proposal, open for the owner's choice** (hyperstor#571;
-05-decision-log.md point 397). It compares two ways to stop the
-on-device index's page reads from holding a reactor, prefetching and
-resumable operations, and a hybrid of them.
+**Status: designed; the hybrid chosen (D462–D464, settled 2026-12-07;
+05-decision-log.md points 397, 399 and 400; hyperstor#571); R0 next.**
+It compares two ways to stop the on-device index's page reads from
+holding a reactor, prefetching and resumable operations, and a hybrid
+of them.
 
 ## 36. Index page reads without blocking a reactor
 
@@ -144,7 +145,7 @@ engine's calls become `async`.
 | Risk | low: reads only, with a fallback | low for reads; medium for commits | high |
 | Work | moderate, path by path | small for reads; large for commits | largest |
 
-### 36.6 Recommendation: B1 for read-only calls, A for commits
+### 36.6 The choice: B1 for read-only calls, A for commits (D462)
 
 - **Read-only calls (B1):** client reads, `Digests`, `Holds`, scrub's
   comparison, backfill's digests and leaf sizing restart on a miss,
@@ -178,7 +179,24 @@ engine's calls become `async`.
   gain batching can give. To be measured with fio on each pilot host's
   data drives.
 
-### 36.8 Stages (if the hybrid is chosen)
+### 36.8 Details (D463, D464)
+
+- **Commits' pages (D463):** each queued list's leaves and paths are
+  prefetched before `commit_begin`. The free-space bitmap's pages are
+  kept cached always (pinned): one page per 127 MiB of device, about
+  28,000 pages (112 MiB) for a 3.5 TB drive. So allocation never
+  misses one. Format 4's table pages aren't pinned (formats 3 to 5 are
+  deprecated, D461). A page missed anyway is read synchronously, and
+  counted. Planning is not split in two unless the counters show a need.
+- **Pages read ahead of a call (D464):**
+  - they are pinned until the call has run, up to a cap per device;
+    past it the call goes on, and counts its fallbacks;
+  - walks read a fixed, tunable number of leaves ahead, sized from G76;
+  - index reads go through the reactor's own io_uring, with a cap on
+    the reads one walk has in flight. A separate ring or a priority
+    comes only if measurements show index reads delaying client I/O.
+
+### 36.9 Stages
 
 | Stage | What |
 |---|---|
