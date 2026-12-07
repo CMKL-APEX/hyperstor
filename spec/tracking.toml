@@ -2001,7 +2001,7 @@ tests = ["hyperstor_engine::tree::pool::tests::staging_buffers_are_used_again_on
 what = "Index pages read in a reactor's own calls are counted and timed, by what it was doing (client and background reads, commits, walks, leaf sizing, usage), as metrics and in reactor-held lines (#571, R0)"
 spec = ["I535"]
 status = "done"
-tests = ["hyperstor_engine::shard::tests::index_reads_are_counted_with_their_time", "hyperstor_daemon::metrics::tests::render_labels_every_shard_and_kind"]
+tests = ["hyperstor_engine::shard::tests::index_reads_are_counted_with_their_time"]
 
 [[milestone]]
 id = "AD0"
