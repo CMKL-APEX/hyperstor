@@ -508,8 +508,11 @@ is designed, not built; the measurements behind each choice are in
   D454). Pages are cached in frames found through a
   page table (page number to frame); inner nodes stay resident and
   leaves and CRC pages are evicted by use, within a memory budget per
-  device. Opening a shard reads its superblock and root; log replay
-  then reads the pages its records touch.
+  device. A checkpoint starts early when a tree's changed pages fill
+  half its share, or number 8,192 (D460), and copies them for writing
+  into a staging buffer it keeps for the next one. Opening a shard
+  reads its superblock and root; log replay then reads the pages its
+  records touch.
 - **Free space** (D412): bitmap pages, a bit per 4 KiB block, written
   copy-on-write at each checkpoint. At open they are read and the
   in-memory tree of free extents built from them (§7.4), with no walk

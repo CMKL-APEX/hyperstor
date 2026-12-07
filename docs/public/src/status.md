@@ -120,6 +120,7 @@ covered by tests that run on every change.
 | VMs boot from volumes under Cloud Hypervisor and QEMU | Done |
 | Reactors per NUMA node: a disk on its guest's node's reactor, its connection and lease moved there | In progress |
 | Adaptive polling: a disk attached with `poll` has its queues polled while busy and for a window after, its reactor spinning | Done |
+| A reactor pass runs tasks for at most 10 ms before collecting completions, and the tasks completions woke run first in the next pass | Done |
 | Zero copy from guest memory | Planned |
 | A restarted service keeps its leases; hypervisors reconnect, and requests in flight run again | Done |
 | Only root, the service's user and those allowed (`--allow-uid`) connect to a volume's socket; the state file is never readable by others | Done |
@@ -283,7 +284,6 @@ covered by tests that run on every change.
 | T2: `mgmt` certificates refused on the data path once glidex passes `--identity` | Planned |
 | T3: sessions encrypted on networks not marked trusted, behind a cluster switch (map format 25): either end asks (`StartTlsOffer`, protocol version 12), and the rustls session moves to kernel TLS; plaintext connections from before are made again | Done |
 | Post-quantum key exchange: every TLS connection (cluster API, map service, data path, mgmt, S3) agrees its keys by hybrid X25519 + ML-KEM-768 on rustls' aws-lc-rs provider, X25519 with older peers | Done |
-| T3: the installer loads the kernel's `tls` module and checks it (`ktls`); `--encrypt on` refused until every node that is up keeps an encrypted session (D414, I463); G69's cost is measured (I462) | Done |
 
 ## HS21: Kubernetes CSI driver
 
@@ -306,8 +306,11 @@ covered by tests that run on every change.
 | X3: metadata trees for key-value tables and attributes, with variable-length keys | Done |
 | X4: a memory budget with eviction, the head map for long version chains, and the pilot's devices converted | In progress |
 | Format 6: every link to an index page carries the page's checksum (a Merkle tree): block-map and metadata trees, the bitmap's radix pages and overflow chains; the device flag and superblock; deep scrub of the index; the conversion from formats 3 to 5 | Done |
+| A device that fails for want of index pages logs what the round drew from the trees' page reserve: at its start, after its checkpoint step, and per list (op kinds, bytes, estimate) | Done |
+| T3: the installer loads the kernel's `tls` module and checks it (`ktls`); `--encrypt on` refused until every node that is up keeps an encrypted session (D414, I463); G69's cost is measured (I462) | Done |
 | Leaf sizing (D408's gauges) stops a slice once it has held the reactor 5 ms, so a device with a cold on-device index isn't held past its peers' ping deadline | Done |
 | Backfill backs off after a failure (200 ms doubling to 30 s) and runs at most 8 at once to a target; a device answers at most 4 light Digests and Holds at once, and one that waited past the caller's deadline is answered Busy | Done |
+| An index checkpoint stages at most about 8,192 dirty pages a tree, copied into a staging buffer used again (D460) | Done |
 
 ## AD0: Administration API, identities and CLI
 

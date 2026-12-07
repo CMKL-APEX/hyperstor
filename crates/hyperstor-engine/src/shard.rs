@@ -87,6 +87,48 @@ impl crate::tree::cow::PageAlloc for TreePages {
     }
 }
 
+/// What a round drew from the trees' page reserve (I529).
+#[derive(Default)]
+struct RoundNote {
+    reserve_at_start: usize,
+    reserve_after_checkpoint: usize,
+    checkpointed: bool,
+    /// Each list planned: what it is, and the reserve before and after.
+    lists: Vec<(String, usize, usize)>,
+}
+
+/// A list's ops by kind, with their bytes, and its estimate of the
+/// trees' bytes: for a failure's log line.
+fn list_summary(list: &OpList, tree_bytes: u64) -> String {
+    let mut kinds: BTreeMap<&'static str, (u32, u64)> = BTreeMap::new();
+    for op in &list.ops {
+        let (k, b) = match op {
+            Op::AssertRevision(_) | Op::AssertExists | Op::AssertAbsent => ("assert", 0),
+            Op::Touch => ("touch", 0),
+            Op::Write { data, .. } => ("write", data.len() as u64),
+            Op::Zero { .. } => ("zero", 0),
+            Op::Truncate(_) => ("truncate", 0),
+            Op::SetAttr(k, v) => ("setattr", (k.len() + v.len()) as u64),
+            Op::RmAttr(_) => ("rmattr", 0),
+            Op::KvPut(k, v) => ("kvput", (k.len() + v.len()) as u64),
+            Op::KvDel(_) => ("kvdel", 0),
+            Op::KvDelRange(..) => ("kvdelrange", 0),
+            Op::Delete => ("delete", 0),
+            Op::Absorb(_) => ("absorb", 0),
+            Op::Take(_) => ("take", 0),
+        };
+        let e = kinds.entry(k).or_default();
+        e.0 += 1;
+        e.1 += b;
+    }
+    let mut out: Vec<String> = kinds
+        .iter()
+        .map(|(k, (n, b))| format!("{k} x{n} {b} B"))
+        .collect();
+    out.push(format!("est {tree_bytes} B"));
+    out.join(", ")
+}
+
 const SUPER_MAGIC3: u64 = 0x4853_5348_5244_3033; // "HSSHRD03"
 /// A shard whose object metadata is in its metadata tree too (HS22 X3,
 /// D439): the superblock also names that tree's root.
@@ -760,6 +802,12 @@ pub struct Shard {
     /// round, and given back what checkpoints free.
     tree: Option<crate::tree::SharedTree>,
     tree_pages: std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+    /// What the round being planned drew from `tree_pages`, to say why
+    /// when the trees run out of pages in it (I529).
+    round_note: RoundNote,
+    /// Why the shard failed, where more is known than the error: the
+    /// round's draws on the trees' pages when they ran out (I529).
+    failure_note: Option<String>,
     /// The metadata tree, on a device with metadata trees (X3, D439).
     meta: Option<crate::tree::SharedMeta>,
     /// Bytes the trees' page caches may hold (D442): three quarters for
@@ -782,7 +830,7 @@ pub struct Shard {
     /// the next round, before the superblock that names them, and kept
     /// even when the checkpoint is abandoned, since the pages' cache has
     /// let them go.
-    staged_tree: Vec<(u64, AlignedBuf)>,
+    staged_tree: Vec<(u64, WriteBuf)>,
     /// A checkpoint ready to be named.
     sealing: Option<Seal>,
     salt: u32,
@@ -1207,6 +1255,8 @@ impl Shard {
             open_times: OpenTimes::default(),
             tree: None,
             tree_pages: Default::default(),
+            round_note: RoundNote::default(),
+            failure_note: None,
             meta: None,
             index_cache: INDEX_CACHE,
         };
@@ -2088,6 +2138,39 @@ impl Shard {
         }
     }
 
+    /// The round's draws on the trees' pages, for a failure's log line.
+    fn round_note_text(&self) -> String {
+        let n = &self.round_note;
+        let dirty = |c: Option<(crate::tree::pool::PoolStats, usize, usize)>| {
+            c.map_or("-".to_string(), |(_, cached, dirty)| {
+                format!("{dirty} of {cached}")
+            })
+        };
+        let mut out = format!(
+            "the trees' pages ran out: reserve {} at the round's start, {} after its checkpoint step ({}), target {}; dirty pages: block map {}, metadata {}; {} blocks free",
+            n.reserve_at_start,
+            n.reserve_after_checkpoint,
+            if n.checkpointed {
+                "a checkpoint began or ended"
+            } else {
+                "no checkpoint"
+            },
+            self.tree_reserve(),
+            dirty(self.tree.as_ref().map(|t| t.get().cache())),
+            dirty(self.meta.as_ref().map(|m| m.get().cache())),
+            self.alloc.free_blocks(),
+        );
+        for (what, before, after) in &n.lists {
+            out.push_str(&format!("; list [{what}]: reserve {before} -> {after}"));
+        }
+        out
+    }
+
+    /// Why the shard failed, where more is known than its error (I529).
+    pub fn failure_note(&self) -> Option<&str> {
+        self.failure_note.as_deref()
+    }
+
     fn read_extents(&self, runs: &[(u64, u64)], len: u64) -> Result<AlignedBuf, EngineError> {
         let nblocks: u64 = runs.iter().map(|r| r.1).sum();
         if len > nblocks * BLOCK as u64 {
@@ -2529,6 +2612,10 @@ impl Shard {
                 return Err(e);
             }
         }
+        self.round_note = RoundNote {
+            reserve_at_start: self.tree_pages.borrow().len(),
+            ..RoundNote::default()
+        };
         match self
             .commit_round(lists)
             .and_then(|r| self.tree_error().map(|()| r))
@@ -2538,6 +2625,9 @@ impl Shard {
                 Ok(r)
             }
             Err(e) => {
+                if matches!(e, EngineError::NoSpace) {
+                    self.failure_note = Some(self.round_note_text());
+                }
                 self.poisoned = true;
                 Err(e)
             }
@@ -2615,6 +2705,7 @@ impl Shard {
         // used, write a slice of it each round, and finish it at once if
         // the log reaches three quarters first.
         let used = self.tail_lsn - self.head_lsn;
+        let (checkpoints_before, fuzzy_before) = (self.checkpoints, self.fuzzy.is_some());
         let can = !self.ckpt_stalled || self.alloc.free_blocks() >= self.checkpoint_reserve();
         let r = if !can {
             Ok(())
@@ -2640,6 +2731,9 @@ impl Shard {
         } else {
             Ok(())
         };
+        self.round_note.reserve_after_checkpoint = self.tree_pages.borrow().len();
+        self.round_note.checkpointed =
+            self.checkpoints != checkpoints_before || self.fuzzy.is_some() != fuzzy_before;
         match r {
             Err(EngineError::NoSpace) => self.abandon_checkpoint(),
             r => r?,
@@ -2711,8 +2805,16 @@ impl Shard {
                 Err(e) => return Err(e),
             }
             let list = lists.pop_front().unwrap();
+            let before = self.tree_pages.borrow().len();
+            let summary = list_summary(&list, self.tree_bytes(&list));
             let mut others = Vec::new();
-            match self.plan(list, &mut fx, &mut writes, &mut others) {
+            let planned = self.plan(list, &mut fx, &mut writes, &mut others);
+            if self.round_note.lists.len() < 16 {
+                self.round_note
+                    .lists
+                    .push((summary, before, self.tree_pages.borrow().len()));
+            }
+            match planned {
                 Ok((rl, c)) => {
                     // Other objects a list changed (`Absorb`), in the same
                     // record, so the change is atomic.
@@ -2733,9 +2835,13 @@ impl Shard {
         // checkpoint the round completes names it.
         let mut io: Vec<(u64, WriteBuf)> = std::mem::take(&mut self.staged)
             .into_iter()
-            .chain(std::mem::take(&mut self.staged_tree))
-            .chain(std::mem::take(&mut self.staged_ckpt))
             .map(|(at, b)| (at, b.into()))
+            .chain(std::mem::take(&mut self.staged_tree))
+            .chain(
+                std::mem::take(&mut self.staged_ckpt)
+                    .into_iter()
+                    .map(|(at, b)| (at, b.into())),
+            )
             .collect();
         let seal = self.sealing.take();
         if count == 0 {
@@ -3173,10 +3279,14 @@ impl Shard {
     /// a flush. A failure poisons the shard.
     fn write_staged(&mut self) -> Result<(), EngineError> {
         let mut writes = std::mem::take(&mut self.staged);
-        writes.append(&mut self.staged_tree);
         writes.append(&mut self.staged_ckpt);
+        let tree = std::mem::take(&mut self.staged_tree);
         let seal = self.sealing.take();
-        let io: Vec<(u64, &[u8])> = writes.iter().map(|(o, b)| (*o, &b[..])).collect();
+        let io: Vec<(u64, &[u8])> = writes
+            .iter()
+            .map(|(o, b)| (*o, &b[..]))
+            .chain(tree.iter().map(|(o, b)| (*o, &b[..])))
+            .collect();
         let mut r = if io.is_empty() {
             Ok(())
         } else {
@@ -4831,6 +4941,46 @@ impl Fnv {
 
 #[cfg(test)]
 mod tests {
+
+    /// A round records each list it plans and the trees' pages it drew,
+    /// for the line a device logs if the pages run out (I529).
+    #[test]
+    fn a_round_records_its_draws_on_the_trees_pages() {
+        let d: Arc<dyn BlockDev> = Arc::new(MemDev::new(100_000 * BLOCK as u64));
+        crate::format(
+            &d,
+            &crate::DeviceConfig {
+                device_id: 7,
+                cluster_id: 9,
+                shards: 1,
+                log_blocks: None,
+                features: crate::Features::with_tree(),
+            },
+        )
+        .unwrap();
+        let mut sh = crate::open(&d).unwrap().1.pop().unwrap();
+        let k = ObjKey::new(1, 3, Namespace::Vol, b"o".to_vec(), 0);
+        sh.commit(vec![OpList {
+            key: k,
+            ops: vec![
+                Op::Write {
+                    off: 0,
+                    data: vec![1; 2 * BLOCK].into(),
+                    crcs: None,
+                },
+                Op::KvPut(b"a".to_vec(), b"bc".to_vec()),
+            ],
+        }])
+        .unwrap();
+        let note = sh.round_note_text();
+        assert!(
+            note.contains("list [kvput x1 3 B, write x1 8192 B, est 19 B]: reserve "),
+            "{note}"
+        );
+        let (_, at_start, after) = sh.round_note.lists[0];
+        assert!(after <= at_start, "a list only draws pages: {note}");
+        assert!(sh.failure_note().is_none());
+    }
     use super::*;
     use crate::dev::MemDev;
     use crate::types::Namespace;

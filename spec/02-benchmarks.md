@@ -3926,3 +3926,45 @@ QD32 551/1,422 → 576/1,463; 4 KiB reads QD1 46/338 → 47/424, QD32
 5. The guests' 1.1 GiB/s at 1 MiB is about 2.4 GB/s here; plain verbs
    carry 24 GB/s, so the copies and the client's one reactor are the
    limit, not the link.
+
+## 2026-12-07: An index checkpoint's commit, capped and staged (D460, I532)
+
+`cargo test --release -p hyperstor-engine --test engine
+checkpoint_commits_with_a_large_cache -- --ignored --nocapture`, on
+prism2 (development host, shared): format 6 on a memory device, a
+1 GiB index cache, 3 million objects with a key-value pair each, then
+60,000 commits of 4 random updates. Before: main at a3d860c9; after:
+the branch, each built in a target directory of its own.
+
+| | Commit p50 | Commit p99 | Commits that checkpointed | Their median | Their worst |
+|---|---|---|---|---|---|
+| Before (half the cache, a new buffer a page) | 102 µs | 151 µs | 8 | 141 ms | 204 ms |
+| After (8,192 pages, a buffer used again) | 120 µs | 191 µs | 51 | 37 ms | 47 ms |
+
+1. **A checkpoint's commit holds the reactor a quarter as long.** Of a
+   capped one, copying its 8,192 pages took about 5.5 ms (0.7 µs a
+   page, against 6.6 µs into new buffers) and sealing them bottom-up
+   for format 6's child checksums 16 to 24 ms, now the larger part.
+2. **Checkpoints come about six times as often** under this load, and
+   other commits' p99 rose by 40 µs: pages written by one checkpoint
+   are changed again in the next.
+
+## Reactor pass budget (I533), 2026-12-07
+
+`hyperstor-bench cluster mem 1` (3 nodes in one process, 1 reactor each, memory devices, size 3), on prism2, three runs each, base
+(main at the branch's base) and branch alternating, while other builds ran on the host. IOPS, mean of three:
+
+| Workload | Base | Pass budget |
+|---|---|---|
+| 4 KiB random writes, QD1 | 7,211 | 7,248 |
+| 4 KiB random writes, QD32 | 22,416 | 22,743 |
+| 4 KiB random reads, QD1 | 17,200 | 17,644 |
+| 4 KiB random reads, QD32 | 50,940 | 50,801 |
+| 1 MiB writes, QD4 | 866 | 928 |
+| 1 MiB reads, QD1 | 1,304 | 1,289 |
+| 1 MiB reads, QD4 | 2,853 | 2,852 |
+
+No change past the runs' spread (1 MiB writes vary 704 to 963 on base alone). Two earlier versions of the change were slower and were
+dropped: running tasks woken by completions first in every pass (4 KiB QD32 writes about 18,500, 1 MiB QD4 writes about 650), and
+collecting the ready queue into a new vector each pass (4 KiB QD32 writes about 19,250 with the budget off).
+

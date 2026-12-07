@@ -138,7 +138,7 @@ impl Cow {
     /// changed pages to write, which a commit round makes durable before
     /// the superblock that records the new roots; [`Cow::durable`] once it
     /// is.
-    pub fn stage(&mut self) -> Vec<(u64, crate::AlignedBuf)> {
+    pub fn stage(&mut self) -> Vec<(u64, crate::WriteBuf)> {
         let w = self.pool.take_dirty();
         self.pending.append(&mut self.retired);
         self.fresh.clear();

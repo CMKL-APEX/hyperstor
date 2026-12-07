@@ -2168,3 +2168,15 @@ down toward down-out; D, leave it to operators.
 |---|---|---|---|
 | 395 | A (recommended): no data moves, it undoes itself, clients go to a healthy primary at once; B keeps its PGs short of a copy throughout; C copies a whole node's data for a stall that may end by itself; D left #419's VMs held for hours | A | D459 |
 
+## The on-device index: bounding a checkpoint's hold on the reactor (2026-12-07)
+
+Asked after the pilot's format-6 conversions: a commit that starts a
+checkpoint on a device with the on-device index sealed and copied every
+dirty page in one reactor poll, 542 ms on prism2. Options: A, staging
+buffers used again and a fixed cap of about 8,192 dirty pages a tree;
+B, staging buffers used again and the checkpoint's pages sealed and
+copied in slices across rounds; C, staging buffers only.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 396 | A (recommended): checkpoints of tens of ms, protocol unchanged, more frequent checkpoints under heavy writes; B: same checkpoints as now, every round bounded, crash-critical changes and format 6's checksums sealed in slices; C: 6× cheaper, unbounded | A, after the format-6 conversions | D460 |

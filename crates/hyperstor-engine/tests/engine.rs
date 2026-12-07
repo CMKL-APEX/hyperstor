@@ -2681,3 +2681,76 @@ fn a_full_tree_device_refuses_the_list_not_the_shard() {
         );
     }
 }
+
+/// D460's measurement: commit times on format 6 with a 1 GiB index cache,
+/// random key-value updates over `HS_CKPT_OBJECTS` objects (3 million),
+/// and the commits that ran a checkpoint. `cargo test --release -p
+/// hyperstor-engine --test engine checkpoint_commits_with_a_large_cache
+/// -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn checkpoint_commits_with_a_large_cache() {
+    let objects: u64 = std::env::var("HS_CKPT_OBJECTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3_000_000);
+    let d = dev(1_000_000);
+    format(
+        &d,
+        &DeviceConfig {
+            device_id: 7,
+            cluster_id: 9,
+            shards: 1,
+            log_blocks: Some(400_000),
+            features: Features::with_tree(),
+        },
+    )
+    .unwrap();
+    let mut sh = open(&d).unwrap().1.pop().unwrap();
+    sh.set_index_cache(1 << 30);
+    for o in (0..objects).step_by(256) {
+        let lists = (o..(o + 256).min(objects))
+            .map(|i| OpList {
+                key: key(&format!("o{i}")),
+                ops: vec![Op::KvPut(b"k".to_vec(), vec![1; 64])],
+            })
+            .collect();
+        sh.commit(lists).unwrap();
+    }
+    sh.checkpoint().unwrap();
+    let mut x = 12345u64;
+    let mut rnd = |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % n
+    };
+    let (mut all, mut ckpt) = (Vec::new(), Vec::new());
+    for i in 0..60_000u64 {
+        let lists: Vec<OpList> = (0..4)
+            .map(|_| OpList {
+                key: key(&format!("o{}", rnd(objects))),
+                ops: vec![Op::KvPut(b"k".to_vec(), vec![(i % 251) as u8; 64])],
+            })
+            .collect();
+        let before = sh.stats().checkpoints;
+        let t = std::time::Instant::now();
+        sh.commit(lists).unwrap();
+        let us = t.elapsed().as_micros();
+        all.push(us);
+        if sh.stats().checkpoints != before {
+            ckpt.push(us);
+        }
+    }
+    all.sort();
+    ckpt.sort();
+    let n = all.len();
+    eprintln!(
+        "{objects} objects: commits p50 {} µs, p99 {} µs; {} checkpointed, median {} µs, worst {} µs",
+        all[n / 2],
+        all[n * 99 / 100],
+        ckpt.len(),
+        ckpt.get(ckpt.len() / 2).copied().unwrap_or(0),
+        ckpt.last().copied().unwrap_or(0)
+    );
+}
