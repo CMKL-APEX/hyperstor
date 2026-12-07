@@ -301,6 +301,7 @@ fn new_disk(
         hold_outage,
         held: Default::default(),
         stalled: Default::default(),
+        hold_now: Default::default(),
     })
 }
 
@@ -780,10 +781,10 @@ impl Service {
             }
             match self.status(volume).await {
                 // A retry.
-                Some((false, size)) if standing && lease == delegate => {
+                Some((false, size, _)) if standing && lease == delegate => {
                     return Ok(control::attached(&socket, size));
                 }
-                Some((false, _)) => {
+                Some((false, _, _)) => {
                     return Err(Refused::Other(
                         "invalid",
                         format!("volume {volume:032x} is attached here already"),
@@ -880,25 +881,26 @@ impl Service {
                 poll: p.poll,
                 delegate: false,
                 taking_back: true,
+                held: None,
             });
         }
         for (volume, socket, connected, home, poll, delegate) in disks {
             // A reactor that doesn't answer (one held by a ring, I497)
             // doesn't hold the list: its disks show as lost.
-            let (lost, size) = match hyperstor_reactor::time::timeout(
+            let (lost, size, held) = match hyperstor_reactor::time::timeout(
                 LIST_WAIT,
                 self.status(volume),
             )
             .await
             {
-                Ok(s) => s.unwrap_or((true, 0)),
+                Ok(s) => s.unwrap_or((true, 0, None)),
                 Err(_) => {
                     eprintln!(
                         "hyperstor-vhost: volume {volume:032x}: its reactor {home} didn't answer \
                          in {} s; listed as lost",
                         LIST_WAIT.as_secs()
                     );
-                    (true, 0)
+                    (true, 0, None)
                 }
             };
             out.push(control::Listed {
@@ -912,18 +914,28 @@ impl Service {
                 poll,
                 delegate,
                 taking_back: false,
+                held,
             });
         }
         out
     }
 
-    /// Whether `volume`'s lease is lost, and its size, as the reactor
-    /// holding it knows; None if it isn't attached.
-    async fn status(&self, volume: u128) -> Option<(bool, u64)> {
+    /// Whether `volume`'s lease is lost, its size, and its requests held
+    /// now with what they wait on (#419), as the reactor holding it knows;
+    /// None if it isn't attached.
+    async fn status(&self, volume: u128) -> Option<(bool, u64, Option<control::Held>)> {
         let home = self.disks.borrow().get(&volume)?.home.get();
         self.reactors
             .run_on(home, move || async move {
-                device::local_disk(volume).map(|d| (d.volume.lost(), d.volume.volume().size))
+                device::local_disk(volume).map(|d| {
+                    let held = d.hold_now.borrow().clone().map(|h| control::Held {
+                        requests: d.held.get() + d.stalled.get(),
+                        kind: h.kind,
+                        secs: h.since.elapsed().as_secs(),
+                        cause: h.cause,
+                    });
+                    (d.volume.lost(), d.volume.volume().size, held)
+                })
             })
             .await
             .flatten()
@@ -1082,7 +1094,7 @@ impl Service {
                 return Err(Refused::Other("denied", for_another(volume)));
             }
             match self.status(volume).await {
-                Some((false, size)) => return Ok(control::attached(&socket, size)),
+                Some((false, size, _)) => return Ok(control::attached(&socket, size)),
                 // Lost, or its reactor gone: let go and attach afresh.
                 _ => self.detach(volume, true).await.map_err(Refused::from)?,
             }
@@ -1274,7 +1286,7 @@ impl Service {
                 .borrow()
                 .get(&volume)
                 .is_some_and(|d| d.conn.borrow().as_ref().is_some_and(peer_open));
-            let open = connected && self.status(volume).await.is_some_and(|(lost, _)| !lost);
+            let open = connected && self.status(volume).await.is_some_and(|(lost, _, _)| !lost);
             if !open || t.elapsed() >= HANGUP_GRACE {
                 return open;
             }
@@ -1338,7 +1350,7 @@ async fn serve_disk(
         }
         let Ok(keep) = s.try_clone() else { continue };
         *conn.borrow_mut() = Some(keep);
-        let size = svc.status(volume).await.map_or(0, |(_, size)| size);
+        let size = svc.status(volume).await.map_or(0, |(_, size, _)| size);
         let mut ended = device::serve_connection(volume, size, svc.opts.queues, s).await;
         // Placed at its first memory table, and again, once, if its
         // guest's memory isn't bound and its pages are elsewhere (D292).

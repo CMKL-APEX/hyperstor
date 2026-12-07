@@ -299,6 +299,21 @@ pub struct Listed {
     /// Still being taken back after a restart (I507): its socket listens,
     /// and it is served once the cluster can.
     pub taking_back: bool,
+    /// Its guest's requests held now, and what they wait on (#419).
+    pub held: Option<Held>,
+}
+
+/// A disk's requests held now (D183, D354; #419).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Held {
+    /// How many.
+    pub requests: u32,
+    /// `space` or `outage`.
+    pub kind: &'static str,
+    /// Since the first was held, in seconds.
+    pub secs: u64,
+    /// The error the latest try met.
+    pub cause: String,
 }
 
 pub fn list(disks: Vec<Listed>) -> Value {
@@ -316,6 +331,11 @@ pub fn list(disks: Vec<Listed>) -> Value {
                 "poll": d.poll,
                 "role": if d.delegate { "delegate" } else { "holder" },
                 "taking_back": d.taking_back,
+                // Requests held now, and why (#419): 0 and nulls when none.
+                "held": d.held.as_ref().map_or(0, |h| h.requests),
+                "held_for": d.held.as_ref().map(|h| h.kind),
+                "held_secs": d.held.as_ref().map(|h| h.secs),
+                "held_cause": d.held.as_ref().map(|h| h.cause.clone()),
             })
         })
         .collect();
