@@ -314,6 +314,7 @@ covered by tests that run on every change.
 | Deep scrub of the index keeps its map of what names each page current from each checkpoint's changes, rather than walking the trees again after every checkpoint (I536) | Done |
 | The index's page cache keeps inner pages while it can evict leaves (I537) | Done |
 | Formats 3 to 5 of the on-device index are deprecated: a device on one logs it, with the command to convert, when it opens (D461) | Done |
+| Index pages read in a reactor's own calls are counted and timed, by what it was doing (client and background reads, commits, walks, leaf sizing, usage), as metrics and in reactor-held lines (#571, R0) | Done |
 
 ## AD0: Administration API, identities and CLI
 
