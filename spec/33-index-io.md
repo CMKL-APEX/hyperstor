@@ -186,7 +186,7 @@ engine's calls become `async`.
   kept cached always (pinned): one page per 127 MiB of device, about
   28,000 pages (112 MiB) for a 3.5 TB drive. So allocation never
   misses one. Format 4's table pages aren't pinned (formats 3 to 5 are
-  deprecated, D461). A page missed anyway is read synchronously, and
+  being deprecated). A page missed anyway is read synchronously, and
   counted. Planning is not split in two unless the counters show a need.
 - **Pages read ahead of a call (D464):**
   - they are pinned until the call has run, up to a cap per device;
