@@ -1823,13 +1823,6 @@ what = "Post-quantum key exchange: every TLS connection (cluster API, map servic
 spec = ["D458", "I521"]
 status = "done"
 tests = ["hyperstor_pki::tests::handshakes_agree_keys_by_ml_kem"]
-[[milestone.item]]
-what = "T3: the installer loads the kernel's `tls` module and checks it (`ktls`); `--encrypt on` refused until every node that is up keeps an encrypted session (D414, I463); G69's cost is measured (I462)"
-spec = ["30-data-path-tls.md §33.10", "30-data-path-tls.md §33.11", "G69", "D407", "D414", "I462", "I463"]
-status = "done"
-tests = [
-    "cluster::encryption_is_refused_until_every_node_keeps_an_encrypted_session",
-]
 
 [[milestone]]
 id = "HS21"
@@ -1964,6 +1957,20 @@ tests = [
     "cluster::index_damage_scrub_cannot_repair_fails_the_device",
     "hyperstor_daemon::faults::tests::a_bad_block_reads_back_damaged_whatever_is_written",
     "crash::a_format_5_device_converted_to_format_6_while_power_fails_keeps_every_change",
+]
+
+[[milestone.item]]
+what = "A device that fails for want of index pages logs what the round drew from the trees' page reserve: at its start, after its checkpoint step, and per list (op kinds, bytes, estimate)"
+spec = ["I529", "I513"]
+status = "done"
+tests = ["hyperstor_engine::shard::tests::a_round_records_its_draws_on_the_trees_pages"]
+
+[[milestone.item]]
+what = "T3: the installer loads the kernel's `tls` module and checks it (`ktls`); `--encrypt on` refused until every node that is up keeps an encrypted session (D414, I463); G69's cost is measured (I462)"
+spec = ["30-data-path-tls.md §33.10", "30-data-path-tls.md §33.11", "G69", "D407", "D414", "I462", "I463"]
+status = "done"
+tests = [
+    "cluster::encryption_is_refused_until_every_node_keeps_an_encrypted_session",
 ]
 
 [[milestone.item]]

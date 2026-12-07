@@ -1887,6 +1887,11 @@ impl ShardState {
                 Err(e) => break Err(e),
             }
         };
+        // Why, where the engine knows more than the error (I529).
+        let note = res
+            .is_err()
+            .then(|| c.shard().failure_note().map(String::from))
+            .flatten();
         drop(c);
         let held = t.elapsed().saturating_sub(waited);
         if held >= STALL {
@@ -1918,6 +1923,9 @@ impl ShardState {
                 // first was neither I/O nor that (2026-12-04, I513).
                 if !self.failed.get() {
                     eprintln!("hyperstord: device {} failed: {e} ({e:?})", self.me);
+                    if let Some(note) = note {
+                        eprintln!("hyperstord: device {}: {note}", self.me);
+                    }
                     self.failed.set(true);
                 }
                 for tx in txs {
