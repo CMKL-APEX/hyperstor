@@ -2008,6 +2008,8 @@ what = "The index's page cache keeps inner pages while it can evict leaves (I537
 spec = ["I537", "D442"]
 status = "done"
 tests = ["hyperstor_engine::tree::pool::tests::inner_pages_stay_while_leaves_can_go"]
+
+[[milestone.item]]
 what = "Formats 3 to 5 of the on-device index are deprecated: a device on one logs it, with the command to convert, when it opens (D461)"
 spec = ["D461", "I534"]
 status = "done"
