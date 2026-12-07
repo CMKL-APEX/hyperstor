@@ -5419,7 +5419,7 @@ impl ShardState {
     /// every commit queued so far is done: everything that reached this
     /// node before the request is in it (09-replication.md §8.5).
     /// Counts the index pages read in this thread's own calls between
-    /// `before` and `after` ([`Shard::index_reads`]) against `path` (R0).
+    /// `before` and `after` ([`hyperstor_engine::Shard::index_reads`]) against `path` (R0).
     fn index_note(&self, path: IndexPath, before: (u64, u64), after: (u64, u64)) {
         use std::sync::atomic::Ordering::Relaxed;
         let i = IndexPath::ALL.iter().position(|p| *p == path).unwrap();

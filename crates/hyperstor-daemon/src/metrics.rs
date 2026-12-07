@@ -128,7 +128,7 @@ pub struct ShardMetrics {
     /// read from the device and evicted, and bytes cached and dirty.
     pub cache_hits: AtomicU64,
     pub cache_reads: AtomicU64,
-    /// Index pages read in the reactor's own calls, by [`IndexPath`]
+    /// Index pages read in the reactor's own calls, by [`crate::IndexPath`]
     /// (`crate::IndexPath::ALL`'s order), and in all (R0, #571).
     pub index_sync_reads: [AtomicU64; 6],
     pub index_sync_read_us: [AtomicU64; 6],
