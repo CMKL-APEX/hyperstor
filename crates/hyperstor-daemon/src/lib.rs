@@ -297,6 +297,9 @@ pub struct KvJobs {
 /// peers' pings.
 const DIGEST_BATCH: usize = 64;
 
+/// A failed backfill's failures in a row, and when it may try again.
+type Retry = (u32, std::time::Instant);
+
 /// A turn to answer a peer's question about a PG from the index, given
 /// back when dropped (I531).
 struct AnswerTurn<'a>(&'a Cell<usize>);
@@ -907,7 +910,7 @@ struct ShardState {
     backfills: RefCell<HashMap<(u32, u32, u32), bool>>,
     /// Backfills that failed in a row, and when each may try again
     /// ([`backfill_retry_after`], I531).
-    backfill_retry: RefCell<HashMap<(u32, u32, u32), (u32, std::time::Instant)>>,
+    backfill_retry: RefCell<HashMap<(u32, u32, u32), Retry>>,
     /// Peers' light `Digests` and `Holds` being answered now
     /// ([`INDEX_ANSWERS`], I531).
     answering: Cell<usize>,
