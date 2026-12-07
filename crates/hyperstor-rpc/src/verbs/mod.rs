@@ -143,8 +143,10 @@ const BULK_SLOTS: usize = 32;
 /// Buffers a frame names at most, of each kind: larger payloads go in
 /// chunks.
 pub const MAX_DESCS: usize = 8;
-/// RDMA READs a queue pair has outstanding at most (the device's limit),
-/// and so the bulk buffers a caller has named and not heard read.
+/// RDMA READs a queue pair has outstanding at most, and so the bulk
+/// buffers a caller has named and not heard read. Both ends set it, so a
+/// device that lets a queue pair have fewer keeps its sessions on their
+/// connections ([`prepare`]).
 const RD_ATOMIC: usize = 16;
 /// Requests a queue pair has outstanding at most: sends, reads, writes.
 const SQ_DEPTH: u64 = 64;
@@ -158,7 +160,8 @@ const INLINE: usize = 256;
 const CQ_ENTRIES: c_int = 16384;
 /// Sessions a reactor has on one device at most, both sides together:
 /// what their completions can fill of the completion queue beside the
-/// receives of both shared queues.
+/// receives of both shared queues. Every queue pair counts: a session's,
+/// one made and waiting to be connected, and one retired.
 pub const MAX_SESSIONS: usize = 180;
 /// The mark of a receive in a request's id, above its side (bit 32) and
 /// buffer; any other id is a send-queue request's number.
@@ -440,12 +443,14 @@ fn interface_of(ip: IpAddr) -> Option<String> {
 
 /// The host's interfaces' addresses, each with its interface's name.
 fn addresses() -> Vec<(String, IpAddr)> {
-    let mut list: *mut libc::ifaddrs = null_mut();
-    // SAFETY: `getifaddrs` fills `list` with a list it allocates, freed
+    let mut list = std::mem::MaybeUninit::<*mut libc::ifaddrs>::uninit();
+    // SAFETY: `getifaddrs` writes into `list` a list it allocates, freed
     // below.
-    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+    if unsafe { libc::getifaddrs(list.as_mut_ptr()) } != 0 {
         return Vec::new();
     }
+    // SAFETY: `getifaddrs` succeeded, so it wrote `list`.
+    let list = unsafe { list.assume_init() };
     let mut found = Vec::new();
     let mut at = list;
     while !at.is_null() {
@@ -838,6 +843,11 @@ struct Device {
     sides: RefCell<[Option<Rc<Side>>; 2]>,
     sessions: RefCell<Numbers<u32, Weak<Inner>>>,
     retired: RefCell<Vec<Retired>>,
+    /// Queue pairs made and not yet connected ([`prepare`]).
+    pending: Cell<usize>,
+    /// RDMA READs the device lets a queue pair have outstanding: the
+    /// fewer of those it answers and those it starts.
+    reads: Cell<usize>,
     polling: Cell<bool>,
     watching: Cell<bool>,
 }
@@ -887,7 +897,7 @@ impl Device {
         if list.is_null() {
             return None;
         }
-        let mut ctx = null_mut();
+        let mut ctx = None;
         for i in 0..n.max(0) as usize {
             // SAFETY: `i` is within the list.
             let dev = unsafe { *list.add(i) };
@@ -896,15 +906,13 @@ impl Device {
             let named = unsafe { CStr::from_ptr((lib.get_device_name)(dev)) };
             if named.to_bytes() == name.as_bytes() {
                 // SAFETY: `dev` is a device of the list, not yet freed.
-                ctx = unsafe { (lib.open_device)(dev) };
+                ctx = Some(unsafe { (lib.open_device)(dev) });
                 break;
             }
         }
         // SAFETY: the list from above; an opened device stays usable.
         unsafe { (lib.free_device_list)(list) };
-        if ctx.is_null() {
-            return None;
-        }
+        let ctx = ctx.filter(|c| !c.is_null())?;
         // From here `d`'s drop releases what was made.
         let mut d = Device {
             lib,
@@ -918,6 +926,8 @@ impl Device {
             sides: RefCell::new([None, None]),
             sessions: RefCell::new(Numbers::default()),
             retired: RefCell::new(Vec::new()),
+            pending: Cell::new(0),
+            reads: Cell::new(0),
             polling: Cell::new(false),
             watching: Cell::new(false),
         };
@@ -939,6 +949,15 @@ impl Device {
         d.lid = attr.lid;
         d.gid = u128::from_be_bytes(gid.raw);
         d.mtu = attr.active_mtu;
+        // SAFETY: zeroes are a valid device attribute to fill in.
+        let mut limits: sys::ibv_device_attr = unsafe { std::mem::zeroed() };
+        // SAFETY: an open context, and a structure of the library's
+        // layout to fill.
+        if unsafe { (lib.query_device)(ctx, &mut limits) } != 0 {
+            return None;
+        }
+        d.reads
+            .set(limits.max_qp_rd_atom.min(limits.max_qp_init_rd_atom).max(0) as usize);
         // SAFETY: an open context; each result is checked before use, and
         // the descriptors are the channel's and the context's own. Their
         // readers read only once a descriptor is readable, and must not
@@ -1499,6 +1518,8 @@ struct Inner {
     /// one that never was took nothing from the shared queue and posted
     /// nothing.
     armed: Cell<bool>,
+    /// Made and not yet connected: counted in the device's `pending`.
+    pending: Cell<bool>,
     reader: Cell<Option<Waker>>,
     writer: Cell<Option<Waker>>,
 }
@@ -1511,6 +1532,7 @@ impl Drop for Inner {
             let _ = self.tcp.shutdown();
             LIVE.fetch_sub(1, Ordering::Relaxed);
         }
+        self.counted_out();
         // The queue pair stops: nothing more of it is sent.
         // SAFETY: zeroes are a valid attribute structure to fill in.
         let mut a: sys::ibv_qp_attr = unsafe { std::mem::zeroed() };
@@ -1567,6 +1589,14 @@ impl Drop for Inner {
 }
 
 impl Inner {
+    /// No longer among the device's queue pairs that wait to be
+    /// connected.
+    fn counted_out(&self) {
+        if self.pending.replace(false) {
+            self.dev.pending.set(self.dev.pending.get() - 1);
+        }
+    }
+
     fn wake(cell: &Cell<Option<Waker>>) {
         if let Some(w) = cell.take() {
             w.wake();
@@ -2020,9 +2050,10 @@ pub struct Verbs(Rc<Inner>);
 ///
 /// None where the session stays on TCP: RDMA isn't [`enabled`], the
 /// class names a service level InfiniBand doesn't have, the address
-/// isn't on an InfiniBand port that is up, the host has no rdma-core, or
-/// the reactor's side there has promised all its receive buffers or has
-/// [`MAX_SESSIONS`] already.
+/// isn't on an InfiniBand port that is up, the host has no rdma-core,
+/// the device lets a queue pair have fewer reads outstanding than both
+/// ends set, or the reactor's side there has promised all its receive
+/// buffers or the device has [`MAX_SESSIONS`] queue pairs already.
 pub fn prepare(
     tcp: &Rc<TcpStream>,
     answers: bool,
@@ -2037,6 +2068,9 @@ pub fn prepare(
         None => device_of(tcp.local_addr().ok()?.ip())?,
     };
     let dev = Device::get(&name, port)?;
+    if dev.reads.get() < RD_ATOMIC {
+        return None;
+    }
     let side = dev.side(answers)?;
     if !dev.polling.get() {
         // Queue pairs retired with no task of the device's running (they
@@ -2049,7 +2083,8 @@ pub fn prepare(
     if !dev.retired.borrow().is_empty() {
         dev.run();
     }
-    let taken = dev.sessions.borrow().len() + dev.retired.borrow().len();
+    // Those waiting to be connected count too: all of them may be.
+    let taken = dev.sessions.borrow().len() + dev.retired.borrow().len() + dev.pending.get();
     if taken >= MAX_SESSIONS || side.promised.get() + SESSION_RECVS > SRQ_RECVS {
         return None;
     }
@@ -2075,6 +2110,7 @@ pub fn prepare(
         return None;
     }
     side.promised.set(side.promised.get() + SESSION_RECVS);
+    dev.pending.set(dev.pending.get() + 1);
     // SAFETY: the queue pair the library just returned.
     let qpn = unsafe { (*qp).qp_num };
     // Any start will do; this one differs between sessions.
@@ -2115,6 +2151,7 @@ pub fn prepare(
         dead: RefCell::new(None),
         live: Cell::new(false),
         armed: Cell::new(false),
+        pending: Cell::new(true),
         reader: Cell::new(None),
         writer: Cell::new(None),
     });
@@ -2194,6 +2231,7 @@ pub fn connect(p: Pending, peer: &Params) -> Result<Verbs, RpcError> {
     s.modify(&mut a, mask, "RTS")?;
     s.live.set(true);
     LIVE.fetch_add(1, Ordering::Relaxed);
+    s.counted_out();
     s.dev.sessions.borrow_mut().insert(s.qpn, Rc::downgrade(&s));
     s.dev.run();
     // The connection says when the session ends: it is idle from here,
@@ -2583,6 +2621,18 @@ pub(crate) mod probe {
         let d = Device::get(dev.0, dev.1)?;
         let s = d.sides.borrow()[answers as usize].clone()?;
         Some((s.tx.spare(), s.bulk.spare(), s.promised.get()))
+    }
+
+    /// Queue pairs made and not yet connected on this thread's use of
+    /// `dev`.
+    pub(crate) fn pending(dev: (&str, u8)) -> usize {
+        Device::get(dev.0, dev.1).map_or(0, |d| d.pending.get())
+    }
+
+    /// Says the device lets a queue pair have `reads` RDMA READs
+    /// outstanding, and returns what it said before.
+    pub(crate) fn set_reads(dev: (&str, u8), reads: usize) -> Option<usize> {
+        Some(Device::get(dev.0, dev.1)?.reads.replace(reads))
     }
 
     /// Sessions and retired queue pairs on this thread's use of `dev`.

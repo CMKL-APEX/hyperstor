@@ -89,6 +89,7 @@ fn sessions_follow_their_networks_transports_in_the_map() {
             l
         })
         .collect();
+    let node0 = listeners[0].local_addr().unwrap();
     let mut pool = replicated_pool(POOL, "vol", 3, 16);
     pool.min_size = 1;
     pool.chunk_size = CHUNK;
@@ -203,12 +204,30 @@ fn sessions_follow_their_networks_transports_in_the_map() {
             // Nothing is made again while the map says the same.
             io(&cl, 3).await;
             assert_eq!(moved(), first);
+            // A session whose caller never asks to move it, as the map
+            // service's and a node's pings are, begun while the network
+            // lists `ib`: no change of the network's say drops it.
+            let hello = hyperstor_proto::Msg::Hello {
+                min_version: hyperstor_proto::OLDEST_VERSION,
+                max_version: hyperstor_proto::VERSION,
+                id: 9,
+                instance: 9,
+            };
+            let (plain, _) = hyperstor_rpc::Conn::open(node0, Duration::from_secs(5), &hello, None)
+                .await
+                .unwrap();
+            let answers = async |when: &str| {
+                let pong = plain.call(&hyperstor_proto::Msg::Ping, &[]).await;
+                assert!(pong.is_ok(), "{when}: a session that never asked {pong:?}");
+            };
+            answers("as it began").await;
             // Its service level changes: made again, in the new class.
             set_tx.send(fast(ip, Transports::TCP_IB, 5)).unwrap();
             said("the service level changed", Some(5)).await;
             io(&cl, 4).await;
             let second = moved();
             assert_eq!(second, first + 9);
+            answers("the service level changed").await;
             let t = Instant::now();
             while verbs::sessions() != 18 {
                 assert!(t.elapsed().as_secs() < 10, "{} ends", verbs::sessions());
@@ -220,6 +239,7 @@ fn sessions_follow_their_networks_transports_in_the_map() {
             said("the network lists tcp alone", None).await;
             io(&cl, 5).await;
             assert_eq!(moved(), second);
+            answers("the network lists tcp alone").await;
             let t = Instant::now();
             while verbs::sessions() != 0 {
                 assert!(

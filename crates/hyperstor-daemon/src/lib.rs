@@ -2815,6 +2815,8 @@ impl ShardState {
         // epoch that was last compared at.
         let mut rdma_say: Option<Option<hyperstor_client::rpc::verbs::Class>> = None;
         let mut rdma_checked = 0;
+        // Whether its caller asked to move it (`StartRdma`), moved or not.
+        let mut rdma_asked = false;
         loop {
             let Ok((h, msg, payload)) = link.read_request().await else {
                 link.shutdown();
@@ -2836,8 +2838,14 @@ impl ShardState {
             // §13.2): dropped at its next request, checked once a map, so
             // its caller calls again under the map's new say, whatever
             // its own map says (a client's is only as new as its last
-            // retry). Callers that never move, and sessions that stay
-            // encrypted, are left alone.
+            // retry). Only where that can move it: a session on a queue
+            // pair at any change, and one on its connection when the map
+            // now lists `ib` and its caller asked to move before, or
+            // couldn't have known to (the network listed none when it
+            // began). A session whose caller never asked while it could
+            // (the map service's, a node's pings) stays as it is, as do
+            // callers of builds that never move and sessions that stay
+            // encrypted.
             {
                 let map = self.map();
                 if map.epoch != rdma_checked {
@@ -2847,7 +2855,10 @@ impl ShardState {
                         .ok()
                         .and_then(|a| hyperstor_client::rdma_class(&map, a.ip()));
                     let began = *rdma_say.get_or_insert(now);
+                    let may_move =
+                        link.name() == "ib" || now.is_some() && (rdma_asked || began.is_none());
                     if began != now
+                        && may_move
                         && speaks >= hyperstor_proto::RDMA_VERSION
                         && !peer.as_ref().is_some_and(|p| p.encrypted)
                     {
@@ -3042,6 +3053,7 @@ impl ShardState {
                     window,
                     chunk,
                 } => {
+                    rdma_asked = true;
                     let theirs = hyperstor_client::rpc::verbs::Params {
                         qpn,
                         psn,

@@ -325,6 +325,17 @@ pub struct ibv_qp_attr {
     pub rate_limit: u32,
 }
 
+/// `struct ibv_device_attr`, of which only the RDMA READs a queue pair
+/// may have outstanding are read: those it answers and those it starts.
+#[repr(C, align(8))]
+pub struct ibv_device_attr {
+    _before: [u8; 144],
+    pub max_qp_rd_atom: c_int,
+    _between: [u8; 8],
+    pub max_qp_init_rd_atom: c_int,
+    _after: [u8; 72],
+}
+
 /// `struct ibv_port_attr`. The library's `ibv_query_port` symbol fills
 /// the fields up to `flags` (its layout from before `port_cap_flags2`);
 /// the rest stays as the caller set it.
@@ -397,6 +408,9 @@ const _: () = {
     assert!(offset_of!(ibv_qp_attr, min_rnr_timer) == 128);
     assert!(offset_of!(ibv_qp_attr, rate_limit) == 136);
     assert!(size_of::<ibv_port_attr>() == 56);
+    assert!(size_of::<ibv_device_attr>() == 232);
+    assert!(offset_of!(ibv_device_attr, max_qp_rd_atom) == 144);
+    assert!(offset_of!(ibv_device_attr, max_qp_init_rd_atom) == 156);
     assert!(offset_of!(ibv_port_attr, lid) == 34 && offset_of!(ibv_port_attr, link_layer) == 46);
 };
 
@@ -407,6 +421,7 @@ pub struct Lib {
     pub get_device_name: unsafe extern "C" fn(*mut ibv_device) -> *const c_char,
     pub open_device: unsafe extern "C" fn(*mut ibv_device) -> *mut ibv_context,
     pub close_device: unsafe extern "C" fn(*mut ibv_context) -> c_int,
+    pub query_device: unsafe extern "C" fn(*mut ibv_context, *mut ibv_device_attr) -> c_int,
     pub query_port: unsafe extern "C" fn(*mut ibv_context, u8, *mut ibv_port_attr) -> c_int,
     pub query_gid: unsafe extern "C" fn(*mut ibv_context, u8, c_int, *mut ibv_gid) -> c_int,
     pub alloc_pd: unsafe extern "C" fn(*mut ibv_context) -> *mut ibv_pd,
@@ -489,6 +504,7 @@ fn load() -> Option<Lib> {
         get_device_name: sym!(c"ibv_get_device_name"),
         open_device: sym!(c"ibv_open_device"),
         close_device: sym!(c"ibv_close_device"),
+        query_device: sym!(c"ibv_query_device"),
         query_port: sym!(c"ibv_query_port"),
         query_gid: sym!(c"ibv_query_gid"),
         alloc_pd: sym!(c"ibv_alloc_pd"),

@@ -1048,6 +1048,8 @@ tests = [
     "hyperstor_rpc::transport::tests::sessions_share_a_sides_receive_buffers_within_their_windows",
     "hyperstor_rpc::transport::tests::sessions_that_end_with_chunks_unread_lose_no_receive_buffer",
     "hyperstor_rpc::transport::tests::queue_pairs_of_refused_moves_are_let_go",
+    "hyperstor_rpc::transport::tests::queue_pairs_waiting_to_be_connected_count_as_sessions",
+    "hyperstor_rpc::transport::tests::a_device_with_fewer_reads_keeps_sessions_on_their_connections",
 ]
 
 [[milestone.item]]

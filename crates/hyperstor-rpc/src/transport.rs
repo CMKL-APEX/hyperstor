@@ -734,6 +734,87 @@ mod tests {
         });
     }
 
+    /// A connection with nobody reading at its other end: what
+    /// [`verbs::prepare`] makes queue pairs for.
+    async fn idle_connection() -> (Rc<TcpStream>, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = l.local_addr().unwrap();
+        let far = spawn(async move { l.accept().await.unwrap().0 });
+        let near = Rc::new(TcpStream::connect(addr).await.unwrap());
+        (near, far.await)
+    }
+
+    /// Queue pairs waiting to be connected count among a device's
+    /// sessions: however many are asked for at once, no more are made
+    /// than its completion queue has room for when all are connected.
+    #[test]
+    fn queue_pairs_waiting_to_be_connected_count_as_sessions() {
+        block_on(async {
+            let _port = probe::PORT.lock();
+            let Some((name, port)) = verbs::any_device() else {
+                return eprintln!("{NO_PORT}");
+            };
+            let dev = (name.as_str(), port);
+            verbs::set_enabled(true);
+            verbs::use_device(Some((&name, port)));
+            settled(dev).await;
+            let (near, _far) = idle_connection().await;
+            let mut waiting = Vec::new();
+            for k in 0..2 * verbs::MAX_SESSIONS {
+                waiting.extend(verbs::prepare(
+                    &near,
+                    k % 2 == 0,
+                    true,
+                    verbs::Class::default(),
+                ));
+            }
+            assert_eq!(waiting.len(), verbs::MAX_SESSIONS);
+            assert_eq!(probe::pending(dev), verbs::MAX_SESSIONS);
+            assert!(
+                verbs_pair_or_none().await.is_none(),
+                "a session was let in past the waiting ones"
+            );
+            drop(waiting);
+            assert_eq!(probe::pending(dev), 0);
+            assert_eq!(probe::sessions(dev), (0, 0));
+            assert_eq!(probe::side(dev, false), Some(probe::IDLE));
+            assert_eq!(probe::side(dev, true), Some(probe::IDLE));
+            let pair = verbs_pair_or_none().await;
+            assert!(pair.is_some(), "no session once the waiting ones were gone");
+            drop(pair);
+            settled(dev).await;
+        });
+    }
+
+    /// On a device that lets a queue pair have fewer RDMA READs
+    /// outstanding than both ends set, a session stays on its connection
+    /// and no queue pair is made: neither end finds out after the other
+    /// has moved.
+    #[test]
+    fn a_device_with_fewer_reads_keeps_sessions_on_their_connections() {
+        block_on(async {
+            let _port = probe::PORT.lock();
+            let Some((name, port)) = verbs::any_device() else {
+                return eprintln!("{NO_PORT}");
+            };
+            let dev = (name.as_str(), port);
+            verbs::set_enabled(true);
+            verbs::use_device(Some((&name, port)));
+            settled(dev).await;
+            let (near, _far) = idle_connection().await;
+            let class = verbs::Class::default();
+            let has = probe::set_reads(dev, 8).expect("the device");
+            assert!(has >= 16, "the port's device lets a queue pair have {has}");
+            assert!(verbs::prepare(&near, false, true, class).is_none());
+            assert!(verbs::prepare(&near, true, true, class).is_none());
+            assert_eq!(probe::pending(dev), 0);
+            probe::set_reads(dev, has);
+            assert!(verbs::prepare(&near, false, true, class).is_some());
+            assert_eq!(probe::pending(dev), 0);
+            assert_eq!(probe::side(dev, false), Some(probe::IDLE));
+        });
+    }
+
     /// A session broken in the middle of large payloads leaves nothing
     /// held: its reads fail, its writer ends, and both sides have all
     /// their buffers back.
