@@ -128,6 +128,12 @@ pub struct ShardMetrics {
     /// read from the device and evicted, and bytes cached and dirty.
     pub cache_hits: AtomicU64,
     pub cache_reads: AtomicU64,
+    /// Index pages read in the reactor's own calls, by [`IndexPath`]
+    /// (`crate::IndexPath::ALL`'s order), and in all (R0, #571).
+    pub index_sync_reads: [AtomicU64; 6],
+    pub index_sync_read_us: [AtomicU64; 6],
+    pub index_sync_reads_all: AtomicU64,
+    pub index_sync_read_us_all: AtomicU64,
     pub cache_evictions: AtomicU64,
     pub cache_bytes: AtomicU64,
     pub cache_dirty_bytes: AtomicU64,
@@ -352,6 +358,31 @@ pub fn render(node: u32, shards: &[(u32, Arc<ShardMetrics>)]) -> String {
             ]
         },
     );
+    for (name, help, of, all) in [
+        (
+            "hyperstor_index_sync_reads_total",
+            "Index pages read in the reactor's own calls, which held it meanwhile, by what it was doing: planning client reads, background reads, commits, walks of a PG's digests or holds, leaf sizing, usage walks, and the rest (other).",
+            (|m: &ShardMetrics| &m.index_sync_reads) as fn(&ShardMetrics) -> &[AtomicU64; 6],
+            (|m: &ShardMetrics| &m.index_sync_reads_all) as fn(&ShardMetrics) -> &AtomicU64,
+        ),
+        (
+            "hyperstor_index_sync_read_microseconds_total",
+            "Microseconds the reactor spent reading index pages in its own calls, by what it was doing, as hyperstor_index_sync_reads_total.",
+            |m: &ShardMetrics| &m.index_sync_read_us,
+            |m: &ShardMetrics| &m.index_sync_read_us_all,
+        ),
+    ] {
+        family(name, "counter", help, &|m| {
+            let by: Vec<u64> = of(m).iter().map(g).collect();
+            let other = g(all(m)).saturating_sub(by.iter().sum());
+            crate::IndexPath::ALL
+                .into_iter()
+                .map(crate::IndexPath::name)
+                .zip(by)
+                .chain(std::iter::once(("other", other)))
+                .collect()
+        });
+    }
     family(
         "hyperstor_index_cache_total",
         "counter",
@@ -611,7 +642,13 @@ mod tests {
         assert!(t.contains(
             "hyperstor_index_cache_total{node=\"4\",device=\"4000\",kind=\"evictions\"} 0\n"
         ));
-        assert_eq!(t.matches("# TYPE ").count(), 36);
+        assert!(t.contains(
+            "hyperstor_index_sync_reads_total{node=\"4\",device=\"4000\",kind=\"walk\"} 0\n"
+        ));
+        assert!(t.contains(
+            "hyperstor_index_sync_read_microseconds_total{node=\"4\",device=\"4000\",kind=\"other\"} 0\n"
+        ));
+        assert_eq!(t.matches("# TYPE ").count(), 38);
         // Histograms are cumulative and end at +Inf with the count.
         let c = Arc::new(ShardMetrics::default());
         for us in [10, 20, 100, 100_000] {
