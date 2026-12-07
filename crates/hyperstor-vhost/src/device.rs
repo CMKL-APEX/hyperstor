@@ -85,6 +85,21 @@ pub struct Disk {
     pub held: Cell<u32>,
     /// Requests held for an outage now.
     pub stalled: Cell<u32>,
+    /// What its held requests wait on, while any are held (#419): for
+    /// `ctl list`, so a hold is seen without reading the log.
+    pub hold_now: RefCell<Option<Hold>>,
+}
+
+/// What a disk's held requests wait on (#419).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hold {
+    /// `space` (a write refused for space, D183) or `outage` (the cluster
+    /// can't serve it, D354).
+    pub kind: &'static str,
+    /// Since the first of them was held.
+    pub since: Instant,
+    /// The error the latest try met.
+    pub cause: String,
 }
 
 /// Why a request is held.
@@ -96,12 +111,23 @@ enum Why {
     Outage,
 }
 
+impl Why {
+    fn name(self) -> &'static str {
+        match self {
+            Why::Space => "space",
+            Why::Outage => "outage",
+        }
+    }
+}
+
 /// One request held: the first held, and the last let go, of each kind
 /// are logged, not each one.
 struct Holding<'a>(&'a Disk, Why);
 
 impl<'a> Holding<'a> {
-    fn new(disk: &'a Disk, why: Why) -> Holding<'a> {
+    /// The first request held of its kind logs why: the error it met
+    /// (#419), as `cause`.
+    fn new(disk: &'a Disk, why: Why, cause: &ClientError) -> Holding<'a> {
         let (count, limit, what) = match why {
             Why::Space => (
                 &disk.held,
@@ -116,13 +142,28 @@ impl<'a> Holding<'a> {
         };
         if count.get() == 0 {
             eprintln!(
-                "hyperstor-vhost: volume {:032x}: {what} up to {} s",
+                "hyperstor-vhost: volume {:032x}: {what} up to {} s ({cause})",
                 disk.volume.volume().id,
                 limit.as_secs()
             );
         }
         count.set(count.get() + 1);
         Holding(disk, why)
+    }
+
+    /// Records the error the latest try of a held request met, for
+    /// `ctl list`; the hold's start stays the first request's.
+    fn met(&self, cause: &ClientError) {
+        let mut now = self.0.hold_now.borrow_mut();
+        let since = match &*now {
+            Some(h) if h.kind == self.1.name() => h.since,
+            _ => Instant::now(),
+        };
+        *now = Some(Hold {
+            kind: self.1.name(),
+            since,
+            cause: cause.to_string(),
+        });
     }
 }
 
@@ -139,6 +180,9 @@ impl Drop for Holding<'_> {
                 "hyperstor-vhost: volume {:032x}: {what}",
                 d.volume.volume().id
             );
+            if d.held.get() + d.stalled.get() == 0 {
+                d.hold_now.replace(None);
+            }
         }
     }
 }
@@ -210,7 +254,10 @@ where
         if holding.as_ref().is_none_or(|h| h.1 != w) {
             // The other kind let go first, so the logs pair up.
             drop(holding.take());
-            holding = Some(Holding::new(disk, w));
+            holding = Some(Holding::new(disk, w, &e));
+        }
+        if let Some(h) = &holding {
+            h.met(&e);
         }
         sleep(left.min(Duration::from_secs(1))).await;
     }
