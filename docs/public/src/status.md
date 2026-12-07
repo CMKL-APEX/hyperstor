@@ -306,6 +306,8 @@ covered by tests that run on every change.
 | X3: metadata trees for key-value tables and attributes, with variable-length keys | Done |
 | X4: a memory budget with eviction, the head map for long version chains, and the pilot's devices converted | In progress |
 | Format 6: every link to an index page carries the page's checksum (a Merkle tree): block-map and metadata trees, the bitmap's radix pages and overflow chains; the device flag and superblock; deep scrub of the index; the conversion from formats 3 to 5 | Done |
+| Leaf sizing (D408's gauges) stops a slice once it has held the reactor 5 ms, so a device with a cold on-device index isn't held past its peers' ping deadline | Done |
+| Backfill backs off after a failure (200 ms doubling to 30 s) and runs at most 8 at once to a target; a device answers at most 4 light Digests and Holds at once, and one that waited past the caller's deadline is answered Busy | Done |
 
 ## AD0: Administration API, identities and CLI
 
