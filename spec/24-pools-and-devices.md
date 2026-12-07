@@ -327,8 +327,9 @@ isn't checked against the pools that use its class.
   audit record says it was forced, and `hsctl pools` and the UI
   mark the pool. Why: a replicated write waits for its slowest copy
   (§8.1); an operator may still accept that, knowingly.
-- `.meta` uses flash only: its set is every flash class, and it follows
-  them as they change (§4.2).
+- `.meta` uses flash only: every device that isn't a hard disk, files
+  included, whatever its class, and it follows them as they change;
+  its classes and devices can't be set (06-metadata.md §4.2, D465).
 - A PG may hold copies on devices of different classes in the set; its
   writes are as fast as the slowest. Weights are per device, not per
   class; a preference between classes of a set would be a later change.
