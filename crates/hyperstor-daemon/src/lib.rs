@@ -310,6 +310,47 @@ impl Drop for AnswerTurn<'_> {
     }
 }
 
+/// What a reactor was doing when it read index pages in its own calls
+/// (#571's counters, R0): the label of `hyperstor_index_sync_reads_total`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndexPath {
+    /// Planning a client's read (`ReadKind::Client`).
+    Client,
+    /// Planning recovery's, backfill's or scrub's reads.
+    Background,
+    /// Planning and ending commit rounds, checkpoints among them.
+    Commit,
+    /// Digests and holds of a PG's objects: peers' `Digests` and `Holds`,
+    /// scrub's and backfill's comparisons.
+    Walk,
+    /// Leaf sizing (D408).
+    Leaves,
+    /// Usage walks.
+    Usage,
+}
+
+impl IndexPath {
+    pub(crate) const ALL: [IndexPath; 6] = [
+        IndexPath::Client,
+        IndexPath::Background,
+        IndexPath::Commit,
+        IndexPath::Walk,
+        IndexPath::Leaves,
+        IndexPath::Usage,
+    ];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            IndexPath::Client => "client",
+            IndexPath::Background => "background",
+            IndexPath::Commit => "commit",
+            IndexPath::Walk => "walk",
+            IndexPath::Leaves => "leaves",
+            IndexPath::Usage => "usage",
+        }
+    }
+}
+
 /// When leaf sizing pauses (I530): after [`LEAF_SLICE`] objects, for a
 /// second, as before; or once a slice has held the reactor for
 /// [`space::SLICE_TIME`], for [`LEAF_PAUSE`].
@@ -914,6 +955,10 @@ struct ShardState {
     /// Peers' light `Digests` and `Holds` being answered now
     /// ([`INDEX_ANSWERS`], I531).
     answering: Cell<usize>,
+    /// The engine's index reads (count, nanoseconds) when the stall
+    /// watch last looked: a "reactor held" line says how many it made
+    /// meanwhile (R0).
+    index_seen: Cell<Option<(u64, u64)>>,
     /// Bytes of backfill pushes on the wire, by target device
     /// ([`BACKFILL_BUDGET`]).
     backfill_bytes: RefCell<HashMap<u32, usize>>,
@@ -1785,6 +1830,7 @@ impl ShardState {
             backfills: RefCell::new(HashMap::new()),
             backfill_retry: RefCell::new(HashMap::new()),
             answering: Cell::new(0),
+            index_seen: Cell::new(None),
             fill_inflight: RefCell::new(HashMap::new()),
             required: RefCell::new(std::collections::HashSet::new()),
             lease_until: Cell::new(None),
@@ -1866,7 +1912,9 @@ impl ShardState {
                 c.shard().commit_done();
                 break Ok(());
             }
+            let before = c.shard().index_reads();
             let begun = c.shard().commit_begin(&mut rest);
+            self.index_note(IndexPath::Commit, before, c.shard().index_reads());
             let mut round = match begun {
                 Ok(r) => r,
                 Err(e) => break Err(e),
@@ -1881,7 +1929,9 @@ impl ShardState {
                     .await;
             }
             waited += w.elapsed();
+            let before = c.shard().index_reads();
             let ended = c.shard().commit_end(round, io);
+            self.index_note(IndexPath::Commit, before, c.shard().index_reads());
             match ended {
                 Ok(mut v) => results.append(&mut v),
                 Err(e) => break Err(e),
@@ -2006,14 +2056,26 @@ impl ShardState {
             sleep(TICK).await;
             let window = t.elapsed();
             let now = sched.as_ref().and_then(thread_sched);
+            // The engine's index reads, when the shard is free to look at
+            // without waiting (R0).
+            let index_now = self.shard.peek().map(|sh| sh.index_reads());
+            let index_was = self.index_seen.replace(index_now.or(self.index_seen.get()));
             let slowest = hyperstor_reactor::take_slowest();
             self.metrics.note_reactor(hyperstor_reactor::stats());
             let late = window.saturating_sub(TICK);
             if late >= STALL {
                 metrics::ShardMetrics::add(&self.metrics.stalls, 1);
                 let sched = before.zip(now).map(|(b, n)| (n.0 - b.0, n.1 - b.1));
+                let index = match (index_was, index_now) {
+                    (Some(a), Some(b)) if b.0 > a.0 => format!(
+                        "; {} index page(s) read in its own calls, {} ms",
+                        b.0 - a.0,
+                        (b.1 - a.1) / 1_000_000
+                    ),
+                    _ => String::new(),
+                };
                 eprintln!(
-                    "hyperstord: device {}: reactor held {} ms: {}",
+                    "hyperstord: device {}: reactor held {} ms: {}{index}",
                     self.me,
                     late.as_millis(),
                     held_by(window, sched, &slowest)
@@ -2724,6 +2786,9 @@ impl ShardState {
                 m.discard_queued_bytes
                     .store(st.discard_queued_blocks * block, Relaxed);
                 m.map_epoch.store(self.map().epoch, Relaxed);
+                let (total, total_ns) = self.shard.get().await.index_reads();
+                m.index_sync_reads_all.store(total, Relaxed);
+                m.index_sync_read_us_all.store(total_ns / 1000, Relaxed);
                 let (hits, reads, evictions, cached, dirty) =
                     self.shard.get().await.index_cache_stats();
                 m.cache_hits.store(hits, Relaxed);
@@ -2747,11 +2812,13 @@ impl ShardState {
             let mut at = None;
             let mut slice = LeafSlice::new();
             loop {
-                let next = self
-                    .shard
-                    .get()
-                    .await
-                    .size_leaves(at.as_ref(), LEAF_STEP, &mut tally);
+                let next = {
+                    let sh = self.shard.get().await;
+                    let before = sh.index_reads();
+                    let next = sh.size_leaves(at.as_ref(), LEAF_STEP, &mut tally);
+                    self.index_note(IndexPath::Leaves, before, sh.index_reads());
+                    next
+                };
                 match next {
                     Some(k) => at = Some(k),
                     None => break,
@@ -5351,6 +5418,16 @@ impl ShardState {
     /// What this node holds of a PG, as `(key, digest)` in key order, once
     /// every commit queued so far is done: everything that reached this
     /// node before the request is in it (09-replication.md §8.5).
+    /// Counts the index pages read in this thread's own calls between
+    /// `before` and `after` ([`hyperstor_engine::Shard::index_reads`]) against `path` (R0).
+    fn index_note(&self, path: IndexPath, before: (u64, u64), after: (u64, u64)) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let i = IndexPath::ALL.iter().position(|p| *p == path).unwrap();
+        let m = &self.metrics;
+        m.index_sync_reads[i].fetch_add(after.0.saturating_sub(before.0), Relaxed);
+        m.index_sync_read_us[i].fetch_add(after.1.saturating_sub(before.1) / 1000, Relaxed);
+    }
+
     /// A turn to answer a peer's light `Digests` or `Holds`
     /// ([`INDEX_ANSWERS`] at once, I531); none if the wait outlasted the
     /// caller's deadline, since it has given up.
@@ -5415,7 +5492,14 @@ impl ShardState {
         let mut out = Vec::with_capacity(keys.len());
         let mut pacer = Pacer::new();
         for k in &keys {
-            if let Some((digest, blocks)) = self.shard.get().await.held(k) {
+            let held = {
+                let sh = self.shard.get().await;
+                let before = sh.index_reads();
+                let held = sh.held(k);
+                self.index_note(IndexPath::Walk, before, sh.index_reads());
+                held
+            };
+            if let Some((digest, blocks)) = held {
                 out.push((k.clone(), HeldBlocks { digest, blocks }));
             }
             pacer.pace().await;
@@ -5457,21 +5541,34 @@ impl ShardState {
     /// once.
     async fn digest(&self, key: &ObjKey) -> Option<u64> {
         let mut restarts = 0;
-        let mut step = self.shard.get().await.digest_begin(key)?;
+        let mut step = {
+            let sh = self.shard.get().await;
+            let before = sh.index_reads();
+            let step = sh.digest_begin(key);
+            self.index_note(IndexPath::Walk, before, sh.index_reads());
+            step?
+        };
         loop {
             match step {
                 DigestPart::Done(d) => return Some(d),
                 DigestPart::More(g) => {
                     hyperstor_reactor::yield_now().await;
                     let sh = self.shard.get().await;
-                    step = match sh.digest_part(g, DIGEST_PART) {
-                        Some(s) => s,
+                    let before = sh.index_reads();
+                    let next = match sh.digest_part(g, DIGEST_PART) {
+                        Some(s) => Some(s),
                         None if restarts < 2 => {
                             restarts += 1;
-                            sh.digest_begin(key)?
+                            sh.digest_begin(key)
                         }
-                        None => return sh.digest(key),
+                        None => {
+                            let d = sh.digest(key);
+                            self.index_note(IndexPath::Walk, before, sh.index_reads());
+                            return d;
+                        }
                     };
+                    self.index_note(IndexPath::Walk, before, sh.index_reads());
+                    step = next?;
                 }
             }
         }
@@ -6276,14 +6373,13 @@ impl ShardState {
         w.budget = Some(space::SLICE_TIME);
         let mut after = None;
         loop {
-            let next = w.step(
-                self.shard.get().await.index(),
-                pool,
-                pg,
-                after.as_ref(),
-                space::SLICE,
-                heads,
-            );
+            let next = {
+                let sh = self.shard.get().await;
+                let before = sh.index_reads();
+                let next = w.step(sh.index(), pool, pg, after.as_ref(), space::SLICE, heads);
+                self.index_note(IndexPath::Usage, before, sh.index_reads());
+                next
+            };
             match next {
                 Some(k) => after = Some(k),
                 None => return (w.blocks * hyperstor_engine::BLOCK as u64, w.branches()),
@@ -8137,7 +8233,17 @@ impl ShardState {
         plan: impl FnOnce(&mut hyperstor_engine::Shard) -> Result<ReadPlan, EngineError>,
     ) -> Result<AlignedBuf, EngineError> {
         let _slot = self.shard.read_slot(kind).await;
-        let mut plan = plan(&mut *self.shard.get_mut().await)?;
+        let mut plan = {
+            let mut sh = self.shard.get_mut().await;
+            let before = sh.index_reads();
+            let plan = plan(&mut sh);
+            let path = match kind {
+                ReadKind::Client => IndexPath::Client,
+                ReadKind::Background => IndexPath::Background,
+            };
+            self.index_note(path, before, sh.index_reads());
+            plan?
+        };
         let buf = plan.take_buf();
         if plan.ios().is_empty() {
             return plan.finish(buf);

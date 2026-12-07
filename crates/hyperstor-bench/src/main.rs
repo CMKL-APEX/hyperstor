@@ -357,6 +357,50 @@ fn engine_suite(dev: Arc<dyn BlockDev>, label: &str, secs: f64) {
         );
         io_row(&sh, &format!("{label}: digest sweep"), objs);
     }
+    // The index's own pages read from the device one at a time, as a
+    // cache miss reads them on a reactor today, against the same number
+    // read 32 at a time (#571, R0): two disjoint random sets
+    // of the shard's pages, so neither finds the other's in the drive's
+    // cache.
+    if want("index pages") && sh.index_scrub_start().is_ok() {
+        let mut pages: Vec<u64> = sh.index_scrub_list().iter().map(|p| p.pno).collect();
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for i in (1..pages.len()).rev() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            pages.swap(i, (x % (i as u64 + 1)) as usize);
+        }
+        let n = (pages.len() / 2).min(4096);
+        if n >= 32 {
+            let mut buf = AlignedBuf::zeroed(BLOCK);
+            let t = Instant::now();
+            for &p in &pages[..n] {
+                dev.read(p * BLOCK as u64, &mut buf).unwrap();
+            }
+            let serial = t.elapsed();
+            let mut bufs: Vec<AlignedBuf> = (0..32).map(|_| AlignedBuf::zeroed(BLOCK)).collect();
+            let t = Instant::now();
+            for chunk in pages[n..2 * n].chunks(32) {
+                let mut reads: Vec<(u64, &mut [u8])> = chunk
+                    .iter()
+                    .zip(bufs.iter_mut())
+                    .map(|(&p, b)| (p * BLOCK as u64, &mut b[..]))
+                    .collect();
+                dev.read_batch(&mut reads).unwrap();
+            }
+            let batched = t.elapsed();
+            let per = |d: std::time::Duration| d.as_secs_f64() * 1e6 / n as f64;
+            println!(
+                "{label}: index pages, {n} each: one at a time {:.1} µs a page ({:.0}/s); 32 at a time {:.1} µs a page ({:.0}/s), {:.1}x",
+                per(serial),
+                n as f64 / serial.as_secs_f64(),
+                per(batched),
+                n as f64 / batched.as_secs_f64(),
+                serial.as_secs_f64() / batched.as_secs_f64()
+            );
+        }
+    }
     let st = sh.stats();
     eprintln!("{label}: {st:?}");
     let (hits, reads, evictions, cached, dirty) = sh.index_cache_stats();

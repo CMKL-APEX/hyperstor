@@ -55,6 +55,8 @@ struct Frame {
 pub struct PoolStats {
     pub hits: u64,
     pub reads: u64,
+    /// Time spent reading them, in the caller's thread (#571).
+    pub read_ns: u64,
     pub evictions: u64,
     pub writes: u64,
     /// Frames taken past the pool's size because none could be evicted.
@@ -199,9 +201,12 @@ impl Pool {
             return Ok(FrameId(f));
         }
         let f = self.free_frame()?;
-        let r = self
+        let began = std::time::Instant::now();
+        let read = self
             .dev
-            .read(pno * PAGE as u64, &mut self.frames[f].buf[..PAGE])
+            .read(pno * PAGE as u64, &mut self.frames[f].buf[..PAGE]);
+        self.stats.read_ns += began.elapsed().as_nanos() as u64;
+        let r = read
             .map_err(EngineError::from)
             .and_then(|()| page::check(&self.frames[f].buf[..PAGE], pno, self.seed).map(|_| ()))
             .and_then(|()| match want {

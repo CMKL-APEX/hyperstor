@@ -313,6 +313,7 @@ covered by tests that run on every change.
 | An index checkpoint stages at most about 8,192 dirty pages a tree, copied into a staging buffer used again (D460) | Done |
 | Deep scrub of the index keeps its map of what names each page current from each checkpoint's changes, rather than walking the trees again after every checkpoint (I536) | Done |
 | The index's page cache keeps inner pages while it can evict leaves (I537) | Done |
+| Index pages read in a reactor's own calls are counted and timed, by what it was doing (client and background reads, commits, walks, leaf sizing, usage), as metrics and in reactor-held lines (#571, R0) | Done |
 
 ## AD0: Administration API, identities and CLI
 

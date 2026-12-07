@@ -2123,6 +2123,24 @@ impl Shard {
         out
     }
 
+    /// Index pages read from the device so far, in this thread's own
+    /// calls, and the nanoseconds those reads took (#571's counters, R0):
+    /// each one held the caller, a reactor, for that long.
+    pub fn index_reads(&self) -> (u64, u64) {
+        let mut out = (0, 0);
+        for st in [
+            self.tree.as_ref().map(|t| t.get().cache().0),
+            self.meta.as_ref().map(|m| m.get().cache().0),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            out.0 += st.reads;
+            out.1 += st.read_ns;
+        }
+        out
+    }
+
     /// Index pages read from the device and written to it so far, by the
     /// trees' caches: for benchmarks.
     pub fn index_page_io(&self) -> (u64, u64) {
@@ -5002,6 +5020,59 @@ impl Fnv {
 
 #[cfg(test)]
 mod tests {
+
+    /// The index pages a shard reads in its caller's thread are counted,
+    /// with their time (#571's counters, R0): none while the cache holds
+    /// them, some once it doesn't.
+    #[test]
+    fn index_reads_are_counted_with_their_time() {
+        let d: Arc<dyn BlockDev> = Arc::new(MemDev::new(100_000 * BLOCK as u64));
+        crate::format(
+            &d,
+            &crate::DeviceConfig {
+                device_id: 7,
+                cluster_id: 9,
+                shards: 1,
+                log_blocks: None,
+                features: crate::Features::with_tree(),
+            },
+        )
+        .unwrap();
+        let key = |i: u32| ObjKey::new(1, 3, Namespace::Vol, format!("o{i}").into_bytes(), 0);
+        {
+            let mut sh = crate::open(&d).unwrap().1.pop().unwrap();
+            for i in 0..2000 {
+                sh.commit(vec![OpList {
+                    key: key(i),
+                    ops: vec![Op::Write {
+                        off: 0,
+                        data: vec![1; BLOCK].into(),
+                        crcs: None,
+                    }],
+                }])
+                .unwrap();
+            }
+            sh.checkpoint().unwrap();
+            let before = sh.index_reads();
+            for i in 0..2000 {
+                sh.held(&key(i)).unwrap();
+            }
+            assert_eq!(sh.index_reads().0, before.0, "all cached");
+        }
+        // Opened again with the smallest cache: the walk reads pages.
+        let mut sh = crate::open(&d).unwrap().1.pop().unwrap();
+        sh.set_index_cache(0);
+        let before = sh.index_reads();
+        for i in 0..2000 {
+            sh.held(&key(i)).unwrap();
+        }
+        let after = sh.index_reads();
+        assert!(after.0 > before.0, "{before:?} -> {after:?}");
+        assert!(
+            after.1 > before.1,
+            "their time is counted: {before:?} -> {after:?}"
+        );
+    }
 
     /// Deep scrub's map of what names each index page is kept current by
     /// each checkpoint's changes (I536): it equals a walk of the trees
