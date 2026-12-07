@@ -631,6 +631,17 @@ tests = [
     "hyperstor_daemon::faults::tests::a_faulty_device_fails_and_recovers",
 ]
 
+[[milestone.item]]
+what = "A flapping node leads no PG another copy can lead, until ten quiet minutes have passed (#419)"
+spec = ["09-replication.md §15", "D459"]
+status = "done"
+tests = [
+    "hyperstor_map::tests::pgs_are_led_away_from_flapping_nodes",
+    "hyperstor_map::tests::a_flapping_nodes_only_copy_still_leads",
+    "hyperstor_meta::tests::a_flapping_node_leads_no_pg_until_quiet",
+    "cluster::a_flapping_node_leads_none_of_its_pgs",
+]
+
 [[milestone]]
 id = "HS3"
 title = "Virtual machine disks (vhost-user-blk) and the glidex driver"
