@@ -237,7 +237,9 @@ Health warns while a node flaps. **Why:** a node whose reactor stalled
 past the peer timeout went down and up about 150 times a minute on a
 test cluster, and every change bumped the map and shrank or refilled
 PGs. A down node is something the cluster handles; the warning says
-someone should find out why.
+someone should find out why. While it flaps, it also leads no PG that
+another copy can lead: in #419 a node up but barely running led its PGs
+again each time it caught up, and clients waited on it for hours.
 
 ## Recovery
 
@@ -379,9 +381,10 @@ comes after the filesystem.
 
 ## Decisions still open
 
-- Erasure-coded pools, the NVMe-oF and GPU-direct front ends and the
-  key–value layer are designed but not built; their details may change
-  as they are. The on-device index is built and opt-in while it is
+- Erasure-coded pools and the NVMe-oF and GPU-direct front ends are
+  designed but not built; their details may change as they are. The
+  key–value layer's ranges are built; its transactions across ranges are
+  being built. The on-device index is built and opt-in while it is
   finished (memory budget, conversion of the pilot's devices).
 - Encryption at rest, and the NFS and pNFS design beyond the settled
   direction above, are not built.

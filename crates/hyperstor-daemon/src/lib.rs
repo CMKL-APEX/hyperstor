@@ -297,6 +297,51 @@ pub struct KvJobs {
 /// peers' pings.
 const DIGEST_BATCH: usize = 64;
 
+/// A failed backfill's failures in a row, and when it may try again.
+type Retry = (u32, std::time::Instant);
+
+/// A turn to answer a peer's question about a PG from the index, given
+/// back when dropped (I531).
+struct AnswerTurn<'a>(&'a Cell<usize>);
+
+impl Drop for AnswerTurn<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
+
+/// When leaf sizing pauses (I530): after [`LEAF_SLICE`] objects, for a
+/// second, as before; or once a slice has held the reactor for
+/// [`space::SLICE_TIME`], for [`LEAF_PAUSE`].
+struct LeafSlice {
+    since: std::time::Instant,
+    objects: usize,
+}
+
+impl LeafSlice {
+    fn new() -> LeafSlice {
+        LeafSlice {
+            since: std::time::Instant::now(),
+            objects: 0,
+        }
+    }
+
+    /// `n` more objects sized: the pause due now, if any.
+    fn after(&mut self, n: usize) -> Option<Duration> {
+        self.objects += n;
+        let pause = if self.objects >= LEAF_SLICE {
+            Duration::from_secs(1)
+        } else if self.since.elapsed() >= space::SLICE_TIME {
+            LEAF_PAUSE
+        } else {
+            return None;
+        };
+        self.objects = 0;
+        self.since = std::time::Instant::now() + pause;
+        Some(pause)
+    }
+}
+
 /// Yields once the reactor has run [`space::SLICE_TIME`] since the last
 /// yield (I519): per-object loops over the index (digests, holds,
 /// backfill's comparison) pace themselves by time, not by a count of
@@ -356,6 +401,35 @@ pub const STALL: Duration = Duration::from_millis(100);
 /// (D408); 1,000 fragmented 4 MiB maps take up to 8 ms
 /// (02-benchmarks.md, 2026-11-28), under [`STALL`].
 const LEAF_SLICE: usize = 1000;
+/// Objects sized between looks at the clock. On a device with the
+/// on-device index each object's map is read from the tree's pages, and
+/// cold pages are read in the reactor's own calls: 1,000 such objects held
+/// it 240 to 290 ms on the pilot, past the peers' 300 ms ping deadline
+/// (I530).
+const LEAF_STEP: usize = 16;
+/// The pause after a slice cut short by time: sizing then takes about a
+/// twentieth of the reactor.
+const LEAF_PAUSE: Duration = Duration::from_millis(100);
+/// Peers' light `Digests` and `Holds` a device answers at once; more wait
+/// their turn (I531). Each walks a PG's objects in the index, and on a
+/// device whose index pages are cold, hundreds at once (every backfill to
+/// it retrying) held its reactor for seconds, so that none finished.
+const INDEX_ANSWERS: usize = 4;
+/// Backfills a primary runs at once to one target device (I531).
+const BACKFILLS_PER_TARGET: usize = 8;
+/// The longest a failed backfill waits before it tries again (I531).
+const BACKFILL_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// How long a backfill that has failed `failures` times in a row waits
+/// before its next attempt: 200 ms, doubling, up to
+/// [`BACKFILL_RETRY_MAX`] (I531). Before, it tried again at once, and a
+/// target too slow to answer within the call's deadline was asked again
+/// while it still worked on the last question.
+fn backfill_retry_after(failures: u32) -> Duration {
+    Duration::from_millis(200)
+        .saturating_mul(1 << failures.min(8))
+        .min(BACKFILL_RETRY_MAX)
+}
 /// How often a reactor sizes its index's leaves again.
 const LEAF_EVERY: Duration = Duration::from_secs(3600);
 
@@ -834,6 +908,12 @@ struct ShardState {
     /// write or push to the target failed meanwhile (the copy may then be
     /// incomplete, so the backfill starts over).
     backfills: RefCell<HashMap<(u32, u32, u32), bool>>,
+    /// Backfills that failed in a row, and when each may try again
+    /// ([`backfill_retry_after`], I531).
+    backfill_retry: RefCell<HashMap<(u32, u32, u32), Retry>>,
+    /// Peers' light `Digests` and `Holds` being answered now
+    /// ([`INDEX_ANSWERS`], I531).
+    answering: Cell<usize>,
     /// Bytes of backfill pushes on the wire, by target device
     /// ([`BACKFILL_BUDGET`]).
     backfill_bytes: RefCell<HashMap<u32, usize>>,
@@ -1703,6 +1783,8 @@ impl ShardState {
             unauthenticated: RefCell::new(HashMap::new()),
             batches: Cell::new(0),
             backfills: RefCell::new(HashMap::new()),
+            backfill_retry: RefCell::new(HashMap::new()),
+            answering: Cell::new(0),
             fill_inflight: RefCell::new(HashMap::new()),
             required: RefCell::new(std::collections::HashSet::new()),
             lease_until: Cell::new(None),
@@ -2661,17 +2743,20 @@ impl ShardState {
         loop {
             let mut tally = hyperstor_engine::leaf::LeafTally::default();
             let mut at = None;
+            let mut slice = LeafSlice::new();
             loop {
                 let next = self
                     .shard
                     .get()
                     .await
-                    .size_leaves(at.as_ref(), LEAF_SLICE, &mut tally);
+                    .size_leaves(at.as_ref(), LEAF_STEP, &mut tally);
                 match next {
                     Some(k) => at = Some(k),
                     None => break,
                 }
-                sleep(Duration::from_secs(1)).await;
+                if let Some(pause) = slice.after(LEAF_STEP) {
+                    sleep(pause).await;
+                }
             }
             let m = &self.metrics;
             m.leaf_objects.store(tally.objects, Relaxed);
@@ -3365,16 +3450,28 @@ impl ShardState {
                 Msg::Digests { to, deep } => {
                     // Answered from a task of its own: a deep read takes a
                     // while, and replication on this connection goes on.
+                    // A light one waits for a turn (I531); a deep one is a
+                    // scrub's, paced by its own rate.
                     let (me, tx, req) = (self.clone(), tx.clone(), h.req);
                     spawn(async move {
-                        let (m, p) = me.digests(to, deep).await;
+                        let (m, p) = if deep {
+                            me.digests(to, deep).await
+                        } else {
+                            match me.answer_turn().await {
+                                Some(_turn) => me.digests(to, deep).await,
+                                None => (me.gave_up(), Vec::new()),
+                            }
+                        };
                         let _ = tx.send(Frame::owned(req, &m, p));
                     });
                 }
                 Msg::Holds { to } => {
                     let (me, tx, req) = (self.clone(), tx.clone(), h.req);
                     spawn(async move {
-                        let (m, p) = me.holds(to).await;
+                        let (m, p) = match me.answer_turn().await {
+                            Some(_turn) => me.holds(to).await,
+                            None => (me.gave_up(), Vec::new()),
+                        };
                         let _ = tx.send(Frame::owned(req, &m, p));
                     });
                 }
@@ -5299,6 +5396,30 @@ impl ShardState {
     /// What this node holds of a PG, as `(key, digest)` in key order, once
     /// every commit queued so far is done: everything that reached this
     /// node before the request is in it (09-replication.md §8.5).
+    /// A turn to answer a peer's light `Digests` or `Holds`
+    /// ([`INDEX_ANSWERS`] at once, I531); none if the wait outlasted the
+    /// caller's deadline, since it has given up.
+    async fn answer_turn(&self) -> Option<AnswerTurn<'_>> {
+        let asked = std::time::Instant::now();
+        while self.answering.get() >= INDEX_ANSWERS {
+            if asked.elapsed() >= CALL_TIMEOUT {
+                return None;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        self.answering.set(self.answering.get() + 1);
+        Some(AnswerTurn(&self.answering))
+    }
+
+    /// The answer to a question whose caller gave up while it waited.
+    fn gave_up(&self) -> Msg {
+        err(
+            Code::Busy,
+            &self.map(),
+            "busy answering others; asked too long ago",
+        )
+    }
+
     async fn digests(&self, to: Target, deep: bool) -> (Msg, Vec<u8>) {
         if let Err(m) = self.check(&to, false).await {
             return (m, Vec::new());
@@ -6241,6 +6362,26 @@ impl ShardState {
                     if self.backfills.borrow().contains_key(&k) {
                         continue;
                     }
+                    // After a failure, its back-off (I531).
+                    if self
+                        .backfill_retry
+                        .borrow()
+                        .get(&k)
+                        .is_some_and(|(_, at)| std::time::Instant::now() < *at)
+                    {
+                        continue;
+                    }
+                    // A few at a time to each target (I531).
+                    if self
+                        .backfills
+                        .borrow()
+                        .keys()
+                        .filter(|(_, _, t)| *t == target)
+                        .count()
+                        >= BACKFILLS_PER_TARGET
+                    {
+                        continue;
+                    }
                     self.backfills.borrow_mut().insert(k, false);
                     spawn(self.clone().backfill(*pool, *pg, target, info.epoch));
                 }
@@ -6390,9 +6531,19 @@ impl ShardState {
                 let _ = self.client.refresh_map().await;
             }
         }
-        if !reported {
+        if reported {
+            self.backfill_retry.borrow_mut().remove(&k);
+        } else {
             self.required.borrow_mut().remove(&k);
-            sleep(Duration::from_millis(200)).await;
+            let mut retry = self.backfill_retry.borrow_mut();
+            let failures = retry.get(&k).map_or(0, |(n, _)| *n);
+            retry.insert(
+                k,
+                (
+                    failures + 1,
+                    std::time::Instant::now() + backfill_retry_after(failures),
+                ),
+            );
         }
         #[cfg(hs_diag)]
         watched.set(true);
@@ -8336,6 +8487,45 @@ async fn push_all(conn: &Conn, parts: Vec<(Msg, Vec<u8>)>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Verdict, verdict};
+
+    /// A failed backfill waits longer each time, up to half a minute, and
+    /// a device answers a few index questions at once (I531).
+    #[test]
+    fn backfills_back_off_and_index_answers_take_turns() {
+        use super::{AnswerTurn, BACKFILL_RETRY_MAX, backfill_retry_after};
+        use std::cell::Cell;
+        use std::time::Duration;
+        assert_eq!(backfill_retry_after(0), Duration::from_millis(200));
+        assert_eq!(backfill_retry_after(1), Duration::from_millis(400));
+        assert!(backfill_retry_after(4) > backfill_retry_after(3));
+        assert_eq!(backfill_retry_after(20), BACKFILL_RETRY_MAX);
+        assert_eq!(backfill_retry_after(u32::MAX), BACKFILL_RETRY_MAX);
+        let n = Cell::new(3);
+        {
+            let _t = AnswerTurn(&n);
+        }
+        assert_eq!(n.get(), 2, "a turn is given back when dropped");
+    }
+
+    /// Leaf sizing pauses a second after [`LEAF_SLICE`] cheap objects,
+    /// and briefly once a slice of slow ones has held the reactor for a
+    /// slice's time (I530).
+    #[test]
+    fn leaf_sizing_pauses_by_count_and_by_time() {
+        use super::{LEAF_PAUSE, LEAF_SLICE, LeafSlice, space};
+        use std::time::Duration;
+        let mut s = LeafSlice::new();
+        let mut n = 0;
+        while s.after(16).is_none() {
+            n += 16;
+            assert!(n < 10 * LEAF_SLICE);
+        }
+        assert!(n + 16 >= LEAF_SLICE, "cheap objects: a whole slice, {n}");
+        let mut s = LeafSlice::new();
+        std::thread::sleep(space::SLICE_TIME + Duration::from_millis(1));
+        assert_eq!(s.after(16), Some(LEAF_PAUSE), "slow objects: cut by time");
+        assert_eq!(s.after(16), None, "the pause is the slice's own");
+    }
 
     /// I519: a loop paced by [`Pacer`] lets other tasks run once it has
     /// held the reactor for a slice's time, and after [`DIGEST_BATCH`]

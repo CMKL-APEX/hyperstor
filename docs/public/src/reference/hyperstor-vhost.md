@@ -14,7 +14,7 @@ usage: hyperstor-vhost serve --meta ADDR[,ADDR...] [--dir DIR] [--allow-uid UID]
 |---|---|
 | `serve` | Runs the service until SIGINT or SIGTERM. Its volumes stay attached for its next start (see [Restarts](#restarts)) |
 | `ctl hello` | Checks the service answers, and its protocol version |
-| `ctl list` | The volumes attached here: socket, size, whether a hypervisor is connected, whether the volume was taken elsewhere (`lost`), the reactor serving it with that reactor's NUMA node (`reactor`, `node`), and whether it is polled (`poll`) |
+| `ctl list` | The volumes attached here: socket, size, whether a hypervisor is connected, whether the volume was taken elsewhere (`lost`), the reactor serving it with that reactor's NUMA node (`reactor`, `node`), whether it is polled (`poll`), and the guest's requests held now (`held`, 0 for none) with what they wait for (`held_for`: `outage` or `space`), for how long (`held_secs`) and the error the latest try met (`held_cause`) |
 | `ctl attach ID` | Takes the volume's read-write lease and opens its socket; prints the socket's path |
 | `ctl detach ID` | Removes the socket and gives the lease up; refused (`busy`) while a hypervisor stays connected for 2 s, unless `--force` |
 | `ctl delegate ID` | On a live migration's source: adds a delegate to the lease of the volume attached here, and prints its identity (see [Live migration](#live-migration)) |
@@ -215,8 +215,12 @@ held requests finish in order and the guest goes on.
 
 - Reads, writes and write-zeroes are held; a flush has nothing to wait
   for (writes are durable once acknowledged).
-- The first request held and the last let go are logged
-  (`holding requests up to 3600 s`, `no request held for an outage now`).
+- The first request held and the last let go are logged, the first with
+  the error it met (`holding requests up to 3600 s (PG 1.42 has no
+  primary)`, `no request held for an outage now`). While requests are
+  held, `ctl list` shows how many, since when and the latest error
+  (`held`, `held_for`, `held_secs`, `held_cause`), so a VM stuck at boot
+  can be told from one whose disk isn't answering.
 - Past the limit the guest sees an I/O error, as before.
 - A lost lease, a fence or blocklist, a bad checksum or a bad request
   fail at once: waiting can't fix them.

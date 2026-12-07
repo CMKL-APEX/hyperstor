@@ -203,7 +203,7 @@ only. Replicating them would cost a Raft write per node per heartbeat.
 | Failure | Detected by | What happens |
 |---|---|---|
 | A node stops | No heartbeat for 0.8 s; or reports from two peers, which ping each other every 100 ms and report one silent for 0.3 s | Marked down; its PGs get new primaries and run degraded. After 600 s, its devices are marked out and their PGs placed elsewhere |
-| A node keeps going down and coming back | The map service's record of its downs | Held down longer each time (below); health warns that it is flapping |
+| A node keeps going down and coming back | The map service's record of its downs | Held down longer each time, and leads none of its PGs another copy can (below); health warns that it is flapping |
 | A node is cut off from the map service | Its lease runs out | It stops serving before the map service gives its PGs away |
 | A device returns an I/O error, or a commit takes over 30 s | Its reactor | The device answers `Unavailable` and is reported failed; the leader marks it out and places its PGs elsewhere at once. The node stays up |
 | A device is slow to read | Its reactor: a read past 2 s | The read is served from another copy; three in a row fail the device ([data path](data-path.md#waiting-for-the-device)) |
@@ -250,6 +250,10 @@ Health warns about a node that went down twice or more in the window.
 up about 150 times a minute on a test cluster; each change bumped the
 map and shrank or refilled PGs until some fell below `min`. Holding it
 down turns a flapping node into a down one, which the cluster handles.
+While it flaps, and for ten quiet minutes after, its devices go last in
+`up` and `acting` of each replicated PG they would lead, so another copy
+leads it: a node that stalls again doesn't hold clients' I/O (D459). Its
+copies stay and are written; a PG whose only live copy it holds keeps it.
 
 ## When devices fill
 

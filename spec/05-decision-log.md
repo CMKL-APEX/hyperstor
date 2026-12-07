@@ -2155,3 +2155,16 @@ rustls-webpki 0.103.17 also make and verify ML-DSA certificates there.
 | # | Point | Answer | Result |
 |---|---|---|---|
 | 394 | Move TLS to the aws-lc-rs provider for hybrid ML-KEM key exchange now (recommended), and ML-DSA certificates later with a new root once their identifiers are final; or keep `ring` | aws-lc-rs now; ML-DSA later | D458 |
+
+## A flapping node and its PGs (2026-12-07)
+
+From #419's third follow-up: a node up but barely running flapped for
+hours, and each time it caught up it led its PGs again, so clients
+waited on it. Options: A, a flapping node leads no PG another copy can
+(recommended); B, hold a flapping node down longer; C, count its time
+down toward down-out; D, leave it to operators.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 395 | A (recommended): no data moves, it undoes itself, clients go to a healthy primary at once; B keeps its PGs short of a copy throughout; C copies a whole node's data for a stall that may end by itself; D left #419's VMs held for hours | A | D459 |
+

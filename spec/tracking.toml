@@ -631,6 +631,17 @@ tests = [
     "hyperstor_daemon::faults::tests::a_faulty_device_fails_and_recovers",
 ]
 
+[[milestone.item]]
+what = "A flapping node leads no PG another copy can lead, until ten quiet minutes have passed (#419)"
+spec = ["09-replication.md §15", "D459"]
+status = "done"
+tests = [
+    "hyperstor_map::tests::pgs_are_led_away_from_flapping_nodes",
+    "hyperstor_map::tests::a_flapping_nodes_only_copy_still_leads",
+    "hyperstor_meta::tests::a_flapping_node_leads_no_pg_until_quiet",
+    "cluster::a_flapping_node_leads_none_of_its_pgs",
+]
+
 [[milestone]]
 id = "HS3"
 title = "Virtual machine disks (vhost-user-blk) and the glidex driver"
@@ -1968,8 +1979,22 @@ tests = [
     "engine::deep_scrub_checks_a_page_replaced_after_the_pass_began",
     "engine::deep_scrub_reads_the_values_of_a_leaf_changed_since_the_checkpoint",
     "cluster::damaged_index_pages_are_written_back_from_the_cache",
+    "cluster::index_damage_scrub_cannot_repair_fails_the_device",
+    "hyperstor_daemon::faults::tests::a_bad_block_reads_back_damaged_whatever_is_written",
     "crash::a_format_5_device_converted_to_format_6_while_power_fails_keeps_every_change",
 ]
+
+[[milestone.item]]
+what = "Leaf sizing (D408's gauges) stops a slice once it has held the reactor 5 ms, so a device with a cold on-device index isn't held past its peers' ping deadline"
+spec = ["D408", "I530"]
+status = "done"
+tests = ["hyperstor_daemon::tests::leaf_sizing_pauses_by_count_and_by_time"]
+
+[[milestone.item]]
+what = "Backfill backs off after a failure (200 ms doubling to 30 s) and runs at most 8 at once to a target; a device answers at most 4 light Digests and Holds at once, and one that waited past the caller's deadline is answered Busy"
+spec = ["I531"]
+status = "done"
+tests = ["hyperstor_daemon::tests::backfills_back_off_and_index_answers_take_turns"]
 
 [[milestone]]
 id = "AD0"

@@ -4739,6 +4739,8 @@ impl Meta {
                 changed = true;
             }
         }
+        // A node that just began or stopped flapping (D459).
+        changed |= self.lead_away_from_flapping(now);
         changed
     }
 
@@ -4818,6 +4820,28 @@ impl Meta {
         true
     }
 
+    /// Leads the working map's PGs away from the nodes flapping at `now`
+    /// (D459): their copies go last in each replicated PG's acting set, so
+    /// none of them is primary where another copy can be. A node no longer
+    /// flapping, ten quiet minutes after its last down, gets its PGs back
+    /// as placement orders them (a recompute). Whether the map changed.
+    fn lead_away_from_flapping(&self, now: Instant) -> bool {
+        let nodes: BTreeSet<u32> = self.flapping(now).into_keys().collect();
+        let mut map = self.map.borrow_mut();
+        let quiet = map.lead_away.iter().any(|n| !nodes.contains(n));
+        let n = map.lead_away_from(&nodes);
+        if n > 0 {
+            eprintln!(
+                "hyperstor-meta: {n} PGs led by other copies than those on flapping nodes {nodes:?} (D459)"
+            );
+        }
+        if quiet {
+            // Back as placement orders them.
+            map.recompute();
+        }
+        n > 0 || quiet
+    }
+
     /// Nodes that went down at least twice within [`FLAP_WINDOW`] (D149).
     pub fn flapping(&self, now: Instant) -> Flapping {
         self.damping
@@ -4889,6 +4913,9 @@ impl Meta {
     /// Fences, commits and publishes the working map; false if it wasn't
     /// committed.
     async fn publish(self: &Rc<Self>) -> bool {
+        // Whatever changed acting sets, no flapping node leads a PG
+        // another copy can (D459).
+        self.lead_away_from_flapping(Instant::now());
         let new = self.map.borrow().clone();
         let old = self.published.borrow().clone();
         let mut waits = Vec::new();
@@ -7636,6 +7663,71 @@ mod tests {
         beats(at(quiet + 2100));
         assert!(m.liveness_tick(timeout, at(quiet + 2100)), "back after 2 s");
         assert!(up());
+    }
+
+    /// D459 (#419): while a node flaps, PGs its copies would lead once
+    /// caught up are led by other copies, at each publish; ten quiet
+    /// minutes after its last down, the liveness tick gives them back as
+    /// placement orders them.
+    #[test]
+    fn a_flapping_node_leads_no_pg_until_quiet() {
+        let m = Meta::with_lease(map(), Duration::from_millis(400));
+        let timeout = Duration::from_secs(3);
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let beats = |t: Instant| {
+            for n in 0..4 {
+                m.beats.borrow_mut().insert(n, t);
+            }
+        };
+        let report = |t: Instant| {
+            m.reports
+                .borrow_mut()
+                .insert(3, [(0, t), (1, t)].into_iter().collect());
+        };
+        let leads = |m: &Meta| {
+            let map = m.map.borrow();
+            map.pgs
+                .iter()
+                .filter(|(k, pg)| {
+                    k.0 == 1 && pg.primary().is_some_and(|d| map.devices[&d].node == 3)
+                })
+                .count()
+        };
+        // Its copies caught up: acting as placement wants it (backfill
+        // done), which would make node 3 primary of its PGs again.
+        let caught_up = |m: &Meta| {
+            let mut map = m.map.borrow_mut();
+            for pg in map.pgs.values_mut() {
+                pg.acting = pg.up.clone();
+            }
+        };
+        assert!(leads(&m) > 0, "node 3 leads some PGs to start with");
+        // Down twice within the window, back after each hold.
+        for (down, back) in [(0, 2100), (3000, 7100)] {
+            beats(at(down));
+            report(at(down));
+            assert!(m.liveness_tick(timeout, at(down)));
+            m.reports.borrow_mut().clear();
+            beats(at(back));
+            assert!(m.liveness_tick(timeout, at(back)));
+        }
+        assert_eq!(
+            m.flapping(at(7100)).keys().copied().collect::<Vec<_>>(),
+            [3]
+        );
+        // `up` itself is led away, so its copies rejoin last, and a clean
+        // PG keeps `acting` equal to `up`.
+        caught_up(&m);
+        assert_eq!(leads(&m), 0, "no PG led by the flapping node");
+        assert!(m.map.borrow().pgs.values().all(|pg| pg.acting == pg.up));
+        // What publish does before it commits a map: nothing more to move.
+        assert!(!m.lead_away_from_flapping(at(7200)));
+        // Ten quiet minutes: placement's primaries again.
+        let quiet = 7100 + 600_000;
+        beats(at(quiet));
+        assert!(m.liveness_tick(timeout, at(quiet)));
+        assert!(leads(&m) > 0, "node 3 leads its PGs again");
     }
 
     /// D149 (I284): a node not yet heard from goes down when the timeout

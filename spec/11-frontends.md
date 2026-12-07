@@ -26,7 +26,10 @@ vhost-user-blk for VMs, the NVMe-oF target, the host read cache, and later front
   answering `IOERR`; a write refused for space is held the same way for
   up to `--hold-full` (D183). Why: virtio-blk has no "try later" status,
   and a guest's filesystem turns read-only at its first failed write,
-  until the VM restarts.
+  until the VM restarts. The first request held logs the error it met, and
+  `ctl list` shows each disk's requests held, for what, since when and
+  the latest error (I527, #419): a VM stuck at boot behind a hold looked,
+  in #419, like one whose disk wasn't answering.
 - **The disk's serial number** is the first 20 characters of the glidex
   disk id without dashes, unique within the VM. Tools in the guest, and
   the guest library (D33), find the volume behind a disk by it.

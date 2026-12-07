@@ -1094,6 +1094,16 @@ fn requests_are_held_through_an_outage() {
     outage(&mut c);
     let data = pattern(2, 64 << 10);
     let down = std::time::Duration::from_secs(5);
+    let listed = |svc: &Service| {
+        let l = svc.ctl(serde_json::json!({"id": 9, "op": "list"}));
+        l["ok"]["disks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["volume"] == id.as_str())
+            .unwrap()
+            .clone()
+    };
     let (status, t) = std::thread::scope(|s| {
         let w = s.spawn(|| {
             let t = std::time::Instant::now();
@@ -1101,11 +1111,20 @@ fn requests_are_held_through_an_outage() {
             (status, t.elapsed())
         });
         std::thread::sleep(down);
+        // The hold shows in `ctl list`, with what it waits on (#419).
+        let d = listed(&svc);
+        assert_eq!(d["held"], 1, "{d}");
+        assert_eq!(d["held_for"], "outage", "{d}");
+        assert!(d["held_secs"].as_u64().unwrap() >= 2, "{d}");
+        assert!(!d["held_cause"].as_str().unwrap().is_empty(), "{d}");
         back(&mut c);
         w.join().unwrap()
     });
     assert_eq!(status, S_OK, "held until the cluster was back");
     assert!(t >= down, "held {t:?}");
+    let d = listed(&svc);
+    assert_eq!(d["held"], 0, "{d}");
+    assert!(d["held_for"].is_null() && d["held_cause"].is_null(), "{d}");
     // A read waits the same way.
     outage(&mut c);
     let (got, t) = std::thread::scope(|s| {
