@@ -237,7 +237,9 @@ Health warns while a node flaps. **Why:** a node whose reactor stalled
 past the peer timeout went down and up about 150 times a minute on a
 test cluster, and every change bumped the map and shrank or refilled
 PGs. A down node is something the cluster handles; the warning says
-someone should find out why.
+someone should find out why. While it flaps, it also leads no PG that
+another copy can lead: in #419 a node up but barely running led its PGs
+again each time it caught up, and clients waited on it for hours.
 
 ## Recovery
 

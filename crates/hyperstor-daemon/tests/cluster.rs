@@ -2013,6 +2013,67 @@ fn scrub_repairs_a_copy_the_others_outvote() {
     copies_agree(&map, devs, &chunks);
 }
 
+/// D459 (#419): a node that flaps (down and back twice within ten
+/// minutes) leads none of its PGs once its copies have caught up: other
+/// copies are their primaries, so clients don't wait on a node that may
+/// stall again, and its copies stay and are written. Writes and reads go
+/// on throughout.
+#[test]
+fn a_flapping_node_leads_none_of_its_pgs() {
+    let mut c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    let v = pattern(99, 8 * CHUNK as usize);
+    let vc = v.clone();
+    with_client(meta, 5, move |cl| async move {
+        cl.write(POOL, 1, 0, vc).await.unwrap();
+        wait_backfilled(&cl).await;
+    });
+    let led_by_1 = |m: &ClusterMap| {
+        m.pgs
+            .iter()
+            .filter(|(k, pg)| {
+                k.0 == POOL
+                    && pg.acting.len() > 1
+                    && pg.primary().is_some_and(|d| m.devices[&d].node == 1)
+            })
+            .count()
+    };
+    assert!(
+        led_by_1(&c.published()) > 0,
+        "node 1 leads some PGs to start with"
+    );
+    // Down and back twice: flapping (D149).
+    for round in 0..2u64 {
+        c.kill(1);
+        with_client(meta, 6 + round, move |cl| async move {
+            wait_map(&cl, "node 1 down", |m| !m.nodes[&1].up).await;
+        });
+        c.restart(1);
+        with_client(meta, 8 + round, move |cl| async move {
+            wait_all_up(&cl).await;
+            wait_backfilled(&cl).await;
+        });
+    }
+    // Caught up, its copies are back in its PGs, none of them first.
+    let m = c.published();
+    assert_eq!(led_by_1(&m), 0, "PGs led by node 1");
+    assert!(
+        m.pgs.values().any(|pg| pg
+            .acting
+            .iter()
+            .any(|d| m.devices.get(d).is_some_and(|x| x.node == 1))),
+        "node 1 still holds copies"
+    );
+    let vr = v.clone();
+    with_client(meta, 10, move |cl| async move {
+        assert!(cl.read(POOL, 1, 0, vr.len() as u64).await.unwrap() == vr);
+        let more = pattern(100, CHUNK as usize);
+        cl.write(POOL, 1, 0, more.clone()).await.unwrap();
+        assert!(cl.read(POOL, 1, 0, more.len() as u64).await.unwrap() == more);
+    });
+    c.stop();
+}
+
 /// Deep scrub that meets index damage it can't repair fails the shard
 /// (D268, D453), and the node reports the device failed at once, so its
 /// PGs' other copies rebuild its data, rather than when a client's I/O

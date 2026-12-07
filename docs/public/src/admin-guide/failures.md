@@ -82,7 +82,11 @@ answer again: it goes down and up. Each time is costly, since its PGs
 change primaries and are refilled. So the map service holds a node that
 went down: 2 s the first time, doubled for each further time within 10
 minutes, up to a minute; ten quiet minutes reset it. Health warns
-`node N flapping (K transitions in 10 min)`. Look at that node's log for
+`node N flapping (K transitions in 10 min)`. While it flaps, its copies
+stay in their PGs and are still written, but none of them is a PG's
+primary where another copy can be: clients go to the other copies, so a
+node that stalls again doesn't hold their I/O (D459). Ten quiet minutes
+after its last down, it leads its PGs again. Look at that node's log for
 what holds it (see [Health](managing.md#health)).
 
 ## A drive that stops answering

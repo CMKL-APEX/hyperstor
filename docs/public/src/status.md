@@ -110,6 +110,7 @@ covered by tests that run on every change.
 | Down and out, and failed devices | Done |
 | Slow and unreachable replicas leave a PG | Done |
 | Fault-injection test rig: kill, partition, slow disk | Done |
+| A flapping node leads no PG another copy can lead, until ten quiet minutes have passed (#419) | Done |
 
 ## HS3: Virtual machine disks (vhost-user-blk) and the glidex driver
 

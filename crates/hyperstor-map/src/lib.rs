@@ -414,6 +414,11 @@ pub struct ClusterMap {
     /// them, rather than starting their new members empty (D188); empty
     /// after it, and not in the encoding.
     pub keep_acting: BTreeSet<(u32, u32)>,
+    /// Flapping nodes whose copies lead no replicated PG another copy can
+    /// lead (D459): their devices go last in `up` and `acting` where they
+    /// would be first. The leader's, from its flap damping; not in the
+    /// encoding.
+    pub lead_away: BTreeSet<u32>,
     /// Down nodes that cache pools wait for (D189), as (pool, node): their
     /// devices count as live for the pool's placement, so its PGs keep
     /// them, and the data on them, until the node is back or the pool's
@@ -1501,6 +1506,13 @@ impl ClusterMap {
                 {
                     *self.cache_gens.entry((p.id, pg)).or_default() += 1;
                 }
+                // Led away from flapping nodes (D459), `up` as `acting`, so a
+                // clean PG still has the two equal.
+                let (up, acting) = if p.kind == PoolKind::Replicated {
+                    (self.led(up), self.led(acting))
+                } else {
+                    (up, acting)
+                };
                 let e = self.pgs.entry((p.id, pg)).or_insert(PgInfo {
                     epoch: self.epoch,
                     acting: Vec::new(),
@@ -1514,6 +1526,68 @@ impl ClusterMap {
             }
         }
         self.keep_acting.clear();
+    }
+
+    /// A replicated PG's member list as [`ClusterMap::lead_away`] orders
+    /// it (D459): if its first member is on a flapping node and another
+    /// isn't, the flapping nodes' members go last, the others keeping
+    /// their order; otherwise as it is. Applied alike to `up` and `acting`,
+    /// equal lists stay equal.
+    fn led(&self, list: Vec<u32>) -> Vec<u32> {
+        let on = |d: u32| {
+            self.devices
+                .get(&d)
+                .is_some_and(|x| self.lead_away.contains(&x.node))
+        };
+        let first_on = list.first().is_some_and(|d| *d != NO_DEVICE && on(*d));
+        if !first_on || !list.iter().any(|d| *d != NO_DEVICE && !on(*d)) {
+            return list;
+        }
+        let (mut out, last): (Vec<u32>, Vec<u32>) = list.into_iter().partition(|d| !on(*d));
+        out.extend(last);
+        out
+    }
+
+    /// Leads replicated PGs away from the flapping `nodes` (D459): sets
+    /// [`ClusterMap::lead_away`] and orders each PG's `up` and `acting` by
+    /// it, so clients go to a healthy primary. Every member of `acting`
+    /// has every acknowledged write, so any can lead; the copies stay, and
+    /// are still written. Erasure-coded PGs keep their order: a position
+    /// is a shard. A node taken out of `nodes` gets its PGs back at the
+    /// next recompute. Returns how many PGs changed; the epoch moves if
+    /// any did.
+    pub fn lead_away_from(&mut self, nodes: &BTreeSet<u32>) -> usize {
+        self.lead_away = nodes.clone();
+        if nodes.is_empty() {
+            return 0;
+        }
+        let epoch = self.epoch + 1;
+        let keys: Vec<(u32, u32)> = self
+            .pgs
+            .keys()
+            .filter(|(pool, _)| {
+                self.pools
+                    .get(pool)
+                    .is_some_and(|p| p.kind == PoolKind::Replicated)
+            })
+            .copied()
+            .collect();
+        let mut n = 0;
+        for k in keys {
+            let pg = &self.pgs[&k];
+            let (up, acting) = (self.led(pg.up.clone()), self.led(pg.acting.clone()));
+            let pg = self.pgs.get_mut(&k).expect("listed");
+            if pg.up != up || pg.acting != acting {
+                pg.up = up;
+                pg.acting = acting;
+                pg.epoch = epoch;
+                n += 1;
+            }
+        }
+        if n > 0 {
+            self.epoch = epoch;
+        }
+        n
     }
 
     /// Takes `device` out of the acting set of each PG whose `up` it has
@@ -4133,6 +4207,75 @@ mod tests {
         m.recompute();
         assert_eq!(m.pg(1, 5).unwrap().acting, vec![b]);
         assert!(m.pg(1, 5).unwrap().backfilling().any(|d| d == a));
+    }
+
+    /// D459: PGs a flapping node's copies would lead are led by another
+    /// copy, theirs last; PGs it doesn't lead and erasure-coded PGs keep
+    /// their order; a second pass changes nothing; a recompute once it is
+    /// no longer flapping gives placement's primary back.
+    #[test]
+    fn pgs_are_led_away_from_flapping_nodes() {
+        let mut m = map();
+        let before = m.clone();
+        let on = |m: &ClusterMap, d: u32| m.devices[&d].node == 1;
+        let flapping: BTreeSet<u32> = [1].into_iter().collect();
+        let n = m.lead_away_from(&flapping);
+        assert!(n > 0);
+        assert_eq!(m.epoch, before.epoch + 1);
+        let mut led = 0;
+        for (k, pg) in &m.pgs {
+            let old = &before.pgs[k];
+            if k.0 == 2 || !old.primary().is_some_and(|p| on(&m, p)) {
+                assert_eq!(pg, old, "{k:?} unchanged");
+                continue;
+            }
+            led += 1;
+            assert!(!on(&m, pg.primary().unwrap()), "{k:?}: {:?}", pg.acting);
+            assert_eq!(pg.acting, pg.up, "{k:?} still clean");
+            // The same copies, the flapping node's last, others in order.
+            let mut a = pg.acting.clone();
+            a.sort();
+            let mut b = old.acting.clone();
+            b.sort();
+            assert_eq!(a, b);
+            assert!(on(&m, *pg.acting.last().unwrap()));
+            assert_eq!(pg.epoch, m.epoch);
+        }
+        assert_eq!(led, n);
+        assert_eq!(m.lead_away_from(&flapping), 0, "nothing more to move");
+        // A recompute while it flaps keeps them led away, unchanged.
+        let led_map = m.clone();
+        m.recompute();
+        for (k, pg) in &m.pgs {
+            assert_eq!(pg, &led_map.pgs[k], "{k:?} unchanged by a recompute");
+        }
+        // No longer flapping: placement's primary again.
+        assert_eq!(m.lead_away_from(&BTreeSet::new()), 0);
+        m.recompute();
+        for (k, pg) in &m.pgs {
+            assert_eq!(
+                (&pg.acting, &pg.up),
+                (&before.pgs[k].acting, &before.pgs[k].up),
+                "{k:?}"
+            );
+        }
+    }
+
+    /// D459: a PG whose only live copy is on the flapping node keeps it as
+    /// primary: there is no other to lead.
+    #[test]
+    fn a_flapping_nodes_only_copy_still_leads() {
+        let mut m = map();
+        let k = *m
+            .pgs
+            .iter()
+            .find(|(k, pg)| k.0 == 1 && m.devices[&pg.acting[0]].node == 1)
+            .unwrap()
+            .0;
+        let only = m.pgs[&k].acting[0];
+        m.pgs.get_mut(&k).unwrap().acting = vec![only];
+        m.lead_away_from(&[1].into_iter().collect());
+        assert_eq!(m.pgs[&k].acting, vec![only]);
     }
 
     #[test]
