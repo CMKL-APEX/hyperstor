@@ -2168,3 +2168,14 @@ down toward down-out; D, leave it to operators.
 |---|---|---|---|
 | 395 | A (recommended): no data moves, it undoes itself, clients go to a healthy primary at once; B keeps its PGs short of a copy throughout; C copies a whole node's data for a stall that may end by itself; D left #419's VMs held for hours | A | D459 |
 
+## Reading the on-device index off the reactor (2026-12-07, open)
+
+Asked after the pilot's format-6 conversions (I530, I531): a page the
+index's cache doesn't hold is read in the reactor's own call, one at a
+time. The owner asked for the trade-offs between prefetching and
+resumable operations before deciding (33-index-io.md §36, hyperstor#571).
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 397 | A, prefetch then run (prediction, batched reads, a counted fallback, no tree rewrite); B1, restart a call on a miss (exact for read-only calls, commits need planning in two phases); B2, an async engine (complete, rewrites the trees and makes calls interleave); or the hybrid (recommended): B1 for read-only calls, A for commits | open | |
+
