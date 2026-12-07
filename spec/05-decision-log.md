@@ -2219,3 +2219,15 @@ checksums in every link and deep scrub of the index.
 |---|---|---|---|
 | 398 | 1, deprecate: no new devices on them, a warning when one opens, docs (recommended now); 2, open them only to convert, converting on start; 3, remove them after a release that converts (recommended after v0.0.9) | 1 | D461 |
 
+## Key–value transactions, K2 (2026-12-07)
+
+Before building K2: how to check its histories under faults. Asked with
+pros and cons: the timestamp model (K1's checker, with outcomes unknown
+to their clients read from the primary afterwards); a black-box,
+Elle-style check of list-append histories; or both. Asked too how format
+6 bears on it: not on the checker, which sees only the transaction API,
+but on the devices the test runs on.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 402 | The timestamp model, run on both index layouts (recommended); Elle-style black-box; both | The timestamp model | D466 |

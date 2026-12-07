@@ -3482,7 +3482,8 @@ fn kv_transactions_are_snapshot_isolated_in_one_range() {
                 .collect();
             assert_eq!(got, state_at(u64::MAX));
 
-            // Two ranges: a transaction across them waits for K2.
+            // Two ranges: a transaction across them commits in two phases
+            // (K2), and a reader after it sees both keys.
             let first = kv_routes(&cl, STORE, &t).await[0].1;
             split_by_hand(
                 &cl,
@@ -3497,8 +3498,16 @@ fn kv_transactions_are_snapshot_isolated_in_one_range() {
             let mut x = a.begin().await.unwrap();
             x.put(&t, &key(1), b"v", b"x").unwrap();
             x.put(&t, &key(4), b"v", b"x").unwrap();
-            assert_eq!(x.commit().await, Err(KvError::SeveralRanges));
+            let cx = x.commit().await.unwrap();
+            let mut got = got;
+            got.insert(1, b"x".to_vec());
+            got.insert(4, b"x".to_vec());
             let reader = a.begin().await.unwrap();
+            assert!(reader.start() > cx);
+            assert_eq!(
+                reader.get(&t, &key(1), b"v").await.unwrap(),
+                Some(b"x".to_vec())
+            );
             assert_eq!(reader.scan(&t, &scan).await.unwrap().rows.len(), got.len());
             // A merge: the left range's marks are forgotten, and a
             // transaction there takes a new timestamp.
@@ -3528,6 +3537,351 @@ fn kv_transactions_are_snapshot_isolated_in_one_range() {
     })
     .join()
     .unwrap();
+    drop(c);
+}
+
+#[test]
+fn kv_transactions_across_ranges_are_snapshot_isolated_under_faults() {
+    kv_transactions_under_faults(false);
+}
+
+/// The same on devices with the on-device index (format 6, D452), whose
+/// metadata trees keep the ranges' keys.
+#[test]
+fn kv_transactions_across_ranges_are_snapshot_isolated_on_the_tree_index() {
+    kv_transactions_under_faults(true);
+}
+
+/// K2 (32-kv-transactions.md §35.4, D466): clients run transactions over
+/// two tables in five ranges while nodes are killed and restarted, links
+/// cut and answers lost, and some clients stop after their prewrite or
+/// after their primary's commit. Every history is checked against the
+/// model of snapshot isolation by timestamps; a transaction whose client
+/// didn't learn its outcome is judged by what its primary says.
+fn kv_transactions_under_faults(tree: bool) {
+    use hyperstor_kv::txn::{self, StopAfter};
+    use hyperstor_kv::{KvError, NS_KV, Scan, Store, range_name};
+    use hyperstor_proto::{Msg, Target, WireKey};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    const STORE: u64 = 14;
+    const KEYS: u32 = 12;
+    const WORKERS: u64 = 4;
+    const TXNS: usize = 30;
+    if tree {
+        TREE_FORMAT.with(|f| f.set(true));
+    }
+    let mut c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    let exec = Msg::Exec {
+        to: Target {
+            pool: 0,
+            pg: 0,
+            map_epoch: 0,
+            pg_epoch: 0,
+            lease: 0,
+        },
+        key: WireKey {
+            ns: 0,
+            name: Vec::new(),
+            version: 0,
+        },
+    }
+    .kind();
+    // Even keys in table `a`, odd ones in `b`.
+    fn table_of(k: u32) -> usize {
+        (k % 2) as usize
+    }
+    fn row(k: u32) -> Vec<u8> {
+        format!("k{k:02}").into_bytes()
+    }
+    fn key_of(row: &[u8]) -> u32 {
+        String::from_utf8(row[1..].to_vec())
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Fate {
+        Committed(u64),
+        Aborted,
+        /// Its client doesn't know: an error, or it stopped.
+        Unknown,
+    }
+
+    /// One transaction, as its client saw it.
+    #[derive(Debug)]
+    struct Rec {
+        start: u64,
+        reads: Vec<(u32, Option<Vec<u8>>)>,
+        /// Table `a`'s rows.
+        scan: Option<BTreeMap<u32, Vec<u8>>>,
+        /// `None`: deleted.
+        writes: BTreeMap<u32, Option<Vec<u8>>>,
+        locks: BTreeSet<u32>,
+        /// The first key written: what says its outcome.
+        primary: Option<u32>,
+        fate: Fate,
+    }
+
+    let busy = Arc::new(AtomicBool::new(true));
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+    let (healed_tx, healed_rx) = std::sync::mpsc::channel::<()>();
+    let flag = busy.clone();
+    let client = std::thread::spawn(move || {
+        block_on(async move {
+            let a = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            let cl = a.client().clone();
+            let cuts: [&[&[u8]]; 2] = [&[b"k04", b"k08"], &[b"k06"]];
+            let mut tables = Vec::new();
+            for (name, cuts) in [&b"a"[..], b"b"].into_iter().zip(cuts) {
+                let t = a
+                    .create_transactional_table(name, POOL, POOL, b"")
+                    .await
+                    .unwrap();
+                let mut last = kv_routes(&cl, STORE, &t).await[0].1;
+                for cut in cuts {
+                    last = split_by_hand(&cl, STORE, &t, last, cut, true, Duration::ZERO).await;
+                }
+                tables.push(t);
+            }
+            assert_eq!(kv_routes(&cl, STORE, &tables[0]).await.len(), 3);
+            assert_eq!(kv_routes(&cl, STORE, &tables[1]).await.len(), 2);
+            ready_tx.send(()).unwrap();
+
+            let workers: Vec<_> = (0..WORKERS)
+                .map(|w| {
+                    spawn(async move {
+                        let s = Store::open(Client::connect(meta, 10 + w).await.unwrap(), STORE);
+                        let tables = [
+                            s.table(b"a").await.unwrap().unwrap(),
+                            s.table(b"b").await.unwrap().unwrap(),
+                        ];
+                        let mut rng = SmallRng::seed_from_u64(100 + w);
+                        let mut recs = Vec::new();
+                        for i in 0..TXNS {
+                            let Ok(mut x) = s.begin().await else {
+                                continue;
+                            };
+                            let mut rec = Rec {
+                                start: x.start(),
+                                reads: Vec::new(),
+                                scan: None,
+                                writes: BTreeMap::new(),
+                                locks: BTreeSet::new(),
+                                primary: None,
+                                fate: Fate::Aborted,
+                            };
+                            // A read that fails under the faults ends the
+                            // transaction; what it read before stands.
+                            let mut failed = false;
+                            for _ in 0..rng.random_range(1..=3) {
+                                let k = rng.random_range(0..KEYS);
+                                match x.get(&tables[table_of(k)], &row(k), b"v").await {
+                                    Ok(v) => rec.reads.push((k, v)),
+                                    Err(_) => {
+                                        failed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !failed && rng.random_ratio(1, 4) {
+                                let scan = Scan {
+                                    prefix: b"k",
+                                    limit: 100,
+                                    ..Scan::default()
+                                };
+                                match x.scan(&tables[0], &scan).await {
+                                    Ok(page) => {
+                                        assert_eq!(page.more, None);
+                                        rec.scan = Some(
+                                            page.rows
+                                                .into_iter()
+                                                .map(|r| (key_of(&r.row), r.columns[0].1.clone()))
+                                                .collect(),
+                                        );
+                                    }
+                                    Err(_) => failed = true,
+                                }
+                            }
+                            if failed {
+                                recs.push(rec);
+                                continue;
+                            }
+                            for _ in 0..rng.random_range(0..=3) {
+                                let k = rng.random_range(0..KEYS);
+                                let t = &tables[table_of(k)];
+                                if rng.random_ratio(1, 5) {
+                                    x.delete(t, &row(k), b"v").unwrap();
+                                    rec.writes.insert(k, None);
+                                } else {
+                                    let v = format!("{w}.{i}").into_bytes();
+                                    x.put(t, &row(k), b"v", &v).unwrap();
+                                    rec.writes.insert(k, Some(v));
+                                }
+                                rec.primary.get_or_insert(k);
+                            }
+                            if rng.random_ratio(1, 3) {
+                                let k = rec.reads[0].0;
+                                x.lock(&tables[table_of(k)], &row(k), b"v").unwrap();
+                                rec.locks.insert(k);
+                                rec.primary.get_or_insert(k);
+                            }
+                            match rng.random_range(0..10) {
+                                0 => x.stop_after(StopAfter::Prewrite),
+                                1 => x.stop_after(StopAfter::Primary),
+                                _ => {}
+                            }
+                            rec.fate = match x.commit().await {
+                                Ok(c) => Fate::Committed(c),
+                                Err(KvError::Conflict) => Fate::Aborted,
+                                Err(_) => Fate::Unknown,
+                            };
+                            recs.push(rec);
+                        }
+                        recs
+                    })
+                })
+                .collect();
+            let mut recs = Vec::new();
+            for w in workers {
+                recs.extend(w.await);
+            }
+            flag.store(false, Ordering::SeqCst);
+            healed_rx.recv().unwrap();
+
+            // What became of those whose client didn't learn it: their
+            // primary says, once dead locks are undone.
+            let mut unknown = 0;
+            for r in &mut recs {
+                if r.fate == Fate::Unknown {
+                    unknown += 1;
+                    let k = r.primary.expect("an outcome unknown wrote");
+                    let t = &tables[table_of(k)];
+                    r.fate = match a.outcome(t, &row(k), b"v", r.start).await.unwrap() {
+                        Some(c) => Fate::Committed(c),
+                        None => Fate::Aborted,
+                    };
+                }
+            }
+            let commit = |r: &Rec| match r.fate {
+                Fate::Committed(c) => Some(c),
+                _ => None,
+            };
+            // The model: the committed, by commit timestamp.
+            let mut done: Vec<&Rec> = recs.iter().filter(|r| commit(r).is_some()).collect();
+            done.sort_by_key(|r| commit(r));
+            let state_at = |s: u64| {
+                let mut m: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+                for r in done.iter().take_while(|r| commit(r).unwrap() < s) {
+                    for (k, v) in &r.writes {
+                        match v {
+                            Some(v) => m.insert(*k, v.clone()),
+                            None => m.remove(k),
+                        };
+                    }
+                }
+                m
+            };
+            let in_a = |m: BTreeMap<u32, Vec<u8>>| -> BTreeMap<u32, Vec<u8>> {
+                m.into_iter().filter(|(k, _)| table_of(*k) == 0).collect()
+            };
+            for r in &recs {
+                let m = state_at(r.start);
+                for (k, v) in &r.reads {
+                    assert_eq!(m.get(k), v.as_ref(), "{r:?} read k{k}");
+                }
+                if let Some(scan) = &r.scan {
+                    assert_eq!(&in_a(m), scan, "{r:?} scanned");
+                }
+            }
+            for (i, x) in done.iter().enumerate() {
+                let xk: BTreeSet<u32> = x.writes.keys().chain(&x.locks).copied().collect();
+                for y in &done[i + 1..] {
+                    let yk: BTreeSet<u32> = y.writes.keys().chain(&y.locks).copied().collect();
+                    if xk.is_disjoint(&yk) || (x.writes.is_empty() && y.writes.is_empty()) {
+                        continue;
+                    }
+                    assert!(
+                        commit(x).unwrap() < y.start,
+                        "overlapping writers: {x:?} {y:?}"
+                    );
+                }
+            }
+            let aborted = recs.iter().filter(|r| r.fate == Fate::Aborted).count();
+            let wrote = done.iter().filter(|r| !r.writes.is_empty()).count();
+            assert!(wrote > 0 && aborted > 0, "{wrote} wrote, {aborted} aborted");
+            assert!(unknown > 0, "no client stopped or lost an outcome");
+
+            // Every key as the model has it, and no lock left once read.
+            let last = a.begin().await.unwrap();
+            let mut got = BTreeMap::new();
+            for k in 0..KEYS {
+                if let Some(v) = last.get(&tables[table_of(k)], &row(k), b"v").await.unwrap() {
+                    got.insert(k, v);
+                }
+            }
+            assert_eq!(got, state_at(u64::MAX));
+            let scan = Scan {
+                prefix: b"k",
+                limit: 100,
+                ..Scan::default()
+            };
+            let rows = last.scan(&tables[0], &scan).await.unwrap().rows;
+            let scanned: BTreeMap<u32, Vec<u8>> = rows
+                .into_iter()
+                .map(|r| (key_of(&r.row), r.columns[0].1.clone()))
+                .collect();
+            assert_eq!(scanned, in_a(state_at(u64::MAX)));
+            for t in &tables {
+                for (_, id) in kv_routes(&cl, STORE, t).await {
+                    let name = range_name(id);
+                    let l = cl.lookup(POOL, NS_KV, &name, b"r", None, 100_000);
+                    for (k, _) in l.await.unwrap().unwrap().kv {
+                        let (row, _, slot) = txn::parse(&k).unwrap();
+                        assert_ne!(slot, 0, "a lock left on {row:?}");
+                    }
+                }
+            }
+            (recs.len(), wrote, aborted, unknown)
+        })
+    });
+    ready_rx.recv().unwrap();
+    // The faults, until the clients are done.
+    let mut rng = SmallRng::seed_from_u64(7);
+    let ms = |n| std::thread::sleep(Duration::from_millis(n));
+    let mut faults = 0;
+    while busy.load(Ordering::SeqCst) {
+        ms(rng.random_range(100..400));
+        let n = rng.random_range(0..4usize);
+        match rng.random_range(0..3) {
+            0 => {
+                c.kill(n);
+                ms(rng.random_range(200..800));
+                c.restart(n);
+            }
+            1 => {
+                let m = (n + rng.random_range(1..4)) % 4;
+                c.partitions.cut(n as u32, m as u32);
+                ms(rng.random_range(200..800));
+                c.partitions.heal_all();
+            }
+            _ => c.older.lose_replies(n as u32, exec, rng.random_range(1..4)),
+        }
+        faults += 1;
+    }
+    for n in 0..4 {
+        c.older.lose_replies(n, exec, 0);
+    }
+    c.partitions.heal_all();
+    healed_tx.send(()).unwrap();
+    let (all, wrote, aborted, unknown) = client.join().unwrap();
+    eprintln!(
+        "{all} transactions: {wrote} wrote, {aborted} aborted, {unknown} unknown; {faults} faults"
+    );
+    assert!(faults > 0);
     drop(c);
 }
 

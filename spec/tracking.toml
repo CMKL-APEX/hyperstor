@@ -1159,9 +1159,14 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "K2: transactions across ranges: prewrite, primary commit, resolving locks, time-to-live, locks on reads; Jepsen-style histories checked for snapshot isolation under faults"
-spec = ["32-kv-transactions.md §35.4", "32-kv-transactions.md §35.5", "D425", "D427", "D432"]
-status = "planned"
+what = "K2: transactions across ranges and tables: prewrite by range, the primary's commit, the rest in the background; readers resolving locks (roll forward, undo, wait), writers resolving finished ones and conflicting on live ones; time-to-live renewed by the client, the 10-minute bound; locks on reads; histories under node, network and client faults checked against the timestamp model on both index layouts (D466)"
+spec = ["32-kv-transactions.md §35.4", "32-kv-transactions.md §35.5", "D425", "D427", "D432", "D466", "I538"]
+status = "done"
+tests = [
+    "cluster::kv_transactions_across_ranges_are_snapshot_isolated_under_faults",
+    "cluster::kv_transactions_across_ranges_are_snapshot_isolated_on_the_tree_index",
+    "hyperstor_kv::txn::tests::a_lock_round_trips_and_dies_with_its_time_to_live",
+]
 
 [[milestone.item]]
 what = "K3: old versions collected below the safe point, held back by snapshots"
