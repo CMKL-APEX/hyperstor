@@ -2008,6 +2008,8 @@ what = "The index's page cache keeps inner pages while it can evict leaves (I537
 spec = ["I537", "D442"]
 status = "done"
 tests = ["hyperstor_engine::tree::pool::tests::inner_pages_stay_while_leaves_can_go"]
+
+[[milestone.item]]
 what = "Index pages read in a reactor's own calls are counted and timed, by what it was doing (client and background reads, commits, walks, leaf sizing, usage), as metrics and in reactor-held lines (#571, R0)"
 spec = ["I535"]
 status = "done"
