@@ -4253,7 +4253,11 @@ mod tests {
         assert_eq!(m.lead_away_from(&BTreeSet::new()), 0);
         m.recompute();
         for (k, pg) in &m.pgs {
-            assert_eq!((&pg.acting, &pg.up), (&before.pgs[k].acting, &before.pgs[k].up), "{k:?}");
+            assert_eq!(
+                (&pg.acting, &pg.up),
+                (&before.pgs[k].acting, &before.pgs[k].up),
+                "{k:?}"
+            );
         }
     }
 

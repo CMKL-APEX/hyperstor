@@ -7710,7 +7710,10 @@ mod tests {
             beats(at(back));
             assert!(m.liveness_tick(timeout, at(back)));
         }
-        assert_eq!(m.flapping(at(7100)).keys().copied().collect::<Vec<_>>(), [3]);
+        assert_eq!(
+            m.flapping(at(7100)).keys().copied().collect::<Vec<_>>(),
+            [3]
+        );
         // `up` itself is led away, so its copies rejoin last, and a clean
         // PG keeps `acting` equal to `up`.
         caught_up(&m);

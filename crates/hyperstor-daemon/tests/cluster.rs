@@ -2038,7 +2038,10 @@ fn a_flapping_node_leads_none_of_its_pgs() {
             })
             .count()
     };
-    assert!(led_by_1(&c.published()) > 0, "node 1 leads some PGs to start with");
+    assert!(
+        led_by_1(&c.published()) > 0,
+        "node 1 leads some PGs to start with"
+    );
     // Down and back twice: flapping (D149).
     for round in 0..2u64 {
         c.kill(1);
