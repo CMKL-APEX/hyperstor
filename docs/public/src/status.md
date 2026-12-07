@@ -310,6 +310,7 @@ covered by tests that run on every change.
 | Leaf sizing (D408's gauges) stops a slice once it has held the reactor 5 ms, so a device with a cold on-device index isn't held past its peers' ping deadline | Done |
 | Backfill backs off after a failure (200 ms doubling to 30 s) and runs at most 8 at once to a target; a device answers at most 4 light Digests and Holds at once, and one that waited past the caller's deadline is answered Busy | Done |
 | An index checkpoint stages at most about 8,192 dirty pages a tree, copied into a staging buffer used again (D460) | Done |
+| Formats 3 to 5 of the on-device index are deprecated: a device on one logs it, with the command to convert, when it opens (D461) | Done |
 
 ## AD0: Administration API, identities and CLI
 

@@ -1991,6 +1991,12 @@ spec = ["D460", "I532", "08-engine.md §7.6"]
 status = "done"
 tests = ["hyperstor_engine::tree::pool::tests::staging_buffers_are_used_again_once_written"]
 
+[[milestone.item]]
+what = "Formats 3 to 5 of the on-device index are deprecated: a device on one logs it, with the command to convert, when it opens (D461)"
+spec = ["D461", "I534"]
+status = "done"
+tests = ["hyperstor_daemon::tests::earlier_index_formats_are_deprecated"]
+
 [[milestone]]
 id = "AD0"
 title = "Administration API, identities and CLI"

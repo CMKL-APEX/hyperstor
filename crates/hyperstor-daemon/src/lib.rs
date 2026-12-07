@@ -310,6 +310,19 @@ impl Drop for AnswerTurn<'_> {
     }
 }
 
+/// The warning a device on an earlier layout of the on-device index logs
+/// when it opens (D461): formats 3 to 5 are deprecated for format 6, and
+/// a later release will refuse them, so they are converted before then.
+fn legacy_index_note(format: u8) -> Option<String> {
+    (3..=5).contains(&format).then(|| {
+        format!(
+            "format {format} is deprecated (D461): convert it to format 6 with \
+             `hsctl device upgrade --device D --index tree` and a restart; a later \
+             release will refuse it"
+        )
+    })
+}
+
 /// When leaf sizing pauses (I530): after [`LEAF_SLICE`] objects, for a
 /// second, as before; or once a slice has held the reactor for
 /// [`space::SLICE_TIME`], for [`LEAF_PAUSE`].
@@ -768,6 +781,9 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
                             sh.device_id,
                             began.elapsed().as_millis()
                         );
+                        if let Some(note) = legacy_index_note(st.format) {
+                            eprintln!("hyperstord: device {}: {note}", sh.device_id);
+                        }
                         let all_open = opened.0.clone().unwrap();
                         drop(opened);
                         spawn(st.clone().stall_watch());
@@ -8460,6 +8476,21 @@ mod tests {
             let _t = AnswerTurn(&n);
         }
         assert_eq!(n.get(), 2, "a turn is given back when dropped");
+    }
+
+    /// Formats 3 to 5 warn at open that they are deprecated (D461); the
+    /// formats without the on-device index, and format 6, don't.
+    #[test]
+    fn earlier_index_formats_are_deprecated() {
+        use super::legacy_index_note;
+        for f in [1, 2, 6] {
+            assert_eq!(legacy_index_note(f), None, "format {f}");
+        }
+        for f in [3, 4, 5] {
+            let n = legacy_index_note(f).unwrap();
+            assert!(n.contains(&format!("format {f} is deprecated")), "{n}");
+            assert!(n.contains("--index tree"), "{n}");
+        }
     }
 
     /// Leaf sizing pauses a second after [`LEAF_SLICE`] cheap objects,

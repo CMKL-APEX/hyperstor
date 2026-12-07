@@ -150,6 +150,13 @@ node runs a build that has it, then a restart of each node in turn. It is
 one-way too. See
 [Pools and devices](pools-and-devices.md#converting-devices-to-the-on-device-index).
 
+Formats 3, 4 and 5, earlier layouts of the on-device index, are
+**deprecated** (D461). A device on one still opens and serves, and logs
+`format N is deprecated` when it opens. Convert it to format 6 the same
+way: format 6 is as fast or faster in what was measured, checks every
+link between its pages, and lets deep scrub check and repair the index.
+A later release will refuse formats 3 to 5, and its notes will say so.
+
 ## Going back
 
 Until devices are converted, going back to the previous build is the

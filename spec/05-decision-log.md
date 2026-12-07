@@ -2180,3 +2180,16 @@ copied in slices across rounds; C, staging buffers only.
 | # | Point | Answer | Result |
 |---|---|---|---|
 | 396 | A (recommended): checkpoints of tens of ms, protocol unchanged, more frequent checkpoints under heavy writes; B: same checkpoints as now, every round bounded, crash-critical changes and format 6's checksums sealed in slices; C: 6× cheaper, unbounded | A, after the format-6 conversions | D460 |
+
+## The on-device index: formats 3 to 5 once format 6 exists (2026-12-07)
+
+Asked after the pilot's last format-4 devices were converted: can the
+earlier layouts be deprecated, and does format 6 always supersede them?
+Format 6 is as fast or faster wherever measured except with a 1 MiB
+cache (4 KiB reads) and a single 4 KiB write (about even), and adds
+checksums in every link and deep scrub of the index.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 398 | 1, deprecate: no new devices on them, a warning when one opens, docs (recommended now); 2, open them only to convert, converting on start; 3, remove them after a release that converts (recommended after v0.0.9) | 1 | D461 |
+
