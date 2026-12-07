@@ -699,6 +699,12 @@ status = "done"
 tests = ["vhost::a_polled_disk_takes_requests_its_guest_doesnt_notify"]
 
 [[milestone.item]]
+what = "A reactor pass runs tasks for at most 10 ms before collecting completions, and the tasks completions woke run first in the next pass"
+spec = ["11-frontends.md §11.1", "I533"]
+status = "done"
+tests = ["hyperstor_reactor::tests::a_pass_stops_at_its_budget_and_the_rest_run_next"]
+
+[[milestone.item]]
 what = "Zero copy from guest memory"
 spec = ["11-frontends.md §11.1", "D26", "G8"]
 status = "planned"

@@ -143,7 +143,20 @@ pub struct Stats {
     /// The spin window now, in nanoseconds: `set_spin`'s, or where the
     /// adaptive window stands.
     pub window_ns: u64,
+    /// Passes that stopped running tasks at [`PASS_BUDGET`], leaving the
+    /// rest for the next pass (I533).
+    pub cut: u64,
 }
+
+/// How long one pass of the loop runs tasks before it collects I/O
+/// completions again (I533). The next pass runs the tasks those
+/// completions woke first, then the ones this pass didn't reach, then the
+/// ones woken while it ran (those that yielded). Without it, a pass ran
+/// every task ready: dozens, each pacing itself to a few milliseconds,
+/// held the thread for hundreds of milliseconds, and pings, heartbeats
+/// and requests waited out the whole pass and then their turn behind
+/// every task that yielded.
+pub const PASS_BUDGET: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// The [`Stats`] of the reactor on this thread so far.
 pub fn stats() -> Stats {
@@ -530,6 +543,13 @@ where
     let main = spawn(fut);
     // The tasks to poll this pass, taken from the ready queue in one lock.
     let mut batch: Vec<usize> = Vec::new();
+    // Tasks woken while a pass ran (those that yield, and those other
+    // tasks woke), set aside before completions are collected. After a
+    // pass cut at PASS_BUDGET, the next runs the tasks completions woke
+    // first, then the ones the cut pass didn't reach, then these; after a
+    // whole pass, these first and then those completions woke, as before
+    // the budget, which the write path's batching was measured with (I533).
+    let mut later: Vec<usize> = Vec::new();
     // The clock is read once after each call into the kernel and once
     // after each task's poll (D41); the spin window, the longest poll and
     // the longest enter are all measured from these reads.
@@ -553,8 +573,19 @@ where
         // Run the tasks that are ready now. Tasks woken while they run
         // (including ones that yield) wait for the next pass, after I/O
         // completions have been collected: running until the queue is
-        // empty would let a yielding task starve all I/O.
-        batch.extend(inner.shared.ready.lock().unwrap().drain(..));
+        // empty would let a yielding task starve all I/O. A pass stops at
+        // PASS_BUDGET; the tasks it didn't reach stay in `batch`, ahead of
+        // those woken since (I533).
+        if batch.is_empty() {
+            // A whole pass before: as it was, in one lock.
+            std::mem::swap(&mut batch, &mut later);
+            batch.extend(inner.shared.ready.lock().unwrap().drain(..));
+        } else {
+            let mut ready = inner.shared.ready.lock().unwrap();
+            batch.splice(0..0, ready.drain(..));
+            drop(ready);
+            batch.append(&mut later);
+        }
         if !batch.is_empty() {
             last_activity = now;
             end_spin(&mut st, &mut spinning, now, true);
@@ -564,9 +595,19 @@ where
                 window = adapt_window(window, ceiling, now.duration_since(from));
             }
             let mut t = std::time::Instant::now();
-            for id in batch.drain(..) {
+            let began = t;
+            let mut ran = 0;
+            for &id in batch.iter() {
                 inner.poll_task(id, &mut t);
+                ran += 1;
+                if t.duration_since(began) >= PASS_BUDGET {
+                    break;
+                }
             }
+            if ran < batch.len() {
+                st.cut += 1;
+            }
+            batch.drain(..ran);
             now = t;
         }
         if let Some(v) = main.state.borrow_mut().0.take() {
@@ -577,7 +618,9 @@ where
         // there was activity within the spin window: then only poll.
         {
             let ring = inner.ring.borrow_mut();
-            let idle = inner.shared.ready.lock().unwrap().is_empty();
+            // Woken during the pass: after what completions wake.
+            later.extend(inner.shared.ready.lock().unwrap().drain(..));
+            let idle = batch.is_empty() && later.is_empty();
             let sleep = idle && (spin.is_zero() || now.duration_since(last_activity) >= spin);
             if sleep {
                 end_spin(&mut st, &mut spinning, now, false);
@@ -874,6 +917,70 @@ mod tests {
             })
             .await;
         });
+    }
+
+    /// Busy-waits `ms` on this thread, as a task that reads cold pages
+    /// in its own calls would hold it.
+    fn hold(ms: u64) {
+        let t = std::time::Instant::now();
+        while t.elapsed() < std::time::Duration::from_millis(ms) {
+            std::hint::spin_loop();
+        }
+    }
+
+    /// A pass stops running tasks at PASS_BUDGET and collects completions
+    /// (I533): with twenty tasks each holding the thread 2 ms a poll, a
+    /// task waiting on a 1 ms timer runs again about two budgets later (its
+    /// timer is submitted when the pass it asked in ends, and reaped when
+    /// the next one does), 20 ms here, not after rounds of all twenty (60
+    /// ms with the cap alone, the woken task queued behind the others).
+    /// Tasks a pass didn't reach run before those that yielded in it, so
+    /// they still take turns in order.
+    #[test]
+    fn a_pass_stops_at_its_budget_and_the_rest_run_next() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        let (late, order, cut) = block_on(async {
+            let stop = Rc::new(Cell::new(false));
+            let order = Rc::new(RefCell::new(Vec::new()));
+            for i in 0..20 {
+                let (stop, order) = (stop.clone(), order.clone());
+                spawn(async move {
+                    while !stop.get() {
+                        order.borrow_mut().push(i);
+                        hold(2);
+                        yield_now().await;
+                    }
+                });
+            }
+            yield_now().await;
+            let mut late = Vec::new();
+            for _ in 0..7 {
+                let t = std::time::Instant::now();
+                crate::time::sleep(std::time::Duration::from_millis(1)).await;
+                late.push(t.elapsed());
+            }
+            stop.set(true);
+            let order = order.borrow().clone();
+            (late, order, stats().cut)
+        });
+        let mut sorted = late.clone();
+        sorted.sort();
+        // Two budgets (10 ms each) and a poll (2 ms), with room for a
+        // loaded machine; a round of all twenty is 40 ms.
+        assert!(
+            sorted[sorted.len() / 2] < std::time::Duration::from_millis(35),
+            "timers seen after {late:?}"
+        );
+        assert!(cut > 0, "passes were cut");
+        // Round after round, the tasks run 0..20 in order.
+        assert!(order.len() >= 40, "{}", order.len());
+        let expect: Vec<i32> = (0..20).chain(0..20).collect();
+        assert_eq!(
+            &order[..40],
+            &expect[..],
+            "turns in order across cut passes"
+        );
     }
 
     #[test]
