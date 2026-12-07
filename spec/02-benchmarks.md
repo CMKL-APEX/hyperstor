@@ -3808,3 +3808,25 @@ memory device, the same host:
    opening leaves in the cache. Reading the pages is spread over the
    deep period, one a step.
 
+## 2026-12-07: An index checkpoint's commit, capped and staged (D460, I532)
+
+`cargo test --release -p hyperstor-engine --test engine
+checkpoint_commits_with_a_large_cache -- --ignored --nocapture`, on
+prism2 (development host, shared): format 6 on a memory device, a
+1 GiB index cache, 3 million objects with a key-value pair each, then
+60,000 commits of 4 random updates. Before: main at a3d860c9; after:
+the branch, each built in a target directory of its own.
+
+| | Commit p50 | Commit p99 | Commits that checkpointed | Their median | Their worst |
+|---|---|---|---|---|---|
+| Before (half the cache, a new buffer a page) | 102 µs | 151 µs | 8 | 141 ms | 204 ms |
+| After (8,192 pages, a buffer used again) | 120 µs | 191 µs | 51 | 37 ms | 47 ms |
+
+1. **A checkpoint's commit holds the reactor a quarter as long.** Of a
+   capped one, copying its 8,192 pages took about 5.5 ms (0.7 µs a
+   page, against 6.6 µs into new buffers) and sealing them bottom-up
+   for format 6's child checksums 16 to 24 ms, now the larger part.
+2. **Checkpoints come about six times as often** under this load, and
+   other commits' p99 rose by 40 µs: pages written by one checkpoint
+   are changed again in the next.
+
