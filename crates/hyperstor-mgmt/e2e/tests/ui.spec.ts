@@ -58,6 +58,8 @@ test("the pages show the cluster", async ({ page }) => {
   for (const d of [0, 1000, 2000]) await expect(page.getByTestId(`device-${d}`)).toContainText("in");
   // Each device's space once it has reported (D156).
   await expect(page.getByTestId("device-0-space")).toContainText(/free of \d/, { timeout: 20_000 });
+  // And its shard format, as `hsctl nodes` shows it (D274).
+  await expect(page.getByTestId("device-0-format")).toContainText(/^[1-6]/, { timeout: 20_000 });
   // Out and back in, with the command shown.
   const dev = page.getByTestId("device-2000");
   await dev.getByRole("button", { name: "Take out" }).click();
