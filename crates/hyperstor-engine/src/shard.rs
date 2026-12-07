@@ -5021,6 +5021,59 @@ impl Fnv {
 #[cfg(test)]
 mod tests {
 
+    /// The index pages a shard reads in its caller's thread are counted,
+    /// with their time (#571's counters, R0): none while the cache holds
+    /// them, some once it doesn't.
+    #[test]
+    fn index_reads_are_counted_with_their_time() {
+        let d: Arc<dyn BlockDev> = Arc::new(MemDev::new(100_000 * BLOCK as u64));
+        crate::format(
+            &d,
+            &crate::DeviceConfig {
+                device_id: 7,
+                cluster_id: 9,
+                shards: 1,
+                log_blocks: None,
+                features: crate::Features::with_tree(),
+            },
+        )
+        .unwrap();
+        let key = |i: u32| ObjKey::new(1, 3, Namespace::Vol, format!("o{i}").into_bytes(), 0);
+        {
+            let mut sh = crate::open(&d).unwrap().1.pop().unwrap();
+            for i in 0..2000 {
+                sh.commit(vec![OpList {
+                    key: key(i),
+                    ops: vec![Op::Write {
+                        off: 0,
+                        data: vec![1; BLOCK].into(),
+                        crcs: None,
+                    }],
+                }])
+                .unwrap();
+            }
+            sh.checkpoint().unwrap();
+            let before = sh.index_reads();
+            for i in 0..2000 {
+                sh.held(&key(i)).unwrap();
+            }
+            assert_eq!(sh.index_reads().0, before.0, "all cached");
+        }
+        // Opened again with the smallest cache: the walk reads pages.
+        let mut sh = crate::open(&d).unwrap().1.pop().unwrap();
+        sh.set_index_cache(0);
+        let before = sh.index_reads();
+        for i in 0..2000 {
+            sh.held(&key(i)).unwrap();
+        }
+        let after = sh.index_reads();
+        assert!(after.0 > before.0, "{before:?} -> {after:?}");
+        assert!(
+            after.1 > before.1,
+            "their time is counted: {before:?} -> {after:?}"
+        );
+    }
+
     /// Deep scrub's map of what names each index page is kept current by
     /// each checkpoint's changes (I536): it equals a walk of the trees
     /// after random writes, deletes and key-value changes, and scrub's
@@ -5058,31 +5111,6 @@ mod tests {
                     key: key(i),
                     ops: vec![Op::Write {
                         off: rnd(64) * BLOCK as u64,
-    /// The index pages a shard reads in its caller's thread are counted,
-    /// with their time (#571's counters, R0): none while the cache holds
-    /// them, some once it doesn't.
-    #[test]
-    fn index_reads_are_counted_with_their_time() {
-        let d: Arc<dyn BlockDev> = Arc::new(MemDev::new(100_000 * BLOCK as u64));
-        crate::format(
-            &d,
-            &crate::DeviceConfig {
-                device_id: 7,
-                cluster_id: 9,
-                shards: 1,
-                log_blocks: None,
-                features: crate::Features::with_tree(),
-            },
-        )
-        .unwrap();
-        let key = |i: u32| ObjKey::new(1, 3, Namespace::Vol, format!("o{i}").into_bytes(), 0);
-        {
-            let mut sh = crate::open(&d).unwrap().1.pop().unwrap();
-            for i in 0..2000 {
-                sh.commit(vec![OpList {
-                    key: key(i),
-                    ops: vec![Op::Write {
-                        off: 0,
                         data: vec![1; BLOCK].into(),
                         crcs: None,
                     }],
@@ -5129,25 +5157,6 @@ mod tests {
                 "scrub never walked the trees again"
             );
         }
-            let before = sh.index_reads();
-            for i in 0..2000 {
-                sh.held(&key(i)).unwrap();
-            }
-            assert_eq!(sh.index_reads().0, before.0, "all cached");
-        }
-        // Opened again with the smallest cache: the walk reads pages.
-        let mut sh = crate::open(&d).unwrap().1.pop().unwrap();
-        sh.set_index_cache(0);
-        let before = sh.index_reads();
-        for i in 0..2000 {
-            sh.held(&key(i)).unwrap();
-        }
-        let after = sh.index_reads();
-        assert!(after.0 > before.0, "{before:?} -> {after:?}");
-        assert!(
-            after.1 > before.1,
-            "their time is counted: {before:?} -> {after:?}"
-        );
     }
 
     /// A round records each list it plans and the trees' pages it drew,
