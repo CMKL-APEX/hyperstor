@@ -2194,3 +2194,15 @@ resumable operations before deciding (33-index-io.md §36, hyperstor#571).
 | 399 | Commits: prefetch each list's leaves (recommended), plan in two phases, or leave them synchronous; and allocation's bitmap pages: a counted fallback, predicted from the allocator, or kept cached (recommended) | prefetch; bitmap kept cached | D463 |
 | 400 | Pages read ahead: pinned up to a cap (recommended) or not; walks' read-ahead fixed and tunable (recommended), adaptive, or none; index reads on the reactor's ring with a cap per walk (recommended) or a ring or priority of their own; counters and a benchmark first (recommended) or build at once | as recommended | D464 |
 
+## Where `.meta` places (2026-12-07)
+
+The owner asked how `.meta`'s size is worked out and where it lives:
+06-metadata.md §4.2 said three copies on the fastest device class, the
+code (I73) every non-hard-disk device with copies following the hosts.
+Options: NVMe only, or the fastest kind spanning enough hosts; every
+flash device (as built, recommended); only the map service's hosts;
+and whether operators may narrow its classes or devices.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 401 | Every flash device on every host, copies min(3, nodes) (as built, recommended); NVMe only (may leave fewer hosts than copies); the map service's hosts only (no host to recover to with three members, load on few hosts); and an operator's narrowing of its classes or devices, now or later | As built; the spec follows the code; no narrowing for now | D465 |
