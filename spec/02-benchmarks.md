@@ -3830,3 +3830,22 @@ the branch, each built in a target directory of its own.
    other commits' p99 rose by 40 µs: pages written by one checkpoint
    are changed again in the next.
 
+## Reactor pass budget (I533), 2026-12-07
+
+`hyperstor-bench cluster mem 1` (3 nodes in one process, 1 reactor each, memory devices, size 3), on prism2, three runs each, base
+(main at the branch's base) and branch alternating, while other builds ran on the host. IOPS, mean of three:
+
+| Workload | Base | Pass budget |
+|---|---|---|
+| 4 KiB random writes, QD1 | 7,211 | 7,248 |
+| 4 KiB random writes, QD32 | 22,416 | 22,743 |
+| 4 KiB random reads, QD1 | 17,200 | 17,644 |
+| 4 KiB random reads, QD32 | 50,940 | 50,801 |
+| 1 MiB writes, QD4 | 866 | 928 |
+| 1 MiB reads, QD1 | 1,304 | 1,289 |
+| 1 MiB reads, QD4 | 2,853 | 2,852 |
+
+No change past the runs' spread (1 MiB writes vary 704 to 963 on base alone). Two earlier versions of the change were slower and were
+dropped: running tasks woken by completions first in every pass (4 KiB QD32 writes about 18,500, 1 MiB QD4 writes about 650), and
+collecting the ready queue into a new vector each pass (4 KiB QD32 writes about 19,250 with the budget off).
+
