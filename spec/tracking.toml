@@ -1966,6 +1966,18 @@ tests = [
     "crash::a_format_5_device_converted_to_format_6_while_power_fails_keeps_every_change",
 ]
 
+[[milestone.item]]
+what = "Leaf sizing (D408's gauges) stops a slice once it has held the reactor 5 ms, so a device with a cold on-device index isn't held past its peers' ping deadline"
+spec = ["D408", "I530"]
+status = "done"
+tests = ["hyperstor_daemon::tests::leaf_sizing_pauses_by_count_and_by_time"]
+
+[[milestone.item]]
+what = "Backfill backs off after a failure (200 ms doubling to 30 s) and runs at most 8 at once to a target; a device answers at most 4 light Digests and Holds at once, and one that waited past the caller's deadline is answered Busy"
+spec = ["I531"]
+status = "done"
+tests = ["hyperstor_daemon::tests::backfills_back_off_and_index_answers_take_turns"]
+
 [[milestone]]
 id = "AD0"
 title = "Administration API, identities and CLI"
