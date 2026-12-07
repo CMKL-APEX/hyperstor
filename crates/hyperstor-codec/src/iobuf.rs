@@ -48,6 +48,18 @@ impl IoBuf {
         }
     }
 
+    /// The bytes, to change in place, when nothing else shares their
+    /// memory and it is an aligned buffer: none while a clone or a slice
+    /// of it lives. For a staging buffer used again once what it was
+    /// sliced into is dropped (I532).
+    pub fn get_mut(&mut self) -> Option<&mut [u8]> {
+        let range = self.range.clone();
+        match Arc::get_mut(self.mem.as_mut()?)? {
+            Mem::Aligned(a) => Some(&mut a[range]),
+            Mem::Vec(_) => None,
+        }
+    }
+
     /// Whether the bytes start on a block, as `O_DIRECT` needs.
     pub fn is_aligned(&self) -> bool {
         (self.as_ptr() as usize).is_multiple_of(BLOCK)
