@@ -181,6 +181,12 @@ impl Cow {
         self.retired.iter().chain(&self.pending).copied()
     }
 
+    /// Pages of the last durable checkpoint replaced or dropped since:
+    /// what the next [`Cow::stage`] takes out of the tree's links (I536).
+    pub fn retired_pages(&self) -> &[u64] {
+        &self.retired
+    }
+
     /// Bytes of a page, copied: for code that reads one page while
     /// changing another.
     pub fn copy_of(&mut self, pno: u64) -> Result<Vec<u8>, EngineError> {
