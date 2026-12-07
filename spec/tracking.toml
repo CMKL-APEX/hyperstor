@@ -1950,6 +1950,8 @@ tests = [
     "engine::deep_scrub_checks_a_page_replaced_after_the_pass_began",
     "engine::deep_scrub_reads_the_values_of_a_leaf_changed_since_the_checkpoint",
     "cluster::damaged_index_pages_are_written_back_from_the_cache",
+    "cluster::index_damage_scrub_cannot_repair_fails_the_device",
+    "hyperstor_daemon::faults::tests::a_bad_block_reads_back_damaged_whatever_is_written",
     "crash::a_format_5_device_converted_to_format_6_while_power_fails_keeps_every_change",
 ]
 

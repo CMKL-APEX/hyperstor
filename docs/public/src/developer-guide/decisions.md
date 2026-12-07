@@ -379,9 +379,10 @@ comes after the filesystem.
 
 ## Decisions still open
 
-- Erasure-coded pools, the NVMe-oF and GPU-direct front ends and the
-  key–value layer are designed but not built; their details may change
-  as they are. The on-device index is built and opt-in while it is
+- Erasure-coded pools and the NVMe-oF and GPU-direct front ends are
+  designed but not built; their details may change as they are. The
+  key–value layer's ranges are built; its transactions across ranges are
+  being built. The on-device index is built and opt-in while it is
   finished (memory budget, conversion of the pilot's devices).
 - Encryption at rest, and the NFS and pNFS design beyond the settled
   direction above, are not built.
