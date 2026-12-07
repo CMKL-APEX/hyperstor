@@ -3927,6 +3927,18 @@ QD32 551/1,422 → 576/1,463; 4 KiB reads QD1 46/338 → 47/424, QD32
    carry 24 GB/s, so the copies and the client's one reactor are the
    limit, not the link.
 
+**Again at 73c83053** (the rest of the review, 79a656a2, with main at
+33e664d5 merged; main at 33e664d5 beside it), the same way, three
+rounds of the four: within 1% to 2% of the above. #560 `tcp,ib` against
+main's RDMA, in operations a second: 4 KiB writes 8,419 against 8,685
+(QD1) and 43,925 against 45,612 (QD32); 4 KiB reads 18,697 against
+19,303 and 97,978 against 100,288; 1 MiB writes 1,111 against 1,143;
+1 MiB reads 1,385 against 1,483 (QD1), 1,933 against 2,117 (QD2) and
+2,244 against 2,320 (QD4). Client CPU an operation: 17.3 against 16.1 µs
+(4 KiB writes, QD1), 8.8 against 7.0 (QD32), 297.9 against 351.3 (1 MiB
+writes). The waiting queue pairs counted, the node's narrower drop and
+the device's reads asked cost nothing measurable.
+
 ## 2026-12-07: An index checkpoint's commit, capped and staged (D460, I532)
 
 `cargo test --release -p hyperstor-engine --test engine
