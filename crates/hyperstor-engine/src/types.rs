@@ -216,6 +216,11 @@ pub enum EngineError {
     TooLong(u64),
     #[error("checkpoint needs more space than is free")]
     NoSpace,
+    /// An index page the call needs isn't cached, and the shard is not
+    /// reading index pages in this call (D462): the call is run again
+    /// once [`crate::Shard::without_index_reads`]'s pages are read.
+    #[error("an index page isn't cached")]
+    IndexMiss,
 }
 
 impl From<DecodeError> for EngineError {
