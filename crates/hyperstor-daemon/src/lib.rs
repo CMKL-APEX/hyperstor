@@ -2815,9 +2815,11 @@ impl ShardState {
                 m.discard_queued_bytes
                     .store(st.discard_queued_blocks * block, Relaxed);
                 m.map_epoch.store(self.map().epoch, Relaxed);
+                // What no path counted, from the engine's total and the
+                // paths' sums at one moment (this thread counts both), so
+                // it never goes back (I540); kept at its high-water mark.
                 let (total, total_ns) = self.shard.get().await.index_reads();
-                m.index_sync_reads_all.store(total, Relaxed);
-                m.index_sync_read_us_all.store(total_ns / 1000, Relaxed);
+                m.note_index_other(total, total_ns);
                 let (hits, reads, evictions, cached, dirty) =
                     self.shard.get().await.index_cache_stats();
                 m.cache_hits.store(hits, Relaxed);

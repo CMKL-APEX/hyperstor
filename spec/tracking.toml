@@ -2055,6 +2055,12 @@ status = "done"
 tests = ["hyperstor_engine::shard::tests::calls_restarted_on_a_miss_answer_as_reads_would", "hyperstor_engine::shard::tests::pages_read_elsewhere_are_checked", "hyperstor_engine::shard::tests::a_commit_without_index_reads_is_refused"]
 
 [[milestone.item]]
+what = "The index-read counter's other kind is worked out at one moment and never goes back (I540)"
+spec = ["I540", "I535"]
+status = "done"
+tests = ["hyperstor_daemon::metrics::tests::index_reads_no_path_counted_never_go_back"]
+
+[[milestone.item]]
 what = "#571 R2: leaf sizing and PG walks (holds, digests) read the index pages they miss in batches through the reactor's io_uring and run again, falling back to their own reads after a few rounds (D462, D464)"
 spec = ["D462", "D464", "I541", "33-index-io.md §36.9"]
 status = "done"
