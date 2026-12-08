@@ -57,6 +57,9 @@ pub struct PoolStats {
     pub reads: u64,
     /// Time spent reading them, in the caller's thread (#571).
     pub read_ns: u64,
+    /// Pages read elsewhere and taken in ([`Pool::insert_read`], D462):
+    /// not reads in the caller's thread.
+    pub taken: u64,
     pub evictions: u64,
     pub writes: u64,
     /// Frames taken past the pool's size because none could be evicted.
@@ -81,6 +84,12 @@ pub struct Pool {
     /// evictions so far): all pages are then alike for [`INNER_RETRY`]
     /// more (I537).
     inner_failed_at: Option<u64>,
+    /// No page is read from the device: a miss is noted in `misses` and
+    /// answered [`EngineError::IndexMiss`] (D462, #571 R1).
+    no_reads: bool,
+    /// Pages missed while `no_reads`, with the checksum their parent
+    /// records where it was known.
+    misses: Vec<(u64, Option<u32>)>,
     /// The buffer [`Pool::take_dirty`] copies pages into, kept for the
     /// next checkpoint once the writes sliced from it are dropped: memory
     /// already touched copies a page in 0.18 µs, a new allocation took
@@ -124,6 +133,8 @@ impl Pool {
             dirty: 0,
             empty: Vec::new(),
             inner_failed_at: None,
+            no_reads: false,
+            misses: Vec::new(),
             staging: IoBuf::default(),
         }
     }
@@ -199,6 +210,12 @@ impl Pool {
             self.frames[f].used = true;
             self.stats.hits += 1;
             return Ok(FrameId(f));
+        }
+        if self.no_reads {
+            if !self.misses.iter().any(|m| m.0 == pno) {
+                self.misses.push((pno, want));
+            }
+            return Err(EngineError::IndexMiss);
         }
         let f = self.free_frame()?;
         let began = std::time::Instant::now();
@@ -443,6 +460,54 @@ impl Pool {
         for fr in self.frames.iter_mut() {
             fr.writing = false;
         }
+    }
+
+    /// Reads no page from the device while `on`: a miss is noted and
+    /// answered [`EngineError::IndexMiss`] (D462).
+    pub fn set_no_reads(&mut self, on: bool) {
+        self.no_reads = on;
+    }
+
+    /// Whether a page was missed since the last [`Pool::take_misses`].
+    pub fn has_misses(&self) -> bool {
+        !self.misses.is_empty()
+    }
+
+    /// The pages missed since the last call, with the checksums their
+    /// parents record where known.
+    pub fn take_misses(&mut self) -> Vec<(u64, Option<u32>)> {
+        std::mem::take(&mut self.misses)
+    }
+
+    /// Takes in page `pno`, read from the device elsewhere (D462): checked
+    /// against its own checksum and, where given, the one its parent
+    /// records (D452), as a read here would be. Whether it was taken: a
+    /// page already cached keeps the cached copy, which may be newer.
+    pub fn insert_read(
+        &mut self,
+        pno: u64,
+        bytes: &[u8],
+        want: Option<u32>,
+    ) -> Result<bool, EngineError> {
+        if self.table.contains_key(&pno) {
+            return Ok(false);
+        }
+        let page = bytes.get(..PAGE).ok_or(EngineError::Unaligned)?;
+        page::check(page, pno, self.seed)?;
+        if let Some(w) = want
+            && page::sealed_with(page) != w
+        {
+            return Err(EngineError::Corrupt(format!(
+                "index page {pno}: not the page its parent names (sealed {:08x}, named {w:08x})",
+                page::sealed_with(page)
+            )));
+        }
+        let f = self.free_frame()?;
+        self.frames[f].buf[..PAGE].copy_from_slice(page);
+        self.stats.taken += 1;
+        self.install(f, pno, false);
+        self.frames[f].sealed = true;
+        Ok(true)
     }
 
     fn install(&mut self, f: usize, pno: u64, dirty: bool) {

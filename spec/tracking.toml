@@ -2049,6 +2049,12 @@ status = "done"
 tests = ["hyperstor_engine::shard::tests::index_reads_are_counted_with_their_time"]
 
 [[milestone.item]]
+what = "#571 R1: calls that only read run without index reads and are run again once the pages they missed are read elsewhere and taken in, checked (D462)"
+spec = ["D462", "I539", "33-index-io.md §36.9"]
+status = "done"
+tests = ["hyperstor_engine::shard::tests::calls_restarted_on_a_miss_answer_as_reads_would", "hyperstor_engine::shard::tests::pages_read_elsewhere_are_checked", "hyperstor_engine::shard::tests::a_commit_without_index_reads_is_refused"]
+
+[[milestone.item]]
 what = "The index-read counter's other kind is worked out at one moment and never goes back (I540)"
 spec = ["I540", "I535"]
 status = "done"
