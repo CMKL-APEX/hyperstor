@@ -12517,3 +12517,1221 @@ fn dataset_names_match_a_model() {
     .join()
     .unwrap();
 }
+
+// hsfs metadata (29-hsfs.md §32.4, H2a).
+
+const HSFS_LAYOUT: hyperstor_fsmeta::Layout = hyperstor_fsmeta::Layout {
+    pool: POOL,
+    chunk: 4 << 20,
+    stripe: 4,
+};
+
+/// Splits filesystem table `t` so its operations cross ranges: the
+/// root's entries in two, and inodes apart from entries.
+async fn hsfs_split(cl: &Client, store: u64, t: &hyperstor_kv::Table) {
+    let mut half = hyperstor_fsmeta::keys::entries(hyperstor_fsmeta::ROOT);
+    half.push(0x80);
+    let mut last = kv_routes(cl, store, t).await[0].1;
+    for cut in [&half[..], b"i", b"o"] {
+        last = split_by_hand(cl, store, t, last, cut, true, std::time::Duration::ZERO).await;
+    }
+    assert_eq!(kv_routes(cl, store, t).await.len(), 4);
+}
+
+/// Reads filesystem table `t` whole and checks that it holds together:
+/// entries name live inodes of their kind in live directories; each
+/// directory has one name, its parent pointer matches it, its link count
+/// counts its subdirectories, and the root is above it; other inodes'
+/// link counts count their names, and a file without one is an orphan;
+/// nothing else is left. Its inodes and entries.
+#[allow(clippy::type_complexity)]
+async fn hsfs_consistent(
+    s: &hyperstor_kv::Store,
+    t: &hyperstor_kv::Table,
+) -> (
+    std::collections::BTreeMap<u64, hyperstor_fsmeta::Attr>,
+    std::collections::BTreeMap<(u64, Vec<u8>), (u64, hyperstor_fsmeta::Kind)>,
+) {
+    use hyperstor_fsmeta::attr::decode_entry;
+    use hyperstor_fsmeta::{Attr, Kind, ROOT, keys};
+    use hyperstor_kv::Scan;
+    use std::collections::{BTreeMap, BTreeSet};
+    let be = |b: &[u8]| u64::from_be_bytes(b[..8].try_into().unwrap());
+    let x = s.begin().await.unwrap();
+    let mut inodes = BTreeMap::new();
+    let mut names = BTreeMap::new();
+    let mut orphans = BTreeSet::new();
+    let mut counter = 0;
+    let mut from = Vec::new();
+    loop {
+        let scan = Scan {
+            from: &from,
+            to: None,
+            prefix: b"",
+            limit: 200,
+        };
+        let page = x.scan(t, &scan).await.unwrap();
+        for r in page.rows {
+            let col = |c: &[u8]| r.columns.iter().find(|(k, _)| k == c).map(|(_, v)| v);
+            match r.row[0] {
+                b'i' => {
+                    let a = col(keys::ATTR).expect("an inode without attributes");
+                    inodes.insert(be(&r.row[1..]), Attr::decode(a).unwrap());
+                }
+                b'd' => {
+                    let e = decode_entry(col(keys::ENTRY).unwrap()).unwrap();
+                    let name = keys::entry_name(&r.row).to_vec();
+                    assert_eq!(r.row, keys::entry(be(&r.row[1..]), &name));
+                    names.insert((be(&r.row[1..]), name), e);
+                }
+                b'o' => {
+                    orphans.insert(keys::orphan_ino(&r.row).unwrap());
+                }
+                b'n' => counter = be(col(keys::COUNTER).unwrap()),
+                _ => panic!("a stray row {:?}", r.row),
+            }
+        }
+        match page.more {
+            Some(m) => from = m,
+            None => break,
+        }
+    }
+    let mut named: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut subdirs: BTreeMap<u64, u32> = BTreeMap::new();
+    for ((parent, name), (ino, kind)) in &names {
+        let p = &inodes[parent];
+        assert_eq!(p.kind, Kind::Dir, "an entry {name:?} in a non-directory");
+        let a = inodes
+            .get(ino)
+            .unwrap_or_else(|| panic!("{name:?} names no inode"));
+        assert_eq!(a.kind, *kind, "{name:?}'s kind");
+        named.entry(*ino).or_default().push(*parent);
+        if *kind == Kind::Dir {
+            *subdirs.entry(*parent).or_default() += 1;
+        }
+    }
+    for (ino, a) in &inodes {
+        let parents = named.get(ino).cloned().unwrap_or_default();
+        assert!(*ino < counter, "inode {ino} past the counter");
+        match a.kind {
+            Kind::Dir if *ino == ROOT => {
+                assert!(parents.is_empty());
+                assert_eq!(a.parent, ROOT);
+            }
+            Kind::Dir => {
+                assert_eq!(parents, [a.parent], "directory {ino}'s names");
+                // The root is above it, within as many steps as there
+                // are directories.
+                let mut up = a.parent;
+                for _ in 0..inodes.len() {
+                    if up == ROOT {
+                        break;
+                    }
+                    up = inodes[&up].parent;
+                }
+                assert_eq!(up, ROOT, "directory {ino} is in a loop");
+            }
+            _ => {
+                assert_eq!(a.nlink as usize, parents.len(), "inode {ino}'s links");
+                assert_eq!(orphans.contains(ino), a.nlink == 0, "orphan {ino}");
+                assert!(a.nlink > 0 || a.kind == Kind::File, "{ino} left");
+            }
+        }
+        if a.kind == Kind::Dir {
+            let n = subdirs.get(ino).copied().unwrap_or(0);
+            assert_eq!(a.nlink, 2 + n, "directory {ino}'s links");
+        }
+    }
+    for o in &orphans {
+        assert_eq!(inodes[o].nlink, 0);
+    }
+    (inodes, names)
+}
+
+/// The POSIX rules the metadata keeps (29-hsfs.md §32.4): permissions,
+/// sticky and setgid directories, owners, truncation's data version,
+/// extended attributes, renames' flags and cycles, link counts, orphans
+/// and `readdir`'s pages.
+#[test]
+fn hsfs_metadata_follows_posix_rules() {
+    use hyperstor_fsmeta::{
+        Creds, Errno, FsError, Kind, ROOT, RenameFlags, SetAttr, SetTime, Time, XattrSet,
+    };
+    use hyperstor_fsmeta::{Fs, table_name};
+    use hyperstor_kv::Store;
+    use std::collections::BTreeSet;
+    const STORE: u64 = 15;
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    fn e<T>(n: Errno) -> Result<T, FsError> {
+        Err(FsError::Errno(n))
+    }
+    std::thread::spawn(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            let root = Creds::root();
+            let fs = Fs::make(&s, b"home", POOL, HSFS_LAYOUT, &root, 0o755)
+                .await
+                .unwrap();
+            assert!(
+                s.table(&table_name(b"home"))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .transactional
+            );
+            assert!(matches!(
+                Fs::make(&s, b"home", POOL, HSFS_LAYOUT, &root, 0o755).await,
+                Err(FsError::Kv(hyperstor_kv::KvError::TableExists(_)))
+            ));
+            let r = fs.getattr(ROOT).await.unwrap();
+            assert_eq!(
+                (r.kind, r.perm, r.nlink, r.parent),
+                (Kind::Dir, 0o755, 2, ROOT)
+            );
+
+            // Making, looking up, and the parent's times and links.
+            let (d, da) = fs.mkdir(&root, ROOT, b"d", 0o777).await.unwrap();
+            assert_eq!(da.nlink, 2);
+            let r2 = fs.getattr(ROOT).await.unwrap();
+            assert_eq!(r2.nlink, 3);
+            assert!(r2.mtime >= r.mtime && r2.ctime == r2.mtime);
+            assert_eq!(fs.mkdir(&root, ROOT, b"d", 0o777).await, e(Errno::Exist));
+            assert_eq!(fs.lookup(&root, ROOT, b"d").await.unwrap(), (d, da.clone()));
+            assert_eq!(fs.lookup(&root, d, b".").await.unwrap().0, d);
+            assert_eq!(fs.lookup(&root, d, b"..").await.unwrap().0, ROOT);
+            assert_eq!(fs.lookup(&root, ROOT, b"none").await, e(Errno::NoEnt));
+            assert_eq!(fs.mkdir(&root, ROOT, b"a/b", 0o777).await, e(Errno::Inval));
+            assert_eq!(
+                fs.mkdir(&root, ROOT, &[b'n'; 256], 0o777).await,
+                e(Errno::NameTooLong)
+            );
+            let (f, fa) = fs.create(&root, d, b"f", 0o644).await.unwrap();
+            assert_eq!(fa.layout, Some(HSFS_LAYOUT));
+            // A file made rewrites its directory's times too (D471).
+            let da2 = fs.getattr(d).await.unwrap();
+            assert!(da2.mtime > da.mtime && da2.ctime == da2.mtime && da2.nlink == 2);
+            assert_eq!(fs.lookup(&root, f, b"x").await, e(Errno::NotDir));
+            assert_eq!(fs.mkdir(&root, f, b"x", 0o777).await, e(Errno::NotDir));
+            assert_eq!(
+                fs.mknod(&root, d, b"x", Kind::Dir, 0o777, 0).await,
+                e(Errno::Inval)
+            );
+            let (dev, deva) = fs
+                .mknod(&root, d, b"dev", Kind::Char, 0o600, 0x0103)
+                .await
+                .unwrap();
+            assert_eq!((deva.kind, deva.rdev), (Kind::Char, 0x0103));
+            let (l, la) = fs.symlink(&root, d, b"l", b"../f").await.unwrap();
+            assert_eq!((la.size, la.perm), (4, 0o777));
+            assert_eq!(fs.readlink(l).await.unwrap(), b"../f");
+            assert_eq!(fs.readlink(f).await, e(Errno::Inval));
+            assert_eq!(fs.symlink(&root, d, b"m", b"").await, e(Errno::NoEnt));
+
+            // Permissions: the parent's write and search bits.
+            let alice = Creds::user(1000, 1000);
+            let bob = Creds {
+                uid: 1001,
+                gid: 1001,
+                groups: vec![50],
+            };
+            fs.setattr(
+                &root,
+                d,
+                &SetAttr {
+                    mode: Some(0o755),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(fs.create(&alice, d, b"g", 0o644).await, e(Errno::Acces));
+            assert_eq!(fs.unlink(&alice, d, b"f").await, e(Errno::Acces));
+            assert!(fs.lookup(&alice, d, b"f").await.is_ok());
+            fs.setattr(
+                &root,
+                d,
+                &SetAttr {
+                    mode: Some(0o700),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(fs.lookup(&alice, d, b"f").await, e(Errno::Acces));
+            assert_eq!(fs.readdir(&alice, d, None, 10).await, e(Errno::Acces));
+            assert_eq!(fs.access(&alice, d, 4).await, e(Errno::Acces));
+            assert!(fs.access(&root, d, 7).await.is_ok());
+
+            // A sticky directory: only owners remove or rename.
+            let (tmp, _) = fs.mkdir(&root, ROOT, b"tmp", 0o1777).await.unwrap();
+            let (mine, _) = fs.create(&alice, tmp, b"mine", 0o644).await.unwrap();
+            assert_eq!(fs.unlink(&bob, tmp, b"mine").await, e(Errno::Perm));
+            assert_eq!(
+                fs.rename(&bob, tmp, b"mine", tmp, b"theirs", RenameFlags::default())
+                    .await,
+                e(Errno::Perm)
+            );
+            fs.rename(&alice, tmp, b"mine", tmp, b"still", RenameFlags::default())
+                .await
+                .unwrap();
+            fs.unlink(&alice, tmp, b"still").await.unwrap();
+            // Without links, it waits to be reclaimed.
+            assert_eq!(fs.orphans(10).await.unwrap(), [mine]);
+            assert_eq!(fs.getattr(mine).await.unwrap().nlink, 0);
+            assert!(fs.reclaim(mine).await.unwrap());
+
+            // A setgid directory gives its group, and its bit to
+            // subdirectories.
+            let (shared, _) = fs.mkdir(&root, ROOT, b"shared", 0o777).await.unwrap();
+            fs.setattr(
+                &root,
+                shared,
+                &SetAttr {
+                    gid: Some(50),
+                    mode: Some(0o2777),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let (_, sub) = fs.mkdir(&alice, shared, b"sub", 0o755).await.unwrap();
+            assert_eq!((sub.gid, sub.perm), (50, 0o2755));
+            let (_, file) = fs.create(&alice, shared, b"x", 0o2755).await.unwrap();
+            // Alice isn't in group 50: the bit is dropped from a file.
+            assert_eq!((file.gid, file.perm), (50, 0o755));
+            let (_, file) = fs.create(&bob, shared, b"y", 0o2755).await.unwrap();
+            assert_eq!(file.perm, 0o2755);
+
+            // Owners: chmod by the owner, chown by root, chgrp to the
+            // owner's own groups; a new owner loses setuid.
+            let (bf, _) = fs.create(&bob, tmp, b"bf", 0o4755).await.unwrap();
+            assert_eq!(
+                fs.setattr(
+                    &alice,
+                    bf,
+                    &SetAttr {
+                        mode: Some(0o777),
+                        ..Default::default()
+                    }
+                )
+                .await,
+                e(Errno::Perm)
+            );
+            assert_eq!(
+                fs.setattr(
+                    &bob,
+                    bf,
+                    &SetAttr {
+                        uid: Some(1000),
+                        ..Default::default()
+                    }
+                )
+                .await,
+                e(Errno::Perm)
+            );
+            assert_eq!(
+                fs.setattr(
+                    &bob,
+                    bf,
+                    &SetAttr {
+                        gid: Some(1000),
+                        ..Default::default()
+                    }
+                )
+                .await,
+                e(Errno::Perm)
+            );
+            let a = fs
+                .setattr(
+                    &bob,
+                    bf,
+                    &SetAttr {
+                        gid: Some(50),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!((a.gid, a.perm), (50, 0o755));
+            let a = fs
+                .setattr(
+                    &root,
+                    bf,
+                    &SetAttr {
+                        uid: Some(1000),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(a.uid, 1000);
+            // Times: now by a writer, a given time by the owner only.
+            let at = Time {
+                sec: 1_000_000,
+                nsec: 5,
+            };
+            assert_eq!(
+                fs.setattr(
+                    &bob,
+                    bf,
+                    &SetAttr {
+                        mtime: Some(SetTime::At(at)),
+                        ..Default::default()
+                    }
+                )
+                .await,
+                e(Errno::Perm)
+            );
+            let a = fs
+                .setattr(
+                    &alice,
+                    bf,
+                    &SetAttr {
+                        mtime: Some(SetTime::At(at)),
+                        atime: Some(SetTime::At(at)),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!((a.mtime, a.atime), (at, at));
+            assert!(a.ctime > at);
+
+            // Truncation: of files only, by a writer, bumping the data
+            // version when the size changes.
+            let size = |n| SetAttr {
+                size: Some(n),
+                ..Default::default()
+            };
+            let a = fs.setattr(&alice, bf, &size(100)).await.unwrap();
+            assert_eq!((a.size, a.data_version), (100, 1));
+            let a = fs.setattr(&alice, bf, &size(100)).await.unwrap();
+            assert_eq!(a.data_version, 1);
+            assert_eq!(fs.setattr(&bob, bf, &size(0)).await, e(Errno::Acces));
+            assert_eq!(fs.setattr(&root, tmp, &size(0)).await, e(Errno::IsDir));
+            assert_eq!(fs.setattr(&root, l, &size(0)).await, e(Errno::Inval));
+
+            // Extended attributes.
+            let before = fs.getattr(bf).await.unwrap().ctime;
+            fs.setxattr(&alice, bf, b"user.k", b"v", XattrSet::Create)
+                .await
+                .unwrap();
+            assert!(fs.getattr(bf).await.unwrap().ctime >= before);
+            assert_eq!(
+                fs.setxattr(&alice, bf, b"user.k", b"w", XattrSet::Create)
+                    .await,
+                e(Errno::Exist)
+            );
+            assert_eq!(
+                fs.setxattr(&alice, bf, b"user.n", b"w", XattrSet::Replace)
+                    .await,
+                e(Errno::NoData)
+            );
+            fs.setxattr(&alice, bf, b"user.k", b"w", XattrSet::Replace)
+                .await
+                .unwrap();
+            assert_eq!(fs.getxattr(&bob, bf, b"user.k").await.unwrap(), b"w");
+            assert_eq!(
+                fs.setxattr(&bob, bf, b"user.k", b"x", XattrSet::Either)
+                    .await,
+                e(Errno::Acces)
+            );
+            fs.setxattr(&root, bf, b"trusted.t", b"t", XattrSet::Either)
+                .await
+                .unwrap();
+            assert_eq!(
+                fs.listxattr(&alice, bf).await.unwrap(),
+                [b"user.k".to_vec()]
+            );
+            assert_eq!(fs.listxattr(&root, bf).await.unwrap().len(), 2);
+            let big = vec![0; hyperstor_fsmeta::XATTR_SIZE_MAX + 1];
+            assert_eq!(
+                fs.setxattr(&alice, bf, b"user.big", &big, XattrSet::Either)
+                    .await,
+                e(Errno::TooBig)
+            );
+            fs.removexattr(&alice, bf, b"user.k").await.unwrap();
+            assert_eq!(fs.getxattr(&alice, bf, b"user.k").await, e(Errno::NoData));
+            assert_eq!(
+                fs.removexattr(&alice, bf, b"user.k").await,
+                e(Errno::NoData)
+            );
+
+            // Hard links, unlinks and orphans.
+            assert_eq!(fs.link(&root, d, tmp, b"dl").await, e(Errno::Perm));
+            let a = fs.link(&root, f, ROOT, b"f2").await.unwrap();
+            assert_eq!(a.nlink, 2);
+            assert_eq!(fs.unlink(&root, ROOT, b"d").await, e(Errno::IsDir));
+            assert_eq!(fs.rmdir(&root, d, b"f").await, e(Errno::NotDir));
+            assert_eq!(fs.rmdir(&root, ROOT, b"d").await, e(Errno::NotEmpty));
+            fs.unlink(&root, d, b"f").await.unwrap();
+            assert_eq!(fs.getattr(f).await.unwrap().nlink, 1);
+            fs.unlink(&root, ROOT, b"f2").await.unwrap();
+            assert_eq!(fs.getattr(f).await.unwrap().nlink, 0);
+            assert_eq!(fs.orphans(10).await.unwrap(), [f]);
+            assert_eq!(fs.link(&root, f, ROOT, b"back").await, e(Errno::NoEnt));
+            fs.unlink(&root, d, b"dev").await.unwrap();
+            assert_eq!(fs.getattr(dev).await, e(Errno::NoEnt));
+            assert!(fs.reclaim(f).await.unwrap());
+            assert!(!fs.reclaim(f).await.unwrap());
+            assert_eq!(fs.getattr(f).await, e(Errno::NoEnt));
+            assert!(fs.orphans(10).await.unwrap().is_empty());
+
+            // Renames: flags, kinds, and no directory into itself.
+            let (p, _) = fs.mkdir(&root, ROOT, b"p", 0o755).await.unwrap();
+            let (q, _) = fs.mkdir(&root, p, b"q", 0o755).await.unwrap();
+            fs.create(&root, ROOT, b"r", 0o644).await.unwrap();
+            let none = RenameFlags::default();
+            let noreplace = RenameFlags {
+                no_replace: true,
+                exchange: false,
+            };
+            let exchange = RenameFlags {
+                no_replace: false,
+                exchange: true,
+            };
+            assert_eq!(
+                fs.rename(&root, ROOT, b"p", q, b"p", none).await,
+                e(Errno::Inval)
+            );
+            assert_eq!(
+                fs.rename(&root, ROOT, b"p", p, b"p", none).await,
+                e(Errno::Inval)
+            );
+            assert_eq!(
+                fs.rename(&root, ROOT, b"r", ROOT, b"p", none).await,
+                e(Errno::IsDir)
+            );
+            assert_eq!(
+                fs.rename(&root, ROOT, b"p", ROOT, b"r", none).await,
+                e(Errno::NotDir)
+            );
+            assert_eq!(
+                fs.rename(&root, ROOT, b"r", ROOT, b"p", noreplace).await,
+                e(Errno::Exist)
+            );
+            assert_eq!(
+                fs.rename(&root, ROOT, b"r", ROOT, b"zz", exchange).await,
+                e(Errno::NoEnt)
+            );
+            assert_eq!(
+                fs.rename(
+                    &root,
+                    ROOT,
+                    b"r",
+                    ROOT,
+                    b"p",
+                    RenameFlags {
+                        no_replace: true,
+                        exchange: true
+                    }
+                )
+                .await,
+                e(Errno::Inval)
+            );
+            // Moving q up: link counts follow.
+            fs.rename(&root, p, b"q", ROOT, b"q", none).await.unwrap();
+            assert_eq!(fs.getattr(p).await.unwrap().nlink, 2);
+            assert_eq!(fs.getattr(q).await.unwrap().parent, ROOT);
+            // Over an empty directory, then exchanged with a file.
+            fs.rename(&root, ROOT, b"q", ROOT, b"p", none)
+                .await
+                .unwrap();
+            assert_eq!(fs.getattr(p).await, e(Errno::NoEnt));
+            fs.mkdir(&root, q, b"in", 0o755).await.unwrap();
+            fs.rename(&root, ROOT, b"r", q, b"in", exchange)
+                .await
+                .unwrap();
+            assert_eq!(fs.lookup(&root, q, b"in").await.unwrap().1.kind, Kind::File);
+            let (moved, ma) = fs.lookup(&root, ROOT, b"r").await.unwrap();
+            assert_eq!((ma.kind, ma.parent), (Kind::Dir, ROOT));
+            assert_eq!(fs.getattr(q).await.unwrap().nlink, 2);
+            assert_eq!(fs.lookup(&root, moved, b"..").await.unwrap().0, ROOT);
+            // A rename onto another name of the same inode does nothing.
+            let (h, _) = fs.lookup(&root, q, b"in").await.unwrap();
+            fs.link(&root, h, q, b"in2").await.unwrap();
+            fs.rename(&root, q, b"in", q, b"in2", none).await.unwrap();
+            assert_eq!(fs.getattr(h).await.unwrap().nlink, 2);
+
+            // readdir: every entry once, over pages and their cursors.
+            let (many, _) = fs.mkdir(&root, ROOT, b"many", 0o755).await.unwrap();
+            let want: BTreeSet<Vec<u8>> = (0..25).map(|i| format!("n{i}").into_bytes()).collect();
+            for n in &want {
+                fs.create(&root, many, n, 0o644).await.unwrap();
+            }
+            let mut got = BTreeSet::new();
+            let mut cursor: Option<Vec<u8>> = None;
+            loop {
+                let (page, more) = fs.readdir(&root, many, cursor.as_deref(), 7).await.unwrap();
+                assert!(page.len() <= 7);
+                for en in &page {
+                    assert_eq!(fs.lookup(&root, many, &en.name).await.unwrap().0, en.ino);
+                    assert!(got.insert(en.name.clone()));
+                }
+                if !more {
+                    break;
+                }
+                cursor = Some(page.last().unwrap().cursor.clone());
+            }
+            assert_eq!(got, want);
+
+            // Opened again, it hands out new inode numbers.
+            let again = Fs::open(&s, b"home").await.unwrap().unwrap();
+            let (n, _) = again.create(&root, ROOT, b"later", 0o644).await.unwrap();
+            assert!(n > many);
+            assert!(Fs::open(&s, b"none").await.unwrap().is_none());
+            hsfs_consistent(&s, fs.table()).await;
+        })
+    })
+    .join()
+    .unwrap();
+    drop(c);
+}
+
+/// A filesystem's names and inodes, as POSIX says operations change
+/// them: what the metadata is checked against.
+#[derive(Default)]
+struct FsModel {
+    nodes: std::collections::BTreeMap<u64, FsNode>,
+    /// Each directory's entries.
+    dirs: std::collections::BTreeMap<u64, std::collections::BTreeMap<Vec<u8>, u64>>,
+    orphans: std::collections::BTreeSet<u64>,
+    /// Inodes removed: none may be found.
+    gone: std::collections::BTreeSet<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct FsNode {
+    kind: hyperstor_fsmeta::Kind,
+    perm: u16,
+    size: u64,
+    data_version: u64,
+    parent: u64,
+    xattrs: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+impl FsModel {
+    fn new() -> FsModel {
+        let mut m = FsModel::default();
+        m.add(
+            hyperstor_fsmeta::ROOT,
+            hyperstor_fsmeta::Kind::Dir,
+            0o755,
+            0,
+            hyperstor_fsmeta::ROOT,
+        );
+        m
+    }
+
+    fn add(&mut self, ino: u64, kind: hyperstor_fsmeta::Kind, perm: u16, size: u64, parent: u64) {
+        let n = FsNode {
+            kind,
+            perm,
+            size,
+            data_version: 0,
+            parent,
+            xattrs: Default::default(),
+        };
+        self.nodes.insert(ino, n);
+        if kind == hyperstor_fsmeta::Kind::Dir {
+            self.dirs.insert(ino, Default::default());
+        }
+    }
+
+    fn nlink(&self, ino: u64) -> u32 {
+        use hyperstor_fsmeta::Kind;
+        match self.nodes[&ino].kind {
+            Kind::Dir => {
+                2 + self.dirs[&ino]
+                    .values()
+                    .filter(|c| self.nodes[c].kind == Kind::Dir)
+                    .count() as u32
+            }
+            _ => self
+                .dirs
+                .values()
+                .flat_map(|d| d.values())
+                .filter(|c| **c == ino)
+                .count() as u32,
+        }
+    }
+
+    /// Whether `at` is `dir` or below it.
+    fn under(&self, mut at: u64, dir: u64) -> bool {
+        loop {
+            if at == dir {
+                return true;
+            }
+            if at == hyperstor_fsmeta::ROOT {
+                return false;
+            }
+            at = self.nodes[&at].parent;
+        }
+    }
+
+    fn child(&self, dir: u64, name: &[u8]) -> Option<u64> {
+        self.dirs[&dir].get(name).copied()
+    }
+
+    /// After a non-directory lost a name: an orphan, or gone.
+    fn unlinked(&mut self, ino: u64) {
+        if self.nlink(ino) == 0 {
+            match self.nodes[&ino].kind {
+                hyperstor_fsmeta::Kind::File => {
+                    self.orphans.insert(ino);
+                }
+                _ => {
+                    self.nodes.remove(&ino);
+                    self.gone.insert(ino);
+                }
+            }
+        }
+    }
+
+    fn remove_dir(&mut self, ino: u64) {
+        self.nodes.remove(&ino);
+        self.dirs.remove(&ino);
+        self.gone.insert(ino);
+    }
+
+    fn rename(
+        &mut self,
+        sp: u64,
+        sn: &[u8],
+        dp: u64,
+        dn: &[u8],
+        f: hyperstor_fsmeta::RenameFlags,
+    ) -> Result<(), hyperstor_fsmeta::Errno> {
+        use hyperstor_fsmeta::{Errno, Kind};
+        let si = self.child(sp, sn).ok_or(Errno::NoEnt)?;
+        let dst = self.child(dp, dn);
+        match dst {
+            None if f.exchange => return Err(Errno::NoEnt),
+            Some(_) if f.no_replace => return Err(Errno::Exist),
+            Some(di) if di == si => return Ok(()),
+            _ => {}
+        }
+        let sk = self.nodes[&si].kind;
+        let moves = sp != dp;
+        if sk == Kind::Dir && moves && self.under(dp, si) {
+            return Err(Errno::Inval);
+        }
+        if let Some(di) = dst {
+            let dk = self.nodes[&di].kind;
+            if f.exchange {
+                if dk == Kind::Dir && moves && self.under(sp, di) {
+                    return Err(Errno::Inval);
+                }
+            } else {
+                match (sk == Kind::Dir, dk == Kind::Dir) {
+                    (true, false) => return Err(Errno::NotDir),
+                    (false, true) => return Err(Errno::IsDir),
+                    _ => {}
+                }
+                if dk == Kind::Dir && !self.dirs[&di].is_empty() {
+                    return Err(Errno::NotEmpty);
+                }
+            }
+        }
+        self.dirs.get_mut(&dp).unwrap().insert(dn.to_vec(), si);
+        match dst {
+            Some(di) if f.exchange => {
+                self.dirs.get_mut(&sp).unwrap().insert(sn.to_vec(), di);
+                self.nodes.get_mut(&di).unwrap().parent = sp;
+            }
+            _ => {
+                self.dirs.get_mut(&sp).unwrap().remove(sn);
+                match dst {
+                    Some(di) if self.nodes[&di].kind == Kind::Dir => self.remove_dir(di),
+                    Some(di) => self.unlinked(di),
+                    None => {}
+                }
+            }
+        }
+        self.nodes.get_mut(&si).unwrap().parent = dp;
+        Ok(())
+    }
+}
+
+/// Checks the metadata holds what the model does: each directory's
+/// entries (read in small pages), each inode's attributes and extended
+/// attributes, the orphans, and no removed inode.
+async fn hsfs_matches(fs: &hyperstor_fsmeta::Fs<'_>, m: &FsModel) {
+    use hyperstor_fsmeta::{Creds, Errno, FsError, Kind};
+    use std::collections::BTreeMap;
+    let root = Creds::root();
+    for (dir, want) in &m.dirs {
+        let mut got = BTreeMap::new();
+        let mut cursor: Option<Vec<u8>> = None;
+        loop {
+            let (page, more) = fs.readdir(&root, *dir, cursor.as_deref(), 3).await.unwrap();
+            for e in &page {
+                assert_eq!(e.kind, m.nodes[&e.ino].kind, "{:?}'s kind", e.name);
+                assert!(got.insert(e.name.clone(), e.ino).is_none());
+            }
+            if !more {
+                break;
+            }
+            cursor = Some(page.last().unwrap().cursor.clone());
+        }
+        assert_eq!(&got, want, "directory {dir}");
+    }
+    for (ino, n) in &m.nodes {
+        let a = fs.getattr(*ino).await.unwrap();
+        assert_eq!(a.kind, n.kind, "inode {ino}");
+        assert_eq!(a.perm, n.perm, "inode {ino}'s mode");
+        assert_eq!(a.nlink, m.nlink(*ino), "inode {ino}'s links");
+        if n.kind != Kind::Dir {
+            assert_eq!(a.size, n.size, "inode {ino}'s size");
+            assert_eq!(a.data_version, n.data_version, "inode {ino}'s data version");
+        } else {
+            assert_eq!(a.parent, n.parent, "inode {ino}'s parent");
+        }
+        let mut names = fs.listxattr(&root, *ino).await.unwrap();
+        names.sort();
+        assert_eq!(names, n.xattrs.keys().cloned().collect::<Vec<_>>());
+        for (k, v) in &n.xattrs {
+            assert_eq!(&fs.getxattr(&root, *ino, k).await.unwrap(), v);
+        }
+    }
+    for ino in &m.gone {
+        assert_eq!(fs.getattr(*ino).await, Err(FsError::Errno(Errno::NoEnt)));
+    }
+    let orphans: std::collections::BTreeSet<u64> =
+        fs.orphans(100_000).await.unwrap().into_iter().collect();
+    assert_eq!(orphans, m.orphans);
+}
+
+/// Random operations by one client against a model of POSIX's rules,
+/// over a table split so operations cross ranges: every answer, error
+/// or not, as the model's, and the whole tree as the model's every few
+/// operations. `HS_SEED` picks one seed; by default two run.
+#[test]
+fn hsfs_metadata_matches_a_model() {
+    let seeds: Vec<u64> = match std::env::var("HS_SEED") {
+        Ok(s) => vec![s.parse().unwrap()],
+        Err(_) => vec![1, 2],
+    };
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    std::thread::spawn(move || {
+        block_on(async move {
+            for seed in seeds {
+                hsfs_model_run(meta, seed).await;
+            }
+        })
+    })
+    .join()
+    .unwrap();
+    drop(c);
+}
+
+async fn hsfs_model_run(meta: SocketAddr, seed: u64) {
+    use hyperstor_fsmeta::{Creds, Errno, Fs, FsError, Kind, ROOT, RenameFlags, SetAttr, XattrSet};
+    use hyperstor_kv::Store;
+    const STORE: u64 = 16;
+    const OPS: usize = 400;
+    const NAMES: [&[u8]; 4] = [b"a", b"b", b"c", b"d"];
+    let mut rng = SmallRng::seed_from_u64(seed);
+    let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+    let name = format!("model{seed}").into_bytes();
+    let fs = Fs::make(&s, &name, POOL, HSFS_LAYOUT, &Creds::root(), 0o755)
+        .await
+        .unwrap();
+    hsfs_split(s.client(), STORE, fs.table()).await;
+    let root = Creds::root();
+    let mut m = FsModel::new();
+    let ok = |r: Result<(), Errno>| r.map_err(FsError::Errno);
+    for i in 0..OPS {
+        let dirs: Vec<u64> = m.dirs.keys().copied().collect();
+        let dir = dirs[rng.random_range(0..dirs.len())];
+        let name = NAMES[rng.random_range(0..NAMES.len())];
+        let exists = m.child(dir, name);
+        let op = rng.random_range(0..13);
+        match op {
+            // Making something.
+            0..=3 => {
+                let kind = [Kind::File, Kind::Dir, Kind::Symlink, Kind::Fifo][op];
+                let perm = [0o644, 0o2755, 0o700][rng.random_range(0..3)];
+                let got = match kind {
+                    Kind::File => fs.create(&root, dir, name, perm).await,
+                    Kind::Dir => fs.mkdir(&root, dir, name, perm).await,
+                    Kind::Symlink => fs.symlink(&root, dir, name, b"some/target").await,
+                    _ => fs.mknod(&root, dir, name, kind, perm, 0).await,
+                };
+                match exists {
+                    Some(_) => assert_eq!(got, Err(FsError::Errno(Errno::Exist))),
+                    None => {
+                        let (ino, a) = got.unwrap();
+                        let mut perm = match kind {
+                            Kind::Symlink => 0o777,
+                            _ => perm,
+                        };
+                        if kind == Kind::Dir && m.nodes[&dir].perm & 0o2000 != 0 {
+                            perm |= 0o2000;
+                        }
+                        let size = if kind == Kind::Symlink { 11 } else { 0 };
+                        assert_eq!((a.kind, a.perm, a.size), (kind, perm, size));
+                        m.add(ino, kind, perm, size, dir);
+                        m.dirs.get_mut(&dir).unwrap().insert(name.to_vec(), ino);
+                    }
+                }
+            }
+            4 => {
+                let got = fs.unlink(&root, dir, name).await;
+                let want = match exists {
+                    None => Err(Errno::NoEnt),
+                    Some(c) if m.nodes[&c].kind == Kind::Dir => Err(Errno::IsDir),
+                    Some(c) => {
+                        m.dirs.get_mut(&dir).unwrap().remove(name);
+                        m.unlinked(c);
+                        Ok(())
+                    }
+                };
+                assert_eq!(got, ok(want), "unlink");
+            }
+            5 => {
+                let got = fs.rmdir(&root, dir, name).await;
+                let want = match exists {
+                    None => Err(Errno::NoEnt),
+                    Some(c) if m.nodes[&c].kind != Kind::Dir => Err(Errno::NotDir),
+                    Some(c) if !m.dirs[&c].is_empty() => Err(Errno::NotEmpty),
+                    Some(c) => {
+                        m.dirs.get_mut(&dir).unwrap().remove(name);
+                        m.remove_dir(c);
+                        Ok(())
+                    }
+                };
+                assert_eq!(got, ok(want), "rmdir");
+            }
+            6..=8 => {
+                let to = dirs[rng.random_range(0..dirs.len())];
+                let to_name = NAMES[rng.random_range(0..NAMES.len())];
+                let flags = match rng.random_range(0..6) {
+                    0 => RenameFlags {
+                        no_replace: true,
+                        exchange: false,
+                    },
+                    1 => RenameFlags {
+                        no_replace: false,
+                        exchange: true,
+                    },
+                    _ => RenameFlags::default(),
+                };
+                let got = fs.rename(&root, dir, name, to, to_name, flags).await;
+                let want = m.rename(dir, name, to, to_name, flags);
+                assert_eq!(
+                    got,
+                    ok(want),
+                    "rename {dir}/{name:?} to {to}/{to_name:?} {flags:?}"
+                );
+            }
+            9 => {
+                // A link to some inode, which may be a directory or an
+                // orphan.
+                let inos: Vec<u64> = m.nodes.keys().copied().collect();
+                let ino = inos[rng.random_range(0..inos.len())];
+                let got = fs.link(&root, ino, dir, name).await;
+                let want = if exists.is_some() {
+                    Err(Errno::Exist)
+                } else if m.nodes[&ino].kind == Kind::Dir {
+                    Err(Errno::Perm)
+                } else if m.orphans.contains(&ino) {
+                    Err(Errno::NoEnt)
+                } else {
+                    m.dirs.get_mut(&dir).unwrap().insert(name.to_vec(), ino);
+                    Ok(())
+                };
+                assert_eq!(got.map(|_| ()), ok(want), "link");
+            }
+            10 => {
+                let inos: Vec<u64> = m.nodes.keys().copied().collect();
+                let ino = inos[rng.random_range(0..inos.len())];
+                let n = m.nodes.get_mut(&ino).unwrap();
+                if rng.random_bool(0.5) {
+                    let mode = [0o600, 0o755, 0o2775][rng.random_range(0..3)];
+                    let set = SetAttr {
+                        mode: Some(mode),
+                        ..Default::default()
+                    };
+                    assert_eq!(fs.setattr(&root, ino, &set).await.unwrap().perm, mode);
+                    n.perm = mode;
+                } else {
+                    let size = rng.random_range(0..3u64) * 1000;
+                    let set = SetAttr {
+                        size: Some(size),
+                        ..Default::default()
+                    };
+                    let got = fs.setattr(&root, ino, &set).await.map(|a| a.size);
+                    let want = match n.kind {
+                        Kind::File => {
+                            if n.size != size {
+                                n.size = size;
+                                n.data_version += 1;
+                            }
+                            Ok(size)
+                        }
+                        Kind::Dir => Err(FsError::Errno(Errno::IsDir)),
+                        _ => Err(FsError::Errno(Errno::Inval)),
+                    };
+                    assert_eq!(got, want, "truncate");
+                }
+            }
+            11 => {
+                let inos: Vec<u64> = m.nodes.keys().copied().collect();
+                let ino = inos[rng.random_range(0..inos.len())];
+                let key = format!("user.{}", rng.random_range(0..3)).into_bytes();
+                let n = m.nodes.get_mut(&ino).unwrap();
+                let has = n.xattrs.contains_key(&key);
+                let xattrs_ok = matches!(n.kind, Kind::File | Kind::Dir);
+                if rng.random_bool(0.6) {
+                    let how = [XattrSet::Either, XattrSet::Create, XattrSet::Replace]
+                        [rng.random_range(0..3)];
+                    let value = format!("v{i}").into_bytes();
+                    let got = fs.setxattr(&root, ino, &key, &value, how).await;
+                    let want = if !xattrs_ok {
+                        Err(Errno::Perm)
+                    } else if has && how == XattrSet::Create {
+                        Err(Errno::Exist)
+                    } else if !has && how == XattrSet::Replace {
+                        Err(Errno::NoData)
+                    } else {
+                        n.xattrs.insert(key, value);
+                        Ok(())
+                    };
+                    assert_eq!(got, ok(want), "setxattr");
+                } else {
+                    let got = fs.removexattr(&root, ino, &key).await;
+                    let want = if !xattrs_ok {
+                        Err(Errno::Perm)
+                    } else if n.xattrs.remove(&key).is_none() {
+                        Err(Errno::NoData)
+                    } else {
+                        Ok(())
+                    };
+                    assert_eq!(got, ok(want), "removexattr");
+                }
+            }
+            _ => {
+                if let Some(&o) = m.orphans.iter().next() {
+                    assert!(fs.reclaim(o).await.unwrap());
+                    m.orphans.remove(&o);
+                    m.nodes.remove(&o);
+                    m.gone.insert(o);
+                }
+            }
+        }
+        if i % 50 == 49 {
+            hsfs_matches(&fs, &m).await;
+        }
+    }
+    hsfs_matches(&fs, &m).await;
+    hsfs_consistent(&s, fs.table()).await;
+    assert!(
+        m.dirs.len() > 3 && m.nodes.len() > 10,
+        "a tree too small to show much"
+    );
+    assert!(fs.getattr(ROOT).await.is_ok());
+}
+
+/// Clients changing one tree at once (29-hsfs.md §32.4, D425, D471):
+/// two renames that would each put one directory in the other never both
+/// succeed, and random operations by four clients, in the same few
+/// directories, leave the tree whole: every entry names a live inode in
+/// a live directory, link counts and parent pointers agree, and every
+/// directory is below the root.
+#[test]
+fn hsfs_metadata_stays_consistent_under_concurrent_clients() {
+    use hyperstor_fsmeta::{Creds, Errno, Fs, FsError, Kind, ROOT, RenameFlags, XattrSet};
+    use hyperstor_kv::Store;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    const STORE: u64 = 17;
+    const WORKERS: u64 = 4;
+    const OPS: usize = 60;
+    const ROUNDS: usize = 12;
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    std::thread::spawn(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            let root = Creds::root();
+            let fs = Fs::make(&s, b"busy", POOL, HSFS_LAYOUT, &root, 0o777)
+                .await
+                .unwrap();
+            hsfs_split(s.client(), STORE, fs.table()).await;
+            // /x/a/d and /y/b/e. Moving a into e and b into d at once
+            // writes no inode in common: only the locks on the ancestors
+            // each walked keep both from succeeding, and a and b from
+            // each holding the other (D425).
+            let (x, _) = fs.mkdir(&root, ROOT, b"x", 0o777).await.unwrap();
+            let (y, _) = fs.mkdir(&root, ROOT, b"y", 0o777).await.unwrap();
+            let (a, _) = fs.mkdir(&root, x, b"a", 0o777).await.unwrap();
+            let (b, _) = fs.mkdir(&root, y, b"b", 0o777).await.unwrap();
+            let (d, _) = fs.mkdir(&root, a, b"d", 0o777).await.unwrap();
+            let (e, _) = fs.mkdir(&root, b, b"e", 0o777).await.unwrap();
+            let both = Rc::new(Cell::new(0));
+            let plan: [(u64, &[u8], u64); 2] = [(x, b"a", e), (y, b"b", d)];
+            for round in 0..ROUNDS {
+                let moves = plan.map(|(from, name, into)| {
+                    spawn(async move {
+                        let s = Store::open(Client::connect(meta, 10 + into).await.unwrap(), STORE);
+                        let fs = Fs::open(&s, b"busy").await.unwrap().unwrap();
+                        let flags = RenameFlags::default();
+                        fs.rename(&Creds::root(), from, name, into, name, flags)
+                            .await
+                    })
+                });
+                let mut won = Vec::new();
+                for (i, mv) in moves.into_iter().enumerate() {
+                    match mv.await {
+                        Ok(()) => won.push(i),
+                        Err(FsError::Errno(Errno::Inval)) => {}
+                        Err(e) => panic!("round {round}: {e}"),
+                    }
+                }
+                assert!(won.len() <= 1, "round {round}: both moved");
+                both.set(both.get() + won.len());
+                hsfs_consistent(&s, fs.table()).await;
+                // Back where it was, for the next round.
+                for i in won {
+                    let (from, name, into) = plan[i];
+                    fs.rename(&root, into, name, from, name, RenameFlags::default())
+                        .await
+                        .unwrap();
+                }
+            }
+            assert!(both.get() > 0, "no rename succeeded");
+
+            // Removing a directory while another client makes a file in
+            // it: one of the two fails, else the file would be left in a
+            // directory that's gone. Both rewrite the directory's inode,
+            // so they conflict (D471).
+            let mut outcomes = std::collections::BTreeSet::new();
+            for round in 0..ROUNDS {
+                let (r, _) = fs.mkdir(&root, ROOT, b"r", 0o777).await.unwrap();
+                let rm = spawn(async move {
+                    let s = Store::open(Client::connect(meta, 30).await.unwrap(), STORE);
+                    let fs = Fs::open(&s, b"busy").await.unwrap().unwrap();
+                    fs.rmdir(&Creds::root(), ROOT, b"r").await
+                });
+                let mk = spawn(async move {
+                    let s = Store::open(Client::connect(meta, 31).await.unwrap(), STORE);
+                    let fs = Fs::open(&s, b"busy").await.unwrap().unwrap();
+                    fs.create(&Creds::root(), r, b"f", 0o666).await.map(|_| ())
+                });
+                let (rm, mk) = (rm.await, mk.await);
+                match (&rm, &mk) {
+                    (Ok(()), Err(FsError::Errno(Errno::NoEnt))) => {}
+                    (Err(FsError::Errno(Errno::NotEmpty)), Ok(())) => {
+                        fs.unlink(&root, r, b"f").await.unwrap();
+                        fs.rmdir(&root, ROOT, b"r").await.unwrap();
+                    }
+                    other => panic!("round {round}: {other:?}"),
+                }
+                outcomes.insert(rm.is_ok());
+                hsfs_consistent(&s, fs.table()).await;
+            }
+            assert!(!outcomes.is_empty());
+
+            let workers: Vec<_> = (0..WORKERS)
+                .map(|w| {
+                    spawn(async move {
+                        let s = Store::open(Client::connect(meta, 20 + w).await.unwrap(), STORE);
+                        let fs = Fs::open(&s, b"busy").await.unwrap().unwrap();
+                        let root = Creds::root();
+                        let mut rng = SmallRng::seed_from_u64(w);
+                        let names: [&[u8]; 3] = [b"x", b"y", b"z"];
+                        // A directory reached by walking down from the root.
+                        async fn somewhere(fs: &Fs<'_>, rng: &mut SmallRng) -> u64 {
+                            let mut at = ROOT;
+                            for _ in 0..rng.random_range(0..3) {
+                                let Ok((page, _)) = fs.readdir(&Creds::root(), at, None, 100).await
+                                else {
+                                    break;
+                                };
+                                let dirs: Vec<u64> = page
+                                    .iter()
+                                    .filter(|e| e.kind == Kind::Dir)
+                                    .map(|e| e.ino)
+                                    .collect();
+                                if dirs.is_empty() {
+                                    break;
+                                }
+                                at = dirs[rng.random_range(0..dirs.len())];
+                            }
+                            at
+                        }
+                        let mut done = 0;
+                        for _ in 0..OPS {
+                            let dir = somewhere(&fs, &mut rng).await;
+                            let name = names[rng.random_range(0..names.len())];
+                            let got = match rng.random_range(0..8) {
+                                0 => fs.mkdir(&root, dir, name, 0o777).await.map(|_| ()),
+                                1 => fs.create(&root, dir, name, 0o666).await.map(|_| ()),
+                                2 => fs.unlink(&root, dir, name).await,
+                                3 => fs.rmdir(&root, dir, name).await,
+                                4 => match fs.lookup(&root, dir, name).await {
+                                    Ok((ino, _)) => {
+                                        let to = somewhere(&fs, &mut rng).await;
+                                        let n = names[rng.random_range(0..names.len())];
+                                        fs.link(&root, ino, to, n).await.map(|_| ())
+                                    }
+                                    Err(e) => Err(e),
+                                },
+                                5 => match fs.lookup(&root, dir, name).await {
+                                    Ok((ino, _)) => {
+                                        fs.setxattr(
+                                            &root,
+                                            ino,
+                                            b"user.w",
+                                            &[w as u8],
+                                            XattrSet::Either,
+                                        )
+                                        .await
+                                    }
+                                    Err(e) => Err(e),
+                                },
+                                _ => {
+                                    let to = somewhere(&fs, &mut rng).await;
+                                    let n = names[rng.random_range(0..names.len())];
+                                    let flags = RenameFlags {
+                                        no_replace: false,
+                                        exchange: rng.random_bool(0.2),
+                                    };
+                                    fs.rename(&root, dir, name, to, n, flags).await
+                                }
+                            };
+                            match got {
+                                Ok(()) => done += 1,
+                                // Answers about a tree others change.
+                                Err(FsError::Errno(_)) => {}
+                                Err(e) => panic!("worker {w}: {e}"),
+                            }
+                        }
+                        done
+                    })
+                })
+                .collect();
+            let mut done = 0;
+            for w in workers {
+                done += w.await;
+            }
+            assert!(
+                done > WORKERS as usize * OPS / 4,
+                "only {done} operations succeeded"
+            );
+            let (inodes, names) = hsfs_consistent(&s, fs.table()).await;
+            assert!(inodes.len() > 5 && !names.is_empty());
+            // Each orphan reclaimed, nothing is left of it.
+            for o in fs.orphans(1000).await.unwrap() {
+                assert!(fs.reclaim(o).await.unwrap());
+            }
+            hsfs_consistent(&s, fs.table()).await;
+        })
+    })
+    .join()
+    .unwrap();
+    drop(c);
+}

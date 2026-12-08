@@ -2231,3 +2231,21 @@ but on the devices the test runs on.
 | # | Point | Answer | Result |
 |---|---|---|---|
 | 402 | The timestamp model, run on both index layouts (recommended); Elle-style black-box; both | The timestamp model | D466 |
+
+## hsfs H2, the POSIX core (2026-12-08)
+
+Before building H2 (29-hsfs.md §32.10), with HS11b's transactions in.
+Asked with pros and cons: how to split it into pull requests; how
+clients reach the metadata servers; where those run; how the FUSE mount
+is built. Then, while drafting H2a: whether each change to a directory's
+entries rewrites the directory's inode, which is what makes `rmdir` and
+a create in it conflict, at the cost of serialising changes to one
+directory.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 403 | Metadata first, H2a–H2e (recommended); a thin slice through every layer first; the data path first | Metadata first | D467 |
+| 404 | `hyperstor-rpc` message kinds with the data path's mutual TLS (recommended); Connect/gRPC | `hyperstor-rpc` | D468 |
+| 405 | Its own binary (recommended); inside `hyperstord`; inside the map service's members | Its own binary | D469 |
+| 406 | Our own FUSE code, `/dev/fuse` and io_uring chosen at mount (recommended); io_uring only; the `fuser` crate | io_uring only | D470 |
+| 407 | Strict: every entry change rewrites the parent's inode (recommended); a `hyperstor-kv` assertion that a key or range is unchanged, first; coarse times, no guard | Strict | D471 |
