@@ -665,6 +665,16 @@ pub struct IndexPage {
     pub leaf: Option<u64>,
 }
 
+/// An index page a call needed and didn't read (D462, #571 R1): its page
+/// number, the checksum its parent records for it where known, and
+/// whether it is the metadata tree's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexMiss {
+    pub pno: u64,
+    pub want: Option<u32>,
+    pub meta: bool,
+}
+
 /// What deep scrub did about a damaged index page (D453).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexRepair {
@@ -918,6 +928,8 @@ pub struct Shard {
     link_gen: u64,
     /// Times deep scrub walked the trees for `index_now` (I536).
     index_links_built: u64,
+    /// Inside [`Shard::without_index_reads`]: nothing may change (D462).
+    no_index_reads: bool,
     /// Damaged checkpoint pages and directories scrub found (D269).
     checkpoint_damage: u64,
     /// Index pages deep scrub found damaged (D452), and of them those it
@@ -1271,6 +1283,7 @@ impl Shard {
             index_now: (u64::MAX, HashMap::new()),
             link_gen: 0,
             index_links_built: 0,
+            no_index_reads: false,
             checkpoint_damage: 0,
             index_damage: 0,
             index_rewritten: 0,
@@ -2141,6 +2154,101 @@ impl Shard {
         out
     }
 
+    /// Runs `f`, a call that only reads, reading no index page from the
+    /// device (D462, #571 R1): if it needed pages the cache doesn't hold,
+    /// its result is dropped and those pages are returned, to be read
+    /// elsewhere ([`Shard::take_index_pages`]) before it runs again. Only
+    /// for calls that change nothing: one that changes the trees fails
+    /// (`no_index_reads` is checked where changes begin).
+    pub fn without_index_reads<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> Result<T, Vec<IndexMiss>> {
+        self.set_index_reads(false);
+        let out = f(self);
+        self.set_index_reads(true);
+        let mut misses = Vec::new();
+        if let Some(t) = &self.tree {
+            misses.extend(
+                t.get()
+                    .take_misses()
+                    .into_iter()
+                    .map(|(pno, want)| IndexMiss {
+                        pno,
+                        want,
+                        meta: false,
+                    }),
+            );
+        }
+        if let Some(m) = &self.meta {
+            misses.extend(
+                m.get()
+                    .take_misses()
+                    .into_iter()
+                    .map(|(pno, want)| IndexMiss {
+                        pno,
+                        want,
+                        meta: true,
+                    }),
+            );
+        }
+        if misses.is_empty() {
+            Ok(out)
+        } else {
+            Err(misses)
+        }
+    }
+
+    /// Whether a call inside [`Shard::without_index_reads`] has missed an
+    /// index page so far: what it computed is then incomplete, and isn't
+    /// kept (the digest cache).
+    fn index_missed(&self) -> bool {
+        self.no_index_reads
+            && (self.tree.as_ref().is_some_and(|t| t.get().has_misses())
+                || self.meta.as_ref().is_some_and(|m| m.get().has_misses()))
+    }
+
+    fn set_index_reads(&mut self, on: bool) {
+        self.no_index_reads = !on;
+        if let Some(t) = &self.tree {
+            t.get().set_no_reads(!on);
+        }
+        if let Some(m) = &self.meta {
+            m.get().set_no_reads(!on);
+        }
+    }
+
+    /// Takes in index pages read elsewhere for [`Shard::without_index_reads`],
+    /// each checked against its own checksum and the one its parent records
+    /// (D452). Returns how many were taken (a page cached meanwhile keeps
+    /// the cached copy). A page that fails is an error, as the same read in
+    /// the call itself would have been.
+    pub fn take_index_pages(&mut self, pages: &[(IndexMiss, &[u8])]) -> Result<usize, EngineError> {
+        let mut n = 0;
+        for (m, bytes) in pages {
+            let taken = match (m.meta, &self.tree, &self.meta) {
+                (false, Some(t), _) => t.get().insert_read(m.pno, bytes, m.want)?,
+                (true, _, Some(t)) => t.get().insert_read(m.pno, bytes, m.want)?,
+                _ => false,
+            };
+            n += taken as usize;
+        }
+        Ok(n)
+    }
+
+    /// Reads `misses` from the device in one batch, in the caller's thread:
+    /// for tests, and for callers without a ring of their own.
+    pub fn read_index_pages(&self, misses: &[IndexMiss]) -> Result<Vec<AlignedBuf>, EngineError> {
+        let mut bufs: Vec<AlignedBuf> = misses.iter().map(|_| AlignedBuf::zeroed(BLOCK)).collect();
+        let mut reads: Vec<(u64, &mut [u8])> = misses
+            .iter()
+            .zip(bufs.iter_mut())
+            .map(|(m, b)| (m.pno * BLOCK as u64, &mut b[..]))
+            .collect();
+        self.dev.read_batch(&mut reads)?;
+        Ok(bufs)
+    }
+
     /// Index pages read from the device and written to it so far, by the
     /// trees' caches: for benchmarks.
     pub fn index_page_io(&self) -> (u64, u64) {
@@ -2655,6 +2763,10 @@ impl Shard {
         &mut self,
         lists: &mut std::collections::VecDeque<OpList>,
     ) -> Result<Round, EngineError> {
+        assert!(
+            !self.no_index_reads,
+            "a commit inside without_index_reads (D462): only calls that change nothing"
+        );
         self.check()?;
         assert!(!self.in_flight, "a commit round is already in flight");
         // Short of room for the reserve: nothing has changed yet, and each
@@ -3372,6 +3484,10 @@ impl Shard {
     /// Writes a checkpoint of the index and moves the log's head to its
     /// tail, so the whole ring is free again.
     pub fn checkpoint(&mut self) -> Result<(), EngineError> {
+        assert!(
+            !self.no_index_reads,
+            "a checkpoint inside without_index_reads (D462)"
+        );
         self.check()?;
         assert!(!self.in_flight, "a commit round is in flight");
         let r = self.checkpoint_inner();
@@ -4460,7 +4576,9 @@ impl Shard {
             return Some(*d);
         }
         let d = Self::digest_of(o);
-        if cache {
+        // A call that missed an index page (D462) saw part of the block
+        // map: its digest is wrong, and the call is run again.
+        if cache && !self.index_missed() {
             let mut c = self.digests.borrow_mut();
             if c.len() >= DIGEST_CACHE_MAX {
                 c.clear();
@@ -4563,11 +4681,13 @@ impl Shard {
             d.after = None;
             d.h.u64(o.kv.len() as u64);
         }
-        let mut c = self.digests.borrow_mut();
-        if c.len() >= DIGEST_CACHE_MAX {
-            c.clear();
+        if !self.index_missed() {
+            let mut c = self.digests.borrow_mut();
+            if c.len() >= DIGEST_CACHE_MAX {
+                c.clear();
+            }
+            c.insert(d.key, (d.revision, d.h.0));
         }
-        c.insert(d.key, (d.revision, d.h.0));
         Some(DigestPart::Done(d.h.0))
     }
 
@@ -5020,6 +5140,142 @@ impl Fnv {
 
 #[cfg(test)]
 mod tests {
+
+    fn tree_shard_with(objects: u64) -> (Arc<dyn BlockDev>, Vec<ObjKey>) {
+        let d: Arc<dyn BlockDev> = Arc::new(MemDev::new(100_000 * BLOCK as u64));
+        crate::format(
+            &d,
+            &crate::DeviceConfig {
+                device_id: 7,
+                cluster_id: 9,
+                shards: 1,
+                log_blocks: None,
+                features: crate::Features::with_tree(),
+            },
+        )
+        .unwrap();
+        let keys: Vec<ObjKey> = (0..objects)
+            .map(|i| ObjKey::new(1, 3, Namespace::Vol, format!("o{i}").into_bytes(), 0))
+            .collect();
+        let mut sh = crate::open(&d).unwrap().1.pop().unwrap();
+        for (i, k) in keys.iter().enumerate() {
+            sh.commit(vec![OpList {
+                key: k.clone(),
+                ops: vec![
+                    Op::Write {
+                        off: (i as u64 % 7) * BLOCK as u64,
+                        data: vec![i as u8; BLOCK * (1 + i % 3)].into(),
+                        crcs: None,
+                    },
+                    Op::KvPut(b"k".to_vec(), vec![i as u8; 40]),
+                ],
+            }])
+            .unwrap();
+        }
+        sh.checkpoint().unwrap();
+        (d, keys)
+    }
+
+    /// Runs `f` without index reads until it needs none, reading what it
+    /// missed in between, as the daemon will through its ring (D462).
+    fn restarted<T>(sh: &mut Shard, f: impl Fn(&mut Shard) -> T) -> (T, usize) {
+        let mut rounds = 0;
+        loop {
+            match sh.without_index_reads(&f) {
+                Ok(v) => return (v, rounds),
+                Err(misses) => {
+                    rounds += 1;
+                    assert!(rounds < 20, "a call that keeps missing: {misses:?}");
+                    let bufs = sh.read_index_pages(&misses).unwrap();
+                    let pages: Vec<(IndexMiss, &[u8])> = misses
+                        .iter()
+                        .copied()
+                        .zip(bufs.iter().map(|b| &b[..]))
+                        .collect();
+                    sh.take_index_pages(&pages).unwrap();
+                }
+            }
+        }
+    }
+
+    /// D462 (#571 R1): read-only calls run without index reads, restarted
+    /// after the pages they missed are read elsewhere, answer as with
+    /// reads in their own thread, and read nothing in it.
+    #[test]
+    fn calls_restarted_on_a_miss_answer_as_reads_would() {
+        let (d, keys) = tree_shard_with(1500);
+        let want: Vec<_> = {
+            let sh = crate::open(&d).unwrap().1.pop().unwrap();
+            keys.iter().map(|k| (sh.held(k), sh.digest(k))).collect()
+        };
+        let mut sh = crate::open(&d).unwrap().1.pop().unwrap();
+        sh.set_index_cache(0);
+        let before = sh.index_reads();
+        let mut restarts = 0;
+        for (k, w) in keys.iter().zip(&want) {
+            let (got, r) = restarted(&mut sh, |s| (s.held(k), s.digest(k)));
+            restarts += r;
+            assert_eq!(&got, w, "{k:?}");
+        }
+        assert_eq!(
+            sh.index_reads().0,
+            before.0,
+            "no index page read in the call's thread"
+        );
+        assert!(restarts > 0, "the cold cache missed");
+        assert!(sh.failure_note().is_none());
+        // Nothing was poisoned along the way: a commit still goes in.
+        sh.commit(vec![OpList {
+            key: keys[0].clone(),
+            ops: vec![Op::KvPut(b"after".to_vec(), b"1".to_vec())],
+        }])
+        .unwrap();
+    }
+
+    /// A page read elsewhere is checked as a read in the call would be: a
+    /// damaged page, or one not sealed as its parent records, is refused.
+    #[test]
+    fn pages_read_elsewhere_are_checked() {
+        let (d, keys) = tree_shard_with(300);
+        let mut sh = crate::open(&d).unwrap().1.pop().unwrap();
+        sh.set_index_cache(0);
+        let misses = sh.without_index_reads(|s| s.held(&keys[150])).unwrap_err();
+        let bufs = sh.read_index_pages(&misses).unwrap();
+        let mut bad = bufs[0].to_vec();
+        bad[100] ^= 0xff;
+        assert!(
+            sh.take_index_pages(&[(misses[0], &bad[..])]).is_err(),
+            "damaged"
+        );
+        if misses[0].want.is_some() {
+            let wrong = IndexMiss {
+                want: misses[0].want.map(|w| w ^ 1),
+                ..misses[0]
+            };
+            assert!(
+                sh.take_index_pages(&[(wrong, &bufs[0][..])]).is_err(),
+                "not the page its parent names"
+            );
+        }
+        assert_eq!(
+            sh.take_index_pages(&[(misses[0], &bufs[0][..])]).unwrap(),
+            1
+        );
+    }
+
+    /// Only calls that change nothing run without index reads.
+    #[test]
+    #[should_panic(expected = "without_index_reads")]
+    fn a_commit_without_index_reads_is_refused() {
+        let (d, keys) = tree_shard_with(10);
+        let mut sh = crate::open(&d).unwrap().1.pop().unwrap();
+        let _ = sh.without_index_reads(|s| {
+            s.commit(vec![OpList {
+                key: keys[0].clone(),
+                ops: vec![Op::Touch],
+            }])
+        });
+    }
 
     /// The index pages a shard reads in its caller's thread are counted,
     /// with their time (#571's counters, R0): none while the cache holds

@@ -4,7 +4,8 @@ Part of the hyperstor design. Section numbers are global across the
 design documents (see [README.md](README.md)).
 
 **Status: designed; the hybrid chosen (D462–D464, settled 2026-12-07;
-05-decision-log.md points 397, 399 and 400; hyperstor#571); R0 next.**
+05-decision-log.md points 397, 399 and 400; hyperstor#571); R0 built
+(I535), R1 built (I539); R2 next.**
 It compares two ways to stop the on-device index's page reads from
 holding a reactor, prefetching and resumable operations, and a hybrid
 of them.

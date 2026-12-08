@@ -997,6 +997,31 @@ impl MapTree {
         self.cow.held().collect()
     }
 
+    /// Reads no index page from the device while `on` (D462).
+    pub fn set_no_reads(&mut self, on: bool) {
+        self.cow.pool.set_no_reads(on);
+    }
+
+    /// Whether any page was missed while reads were off (D462).
+    pub fn has_misses(&self) -> bool {
+        self.cow.pool.has_misses()
+    }
+
+    /// Pages missed while reads were off (D462).
+    pub fn take_misses(&mut self) -> Vec<(u64, Option<u32>)> {
+        self.cow.pool.take_misses()
+    }
+
+    /// Takes in a page read elsewhere ([`super::pool::Pool::insert_read`]).
+    pub fn insert_read(
+        &mut self,
+        pno: u64,
+        bytes: &[u8],
+        want: Option<u32>,
+    ) -> Result<bool, EngineError> {
+        self.cow.pool.insert_read(pno, bytes, want)
+    }
+
     /// Pages replaced or dropped since the last checkpoint (I536).
     pub fn retired_pages(&self) -> Vec<u64> {
         self.cow.retired_pages().to_vec()
