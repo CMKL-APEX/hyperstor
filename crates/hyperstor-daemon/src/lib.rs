@@ -460,7 +460,14 @@ const LEAF_SLICE: usize = 1000;
 /// cold pages are read in the reactor's own calls: 1,000 such objects held
 /// it 240 to 290 ms on the pilot, past the peers' 300 ms ping deadline
 /// (I530).
-const LEAF_STEP: usize = 16;
+const LEAF_STEP: usize = 32;
+/// Rounds of index pages read through the ring for one call before it
+/// reads the rest itself (D462): a call whose pages are evicted again
+/// before it runs doesn't go round for ever.
+const INDEX_ROUNDS: usize = 4;
+/// Objects a walk of a PG warms at a time: their leaves are read through
+/// the ring together, as many reads in flight as objects (D464, G76).
+const WALK_BATCH: usize = 32;
 /// The pause after a slice cut short by time: sizing then takes about a
 /// twentieth of the reactor.
 const LEAF_PAUSE: Duration = Duration::from_millis(100);
@@ -2834,13 +2841,16 @@ impl ShardState {
             let mut at = None;
             let mut slice = LeafSlice::new();
             loop {
-                let next = {
-                    let sh = self.shard.get().await;
-                    let before = sh.index_reads();
-                    let next = sh.size_leaves(at.as_ref(), LEAF_STEP, &mut tally);
-                    self.index_note(IndexPath::Leaves, before, sh.index_reads());
-                    next
-                };
+                // Each attempt sizes into a tally of its own, kept once it
+                // read every page it needed (D462).
+                let (next, part) = self
+                    .off_reactor(IndexPath::Leaves, |sh| {
+                        let mut part = hyperstor_engine::leaf::LeafTally::default();
+                        let next = sh.size_leaves(at.as_ref(), LEAF_STEP, &mut part);
+                        (next, part)
+                    })
+                    .await;
+                tally.merge(&part);
                 match next {
                     Some(k) => at = Some(k),
                     None => break,
@@ -5509,6 +5519,85 @@ impl ShardState {
         m.index_sync_read_us[i].fetch_add(after.1.saturating_sub(before.1) / 1000, Relaxed);
     }
 
+    /// Runs `f`, a call that only reads, with no index page read in this
+    /// reactor's own calls (D462, #571 R2): the pages it misses are read
+    /// together through the reactor's io_uring, taken in, and `f` runs
+    /// again. After [`INDEX_ROUNDS`] rounds, or if the ring's read fails
+    /// or a page read is refused, `f` runs reading what it still lacks
+    /// itself, as before, its reads counted against `path`.
+    async fn off_reactor<T>(
+        &self,
+        path: IndexPath,
+        f: impl Fn(&hyperstor_engine::Shard) -> T,
+    ) -> T {
+        use std::sync::atomic::Ordering::Relaxed;
+        for _ in 0..INDEX_ROUNDS {
+            let misses = match self.shard.get_mut().await.without_index_reads(|s| f(s)) {
+                Ok(v) => return v,
+                Err(m) => m,
+            };
+            let ios: Vec<(u64, usize, usize)> = misses
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    (
+                        m.pno * hyperstor_engine::BLOCK as u64,
+                        i * hyperstor_engine::BLOCK,
+                        hyperstor_engine::BLOCK,
+                    )
+                })
+                .collect();
+            let buf = AlignedBuf::zeroed(misses.len() * hyperstor_engine::BLOCK);
+            let read = match self.dev.raw_fd() {
+                // SAFETY: as for `device_read`: the descriptor is the
+                // device's, open while this reactor runs, and the kernel
+                // holds its own reference once a read starts.
+                Some(fd) => hyperstor_reactor::time::timeout(self.read_timeout.get(), unsafe {
+                    hyperstor_reactor::file::read_into(fd, buf, &ios)
+                })
+                .await
+                .ok()
+                .and_then(Result::ok),
+                None => self
+                    .shard
+                    .get()
+                    .await
+                    .read_index_pages(&misses)
+                    .ok()
+                    .map(|bufs| {
+                        let mut b = AlignedBuf::zeroed(misses.len() * hyperstor_engine::BLOCK);
+                        for (i, p) in bufs.iter().enumerate() {
+                            b[i * hyperstor_engine::BLOCK..(i + 1) * hyperstor_engine::BLOCK]
+                                .copy_from_slice(&p[..hyperstor_engine::BLOCK]);
+                        }
+                        b
+                    }),
+            };
+            let Some(buf) = read else { break };
+            let pages: Vec<(hyperstor_engine::IndexMiss, &[u8])> = misses
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    (
+                        *m,
+                        &buf[i * hyperstor_engine::BLOCK..(i + 1) * hyperstor_engine::BLOCK],
+                    )
+                })
+                .collect();
+            self.metrics
+                .index_ring_reads
+                .fetch_add(pages.len() as u64, Relaxed);
+            if self.shard.get_mut().await.take_index_pages(&pages).is_err() {
+                break;
+            }
+        }
+        let sh = self.shard.get().await;
+        let before = sh.index_reads();
+        let out = f(&sh);
+        self.index_note(path, before, sh.index_reads());
+        out
+    }
+
     /// A turn to answer a peer's light `Digests` or `Holds`
     /// ([`INDEX_ANSWERS`] at once, I531); none if the wait outlasted the
     /// caller's deadline, since it has given up.
@@ -5572,18 +5661,20 @@ impl ShardState {
         let keys = self.shard.get().await.list_pg(pool, pg);
         let mut out = Vec::with_capacity(keys.len());
         let mut pacer = Pacer::new();
-        for k in &keys {
-            let held = {
-                let sh = self.shard.get().await;
-                let before = sh.index_reads();
-                let held = sh.held(k);
-                self.index_note(IndexPath::Walk, before, sh.index_reads());
-                held
-            };
-            if let Some((digest, blocks)) = held {
-                out.push((k.clone(), HeldBlocks { digest, blocks }));
+        // A batch of objects at a time, their leaves read through the ring
+        // together (D462, D464).
+        for batch in keys.chunks(WALK_BATCH) {
+            let held: Vec<_> = self
+                .off_reactor(IndexPath::Walk, |sh| {
+                    batch.iter().map(|k| sh.held(k)).collect()
+                })
+                .await;
+            for (k, h) in batch.iter().zip(held) {
+                if let Some((digest, blocks)) = h {
+                    out.push((k.clone(), HeldBlocks { digest, blocks }));
+                }
+                pacer.pace().await;
             }
-            pacer.pace().await;
         }
         out
     }
@@ -5598,7 +5689,18 @@ impl ShardState {
         let keys = self.shard.get().await.list_pg(pool, pg);
         let mut out = Vec::with_capacity(keys.len());
         let mut pacer = Pacer::new();
-        for k in &keys {
+        for (i, k) in keys.iter().enumerate() {
+            // A batch's leaves read through the ring together before its
+            // digests are taken, which then find them cached (D462, D464).
+            if i % WALK_BATCH == 0 {
+                let batch = &keys[i..(i + WALK_BATCH).min(keys.len())];
+                self.off_reactor(IndexPath::Walk, |sh| {
+                    for k in batch {
+                        std::hint::black_box(sh.held(k));
+                    }
+                })
+                .await;
+            }
             let d = self.digest(k).await;
             pacer.pace().await;
             let Some(d) = d else {

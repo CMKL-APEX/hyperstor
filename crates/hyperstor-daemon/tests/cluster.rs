@@ -112,6 +112,9 @@ thread_local! {
     /// [`Cluster::start`] formats its devices with the on-device index's
     /// final layout (format 6, D452).
     static TREE_FORMAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The index cache each node's devices get (`hyperstord
+    /// --index-cache-mib`, in bytes); zero: sized from the data.
+    static INDEX_CACHE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Devices that run as `hyperstord --no-discard` names them (D275).
     static NO_DISCARD: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
     /// How often [`Cluster::start`]'s primaries walk their PGs and its map
@@ -628,7 +631,7 @@ impl Cluster {
                     stray_grace: grace,
                     io_timeout: std::time::Duration::ZERO,
                     read_timeout: std::time::Duration::ZERO,
-                    index_cache: 0,
+                    index_cache: INDEX_CACHE.with(|c| c.get()),
                     perf_every,
                     usage_every: SPACE_EVERY.with(|s| s.get()),
                     commit_delays: Some(commit_delays.clone()),
@@ -748,7 +751,7 @@ impl Cluster {
             stray_grace: self.stray_grace,
             io_timeout: self.io_timeout,
             read_timeout: self.read_timeout,
-            index_cache: 0,
+            index_cache: INDEX_CACHE.with(|c| c.get()),
             perf_every: self.perf_every,
             usage_every: self.usage_every,
             commit_delays: Some(self.commit_delays.clone()),
@@ -2070,6 +2073,68 @@ fn a_flapping_node_leads_none_of_its_pgs() {
         let more = pattern(100, CHUNK as usize);
         cl.write(POOL, 1, 0, more.clone()).await.unwrap();
         assert!(cl.read(POOL, 1, 0, more.len() as u64).await.unwrap() == more);
+    });
+    c.stop();
+}
+
+/// #571 R2 (D462, D464): with an index cache far smaller than the index,
+/// a node started again sizes its leaves and walks its PGs reading the
+/// pages it misses many at a time, outside its own calls: the leaf gauges
+/// count every object, the pages come through the batch reads, and every
+/// copy still agrees.
+#[test]
+fn leaf_sizing_and_walks_read_the_index_in_batches() {
+    TREE_FORMAT.with(|f| f.set(true));
+    INDEX_CACHE.with(|c| c.set(256 << 10));
+    let mut c = Cluster::start_with(
+        3,
+        1,
+        LEASE,
+        DOWN_AFTER,
+        std::time::Duration::ZERO,
+        std::time::Duration::from_millis(200),
+    );
+    let meta = c.meta_addr;
+    with_client(meta, 5, move |cl| async move {
+        for i in 0..300u64 {
+            cl.write(POOL, 1, i * CHUNK as u64, vec![(i % 251) as u8; 4096])
+                .await
+                .unwrap();
+        }
+        wait_backfilled(&cl).await;
+    });
+    c.kill(0);
+    c.restart(0);
+    let m = c.nodes[0].as_ref().unwrap().metrics[0].1.clone();
+    use std::sync::atomic::Ordering::Relaxed;
+    let began = std::time::Instant::now();
+    while m.leaf_passes.load(Relaxed) == 0 || m.objects.load(Relaxed) == 0 {
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(60),
+            "no leaf pass"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        m.leaf_objects.load(Relaxed) > 100,
+        "the restart's pass sized the objects"
+    );
+    assert_eq!(
+        m.leaf_objects.load(Relaxed),
+        m.objects.load(Relaxed),
+        "each object sized once, attempts that missed pages not counted"
+    );
+    assert!(
+        m.index_ring_reads.load(Relaxed) > 0,
+        "pages read in batches"
+    );
+    // Scrub's and backfill's walks agree with the other copies.
+    with_client(meta, 6, move |cl| async move {
+        wait_backfilled(&cl).await;
+        for i in (0..300u64).step_by(37) {
+            let got = cl.read(POOL, 1, i * CHUNK as u64, 4096).await.unwrap();
+            assert!(got.iter().all(|&b| b == (i % 251) as u8), "chunk {i}");
+        }
     });
     c.stop();
 }

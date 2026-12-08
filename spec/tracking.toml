@@ -2054,6 +2054,12 @@ spec = ["D462", "I539", "33-index-io.md §36.9"]
 status = "done"
 tests = ["hyperstor_engine::shard::tests::calls_restarted_on_a_miss_answer_as_reads_would", "hyperstor_engine::shard::tests::pages_read_elsewhere_are_checked", "hyperstor_engine::shard::tests::a_commit_without_index_reads_is_refused"]
 
+[[milestone.item]]
+what = "#571 R2: leaf sizing and PG walks (holds, digests) read the index pages they miss in batches through the reactor's io_uring and run again, falling back to their own reads after a few rounds (D462, D464)"
+spec = ["D462", "D464", "I541", "33-index-io.md §36.9"]
+status = "done"
+tests = ["cluster::leaf_sizing_and_walks_read_the_index_in_batches"]
+
 [[milestone]]
 id = "AD0"
 title = "Administration API, identities and CLI"

@@ -316,6 +316,7 @@ covered by tests that run on every change.
 | Formats 3 to 5 of the on-device index are deprecated: a device on one logs it, with the command to convert, when it opens (D461) | Done |
 | Index pages read in a reactor's own calls are counted and timed, by what it was doing (client and background reads, commits, walks, leaf sizing, usage), as metrics and in reactor-held lines (#571, R0) | Done |
 | #571 R1: calls that only read run without index reads and are run again once the pages they missed are read elsewhere and taken in, checked (D462) | Done |
+| #571 R2: leaf sizing and PG walks (holds, digests) read the index pages they miss in batches through the reactor's io_uring and run again, falling back to their own reads after a few rounds (D462, D464) | Done |
 
 ## AD0: Administration API, identities and CLI
 
