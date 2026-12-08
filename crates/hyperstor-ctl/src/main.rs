@@ -55,10 +55,13 @@
 //!   device's endpoints on the cluster's data networks, replacing them
 //!   (26-networks.md §29.5, D215); the installer keeps its own node's;
 //! - `network list`, `network set --name N --kind control|data|both
-//!   --match "subnet IP/LEN"|"ib PREFIX" [--trusted]`, `network remove
-//!   --name N`: the cluster's networks (D284), as the cluster file's
-//!   `network` lines give them; one with endpoints on it stays, carries
-//!   data and keeps its match;
+//!   --match "subnet IP/LEN"|"ib PREFIX" [--trusted] [--transports
+//!   tcp[,ib]] [--service-level N]`, `network remove --name N`: the
+//!   cluster's networks (D284), as the cluster file's `network` lines
+//!   give them; one with endpoints on it stays, carries data and keeps
+//!   its match. With `ib` in its transports, data sessions on it move to
+//!   InfiniBand queue pairs where both ends have a port (13-protocol.md
+//!   §13.2), at its service level (D31);
 //! - `device upgrade --device D | --all`: convert devices to v0.0.8's
 //!   shard format (D274) at their node's next start; one-way, and only
 //!   devices whose node runs v0.0.8 or later;
@@ -246,7 +249,7 @@ use hyperstor_ctl::*;
 mod login;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] status|nodes|pools|pgs|pg-grid|pg promote|pg objects|perf|top-volumes|advise|volumes|space|create-volume|delete-volume|io-test|out|in|weight|full-ratios|device add|device remove|device class|device endpoints|device upgrade|port list|port role|port lending|network list|network set|network remove|claim list|claim port|claim renew|claim release|pool create|pool set|pool copies|pool add-device|pool remove-device|pool delete|drain|token create|token list|token revoke|op list|op get|op watch|op cancel|cert list|cert revoke|cert show|cert renew|sealing-key list|sealing-key rotate|data-tls status|data-tls set|map backup|member list|member add|member remove|snapshot list|snapshot create|snapshot delete|snapshot group|snapshot group-delete|clone-volume|rollback-volume|flatten-volume|copy-volume|move-volume|expand-volume|write-volume|read-volume|enroll|trash list|trash restore|trash purge|trash settings|audit list|audit settings|scrub status|scrub pgs|scrub start|scrub set|s3 key create|s3 key list|s3 key revoke|s3 placement set|s3 placement list|s3 placement delete|s3 bucket list|s3 bucket show|s3 bucket delete|realm create|realm list|realm delete|realm tenant|realm pool|realm host|realm client|realm client-tokens|tenant create|tenant list|tenant rename|tenant delete|project create|project list|project rename|project delete|project move|dataset list|dataset get|dataset set|dataset inherit|admission offer|admission list|admission revoke|admission directories|admission end|admission staleness|admission pending|admission approve|admission reject|admission directory|cluster set-operator|auth login [--wait SECS] [--pool P] [--pg N] [--mib N] [--networks NAME[,NAME...]|none] [--device D] [--weight W|auto] [--nearfull PCT] [--backfillfull PCT] [--full PCT] [--node N] [--address A] [--class C] [--endpoints NET=ADDR[,NET=ADDR...]|none] [--classes C,C...|any] [--kind K] [--copies N] [--min N] [--pgs N] [--autoscale on|off] [--cache-grace SECS] [--capabilities on|off] [--chunk B] [--domain D] [--size S] [--name N] [--id ID] [--force] [--role R] [--ttl SECS] [--holder H] [--host H] [--client C] [--exclusive] [--all] [--lending off|idle|always|default] [--mode off|allow|require] [--encrypt on|off] [--match subnet CIDR|ib PREFIX] [--trusted] [--dry-run] [--serial S] [--file F] [--out FILE] [--raft ADDR] [--map ADDR[,ADDR...]] [--epoch E] [--ids ID,ID...] [--group G] [--new-id ID] [--grace SECS] [--on-full keep|purge] [--since AGO] [--principal P] [--op OP] [--limit N] [--retention-days N] [--offset O] [--sparse] [--index runs|tree] [--usage] [--overdue] [--differing] [--deep] [--heat read|write] [--hours N] [--deep-every N] [--hole-repair repair|report] [--deep-rate MIB] [--reason TEXT] [--tenant N] [--project N] [--directory-project ID] [--to N] [--realm R[,R...]|any] [--description TEXT] [--data-pool NAME] [--index-pool NAME] [--directory ISSUER] [--url URL] [--pin SHA256] [--ui URL] [--days N] [--minutes N] [--admit open|approval] [--cap POOL=BYTES[,POOL=BYTES...]|none] [--directory-pin SHA256] [--dataset D] [--property P[=V]]... [--under TENANT[/PROJECT]]";
+const USAGE: &str = "usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] status|nodes|pools|pgs|pg-grid|pg promote|pg objects|perf|top-volumes|advise|volumes|space|create-volume|delete-volume|io-test|out|in|weight|full-ratios|device add|device remove|device class|device endpoints|device upgrade|port list|port role|port lending|network list|network set|network remove|claim list|claim port|claim renew|claim release|pool create|pool set|pool copies|pool add-device|pool remove-device|pool delete|drain|token create|token list|token revoke|op list|op get|op watch|op cancel|cert list|cert revoke|cert show|cert renew|sealing-key list|sealing-key rotate|data-tls status|data-tls set|map backup|member list|member add|member remove|snapshot list|snapshot create|snapshot delete|snapshot group|snapshot group-delete|clone-volume|rollback-volume|flatten-volume|copy-volume|move-volume|expand-volume|write-volume|read-volume|enroll|trash list|trash restore|trash purge|trash settings|audit list|audit settings|scrub status|scrub pgs|scrub start|scrub set|s3 key create|s3 key list|s3 key revoke|s3 placement set|s3 placement list|s3 placement delete|s3 bucket list|s3 bucket show|s3 bucket delete|realm create|realm list|realm delete|realm tenant|realm pool|realm host|realm client|realm client-tokens|tenant create|tenant list|tenant rename|tenant delete|project create|project list|project rename|project delete|project move|dataset list|dataset get|dataset set|dataset inherit|admission offer|admission list|admission revoke|admission directories|admission end|admission staleness|admission pending|admission approve|admission reject|admission directory|cluster set-operator|auth login [--wait SECS] [--pool P] [--pg N] [--mib N] [--networks NAME[,NAME...]|none] [--device D] [--weight W|auto] [--nearfull PCT] [--backfillfull PCT] [--full PCT] [--node N] [--address A] [--class C] [--endpoints NET=ADDR[,NET=ADDR...]|none] [--classes C,C...|any] [--kind K] [--copies N] [--min N] [--pgs N] [--autoscale on|off] [--cache-grace SECS] [--capabilities on|off] [--chunk B] [--domain D] [--size S] [--name N] [--id ID] [--force] [--role R] [--ttl SECS] [--holder H] [--host H] [--client C] [--exclusive] [--all] [--lending off|idle|always|default] [--mode off|allow|require] [--encrypt on|off] [--match subnet CIDR|ib PREFIX] [--trusted] [--transports tcp[,ib]] [--service-level N] [--dry-run] [--serial S] [--file F] [--out FILE] [--raft ADDR] [--map ADDR[,ADDR...]] [--epoch E] [--ids ID,ID...] [--group G] [--new-id ID] [--grace SECS] [--on-full keep|purge] [--since AGO] [--principal P] [--op OP] [--limit N] [--retention-days N] [--offset O] [--sparse] [--index runs|tree] [--usage] [--overdue] [--differing] [--deep] [--heat read|write] [--hours N] [--deep-every N] [--hole-repair repair|report] [--deep-rate MIB] [--reason TEXT] [--tenant N] [--project N] [--directory-project ID] [--to N] [--realm R[,R...]|any] [--description TEXT] [--data-pool NAME] [--index-pool NAME] [--directory ISSUER] [--url URL] [--pin SHA256] [--ui URL] [--days N] [--minutes N] [--admit open|approval] [--cap POOL=BYTES[,POOL=BYTES...]|none] [--directory-pin SHA256] [--dataset D] [--property P[=V]]... [--under TENANT[/PROJECT]]";
 
 /// Prints with `ok` on success; a refusal the caller can act on (not
 /// found, invalid, claimed) as a message and exit 1. Not being allowed
@@ -372,6 +375,11 @@ struct Args {
     matches: Option<String>,
     /// `network set`: plaintext after the handshake (D25).
     trusted: bool,
+    /// `network set`: what may carry its data sessions, `tcp` or
+    /// `tcp,ib` (13-protocol.md §13.2).
+    transports: Option<String>,
+    /// `network set`: its service level on InfiniBand (D31).
+    service_level: Option<u32>,
     json: bool,
     yaml: bool,
     role: Option<String>,
@@ -611,6 +619,8 @@ fn main() {
         encrypt: None,
         matches: None,
         trusted: false,
+        transports: None,
+        service_level: None,
         epoch: None,
         ids: Vec::new(),
         group: None,
@@ -870,6 +880,14 @@ fn main() {
             },
             "--match" => a.matches = Some(it.next().cloned().unwrap_or_else(|| usage())),
             "--trusted" => a.trusted = true,
+            "--transports" => a.transports = Some(it.next().cloned().unwrap_or_else(|| usage())),
+            "--service-level" => {
+                a.service_level = Some(
+                    it.next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or_else(|| usage()),
+                );
+            }
             "--epoch" => {
                 a.epoch = Some(
                     it.next()
@@ -1237,13 +1255,18 @@ fn main() {
     {
         usage();
     }
-    // network set takes a name, a kind and a match, maybe --trusted;
-    // network remove a name; nothing else takes a match or trust (D284).
+    // network set takes a name, a kind and a match, maybe --trusted,
+    // --transports and --service-level; network remove a name; nothing
+    // else takes a match, trust, transports or a service level (D284).
     let network_set = cmd == "network set";
     if (network_set && (a.name.is_empty() || a.kind.is_none() || a.matches.is_none()))
         || (cmd == "network remove" && a.name.is_empty())
         || (cmd == "network list" && !a.name.is_empty())
-        || (!network_set && (a.matches.is_some() || a.trusted))
+        || (!network_set
+            && (a.matches.is_some()
+                || a.trusted
+                || a.transports.is_some()
+                || a.service_level.is_some()))
     {
         usage();
     }
@@ -2981,6 +3004,9 @@ where
                         kind: a.kind.clone().unwrap_or_default(),
                         trusted: a.trusted,
                         matches: a.matches.clone().unwrap_or_default(),
+                        // Unnamed: as the network has them.
+                        transports: a.transports.clone(),
+                        service_level: a.service_level,
                         ..Default::default()
                     }
                     .into(),

@@ -5,7 +5,7 @@
 use hyperstor_client::Client;
 use hyperstor_daemon::*;
 use hyperstor_engine::MemDev;
-use hyperstor_meta::{ClusterMap, NetKind, NetworkDef, replicated_pool};
+use hyperstor_meta::{ClusterMap, NetworkDef, replicated_pool};
 use hyperstor_reactor::{block_on, spawn};
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -84,11 +84,7 @@ impl Rig {
         let mut map = ClusterMap::new(1);
         map.networks.insert(
             "fast".into(),
-            NetworkDef {
-                kind: NetKind::Data,
-                trusted: true,
-                matches: "subnet 127.0.0.2/32".into(),
-            },
+            NetworkDef::parse("data", true, "subnet 127.0.0.2/32").unwrap(),
         );
         let mut specs = Vec::new();
         let mut endpoints = Vec::new();

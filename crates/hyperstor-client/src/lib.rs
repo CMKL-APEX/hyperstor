@@ -315,6 +315,24 @@ pub fn plaintext_from_before(map: &ClusterMap, addr: std::net::SocketAddr, c: &C
         && map.encrypts(addr.ip())
 }
 
+/// The class of a session to or from `ip` where `map` lets it move to
+/// RDMA (13-protocol.md §13.2; [`ClusterMap::rdma`]): its network's
+/// service level on InfiniBand (D31). None where it stays on TCP.
+pub fn rdma_class(map: &ClusterMap, ip: std::net::IpAddr) -> Option<rpc::verbs::Class> {
+    map.rdma(ip)
+        .map(|service_level| rpc::verbs::Class { service_level })
+}
+
+/// Whether `c`, a connection to `addr`, was opened under another say of
+/// the map for that address than `map`'s ([`rdma_class`]): its network
+/// began or stopped listing `ib`, or its service level changed. It is
+/// made again, once for each change: a session that can't move (an end
+/// without a port there, an encrypted one) is then on TCP again, opened
+/// under the new say.
+pub fn rdma_from_before(map: &ClusterMap, addr: std::net::SocketAddr, c: &Conn) -> bool {
+    c.opened_for() != rdma_class(map, addr.ip())
+}
+
 /// What a caller gets instead of a connection to a peer whose certificate
 /// is revoked; the connection is dropped.
 pub fn refuse_revoked(c: &Conn, addr: std::net::SocketAddr) -> RpcError {
@@ -1005,6 +1023,11 @@ impl Client {
         // again (D405).
         self.conns
             .close_if(addr, |c| plaintext_from_before(&map, addr, c));
+        // And one from before its network's transports or service level
+        // changed (13-protocol.md §13.2).
+        self.conns
+            .close_if(addr, |c| rdma_from_before(&map, addr, c));
+        let rdma = rdma_class(&map, addr.ip());
         // A connection kept from before the mode was `require` may be
         // bare (its peer was in `off` then, and refused TLS), and is
         // refused everything now: with a certificate to show, it is made
@@ -1017,7 +1040,8 @@ impl Client {
             .get_with(addr, |addr| async move {
                 // `Hello`, then TLS where this client has an identity and
                 // the peer starts it (D373).
-                let (c, _) = Conn::open_data(addr, connect_limit, &hello, tls.as_ref()).await?;
+                let (c, _) =
+                    Conn::open_data(addr, connect_limit, &hello, tls.as_ref(), rdma).await?;
                 // Whoever answered must be who the map says is there
                 // (D377).
                 expected_peer(&map, addr, &c)?;

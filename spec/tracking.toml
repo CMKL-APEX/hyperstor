@@ -1027,7 +1027,6 @@ status = "done"
 tests = [
     "hyperstor_rpc::verbs::tests::chunks_are_put_back_into_their_frame",
     "hyperstor_rpc::verbs::tests::chunks_that_are_no_frame_are_refused",
-    "hyperstor_rpc::verbs::tests::a_frame_takes_the_chunks_its_bytes_need",
     "hyperstor_rpc::transport::tests::verbs_carry_frames_whole_and_in_order",
 ]
 
@@ -1043,23 +1042,46 @@ tests = [
 
 [[milestone.item]]
 what = "A shared receive queue per reactor, and flow control by credits returned in every reply"
-spec = ["13-protocol.md §13.2", "I505"]
-status = "partial"
+spec = ["13-protocol.md §13.2", "I505", "I523"]
+status = "done"
+tests = [
+    "hyperstor_rpc::transport::tests::sessions_share_a_sides_receive_buffers_within_their_windows",
+    "hyperstor_rpc::transport::tests::sessions_that_end_with_chunks_unread_lose_no_receive_buffer",
+    "hyperstor_rpc::transport::tests::queue_pairs_of_refused_moves_are_let_go",
+    "hyperstor_rpc::transport::tests::queue_pairs_waiting_to_be_connected_count_as_sessions",
+    "hyperstor_rpc::transport::tests::a_device_with_fewer_reads_keeps_sessions_on_their_connections",
+]
 
 [[milestone.item]]
 what = "Payloads: inline SENDs for small messages, headers from registered buffers, data by RDMA reads and writes that only the server starts; no server rkey leaves the server"
-spec = ["13-protocol.md §13.2", "D13"]
-status = "planned"
+spec = ["13-protocol.md §13.2", "D13", "I524"]
+status = "done"
+tests = [
+    "hyperstor_rpc::transport::tests::large_payloads_go_by_the_answerers_reads_and_writes",
+    "hyperstor_rpc::transport::tests::an_answerers_memory_cannot_be_reached_from_the_other_end",
+    "hyperstor_rpc::transport::tests::a_session_broken_mid_transfer_gives_everything_back",
+    "hyperstor_rpc::verbs::tests::a_first_chunk_names_where_its_payload_is_and_where_the_answer_may_go",
+    "hyperstor_rpc::verbs::tests::a_prefix_and_its_named_buffers_read_back",
+]
 
 [[milestone.item]]
 what = "Transports per network in the map (`tcp`, `roce`, `ib`), RDMA to a peer when both have it on a common network, TCP otherwise"
-spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6"]
-status = "planned"
+spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "I525"]
+status = "partial"
+tests = [
+    "hyperstor_map::network_tests::a_networks_transports_say_which_sessions_may_move_to_rdma",
+    "hyperstor_map::network_tests::a_networks_transports_and_service_level_are_checked",
+    "hyperstor_meta::tests::a_network_change_keeps_what_it_doesnt_name_of_its_transports",
+    "rdma::sessions_follow_their_networks_transports_in_the_map",
+]
 
 [[milestone.item]]
 what = "A traffic class per network set on every queue pair: DSCP and PFC priority on RoCE, a service level on InfiniBand"
-spec = ["13-protocol.md §13.2", "D31"]
-status = "planned"
+spec = ["13-protocol.md §13.2", "D31", "I526"]
+status = "partial"
+tests = [
+    "hyperstor_rpc::transport::tests::a_sessions_queue_pairs_carry_its_networks_service_level",
+]
 
 [[milestone.item]]
 what = "Fabric readiness checks: no separate traffic class on a converged or compute port, a PFC priority that isn't lossless, a service level equal to NCCL's or SHARP's"

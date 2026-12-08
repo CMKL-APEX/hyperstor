@@ -604,6 +604,63 @@ fn a_running_cluster_takes_a_network_and_its_node_serves_endpoints_on_it() {
         "{}",
         list.out
     );
+    // HS6: its transports and its service level on InfiniBand
+    // (13-protocol.md §13.2, D31) are checked, shown, kept by a change
+    // that doesn't name them, and set back. No
+    // end has a port on this address, so every session stays on TCP and
+    // the cluster goes on as it was.
+    {
+        let set = |more: &[&str]| {
+            let mut args = vec![
+                "network",
+                "set",
+                "--name",
+                "fast",
+                "--kind",
+                "data",
+                "--match",
+                "subnet 127.0.0.2/32",
+            ];
+            args.extend_from_slice(more);
+            c.ctl(&args)
+        };
+        let r = set(&["--transports", "tcp,ib", "--service-level", "3"]).ok();
+        assert!(r.has("network fast set"), "{}", r.out);
+        let list = c.ctl(&["network", "list"]).ok();
+        assert!(
+            list.has("TRANSPORTS") && list.has(" tcp,ib      3   subnet 127.0.0.2/32"),
+            "{}",
+            list.out
+        );
+        for (more, why) in [
+            (&["--transports", "ib"][..], "list tcp"),
+            (&["--transports", "tcp,roce"], "RoCE isn't built"),
+            (&["--transports", "tcp", "--service-level", "3"], "list ib"),
+            (
+                &["--transports", "tcp,ib", "--service-level", "16"],
+                "0 to 15",
+            ),
+        ] {
+            let bad = set(more);
+            assert!(bad.code == 1 && bad.has(why), "{more:?}: {}", bad.out);
+        }
+        // A change of its trust alone leaves them as they were, from
+        // hsctl as from the web UI, which doesn't send them.
+        set(&["--trusted"]).ok();
+        let list = c.ctl(&["network", "list"]).ok();
+        assert!(
+            list.has(" yes      tcp,ib      3   subnet 127.0.0.2/32"),
+            "{}",
+            list.out
+        );
+        set(&["--transports", "tcp"]).ok();
+        let list = c.ctl(&["network", "list"]).ok();
+        assert!(
+            list.has(" no       tcp         -   subnet 127.0.0.2/32"),
+            "{}",
+            list.out
+        );
+    }
     let bad = c.ctl(&[
         "network",
         "set",

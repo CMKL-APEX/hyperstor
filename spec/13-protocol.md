@@ -66,7 +66,21 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   open, idle; or `Error`, after which they go on as before. A session
   that stays encrypted isn't moved: a queue pair's bytes aren't
   encrypted (D405). The map service answers `Error` and never asks:
-  control traffic stays on TCP (D206).
+  control traffic stays on TCP (D206). A caller asks, and a storage
+  node agrees, only where the map lists `ib` for the network of the
+  address the caller dialled (§13.2; 26-networks.md §29.3, I525); the
+  queue pairs then send at that network's service level (D31, I526).
+- **Large payloads on a moved session** (version 15, D13, I524). Between
+  peers of version 15 a chunk's first eight bytes also say how many of
+  the peer's named buffers this end has read, and, in a frame's first
+  chunk, how many buffers it names (address, length and key, 16 bytes
+  each) for its answer and how many hold its payload, or that its
+  payload was written into the buffers its request named. Only a
+  session's caller names buffers and only its answerer reads or writes
+  them (§13.2): a request's payload is read from the caller's buffers,
+  and the payload of an answer to a `Read` or a `ReadAt` is written
+  into the buffers that request named. A frame that names none goes in
+  chunks as before, as do all frames to a peer of version 14.
 - **Capabilities** (version 7, D363, D371, I442). `Capability { sealed }`,
   after `Hello` and `Host`: a sealed capability the connection keeps,
   answered `Noted`, or `Error` with `Denied` (code 14) and why it doesn't

@@ -31,8 +31,13 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// transactions (32-kv-transactions.md §35): [`WireOp::AssertKvEmpty`],
 /// [`WireOp::AssertReadsBefore`], a [`Msg::Lookup`] with a read
 /// timestamp, [`Msg::Timestamps`] and [`Code::ReadAfter`] (D431, D446).
-/// 14: [`Msg::StartRdma`] (13-protocol.md §13.2).
-pub const VERSION: u16 = 14;
+/// 14: [`Msg::StartRdma`] (13-protocol.md §13.2). 15: large payloads of a
+/// session moved to RDMA go by reads and writes that the answerer
+/// starts (13-protocol.md §13.2, D13).
+pub const VERSION: u16 = 15;
+/// The first version whose sessions on RDMA move large payloads by
+/// reads and writes, and name buffers for them in their chunks.
+pub const BULK_VERSION: u16 = 15;
 /// The first version that decodes [`Msg::StartRdma`], and may move a
 /// session to RDMA (13-protocol.md §13.2).
 pub const RDMA_VERSION: u16 = 14;
@@ -1094,6 +1099,19 @@ pub enum Claim {
 }
 
 impl Msg {
+    /// How large a payload this request's answer may carry, as far as
+    /// the request says: a read's length. What a caller on RDMA names
+    /// room for, so the answerer can write the payload there
+    /// (13-protocol.md §13.2). 0: none, or not known.
+    pub fn expects(&self) -> usize {
+        match self {
+            Msg::Read { len, .. } | Msg::ReadAt { len, .. } => {
+                (*len).min(MAX_PAYLOAD as u64) as usize
+            }
+            _ => 0,
+        }
+    }
+
     /// Who may send this (D377). Every kind is named, so a new one can't
     /// be added without saying.
     pub fn sender(&self) -> Sender {

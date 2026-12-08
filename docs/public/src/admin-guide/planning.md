@@ -142,6 +142,31 @@ fast ones and keep the rest on the management network:
   NAME,...` (`none` for devices' addresses). A client on no network uses
   devices' addresses.
 
+#### RDMA on InfiniBand
+
+A data network can carry reads, writes and replication by RDMA instead
+of TCP over IPoIB:
+
+- List `ib` in the network's transports: `transports tcp,ib` on its
+  `network` line, or on a running cluster `hsctl network set --name fast
+  --kind data --match "subnet 192.0.2.0/24" --transports tcp,ib`.
+  Upgrade every storage node, client and map service member first: an
+  older build can't read a map that lists it.
+- Two ends use it when both have an InfiniBand port with an address on
+  that network (IPoIB) and `libibverbs` installed. Every session still
+  starts on TCP and stays there otherwise, so hosts without such a port
+  keep working on the same network.
+- A session that stays encrypted stays on TCP; mark the network
+  `trusted` where only the cluster reaches it.
+- `--service-level N` (0 to 15) puts storage in an InfiniBand service
+  level of its own, beside other traffic on the fabric. Use one the
+  subnet manager serves.
+- Changing the transports or the level makes open sessions again as
+  they are next used; requests in flight are retried.
+  `hyperstor_rdma_connections_total` on each node counts the sessions it
+  served that moved.
+- RoCE isn't supported yet.
+
 Nodes ping each other on every endpoint. When a port fails, its
 endpoints are marked down (`hsctl nodes --json` shows `down`),
 and traffic moves to the device's other endpoints, then to its other

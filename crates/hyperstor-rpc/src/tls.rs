@@ -799,7 +799,7 @@ mod tests {
                     &hello,
                     Some(&tls),
                     11,
-                    false,
+                    None,
                 )
                 .await
                 .unwrap();

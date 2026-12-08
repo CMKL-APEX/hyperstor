@@ -1065,6 +1065,17 @@ message Network {
   bool trusted = 3;
   // How a port is recognised as on it: "subnet IP/LEN" or "ib PREFIX".
   string matches = 4;
+  // What may carry its data sessions (13-protocol.md §13.2): "tcp", or
+  // "tcp,ib" for InfiniBand queue pairs where both ends have a port on
+  // it. Absent (or empty) in a request: the network's transports as they
+  // are, "tcp" for a new one, so a change of its other fields leaves
+  // them alone.
+  optional string transports = 5;
+  // Its traffic class on InfiniBand (D31): the service level, 0 to 15,
+  // of its sessions on queue pairs. Only with "ib" in transports. Absent
+  // in a request: the network's level as it is, 0 for a new one or one
+  // whose transports become "tcp".
+  optional uint32 service_level = 6 [json_name = "service_level"];
 }
 
 message SetEndpointsRequest {
@@ -1078,7 +1089,8 @@ message SetEndpointsResponse {
 }
 
 message SetNetworkRequest {
-  // Its name, kind, trust and match; with `remove`, only its name counts.
+  // Its name, kind, trust, match, transports and service level; with
+  // `remove`, only its name counts.
   Network network = 1;
   bool remove = 2;
 }

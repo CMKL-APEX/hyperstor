@@ -69,6 +69,10 @@ pub type Reply = (Msg, Vec<u8>);
 pub struct Frame {
     head: Vec<u8>,
     tail: Option<IoBuf>,
+    /// How large a payload its answer may carry ([`Msg::expects`]): a
+    /// transport that moves payloads into the caller's buffers names
+    /// room for it.
+    expect: usize,
     /// A barrier ([`Frame::barrier`]): told once everything queued before
     /// it is on the socket.
     flushed: Option<OneSender<()>>,
@@ -88,6 +92,7 @@ impl From<Vec<u8>> for Frame {
         Frame {
             head,
             tail: None,
+            expect: 0,
             flushed: None,
         }
     }
@@ -96,7 +101,10 @@ impl From<Vec<u8>> for Frame {
 impl Frame {
     /// A frame with `payload` copied in.
     pub fn new(req: u64, msg: &Msg, payload: &[u8]) -> Frame {
-        encode_frame(req, msg, payload).into()
+        Frame {
+            expect: msg.expects(),
+            ..encode_frame(req, msg, payload).into()
+        }
     }
 
     /// A frame that sends `payload` as it is, unless it is small enough
@@ -122,8 +130,16 @@ impl Frame {
         Frame {
             head: encode_head(req, msg, range.len(), 0),
             tail: Some(buf.slice(range)),
+            expect: msg.expects(),
             flushed: None,
         }
+    }
+
+    /// This frame, with an answer of up to `n` bytes of payload expected.
+    #[cfg(test)]
+    pub(crate) fn expecting(mut self, n: usize) -> Frame {
+        self.expect = n;
+        self
     }
 
     /// No bytes: [`writer`] tells `flushed` once every frame queued
@@ -133,6 +149,7 @@ impl Frame {
         Frame {
             head: Vec::new(),
             tail: None,
+            expect: 0,
             flushed: Some(flushed),
         }
     }
@@ -167,6 +184,8 @@ struct Inner {
     peer: RefCell<Option<tls::Peer>>,
     /// The session stayed TLS, in kernel TLS (D405, D406).
     encrypted: Cell<bool>,
+    /// What [`Conn::open_data`] was told of moving to RDMA.
+    opened_for: Cell<Option<verbs::Class>>,
 }
 
 /// What a caller with an identity does about TLS on a new connection
@@ -327,11 +346,15 @@ pub async fn answer_start_tls(
 /// Answers a `StartRdma` (request `req`, the caller's `theirs`) on a
 /// storage node's served connection `s`, whose replies go through `tx`
 /// to its TCP transport's writer. Where this end can
-/// ([`verbs::prepare`]) and `allowed`: `StartRdmaOk`, then, once it is on
+/// ([`verbs::prepare`]) and `allowed` (the session's class where the map
+/// lets sessions on its network move, 26-networks.md §29.3; None where
+/// it doesn't, or the session is encrypted): `StartRdmaOk`, then, once it is on
 /// the socket, the session's new transport, which the caller's next
 /// frames come by; whoever calls this starts its writer and sends
 /// nothing more through `tx`. Otherwise `refusal` and None: frames go on
-/// as before.
+/// as before. `bulk`: the caller's `Hello` and this end both speak
+/// [`hyperstor_proto::BULK_VERSION`], so large payloads move by RDMA
+/// reads and writes.
 ///
 /// The caller sends nothing after its request until it has the answer,
 /// and this end's queue pair is connected before the answer leaves, so
@@ -341,10 +364,11 @@ pub async fn answer_start_rdma(
     tx: &Sender<Frame>,
     req: u64,
     theirs: verbs::Params,
-    allowed: bool,
+    allowed: Option<verbs::Class>,
+    bulk: bool,
     refusal: Msg,
 ) -> Result<Option<Link>, RpcError> {
-    let made = allowed.then(|| verbs::prepare(s, true)).flatten();
+    let made = allowed.and_then(|class| verbs::prepare(s, true, bulk, class));
     let connected =
         made.and_then(|(pending, mine)| Some((verbs::connect(pending, &theirs).ok()?, mine)));
     let Some((v, mine)) = connected else {
@@ -622,21 +646,25 @@ impl Conn {
         hello: &Msg,
         tls: Option<&CallerTls>,
     ) -> Result<(Conn, Msg), RpcError> {
-        Self::open_capped(addr, limit, hello, tls, u16::MAX, false).await
+        Self::open_capped(addr, limit, hello, tls, u16::MAX, None).await
     }
 
-    /// [`Conn::open`] for a session that carries data: once it is set
-    /// up, its frames move to RDMA where both ends can
-    /// ([`verbs::prepare`], 13-protocol.md §13.2) and the answerer agrees;
-    /// otherwise they go on over TCP. A session that stays encrypted
-    /// stays where it is: a queue pair's bytes aren't (D405).
+    /// [`Conn::open`] for a session that carries data. `rdma`: the
+    /// session's class where the map lets sessions to `addr` move to
+    /// RDMA (a network that lists `ib`, 26-networks.md §29.3), None where
+    /// it doesn't. Once such a session is set up, its frames move where
+    /// both ends can ([`verbs::prepare`], 13-protocol.md §13.2) and the
+    /// answerer agrees; otherwise they go on over TCP. A session that
+    /// stays encrypted stays where it is: a queue pair's bytes aren't
+    /// (D405).
     pub async fn open_data(
         addr: SocketAddr,
         limit: Duration,
         hello: &Msg,
         tls: Option<&CallerTls>,
+        rdma: Option<verbs::Class>,
     ) -> Result<(Conn, Msg), RpcError> {
-        Self::open_capped(addr, limit, hello, tls, u16::MAX, true).await
+        Self::open_capped(addr, limit, hello, tls, u16::MAX, rdma).await
     }
 
     /// [`Conn::open`] as a caller of protocol `cap` would: its tests
@@ -647,7 +675,7 @@ impl Conn {
         hello: &Msg,
         tls: Option<&CallerTls>,
         cap: u16,
-        rdma: bool,
+        rdma: Option<verbs::Class>,
     ) -> Result<(Conn, Msg), RpcError> {
         let s = match hyperstor_reactor::time::timeout(limit, TcpStream::connect(addr)).await {
             Ok(r) => Rc::new(r.map_err(|e| RpcError::Io(e.to_string()))?),
@@ -727,10 +755,11 @@ impl Conn {
                 }
             }
             let mut link = None;
-            if rdma
+            if let Some(class) = rdma
                 && version >= hyperstor_proto::RDMA_VERSION
                 && !encrypted
-                && let Some((pending, mine)) = verbs::prepare(&s, false)
+                && let Some((pending, mine)) =
+                    verbs::prepare(&s, false, version >= hyperstor_proto::BULK_VERSION, class)
             {
                 ask(&mine.ask())
                     .await
@@ -754,6 +783,7 @@ impl Conn {
         c.set_version(version);
         *c.inner.peer.borrow_mut() = peer;
         c.inner.encrypted.set(encrypted);
+        c.inner.opened_for.set(rdma);
         Ok((c, answer))
     }
 
@@ -792,6 +822,7 @@ impl Conn {
             version: Cell::new(0),
             peer: RefCell::new(None),
             encrypted: Cell::new(false),
+            opened_for: Cell::new(None),
         });
         let out = link.clone();
         spawn(async move { out.write_from(rx).await });
@@ -818,6 +849,13 @@ impl Conn {
 
     pub fn is_dead(&self) -> bool {
         self.inner.dead.get()
+    }
+
+    /// What [`Conn::open_data`] was told of moving the session to RDMA:
+    /// the map's say for its address then. A caller whose map says
+    /// otherwise now makes the session again.
+    pub fn opened_for(&self) -> Option<verbs::Class> {
+        self.inner.opened_for.get()
     }
 
     /// What carries the session's frames: `tcp` or `ib`, as a network
@@ -1193,7 +1231,8 @@ mod rdma_tests {
                         detail: "no".into(),
                     };
                     let theirs = verbs::Params::asked(&msg).unwrap();
-                    let moved = answer_start_rdma(&s, &tx, h.req, theirs, agrees, no).await;
+                    let class = agrees.then(verbs::Class::default);
+                    let moved = answer_start_rdma(&s, &tx, h.req, theirs, class, true, no).await;
                     if let Some(moved) = moved.unwrap() {
                         let (moved_tx, moved_rx) = channel::<Frame>();
                         let out = moved.clone();
@@ -1226,6 +1265,7 @@ mod rdma_tests {
     #[test]
     fn a_data_session_moves_to_rdma_when_both_ends_can() {
         block_on(async {
+            let _port = verbs::probe::PORT.lock();
             let Some((name, port)) = verbs::any_device() else {
                 return eprintln!("skipped: no InfiniBand port that is up on this host");
             };
@@ -1235,7 +1275,8 @@ mod rdma_tests {
             let addr = l.local_addr().unwrap();
             let (came, mut by) = channel();
             let served = spawn(node(l, true, came));
-            let (c, answer) = Conn::open_data(addr, CONNECT_TIMEOUT, &hello(), None)
+            let class = Some(verbs::Class::default());
+            let (c, answer) = Conn::open_data(addr, CONNECT_TIMEOUT, &hello(), None, class)
                 .await
                 .unwrap();
             assert!(matches!(answer, Msg::HelloOk { .. }));
@@ -1266,6 +1307,7 @@ mod rdma_tests {
     #[test]
     fn a_session_stays_on_tcp_when_an_end_cannot_or_will_not_move() {
         block_on(async {
+            let _port = verbs::probe::PORT.lock();
             verbs::set_enabled(true);
             // On a host with a port the caller asks and is refused; on
             // one without, it doesn't ask.
@@ -1278,7 +1320,10 @@ mod rdma_tests {
                 let (came, mut by) = channel();
                 let served = spawn(node(l, agrees, came));
                 let (c, _) = match data {
-                    true => Conn::open_data(addr, CONNECT_TIMEOUT, &hello(), None).await,
+                    true => {
+                        let class = Some(verbs::Class::default());
+                        Conn::open_data(addr, CONNECT_TIMEOUT, &hello(), None, class).await
+                    }
                     false => Conn::open(addr, CONNECT_TIMEOUT, &hello(), None).await,
                 }
                 .unwrap();
@@ -1531,6 +1576,7 @@ mod pool_tests {
                         head: f[..100].to_vec(),
                         tail: Some(IoBuf::from(f.clone()).slice(100..f.len())),
                         flushed: None,
+                        expect: 0,
                     }
                 } else {
                     f.into()

@@ -311,6 +311,40 @@ pub fn choose_promoted(held: &[Held], named: Option<u32>) -> (usize, Result<u32,
 /// now asked to convert, and those already converted.
 pub type Upgraded = (u64, Vec<u32>, Vec<u32>);
 
+/// How a network's sessions go, as `SetNetwork` names it (13-protocol.md
+/// §13.2, D31): what isn't named stays as the network has it, so a change
+/// of its kind, trust or match leaves its transports alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Carriage {
+    /// `tcp` or `tcp,ib`; None: as it is, `tcp` for a new network.
+    pub transports: Option<String>,
+    /// The InfiniBand service level; None: as it is, 0 for a new network
+    /// or one whose transports become `tcp`.
+    pub service_level: Option<u32>,
+}
+
+impl Carriage {
+    /// `def` with its transports and service level: those named, else
+    /// `was`'s (the network as the map has it, if it does).
+    pub fn onto(
+        &self,
+        def: hyperstor_map::NetworkDef,
+        was: Option<&hyperstor_map::NetworkDef>,
+    ) -> Result<hyperstor_map::NetworkDef, String> {
+        let transports = match &self.transports {
+            Some(t) => hyperstor_map::Transports::parse(t)?,
+            None => was.map_or(hyperstor_map::Transports::TCP, |w| w.transports),
+        };
+        let level = match self.service_level {
+            Some(l) => l,
+            // A level is only for a network that lists ib.
+            None if transports.ib() => was.map_or(0, |w| u32::from(w.service_level)),
+            None => 0,
+        };
+        def.carried_by(transports.names(), level)
+    }
+}
+
 pub enum Admin {
     /// The published map, what clients and storage nodes see, how long
     /// ago each node was last heard from (absent: not since start), the
@@ -543,6 +577,7 @@ pub enum Admin {
     SetNetwork {
         name: String,
         def: Option<hyperstor_map::NetworkDef>,
+        carriage: Carriage,
         reply: hyperstor_reactor::chan::OneSender<Result<u64, String>>,
     },
     /// Sets a port's role, or returns it to the default (D237). Replies
@@ -3057,6 +3092,22 @@ impl Meta {
         Ok(map.epoch)
     }
 
+    /// [`Meta::set_network`] as `SetNetwork` asks it: `def`'s transports
+    /// and service level are `carriage`'s, or the network's own where it
+    /// names none.
+    pub fn change_network(
+        &self,
+        name: &str,
+        def: Option<hyperstor_map::NetworkDef>,
+        carriage: &Carriage,
+    ) -> Result<u64, String> {
+        let def = match def {
+            Some(d) => Some(carriage.onto(d, self.map.borrow().networks.get(name))?),
+            None => None,
+        };
+        self.set_network(name, def)
+    }
+
     /// Sets port `NODE/NETDEV`'s role, or with `None` returns it to the
     /// default (D237). Returns the working map's epoch.
     pub fn set_port_role(
@@ -4213,8 +4264,14 @@ impl Meta {
                 } => {
                     self.reply_published(reply, self.set_endpoints(device, endpoints), |e| e);
                 }
-                Admin::SetNetwork { name, def, reply } => {
-                    self.reply_published(reply, self.set_network(&name, def), |e| e);
+                Admin::SetNetwork {
+                    name,
+                    def,
+                    carriage,
+                    reply,
+                } => {
+                    let r = self.change_network(&name, def, &carriage);
+                    self.reply_published(reply, r, |e| e);
                 }
                 Admin::SetDataTls {
                     mode,
@@ -6385,6 +6442,40 @@ mod tests {
     use super::*;
     use hyperstor_placement::Domain;
 
+    /// A change of a network that names neither its transports nor its
+    /// service level keeps them (13-protocol.md §13.2): the web UI sends
+    /// neither, and `hsctl network set` only those given.
+    #[test]
+    fn a_network_change_keeps_what_it_doesnt_name_of_its_transports() {
+        use hyperstor_map::{NetworkDef, Transports};
+        let def = || NetworkDef::parse("data", false, "subnet 192.0.2.0/24").unwrap();
+        let ib3 = def().carried_by("tcp,ib", 3).unwrap();
+        let keep = Carriage::default();
+        let named = |t: Option<&str>, l: Option<u32>| Carriage {
+            transports: t.map(str::to_string),
+            service_level: l,
+        };
+        // A new network: tcp, level 0.
+        let new = keep.onto(def(), None).unwrap();
+        assert_eq!((new.transports, new.service_level), (Transports::TCP, 0));
+        // A change of its trust alone: as it was.
+        let trusted = NetworkDef::parse("data", true, "subnet 192.0.2.0/24").unwrap();
+        let kept = keep.onto(trusted, Some(&ib3)).unwrap();
+        assert_eq!(
+            (kept.trusted, kept.transports, kept.service_level),
+            (true, Transports::TCP_IB, 3)
+        );
+        // The level alone, or the transports alone.
+        let l5 = named(None, Some(5)).onto(def(), Some(&ib3)).unwrap();
+        assert_eq!((l5.transports, l5.service_level), (Transports::TCP_IB, 5));
+        let tcp = named(Some("tcp"), None).onto(def(), Some(&ib3)).unwrap();
+        assert_eq!((tcp.transports, tcp.service_level), (Transports::TCP, 0));
+        // What can't be is still refused.
+        assert!(named(Some("tcp"), Some(3)).onto(def(), Some(&ib3)).is_err());
+        assert!(named(None, Some(16)).onto(def(), Some(&ib3)).is_err());
+        assert!(named(None, Some(3)).onto(def(), None).is_err());
+    }
+
     /// D229: a PG asked to scrub isn't asked again for a while, unless deep
     /// after only light; a light ask finds a deep one standing for it.
     #[test]
@@ -7385,11 +7476,7 @@ mod tests {
         let mut map = map();
         map.networks.insert(
             "fast".into(),
-            hyperstor_map::NetworkDef {
-                kind: hyperstor_map::NetKind::Data,
-                trusted: true,
-                matches: "subnet 127.0.0.2/32".into(),
-            },
+            hyperstor_map::NetworkDef::parse("data", true, "subnet 127.0.0.2/32").unwrap(),
         );
         let ep = |p: u16| SocketAddr::from(([127, 0, 0, 2], p));
         map.endpoints.insert(
