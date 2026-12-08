@@ -11,6 +11,7 @@
 //! connects afresh (01-implementation-notes.md I184).
 
 pub mod ktls;
+pub mod stage;
 pub mod tls;
 pub mod transport;
 pub mod verbs;
@@ -76,6 +77,9 @@ pub struct Frame {
     /// A barrier ([`Frame::barrier`]): told once everything queued before
     /// it is on the socket.
     flushed: Option<OneSender<()>>,
+    /// When it was made, if it has a large payload and stages are timed
+    /// ([`stage`]).
+    born: Option<std::time::Instant>,
 }
 
 impl std::fmt::Debug for Frame {
@@ -94,6 +98,7 @@ impl From<Vec<u8>> for Frame {
             tail: None,
             expect: 0,
             flushed: None,
+            born: None,
         }
     }
 }
@@ -129,6 +134,7 @@ impl Frame {
         }
         Frame {
             head: encode_head(req, msg, range.len(), 0),
+            born: stage::start(range.len()),
             tail: Some(buf.slice(range)),
             expect: msg.expects(),
             flushed: None,
@@ -151,6 +157,7 @@ impl Frame {
             tail: None,
             expect: 0,
             flushed: Some(flushed),
+            born: None,
         }
     }
 
@@ -1577,6 +1584,7 @@ mod pool_tests {
                         tail: Some(IoBuf::from(f.clone()).slice(100..f.len())),
                         flushed: None,
                         expect: 0,
+                        born: None,
                     }
                 } else {
                     f.into()

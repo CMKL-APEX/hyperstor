@@ -37,6 +37,7 @@ mod shard_cell;
 pub mod space;
 use shard_cell::ReadKind;
 
+use hyperstor_client::rpc::stage::{self, Stage};
 use hyperstor_client::rpc::{CALL_TIMEOUT, Conn, Frame, Link, Transport};
 use hyperstor_client::volume::{
     DELEGATES_ATTR, Holder, LEASE_ATTR, decode_delegates, decode_holder, encode_delegates,
@@ -3355,6 +3356,7 @@ impl ShardState {
                         metrics::ShardMetrics::add(&me.metrics.reads, 1);
                         metrics::ShardMetrics::add(&me.metrics.read_bytes, p.len() as u64);
                         let _ = tx.send(Frame::shared(req, &m, &p));
+                        stage::since(Stage::NodeRead, p.len(), arrived);
                     });
                 }
                 // Cut off from the map service (test hook): its messages
@@ -8344,6 +8346,12 @@ impl ShardState {
         plan: impl FnOnce(&mut hyperstor_engine::Shard) -> Result<ReadPlan, EngineError>,
         finish: impl FnOnce(ReadPlan, AlignedBuf) -> Result<T, EngineError>,
     ) -> Result<T, EngineError> {
+        // A client's large read is timed stage by stage, where stages
+        // are ([`stage`]).
+        let mut clock = match kind {
+            ReadKind::Client => stage::clock(),
+            ReadKind::Background => None,
+        };
         let _slot = self.shard.read_slot(kind).await;
         let mut plan = {
             let mut sh = self.shard.get_mut().await;
@@ -8357,6 +8365,8 @@ impl ShardState {
             plan?
         };
         let buf = plan.take_buf();
+        let large = buf.len();
+        stage::lap(Stage::NodePlan, large, &mut clock);
         if plan.ios().is_empty() {
             return finish(plan, buf);
         }
@@ -8391,6 +8401,7 @@ impl ShardState {
         self.heat.begin();
         let began = std::time::Instant::now();
         let r = hyperstor_reactor::time::timeout(limit, io).await;
+        stage::lap(Stage::NodeDevice, large, &mut clock);
         self.heat.end(
             hyperstor_proto::perf::Service::READ,
             began.elapsed(),
@@ -8401,7 +8412,9 @@ impl ShardState {
         match r {
             Ok(r) => {
                 self.read_timeouts.set(0);
-                finish(plan, r?)
+                let r = finish(plan, r?);
+                stage::lap(Stage::NodeFinish, large, &mut clock);
+                r
             }
             Err(_) => {
                 metrics::ShardMetrics::add(&self.metrics.read_timeouts, 1);

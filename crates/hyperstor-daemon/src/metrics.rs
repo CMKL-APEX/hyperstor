@@ -531,6 +531,31 @@ pub fn render(node: u32, shards: &[(u32, Arc<ShardMetrics>)]) -> String {
             ));
         }
     }
+    // The process's, not a shard's (an experiment): where large reads'
+    // time goes, where stages are timed.
+    let stage = hyperstor_client::rpc::stage::on().then(hyperstor_client::rpc::stage::snapshot);
+    if let Some(s) = stage {
+        let names = hyperstor_client::rpc::stage::NAMES;
+        let name = "hyperstor_stage_microseconds_total";
+        o.push_str(&format!(
+            "# HELP {name} Time spent in each stage of large reads in this process (HS_STAGE_TIMES).\n# TYPE {name} counter\n"
+        ));
+        for (stage, (_, nanos)) in names.iter().zip(s) {
+            o.push_str(&format!(
+                "{name}{{node=\"{node}\",stage=\"{stage}\"}} {}\n",
+                nanos / 1000
+            ));
+        }
+        let name = "hyperstor_stage_events_total";
+        o.push_str(&format!(
+            "# HELP {name} Times each stage of large reads ran in this process (HS_STAGE_TIMES).\n# TYPE {name} counter\n"
+        ));
+        for (stage, (times, _)) in names.iter().zip(s) {
+            o.push_str(&format!(
+                "{name}{{node=\"{node}\",stage=\"{stage}\"}} {times}\n"
+            ));
+        }
+    }
     o.push_str(&hist);
     o
 }
@@ -658,7 +683,9 @@ mod tests {
         assert!(t.contains(
             "hyperstor_index_sync_read_microseconds_total{node=\"4\",device=\"4000\",kind=\"other\"} 0\n"
         ));
-        assert_eq!(t.matches("# TYPE ").count(), 39);
+        // Two more where stages are timed (HS_STAGE_TIMES).
+        let timed = 2 * hyperstor_client::rpc::stage::on() as usize;
+        assert_eq!(t.matches("# TYPE ").count(), 39 + timed);
         // Histograms are cumulative and end at +Inf with the count.
         let c = Arc::new(ShardMetrics::default());
         for us in [10, 20, 100, 100_000] {

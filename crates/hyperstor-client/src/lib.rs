@@ -17,6 +17,7 @@ use hyperstor_map::ClusterMap;
 use hyperstor_proto::{Code, Msg, Target, VERSION, WireKey, block_crcs, verify_crcs};
 use hyperstor_reactor::spawn;
 use hyperstor_reactor::time::sleep;
+use rpc::stage::{self, Stage};
 use rpc::{Conn, RpcError};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1442,6 +1443,7 @@ impl Client {
         off: u64,
         len: u64,
     ) -> Result<Vec<u8>, ClientError> {
+        let whole = stage::start(len as usize);
         let pieces = self.pieces(pool, off, len)?;
         let handles: Vec<_> = pieces
             .into_iter()
@@ -1454,6 +1456,7 @@ impl Client {
                         branch: 0,
                         epoch: 0,
                     };
+                    let asked = stage::start(n as usize);
                     let (msg, payload) = me
                         .to_primary(pool, route, 0, &[], &|to, key| Msg::Read {
                             to,
@@ -1462,9 +1465,12 @@ impl Client {
                             len: n,
                         })
                         .await?;
+                    stage::add(Stage::ClientAnswer, asked);
                     match msg {
                         Msg::ReadOk { crcs } => {
+                            let checking = stage::start(payload.len());
                             verify_crcs(&payload, &crcs).map_err(|_| ClientError::Checksum)?;
+                            stage::add(Stage::ClientVerify, checking);
                             Ok((roff, payload))
                         }
                         m => Err(ClientError::Rpc(RpcError::Protocol(format!(
@@ -1482,12 +1488,16 @@ impl Client {
         if let [(0, p)] = &mut parts[..]
             && p.len() == len as usize
         {
+            stage::add(Stage::ClientRead, whole);
             return Ok(std::mem::take(p));
         }
+        let copying = stage::start(len as usize);
         let mut out = vec![0u8; len as usize];
         for (roff, p) in parts {
             out[roff as usize..roff as usize + p.len()].copy_from_slice(&p);
         }
+        stage::add(Stage::ClientCopy, copying);
+        stage::add(Stage::ClientRead, whole);
         Ok(out)
     }
 

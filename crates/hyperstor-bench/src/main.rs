@@ -829,6 +829,7 @@ fn client_workload(meta: std::net::SocketAddr, label: &str, secs: f64, cpu: usiz
             {
                 continue;
             }
+            let stages = hyperstor_client::rpc::stage::snapshot();
             let lats = Rc::new(RefCell::new(Vec::new()));
             let cpu = cpu_time();
             let t = Instant::now();
@@ -869,6 +870,12 @@ fn client_workload(meta: std::net::SocketAddr, label: &str, secs: f64, cpu: usiz
                 cpu.as_secs_f64(),
                 elapsed.as_secs_f64(),
             );
+            // Where a large read's time went on the client, where stages
+            // are timed (HS_STAGE_TIMES): each one's mean and count.
+            let stages = hyperstor_client::rpc::stage::report(&stages);
+            if !stages.is_empty() {
+                eprintln!("{name}: stages, µs a time (times): {stages}");
+            }
             row(&name, n, elapsed, len, &mut l);
         }
     });

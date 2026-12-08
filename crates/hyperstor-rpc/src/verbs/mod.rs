@@ -89,6 +89,7 @@
 
 pub mod sys;
 
+use crate::stage::{self, Stage};
 use crate::{Frame, Got, OWN_READ, RpcError, counter_of, traffic};
 use hyperstor_codec::{AlignedBuf, IoBuf};
 use hyperstor_proto::{HEADER_LEN, Header, Msg};
@@ -1510,6 +1511,9 @@ struct Inner {
     /// Sends holding a chunk buffer posted since one asked for its
     /// completion.
     tx_quiet: Cell<usize>,
+    /// Where stages are timed ([`stage`]): the RDMA WRITEs of large
+    /// pieces not yet known complete, each with when it was posted.
+    wrote: RefCell<VecDeque<(u64, Instant)>>,
     dead: RefCell<Option<RpcError>>,
     /// The session's frames go by the queue pair ([`connect`]): its end
     /// is then the connection's too.
@@ -1837,6 +1841,16 @@ impl Inner {
         }
         // It and those before it are done.
         self.done.set(wc.wr_id + 1);
+        loop {
+            let front = self.wrote.borrow().front().copied();
+            match front {
+                Some((seq, at)) if seq <= wc.wr_id => {
+                    self.wrote.borrow_mut().pop_front();
+                    stage::record(Stage::NodeWire, at.elapsed());
+                }
+                _ => break,
+            }
+        }
         while matches!(self.held.borrow().front(), Some((seq, _)) if *seq <= wc.wr_id) {
             let (_, h) = self.held.borrow_mut().pop_front().expect("checked above");
             match h {
@@ -1985,6 +1999,7 @@ impl Inner {
             Carried::Chunks(g) => Ok(Arrived::Ready(w.h, w.msg, g)),
             Carried::Landed => match &named {
                 Some(slots) if n <= slots.len() * BULK => {
+                    let landing = stage::start(n);
                     let mut v = Vec::with_capacity(n);
                     for (k, i) in slots.iter().enumerate().take(n.div_ceil(BULK)) {
                         let len = (n - k * BULK).min(BULK);
@@ -1996,6 +2011,7 @@ impl Inner {
                             std::slice::from_raw_parts(self.side.bulk.at(*i), len)
                         });
                     }
+                    stage::add(Stage::ClientLand, landing);
                     Ok(Arrived::Ready(w.h, w.msg, Got::Vec(v)))
                 }
                 _ => Err(protocol(
@@ -2148,6 +2164,7 @@ pub fn prepare(
         unbinding: RefCell::new(VecDeque::new()),
         freeing: Cell::new(0),
         tx_quiet: Cell::new(0),
+        wrote: RefCell::new(VecDeque::new()),
         dead: RefCell::new(None),
         live: Cell::new(false),
         armed: Cell::new(false),
@@ -2400,6 +2417,9 @@ impl Verbs {
                 len: piece.len() as u32,
                 ..*to
             };
+            if let Some(at) = stage::start(piece.len()) {
+                s.wrote.borrow_mut().push_back((s.posted.get(), at));
+            }
             s.moved.set((s.moved.get().0, s.moved.get().1 + 1));
             if !s.post(
                 sys::IBV_WR_RDMA_WRITE,
@@ -2535,9 +2555,15 @@ impl crate::transport::Transport for Verbs {
                 let _ = flushed.send(());
                 continue;
             }
+            // An answer with a large payload: how long it waited to be
+            // sent, and how long sending it takes ([`stage`]).
+            let timed = f.born.filter(|_| !s.caller);
+            stage::add(Stage::NodeQueue, timed);
+            let sending = timed.map(|_| Instant::now());
             if self.send(&f).await.is_err() {
                 return self.shutdown();
             }
+            stage::add(Stage::NodeSend, sending);
             if let Some(c) = &self.0.counter {
                 c.sent(f.len());
             }
