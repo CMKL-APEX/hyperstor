@@ -2048,6 +2048,12 @@ spec = ["I535"]
 status = "done"
 tests = ["hyperstor_engine::shard::tests::index_reads_are_counted_with_their_time"]
 
+[[milestone.item]]
+what = "The index-read counter's other kind is worked out at one moment and never goes back (I540)"
+spec = ["I540", "I535"]
+status = "done"
+tests = ["hyperstor_daemon::metrics::tests::index_reads_no_path_counted_never_go_back"]
+
 [[milestone]]
 id = "AD0"
 title = "Administration API, identities and CLI"

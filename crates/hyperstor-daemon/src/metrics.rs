@@ -132,8 +132,11 @@ pub struct ShardMetrics {
     /// (`crate::IndexPath::ALL`'s order), and in all (R0, #571).
     pub index_sync_reads: [AtomicU64; 6],
     pub index_sync_read_us: [AtomicU64; 6],
-    pub index_sync_reads_all: AtomicU64,
-    pub index_sync_read_us_all: AtomicU64,
+    /// The engine's index reads that no path counted, worked out by the
+    /// gauges once a second from the engine's total and the paths' sums at
+    /// the same moment, so it never goes back (I540).
+    pub index_sync_reads_other: AtomicU64,
+    pub index_sync_read_us_other: AtomicU64,
     pub cache_evictions: AtomicU64,
     pub cache_bytes: AtomicU64,
     pub cache_dirty_bytes: AtomicU64,
@@ -152,6 +155,23 @@ pub struct ShardMetrics {
 }
 
 impl ShardMetrics {
+    /// Notes the engine's index reads so far (`Shard::index_reads`): what
+    /// no path counted is the total less the paths' sums, read on the same
+    /// thread that counts both, and kept at its highest (I540).
+    pub fn note_index_other(&self, total: u64, total_ns: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let counted: u64 = self.index_sync_reads.iter().map(|a| a.load(Relaxed)).sum();
+        let counted_us: u64 = self
+            .index_sync_read_us
+            .iter()
+            .map(|a| a.load(Relaxed))
+            .sum();
+        self.index_sync_reads_other
+            .fetch_max(total.saturating_sub(counted), Relaxed);
+        self.index_sync_read_us_other
+            .fetch_max((total_ns / 1000).saturating_sub(counted_us), Relaxed);
+    }
+
     pub fn add(c: &AtomicU64, n: u64) {
         c.fetch_add(n, Relaxed);
     }
@@ -361,28 +381,26 @@ pub fn render(node: u32, shards: &[(u32, Arc<ShardMetrics>)]) -> String {
             ]
         },
     );
-    for (name, help, of, all) in [
+    for (name, help, of, other) in [
         (
             "hyperstor_index_sync_reads_total",
             "Index pages read in the reactor's own calls, which held it meanwhile, by what it was doing: planning client reads, background reads, commits, walks of a PG's digests or holds, leaf sizing, usage walks, and the rest (other).",
             (|m: &ShardMetrics| &m.index_sync_reads) as fn(&ShardMetrics) -> &[AtomicU64; 6],
-            (|m: &ShardMetrics| &m.index_sync_reads_all) as fn(&ShardMetrics) -> &AtomicU64,
+            (|m: &ShardMetrics| &m.index_sync_reads_other) as fn(&ShardMetrics) -> &AtomicU64,
         ),
         (
             "hyperstor_index_sync_read_microseconds_total",
             "Microseconds the reactor spent reading index pages in its own calls, by what it was doing, as hyperstor_index_sync_reads_total.",
             |m: &ShardMetrics| &m.index_sync_read_us,
-            |m: &ShardMetrics| &m.index_sync_read_us_all,
+            |m: &ShardMetrics| &m.index_sync_read_us_other,
         ),
     ] {
         family(name, "counter", help, &|m| {
-            let by: Vec<u64> = of(m).iter().map(g).collect();
-            let other = g(all(m)).saturating_sub(by.iter().sum());
             crate::IndexPath::ALL
                 .into_iter()
                 .map(crate::IndexPath::name)
-                .zip(by)
-                .chain(std::iter::once(("other", other)))
+                .zip(of(m).iter().map(g))
+                .chain(std::iter::once(("other", g(other(m)))))
                 .collect()
         });
     }
@@ -594,6 +612,26 @@ mod tests {
         let t = render_sealing(4, 2);
         assert!(t.contains("# TYPE hyperstor_sealing_keys gauge\n"), "{t}");
         assert!(t.ends_with("hyperstor_sealing_keys{node=\"4\"} 2\n"), "{t}");
+    }
+
+    /// I540: `other` is the engine's total less what the paths counted,
+    /// and never goes back, though the paths count on after the total was
+    /// taken.
+    #[test]
+    fn index_reads_no_path_counted_never_go_back() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let m = ShardMetrics::default();
+        m.index_sync_reads[0].store(10, Relaxed);
+        m.note_index_other(15, 15_000);
+        assert_eq!(m.index_sync_reads_other.load(Relaxed), 5);
+        // A path counts 3 more before the next total is taken.
+        m.index_sync_reads[1].store(3, Relaxed);
+        let t = render(1, &[(1000, Arc::new(ShardMetrics::default()))]);
+        assert!(t.contains("kind=\"other\"} 0\n"));
+        m.note_index_other(16, 16_000);
+        assert_eq!(m.index_sync_reads_other.load(Relaxed), 5, "not 3: kept");
+        m.note_index_other(20, 20_000);
+        assert_eq!(m.index_sync_reads_other.load(Relaxed), 7);
     }
 
     #[test]
