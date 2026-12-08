@@ -981,6 +981,29 @@ impl ReadPlan {
         }
         Ok(buf)
     }
+
+    /// [`ReadPlan::finish`], with the CRC of each 4 KiB block of the
+    /// data, as an answer to a read carries them. A block read from the
+    /// device has the CRC it was just checked against, not one computed
+    /// again: whatever happens to the bytes from here on, the reader's
+    /// own check finds it. A hole's, or that of a block still in memory,
+    /// is computed here.
+    pub fn finish_crcs(self, buf: AlignedBuf) -> Result<(AlignedBuf, Vec<u32>), EngineError> {
+        let mut known: Vec<Option<u32>> = vec![None; buf.len() / BLOCK];
+        for &(lb, crc) in &self.crcs {
+            let i = (lb - self.lb0) as usize;
+            if crc32c(&buf[i * BLOCK..(i + 1) * BLOCK]) != crc {
+                return Err(EngineError::Checksum { lblock: lb });
+            }
+            known[i] = Some(crc);
+        }
+        let crcs = known
+            .iter()
+            .enumerate()
+            .map(|(i, c)| c.unwrap_or_else(|| crc32c(&buf[i * BLOCK..(i + 1) * BLOCK])))
+            .collect();
+        Ok((buf, crcs))
+    }
 }
 
 /// Whether `blk` starts like a shard superblock of either format: a device
@@ -5928,6 +5951,38 @@ mod tests {
             sh.dev.read(dev_off, &mut buf[at..at + len]).unwrap();
         }
         buf
+    }
+
+    /// A read's CRCs are those its blocks were checked against, and a
+    /// hole's computed: together, those of its data, block by block. A
+    /// block that fails its check fails the read all the same.
+    #[test]
+    fn a_reads_crcs_are_those_of_its_data() {
+        let mut sh = small_shard(512);
+        sh.set_defer_max(0);
+        let a = key(1);
+        // Blocks 0, 1, 4 and 5 are written; 2 and 3 are a hole.
+        let bytes = |m: usize| (0..2 * BLOCK).map(|i| (i % m) as u8).collect::<Vec<u8>>();
+        put(&mut sh, &a, 0, bytes(251));
+        put(&mut sh, &a, 4 * BLOCK as u64, bytes(241));
+        let mut plan = sh.read_begin(&a, 0, 6 * BLOCK as u64).unwrap();
+        let buf = complete(&sh, &mut plan);
+        sh.read_end(&plan);
+        let (got, crcs) = plan.finish_crcs(buf).unwrap();
+        assert_eq!(got[..2 * BLOCK], bytes(251)[..]);
+        assert!(got[2 * BLOCK..4 * BLOCK].iter().all(|b| *b == 0));
+        assert_eq!(got[4 * BLOCK..], bytes(241)[..]);
+        let computed: Vec<u32> = got.chunks(BLOCK).map(crc32c).collect();
+        assert_eq!(crcs, computed);
+
+        let mut plan = sh.read_begin(&a, 0, 6 * BLOCK as u64).unwrap();
+        let mut buf = complete(&sh, &mut plan);
+        sh.read_end(&plan);
+        buf[5 * BLOCK + 7] ^= 1;
+        assert!(matches!(
+            plan.finish_crcs(buf),
+            Err(EngineError::Checksum { lblock: 5 })
+        ));
     }
 
     /// D190: an extent freed while a read that may use it is in flight
