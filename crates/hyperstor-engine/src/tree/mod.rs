@@ -48,6 +48,9 @@ impl TreeCell {
     ) -> T {
         match f(&mut self.tree.borrow_mut()) {
             Ok(v) => v,
+            // A page not read while reads are off (D462) isn't damage:
+            // the call is run again once it is read.
+            Err(EngineError::IndexMiss) => T::default(),
             Err(e) => {
                 self.error.borrow_mut().get_or_insert(e);
                 T::default()
@@ -123,8 +126,11 @@ impl MetaCell {
 
     /// Runs `f` on the tree, keeping the first error.
     pub fn run(&self, f: impl FnOnce(&mut meta::MetaTree) -> Result<(), EngineError>) {
-        if let Err(e) = f(&mut self.tree.borrow_mut()) {
-            self.error.borrow_mut().get_or_insert(e);
+        match f(&mut self.tree.borrow_mut()) {
+            Ok(()) | Err(EngineError::IndexMiss) => {}
+            Err(e) => {
+                self.error.borrow_mut().get_or_insert(e);
+            }
         }
     }
 
