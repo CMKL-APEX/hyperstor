@@ -850,6 +850,11 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
                         if !kv_jobs.off {
                             spawn(st.clone().kv_ranges(kv_jobs));
                         }
+                        // A payload arena is registered now, not by the
+                        // first session (an experiment).
+                        if let Ok(a) = l.local_addr() {
+                            hyperstor_client::rpc::verbs::warm(a.ip());
+                        }
                         spawn(st.clone().accept(l));
                         // The same reactor answers on each endpoint (D207),
                         // and its pings there (D210).
@@ -858,6 +863,9 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
                                 && let Ok(u) = l.local_addr().and_then(UdpSocket::bind)
                             {
                                 spawn(st.clone().udp_pings(Rc::new(u), node));
+                            }
+                            if let Ok(a) = l.local_addr() {
+                                hyperstor_client::rpc::verbs::warm(a.ip());
                             }
                             spawn(st.clone().accept(TcpListener::from_std(l)));
                         }

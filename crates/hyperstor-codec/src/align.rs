@@ -12,6 +12,8 @@ pub const BLOCK: usize = 4096;
 pub struct AlignedBuf {
     ptr: NonNull<u8>,
     len: usize,
+    /// From the payload arena ([`crate::arena`]), not the allocator.
+    arena: bool,
 }
 
 // SAFETY: AlignedBuf owns its allocation exclusively, like a Vec<u8>.
@@ -22,16 +24,14 @@ unsafe impl Sync for AlignedBuf {}
 impl AlignedBuf {
     /// A zeroed buffer of `len` bytes, rounded up to whole blocks.
     pub fn zeroed(len: usize) -> Self {
-        // SAFETY: the layout has a non-zero size.
-        Self::with(len, |l| unsafe { alloc_zeroed(l) })
+        Self::with(len, true)
     }
 
     /// A buffer holding `data`, padded with zeros to whole blocks. Only
     /// the padding is zeroed: zeroing what the copy overwrites cost nearly
     /// as much as the copy (HS5b, I327).
     pub fn from_slice(data: &[u8]) -> Self {
-        // SAFETY: the layout has a non-zero size.
-        let b = Self::with(data.len(), |l| unsafe { alloc(l) });
+        let b = Self::with(data.len(), false);
         // SAFETY: `ptr` is valid for `b.len >= data.len()` bytes, and the
         // allocation is new, so it doesn't overlap `data`. Every byte is
         // written here, before the buffer can be read.
@@ -52,8 +52,7 @@ impl AlignedBuf {
     /// through [`AlignedBuf::as_mut_ptr`], before the buffer is read.
     /// Dropping it unread is fine.
     pub unsafe fn for_receive(n: usize) -> Self {
-        // SAFETY: the layout has a non-zero size.
-        let b = Self::with(n, |l| unsafe { alloc(l) });
+        let b = Self::with(n, false);
         // SAFETY: `ptr` is valid for `b.len >= n` bytes.
         unsafe { std::ptr::write_bytes(b.ptr.as_ptr().add(n), 0, b.len - n) };
         b
@@ -64,18 +63,43 @@ impl AlignedBuf {
         self.ptr.as_ptr()
     }
 
-    /// A buffer of `len` bytes, rounded up to whole blocks, from `get`.
+    /// A buffer of `len` bytes, rounded up to whole blocks, zeroed if
+    /// `zeroed`: from the payload arena when it is on and has one of
+    /// that length ([`crate::arena`]), else the allocator's.
     /// Callers bound their lengths well below the address space (a read
     /// is at most a frame's payload, or an object); a length that can't
     /// be rounded up or laid out is a bug, and stops here rather than
     /// wrapping to a smaller buffer.
-    fn with(len: usize, get: impl FnOnce(Layout) -> *mut u8) -> Self {
+    fn with(len: usize, zeroed: bool) -> Self {
         let len = round_up(len.max(BLOCK));
         let layout = Layout::from_size_align(len, BLOCK)
             .unwrap_or_else(|_| panic!("a buffer of {len} bytes can't be laid out"));
-        let p = get(layout);
+        if let Some(ptr) = crate::arena::take(len) {
+            if zeroed {
+                // SAFETY: the arena's buffer is at least `len` bytes, and
+                // this one's alone.
+                unsafe { std::ptr::write_bytes(ptr.as_ptr(), 0, len) };
+            }
+            return Self {
+                ptr,
+                len,
+                arena: true,
+            };
+        }
+        // SAFETY: the layout has a non-zero size.
+        let p = unsafe {
+            if zeroed {
+                alloc_zeroed(layout)
+            } else {
+                alloc(layout)
+            }
+        };
         let ptr = NonNull::new(p).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
-        Self { ptr, len }
+        Self {
+            ptr,
+            len,
+            arena: false,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -112,6 +136,9 @@ impl DerefMut for AlignedBuf {
 
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
+        if self.arena {
+            return crate::arena::give(self.ptr);
+        }
         let layout = Layout::from_size_align(self.len, BLOCK).expect("valid layout");
         // SAFETY: ptr was allocated with this exact layout in `with`.
         unsafe { dealloc(self.ptr.as_ptr(), layout) }

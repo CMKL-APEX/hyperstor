@@ -557,6 +557,15 @@ pub fn render(node: u32, shards: &[(u32, Arc<ShardMetrics>)]) -> String {
         }
     }
     o.push_str(&hist);
+    // The process's, not a shard's (an experiment).
+    let name = "hyperstor_rdma_in_place_total";
+    o.push_str(&format!(
+        "# HELP {name} Pieces of large payloads moved by RDMA in this process without a copy of its own (read into the payload's buffer, written from it, lent from it), and those copied through a bulk buffer.\n# TYPE {name} counter\n"
+    ));
+    let moved = hyperstor_client::rpc::verbs::in_place();
+    for (kind, v) in ["read", "write", "lend", "copied"].iter().zip(moved) {
+        o.push_str(&format!("{name}{{node=\"{node}\",kind=\"{kind}\"}} {v}\n"));
+    }
     o
 }
 
@@ -685,7 +694,7 @@ mod tests {
         ));
         // Two more where stages are timed (HS_STAGE_TIMES).
         let timed = 2 * hyperstor_client::rpc::stage::on() as usize;
-        assert_eq!(t.matches("# TYPE ").count(), 39 + timed);
+        assert_eq!(t.matches("# TYPE ").count(), 40 + timed);
         // Histograms are cumulative and end at +Inf with the count.
         let c = Arc::new(ShardMetrics::default());
         for us in [10, 20, 100, 100_000] {
