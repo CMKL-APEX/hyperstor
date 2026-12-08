@@ -4389,7 +4389,7 @@ impl Shard {
     ) -> Result<ReadPlan, EngineError> {
         let plan = self.plan_object(key, off, len)?;
         self.tree_error()?;
-        Ok(self.track(plan))
+        self.track(plan)
     }
 
     fn plan_object(&self, key: &ObjKey, off: u64, len: u64) -> Result<ReadPlan, EngineError> {
@@ -4468,12 +4468,19 @@ impl Shard {
         }
     }
 
-    fn track(&mut self, mut plan: ReadPlan) -> ReadPlan {
+    /// Tracks a planned read as in flight. A plan made without index reads
+    /// (D462, #571 R3) that missed a page is wrong and is dropped by
+    /// [`Shard::without_index_reads`], so it is never tracked: a dropped
+    /// plan nobody ends would hold back freed extents for good.
+    fn track(&mut self, mut plan: ReadPlan) -> Result<ReadPlan, EngineError> {
+        if self.index_missed() {
+            return Err(EngineError::IndexMiss);
+        }
         plan.generation = self.read_gen;
         if !plan.ios.is_empty() {
             *self.reads.entry(self.read_gen).or_default() += 1;
         }
-        plan
+        Ok(plan)
     }
 
     /// Makes a planned read's device reads in this call, holding the
@@ -5025,7 +5032,7 @@ impl Shard {
         len: u64,
     ) -> Result<ReadPlan, EngineError> {
         let plan = self.plan_layered(layers, off, len)?;
-        Ok(self.track(plan))
+        self.track(plan)
     }
 
     fn plan_layered(&self, layers: &[ObjKey], off: u64, len: u64) -> Result<ReadPlan, EngineError> {
@@ -5230,6 +5237,54 @@ mod tests {
             ops: vec![Op::KvPut(b"after".to_vec(), b"1".to_vec())],
         }])
         .unwrap();
+    }
+
+    /// #571 R3: a client read planned without index reads, restarted on a
+    /// miss, plans as with reads, and a plan dropped after a miss is never
+    /// left in flight.
+    #[test]
+    fn reads_planned_on_a_miss_restart_and_leave_nothing_in_flight() {
+        let (d, keys) = tree_shard_with(1500);
+        let layers = |i: usize| [keys[i].clone(), keys[(i + 500) % keys.len()].clone()];
+        let want: Vec<_> = {
+            let sh = crate::open(&d).unwrap().1.pop().unwrap();
+            (0..keys.len())
+                .map(|i| {
+                    if i % 2 == 0 {
+                        sh.read(&keys[i], 0, 8 * BLOCK as u64)
+                    } else {
+                        sh.read_layered(&layers(i), 0, 8 * BLOCK as u64)
+                    }
+                    .unwrap()
+                    .to_vec()
+                })
+                .collect()
+        };
+        let mut sh = crate::open(&d).unwrap().1.pop().unwrap();
+        sh.set_index_cache(0);
+        let before = sh.index_reads();
+        let mut restarts = 0;
+        for (i, (k, w)) in keys.iter().zip(&want).enumerate() {
+            let (plan, r) = if i % 2 == 0 {
+                restarted(&mut sh, |s| s.read_begin(k, 0, 8 * BLOCK as u64))
+            } else {
+                let l = layers(i);
+                restarted(&mut sh, |s| s.read_layered_begin(&l, 0, 8 * BLOCK as u64))
+            };
+            restarts += r;
+            let plan = plan.unwrap();
+            assert!(sh.reads_in_flight() <= 1, "{k:?}: a dropped plan in flight");
+            sh.read_end(&plan);
+            let got = sh.read_through(plan).unwrap();
+            assert_eq!(&got[..], &w[..], "{k:?}");
+            assert_eq!(sh.reads_in_flight(), 0, "{k:?}");
+        }
+        assert_eq!(
+            sh.index_reads().0,
+            before.0,
+            "no index page read in the call's thread"
+        );
+        assert!(restarts > 0, "the cold cache missed");
     }
 
     /// A page read elsewhere is checked as a read in the call would be: a
