@@ -1360,6 +1360,22 @@ tests = [
     "hyperstor_s3::names::tests::holders_decode_as_encoded_and_age",
 ]
 
+[[milestone.item]]
+what = "hsfs H2a: the metadata core, a library on key–value transactions: a filesystem's inodes, entries, inode blocks and orphans in one transactional table; lookup, attributes, create, mkdir, mknod, symlink, link, unlink, rmdir, rename (no-replace, exchange, cycles refused under locks on the ancestors read), readdir, readlink and extended attributes; POSIX permissions; every entry change rewriting its directory's inode"
+spec = ["29-hsfs.md §32.4", "29-hsfs.md §32.10", "00-filesystem.md F2", "D425", "D467", "D471", "I541"]
+status = "done"
+tests = [
+    "cluster::hsfs_metadata_follows_posix_rules",
+    "cluster::hsfs_metadata_matches_a_model",
+    "cluster::hsfs_metadata_stays_consistent_under_concurrent_clients",
+    "hyperstor_fsmeta::attr::tests::records_round_trip",
+    "hyperstor_fsmeta::keys::tests::entries_stay_under_their_parent",
+    "hyperstor_fsmeta::perm::tests::mode_bits_decide",
+    "hyperstor_fsmeta::perm::tests::sticky_directories_keep_others_out",
+    "hyperstor_fsmeta::tests::names_are_checked",
+    "hyperstor_fsmeta::tests::xattr_namespaces",
+]
+
 [[milestone]]
 id = "HS15"
 title = "Tenancy: quotas and fair share between tenants"

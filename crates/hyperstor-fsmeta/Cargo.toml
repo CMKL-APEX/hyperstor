@@ -1,0 +1,16 @@
+[package]
+name = "hyperstor-fsmeta"
+description = "hsfs metadata: inodes, directory entries and their operations in hyperstor-kv transactions (spec/29-hsfs.md §32.4)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hyperstor-codec = { path = "../hyperstor-codec" }
+hyperstor-kv = { path = "../hyperstor-kv" }
+hyperstor-reactor = { path = "../hyperstor-reactor" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

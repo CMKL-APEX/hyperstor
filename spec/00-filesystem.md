@@ -84,5 +84,8 @@ datasets and checkpoints shared by many GPU nodes.
   support in both, multiqueue, and whether a DAX window is available and
   worth using.
 - **FG2. FUSE over io_uring:** check the kernels we ship (it arrived in
-  Linux 6.14), and its gain over `/dev/fuse` for small-file and
-  metadata-heavy workloads.
+  Linux 6.14): that each has it, and enabled. The mount uses nothing
+  else (D470), so a host without it gets no FUSE mount (pNFS or the
+  library instead): this check decides where H2d's mount runs. Its gain
+  over `/dev/fuse` for small-file and metadata-heavy workloads is worth
+  measuring once, but no longer decides anything.

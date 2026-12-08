@@ -35,6 +35,7 @@ tokio = { version = "1", features = ["sync"] }
 rand.workspace = true
 hyperstor-rpc = { path = "../hyperstor-rpc" }
 hyperstor-s3 = { path = "../hyperstor-s3" }
+hyperstor-fsmeta = { path = "../hyperstor-fsmeta" }
 md-5 = "0.11"
 crc32c.workspace = true
 tempfile = "3"
