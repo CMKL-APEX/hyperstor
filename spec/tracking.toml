@@ -2054,6 +2054,12 @@ spec = ["D462", "I539", "33-index-io.md §36.9"]
 status = "done"
 tests = ["hyperstor_engine::shard::tests::calls_restarted_on_a_miss_answer_as_reads_would", "hyperstor_engine::shard::tests::pages_read_elsewhere_are_checked", "hyperstor_engine::shard::tests::a_commit_without_index_reads_is_refused"]
 
+[[milestone.item]]
+what = "The index-read counter's other kind is worked out at one moment and never goes back (I540)"
+spec = ["I540", "I535"]
+status = "done"
+tests = ["hyperstor_daemon::metrics::tests::index_reads_no_path_counted_never_go_back"]
+
 [[milestone]]
 id = "AD0"
 title = "Administration API, identities and CLI"
