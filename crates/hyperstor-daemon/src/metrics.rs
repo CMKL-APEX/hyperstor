@@ -137,6 +137,9 @@ pub struct ShardMetrics {
     /// the same moment, so it never goes back (I540).
     pub index_sync_reads_other: AtomicU64,
     pub index_sync_read_us_other: AtomicU64,
+    /// Index pages read through the reactor's ring for calls run without
+    /// index reads (D462, #571 R2).
+    pub index_ring_reads: AtomicU64,
     pub cache_evictions: AtomicU64,
     pub cache_bytes: AtomicU64,
     pub cache_dirty_bytes: AtomicU64,
@@ -404,6 +407,12 @@ pub fn render(node: u32, shards: &[(u32, Arc<ShardMetrics>)]) -> String {
                 .collect()
         });
     }
+    family(
+        "hyperstor_index_ring_reads_total",
+        "counter",
+        "Index pages read through the reactor's io_uring for calls that run without reading the index in the reactor's own calls (leaf sizing, PG walks), many at a time.",
+        &|m| vec![("", g(&m.index_ring_reads))],
+    );
     family(
         "hyperstor_index_cache_total",
         "counter",
@@ -696,7 +705,7 @@ mod tests {
         assert!(t.contains(
             "hyperstor_index_sync_read_microseconds_total{node=\"4\",device=\"4000\",kind=\"other\"} 0\n"
         ));
-        assert_eq!(t.matches("# TYPE ").count(), 39);
+        assert_eq!(t.matches("# TYPE ").count(), 40);
         // Histograms are cumulative and end at +Inf with the count.
         let c = Arc::new(ShardMetrics::default());
         for us in [10, 20, 100, 100_000] {

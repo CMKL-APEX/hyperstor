@@ -77,6 +77,18 @@ impl LeafTally {
         self.bytes.ranges += b.ranges + OBJ_HEADER;
         self.bytes.packed += b.packed + OBJ_HEADER;
     }
+
+    /// Adds another tally's counts: a slice sized apart (D462's restarts
+    /// size each attempt into a tally of its own).
+    pub fn merge(&mut self, o: &LeafTally) {
+        self.objects += o.objects;
+        self.blocks += o.blocks;
+        self.runs += o.runs;
+        self.bytes.per_block += o.bytes.per_block;
+        self.bytes.per_block64 += o.bytes.per_block64;
+        self.bytes.ranges += o.bytes.ranges;
+        self.bytes.packed += o.bytes.packed;
+    }
 }
 
 /// The runs of a block map, merged where contiguous both ways. Unlike

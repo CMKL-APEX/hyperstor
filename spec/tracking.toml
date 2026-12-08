@@ -2076,6 +2076,12 @@ spec = ["I540", "I535"]
 status = "done"
 tests = ["hyperstor_daemon::metrics::tests::index_reads_no_path_counted_never_go_back"]
 
+[[milestone.item]]
+what = "#571 R2: leaf sizing and PG walks (holds, digests) read the index pages they miss in batches through the reactor's io_uring and run again, falling back to their own reads after a few rounds (D462, D464)"
+spec = ["D462", "D464", "I542", "33-index-io.md §36.9"]
+status = "done"
+tests = ["cluster::leaf_sizing_and_walks_read_the_index_in_batches"]
+
 [[milestone]]
 id = "AD0"
 title = "Administration API, identities and CLI"
