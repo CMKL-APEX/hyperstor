@@ -5521,6 +5521,66 @@ impl ShardState {
         m.index_sync_read_us[i].fetch_add(after.1.saturating_sub(before.1) / 1000, Relaxed);
     }
 
+    /// Reads index pages a call missed (D462) in one batch through the
+    /// device's io_uring (or in this call for devices without a
+    /// descriptor) and hands them to the shard. False if the read failed
+    /// or a page was refused: the caller then reads in its own call.
+    async fn read_missed_pages(&self, misses: &[hyperstor_engine::IndexMiss]) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let ios: Vec<(u64, usize, usize)> = misses
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                (
+                    m.pno * hyperstor_engine::BLOCK as u64,
+                    i * hyperstor_engine::BLOCK,
+                    hyperstor_engine::BLOCK,
+                )
+            })
+            .collect();
+        let buf = AlignedBuf::zeroed(misses.len() * hyperstor_engine::BLOCK);
+        let read = match self.dev.raw_fd() {
+            // SAFETY: as for `device_read`: the descriptor is the
+            // device's, open while this reactor runs, and the kernel
+            // holds its own reference once a read starts.
+            Some(fd) => hyperstor_reactor::time::timeout(self.read_timeout.get(), unsafe {
+                hyperstor_reactor::file::read_into(fd, buf, &ios)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok),
+            None => self
+                .shard
+                .get()
+                .await
+                .read_index_pages(misses)
+                .ok()
+                .map(|bufs| {
+                    let mut b = AlignedBuf::zeroed(misses.len() * hyperstor_engine::BLOCK);
+                    for (i, p) in bufs.iter().enumerate() {
+                        b[i * hyperstor_engine::BLOCK..(i + 1) * hyperstor_engine::BLOCK]
+                            .copy_from_slice(&p[..hyperstor_engine::BLOCK]);
+                    }
+                    b
+                }),
+        };
+        let Some(buf) = read else { return false };
+        let pages: Vec<(hyperstor_engine::IndexMiss, &[u8])> = misses
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                (
+                    *m,
+                    &buf[i * hyperstor_engine::BLOCK..(i + 1) * hyperstor_engine::BLOCK],
+                )
+            })
+            .collect();
+        self.metrics
+            .index_ring_reads
+            .fetch_add(pages.len() as u64, Relaxed);
+        self.shard.get_mut().await.take_index_pages(&pages).is_ok()
+    }
+
     /// Runs `f`, a call that only reads, with no index page read in this
     /// reactor's own calls (D462, #571 R2): the pages it misses are read
     /// together through the reactor's io_uring, taken in, and `f` runs
@@ -5532,64 +5592,12 @@ impl ShardState {
         path: IndexPath,
         f: impl Fn(&hyperstor_engine::Shard) -> T,
     ) -> T {
-        use std::sync::atomic::Ordering::Relaxed;
         for _ in 0..INDEX_ROUNDS {
             let misses = match self.shard.get_mut().await.without_index_reads(|s| f(s)) {
                 Ok(v) => return v,
                 Err(m) => m,
             };
-            let ios: Vec<(u64, usize, usize)> = misses
-                .iter()
-                .enumerate()
-                .map(|(i, m)| {
-                    (
-                        m.pno * hyperstor_engine::BLOCK as u64,
-                        i * hyperstor_engine::BLOCK,
-                        hyperstor_engine::BLOCK,
-                    )
-                })
-                .collect();
-            let buf = AlignedBuf::zeroed(misses.len() * hyperstor_engine::BLOCK);
-            let read = match self.dev.raw_fd() {
-                // SAFETY: as for `device_read`: the descriptor is the
-                // device's, open while this reactor runs, and the kernel
-                // holds its own reference once a read starts.
-                Some(fd) => hyperstor_reactor::time::timeout(self.read_timeout.get(), unsafe {
-                    hyperstor_reactor::file::read_into(fd, buf, &ios)
-                })
-                .await
-                .ok()
-                .and_then(Result::ok),
-                None => self
-                    .shard
-                    .get()
-                    .await
-                    .read_index_pages(&misses)
-                    .ok()
-                    .map(|bufs| {
-                        let mut b = AlignedBuf::zeroed(misses.len() * hyperstor_engine::BLOCK);
-                        for (i, p) in bufs.iter().enumerate() {
-                            b[i * hyperstor_engine::BLOCK..(i + 1) * hyperstor_engine::BLOCK]
-                                .copy_from_slice(&p[..hyperstor_engine::BLOCK]);
-                        }
-                        b
-                    }),
-            };
-            let Some(buf) = read else { break };
-            let pages: Vec<(hyperstor_engine::IndexMiss, &[u8])> = misses
-                .iter()
-                .enumerate()
-                .map(|(i, m)| {
-                    (
-                        *m,
-                        &buf[i * hyperstor_engine::BLOCK..(i + 1) * hyperstor_engine::BLOCK],
-                    )
-                })
-                .collect();
-            self.metrics
-                .index_ring_reads
-                .fetch_add(pages.len() as u64, Relaxed);
-            if self.shard.get_mut().await.take_index_pages(&pages).is_err() {
+            if !self.read_missed_pages(&misses).await {
                 break;
             }
         }
@@ -8415,19 +8423,40 @@ impl ShardState {
     async fn device_read(
         &self,
         kind: ReadKind,
-        plan: impl FnOnce(&mut hyperstor_engine::Shard) -> Result<ReadPlan, EngineError>,
+        mut plan: impl FnMut(&mut hyperstor_engine::Shard) -> Result<ReadPlan, EngineError>,
     ) -> Result<AlignedBuf, EngineError> {
         let _slot = self.shard.read_slot(kind).await;
-        let mut plan = {
-            let mut sh = self.shard.get_mut().await;
-            let before = sh.index_reads();
-            let plan = plan(&mut sh);
-            let path = match kind {
-                ReadKind::Client => IndexPath::Client,
-                ReadKind::Background => IndexPath::Background,
-            };
-            self.index_note(path, before, sh.index_reads());
-            plan?
+        // Planned without index reads (D462, #571 R3): the pages a plan
+        // misses are read through the ring and it is planned again; a
+        // plan that missed is never tracked, so nothing is left to end.
+        let mut planned = None;
+        for _ in 0..INDEX_ROUNDS {
+            let tried = self.shard.get_mut().await.without_index_reads(|s| plan(s));
+            match tried {
+                Ok(p) => {
+                    planned = Some(p);
+                    break;
+                }
+                Err(misses) => {
+                    if !self.read_missed_pages(&misses).await {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut plan = match planned {
+            Some(p) => p?,
+            None => {
+                let mut sh = self.shard.get_mut().await;
+                let before = sh.index_reads();
+                let plan = plan(&mut sh);
+                let path = match kind {
+                    ReadKind::Client => IndexPath::Client,
+                    ReadKind::Background => IndexPath::Background,
+                };
+                self.index_note(path, before, sh.index_reads());
+                plan?
+            }
         };
         let buf = plan.take_buf();
         if plan.ios().is_empty() {

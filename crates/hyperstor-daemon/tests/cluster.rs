@@ -2139,6 +2139,80 @@ fn leaf_sizing_and_walks_read_the_index_in_batches() {
     c.stop();
 }
 
+/// #571 R3 (D462): client reads plan without reading the index in the
+/// reactor's own calls. The pages a plan misses are read in a batch through
+/// the ring and the plan is made again. Nodes started again with the
+/// smallest index cache (64 pages) and an index several times larger serve
+/// reads so, and the data reads back right.
+#[test]
+fn client_reads_plan_with_index_pages_read_in_batches() {
+    const CHUNKS: u64 = 64;
+    const RUNS: u64 = 128;
+    let at = |c: u64, r: u64| c * CHUNK as u64 + 2 * r * 4096;
+    let fill = |c: u64, r: u64| ((c * RUNS + r) % 251) as u8;
+    TREE_FORMAT.with(|f| f.set(true));
+    INDEX_CACHE.with(|c| c.set(1));
+    let mut c = Cluster::start_with(
+        3,
+        1,
+        LEASE,
+        DOWN_AFTER,
+        std::time::Duration::ZERO,
+        std::time::Duration::from_millis(200),
+    );
+    let meta = c.meta_addr;
+    with_client(meta, 5, move |cl| async move {
+        // Every other block: a run each, so the block maps fill many leaves.
+        for ch in 0..CHUNKS {
+            for r in 0..RUNS {
+                cl.write(POOL, 1, at(ch, r), vec![fill(ch, r); 4096])
+                    .await
+                    .unwrap();
+            }
+        }
+        wait_backfilled(&cl).await;
+    });
+    for n in 0..3 {
+        c.kill(n);
+        c.restart(n);
+    }
+    with_client(meta, 6, move |cl| async move { wait_backfilled(&cl).await });
+    let ms: Vec<_> = (0..3)
+        .map(|n| c.nodes[n].as_ref().unwrap().metrics[0].1.clone())
+        .collect();
+    use std::sync::atomic::Ordering::Relaxed;
+    // Index 0 is `IndexPath::Client`.
+    let counts = || {
+        ms.iter().fold((0, 0), |(s, r), m| {
+            (
+                s + m.index_sync_reads[0].load(Relaxed),
+                r + m.index_ring_reads.load(Relaxed),
+            )
+        })
+    };
+    let (sync_before, ring_before) = counts();
+    with_client(meta, 7, move |cl| async move {
+        for i in 0..512u64 {
+            let (ch, r) = (i * 7 % CHUNKS, i * 37 % RUNS);
+            let got = cl.read(POOL, 1, at(ch, r), 8192).await.unwrap();
+            assert!(got[..4096].iter().all(|&b| b == fill(ch, r)), "{ch}/{r}");
+            assert!(got[4096..].iter().all(|&b| b == 0), "{ch}/{r}: a hole");
+        }
+    });
+    let (sync, ring) = counts();
+    let (sync, ring) = (sync - sync_before, ring - ring_before);
+    eprintln!("client reads: {sync} index pages read in calls, {ring} through the ring");
+    assert!(ring > 0, "the reads missed pages and read them in batches");
+    // Without restarts these reads made about 100 reads in their calls;
+    // with them, a plan falls back only after INDEX_ROUNDS rounds that
+    // each lost their pages to eviction (nothing is pinned yet, D464).
+    assert!(
+        sync <= 10,
+        "client planning read {sync} index pages in its calls ({ring} batched)"
+    );
+    c.stop();
+}
+
 /// Deep scrub that meets index damage it can't repair fails the shard
 /// (D268, D453), and the node reports the device failed at once, so its
 /// PGs' other copies rebuild its data, rather than when a client's I/O

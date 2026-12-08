@@ -2082,6 +2082,12 @@ spec = ["D462", "D464", "I542", "33-index-io.md §36.9"]
 status = "done"
 tests = ["cluster::leaf_sizing_and_walks_read_the_index_in_batches"]
 
+[[milestone.item]]
+what = "#571 R3: client and background reads plan without reading the index in the reactor's own calls, the pages a plan misses read in batches through the ring and the plan made again; a plan that missed is never left in flight (D462)"
+spec = ["D462", "I543", "33-index-io.md §36.9"]
+status = "done"
+tests = ["hyperstor_engine::shard::tests::reads_planned_on_a_miss_restart_and_leave_nothing_in_flight", "cluster::client_reads_plan_with_index_pages_read_in_batches"]
+
 [[milestone]]
 id = "AD0"
 title = "Administration API, identities and CLI"
