@@ -7,13 +7,13 @@ hyperstor design; sections keep their numbers across documents, so `§N`
 in one document is the same section everywhere (see
 [README.md](README.md)).
 
-Status: **design; H0 built, H1 begun** (01-implementation-notes.md I439,
+Status: **design; H0 built, H1 begun, H2a built** (01-implementation-notes.md I439,
 I440, I442: the sealing keys, the capability's format, storage nodes
 holding the keys, and reactors checking capabilities in pools that
 require them; nothing issues a capability yet, and peers aren't told
 from clients until D25. I459: dataset names over volumes and buckets,
 every property kept and inherited, `pool` enforced, and `hsfs`; I461:
-`readonly` for volumes; I468: the name index; D387–D389 and D420–D421 settled 2026-11-27, D424 2026-11-28, points 351–353, 379, 380 and 384). The order agreed with the owner (2026-11-25):
+`readonly` for volumes; I468: the name index; D387–D389 and D420–D421 settled 2026-11-27, D424 2026-11-28, points 351–353, 379, 380 and 384). H2's stages and choices, D467–D471, settled 2026-12-08 (points 403–407); H2a, the metadata core, is built (I541, open for review). The order agreed with the owner (2026-11-25):
 H0, then the data path's mutual TLS (D25), then H1 and H2. D360–D371 are settled with the owner
 (05-decision-log.md points 323–334, 2026-11-24 and 2026-11-25), D361 (the name `hsfs`)
 and D367 (no striping across clusters) among them. Host checks G62–G66
@@ -140,6 +140,25 @@ nodes as its stripe width reaches; many files reach every node. There
 is no server between the client and the primaries (F5). G62 measures
 how throughput grows with stripe width and client count.
 
+**Metadata (H2a, D471).** A filesystem's inodes and entries are one
+transactional table of `hyperstor-kv` (D426), `fs/<name>`, its default
+layout in the table's record. Rows: `i` and the inode (column `a` its
+attributes, `x…` its extended attributes); `d`, the parent, a 32-bit
+hash of the name and the name (column `e`: the child and its kind,
+F2); `n`, the inode counter, read for a block of 1,024 at a time (F3);
+`o` and an inode, a file without links kept until reclaimed (F11).
+Each operation is one transaction, retried from its start while it
+conflicts. Every change to a directory's entries rewrites the
+directory's inode (times, and link count for subdirectories), so `rmdir`
+and a create in that directory share a key and can't both commit under
+snapshot isolation. A directory's inode keeps its parent; a rename that
+moves a directory walks its target's parents to the root, refusing a
+cycle, and locks each one it read (D425), so two renames can't each
+move a directory into the other. The library checks POSIX permissions
+itself (owner, group, other; sticky and setgid directories; who may
+`chown`, `chmod` and set times), since clients other than the kernel
+reach it. `readdir` goes in hash order, with an opaque cursor.
+
 ### 32.5 Concurrent reads and writes (D365)
 
 | Case | Rule | Why |
@@ -265,6 +284,11 @@ Part of HS14, in stages. N0 (22-nfs.md §26.10) needs H0–H2.
 | H0 | Sealing key in the map service; capabilities at reactors; `ro` enforced | D133's key |
 | H1 | Dataset names and inherited properties over volumes and buckets; `hsfs` for them | HS15's tenant ids |
 | H2 | The POSIX core: `hyperstor-fsmeta`, FUSE and virtio-fs mounts, lineage-keyed chunks, §32.5 | HS11b |
+| H2a | The metadata core as a library (D467, D471) | HS11b |
+| H2b | `hyperstor-fsmeta` servers over `hyperstor-rpc` (D468, D469): sessions, open files (F11), size and data versions at close (F5), capabilities issued | H2a, H0 |
+| H2c | File data: chunks keyed `(lineage, inode, chunk)` in stripe groups, the client's striped I/O, data versions at primaries (§32.5, G65) | H2b |
+| H2d | The FUSE mount over io_uring (D470), `mount.fuse.hsfs` (G64) | H2c |
+| H2e | virtio-fs in `hyperstor-vhost` | H2d |
 | H3 | Snapshots, clones, rollback, promote; child datasets | H2 |
 | H4 | `send`, `receive` and `sync` policies for filesystems | H3, HS16 |
 
@@ -297,3 +321,9 @@ Part of HS14, in stages. N0 (22-nfs.md §26.10) needs H0–H2.
 - **G65. Stale data versions** (§32.5). A writer racing a truncate from
   another client: no write lands in a truncated range, under a
   randomized test against a model.
+- **G77. Creates in one directory** (D471). On the pilot, 1, 4, 16 and
+  64 clients creating files in one directory, then each in its own:
+  creates a second, conflicts retried per create, and latency at the
+  99th percentile. If one directory stops growing early, consider the
+  assertion D471 didn't take (a key or range read unchanged, without
+  writing it).
