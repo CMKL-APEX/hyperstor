@@ -1376,6 +1376,21 @@ tests = [
     "hyperstor_fsmeta::tests::xattr_namespaces",
 ]
 
+[[milestone.item]]
+what = "hsfs H2b, part 1: filesystems as datasets: a table each in store 3 named by a random id, made by the map service (CreateFilesystem: name claimed in its project, tenant required, layout from the request or inherited properties) and deleted while empty (DeleteFilesystem), listed with datasets, `hsctl dataset create|destroy` and `hsfs create|destroy`; the metadata library settling commits whose outcome it lost"
+spec = ["29-hsfs.md §32.2", "29-hsfs.md §32.4", "D472", "D473", "D474", "I544"]
+status = "done"
+tests = [
+    "cluster::hsfs_metadata_settles_lost_commits",
+    "datasets::filesystems_are_made_in_projects_and_deleted_empty",
+    "hyperstor_fsmeta::info::tests::records_and_table_names_round_trip",
+]
+
+[[milestone.item]]
+what = "hsfs H2b, part 2: `hyperstor-fsmeta` servers over hyperstor-rpc: sessions with expiry and blocklisting, open files, size and data versions at close, sealed capabilities, servers in the cluster map, the client's side, installed"
+spec = ["29-hsfs.md §32.10", "00-filesystem.md F5", "00-filesystem.md F7", "00-filesystem.md F11", "D363", "D468", "D469", "D475"]
+status = "planned"
+
 [[milestone]]
 id = "HS15"
 title = "Tenancy: quotas and fair share between tenants"

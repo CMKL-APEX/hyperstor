@@ -10,7 +10,8 @@
 //! - `dprop/p<id>/<property>`: on project `id`;
 //! - `dprop/v<32 hex digits>/<property>`: on a volume, by its id;
 //! - `dprop/b<table id>/<property>`: on a bucket, by its table's id, which
-//!   a rename or a move keeps (D303).
+//!   a rename or a move keeps (D303);
+//! - `dprop/f<32 hex digits>/<property>`: on a filesystem, by its id (D472).
 //!
 //! Each holds the value, when and by whom it was set. A value is checked
 //! and made canonical when set (sizes in their largest exact unit). Rows of
@@ -20,8 +21,8 @@
 //! Names are worked out from the volumes and buckets the cluster holds, so
 //! there is no second record of them to keep in step. Names were never
 //! unique, so two live datasets of one project that share one are each
-//! shown and addressed with a qualifier, `name@<volume id>` or
-//! `name@bucket`; a new one may not take a name its project has (I459).
+//! shown and addressed with a qualifier, `name@<volume id>`,
+//! `name@<filesystem id>` or `name@bucket`; a new one may not take a name its project has (I459).
 
 use crate::store::{self, Db, Origin, Table};
 use crate::tenancy::Tenancy;
@@ -59,6 +60,8 @@ pub enum Level {
     Volume(u128),
     /// By its table's id.
     Bucket(u64),
+    /// By its id (D472).
+    Filesystem(u128),
 }
 
 impl Level {
@@ -68,6 +71,7 @@ impl Level {
             Level::Project(id) => format!("p{id}"),
             Level::Volume(id) => format!("v{id:032x}"),
             Level::Bucket(id) => format!("b{id}"),
+            Level::Filesystem(id) => format!("f{id:032x}"),
         }
     }
 
@@ -78,6 +82,7 @@ impl Level {
             "p" => Level::Project(id.parse().ok()?),
             "v" if id.len() == 32 => Level::Volume(u128::from_str_radix(id, 16).ok()?),
             "b" => Level::Bucket(id.parse().ok()?),
+            "f" if id.len() == 32 => Level::Filesystem(u128::from_str_radix(id, 16).ok()?),
             _ => return None,
         })
     }
@@ -87,6 +92,7 @@ impl Level {
         match self {
             Level::Volume(_) => Some(Kind::Volume),
             Level::Bucket(_) => Some(Kind::Bucket),
+            Level::Filesystem(_) => Some(Kind::Filesystem),
             Level::Tenant(_) | Level::Project(_) => None,
         }
     }
@@ -171,21 +177,21 @@ pub const PROPERTIES: &[Property] = &[
         name: "pool",
         applies: Applies::All,
         default: "-",
-        enforced: &[Kind::Volume, Kind::Bucket],
+        enforced: &[Kind::Volume, Kind::Filesystem, Kind::Bucket],
         check: Check::Pool,
     },
     Property {
         name: "chunk",
         applies: Applies::All,
         default: "-",
-        enforced: &[],
+        enforced: &[Kind::Filesystem],
         check: Check::Chunk,
     },
     Property {
         name: "stripe",
         applies: Applies::All,
         default: "-",
-        enforced: &[],
+        enforced: &[Kind::Filesystem],
         check: Check::Number(1, 256),
     },
     Property {
@@ -582,6 +588,8 @@ pub enum Id {
     Volume(u128),
     /// By its table's id.
     Bucket(u64),
+    /// By its id, which names its table (D472).
+    Filesystem(u128),
 }
 
 impl Id {
@@ -589,6 +597,7 @@ impl Id {
         match self {
             Id::Volume(_) => Kind::Volume,
             Id::Bucket(_) => Kind::Bucket,
+            Id::Filesystem(_) => Kind::Filesystem,
         }
     }
 
@@ -596,12 +605,13 @@ impl Id {
         match self {
             Id::Volume(v) => Level::Volume(v),
             Id::Bucket(b) => Level::Bucket(b),
+            Id::Filesystem(f) => Level::Filesystem(f),
         }
     }
 
     fn qualifier(self) -> String {
         match self {
-            Id::Volume(v) => format!("{v:032x}"),
+            Id::Volume(v) | Id::Filesystem(v) => format!("{v:032x}"),
             Id::Bucket(_) => "bucket".into(),
         }
     }

@@ -3,7 +3,8 @@
 //! properties set on a tenant, a project or a dataset and inherited down,
 //! `pool` choosing where a volume goes, names unique in a project (copies
 //! and restores taking their own, claimed once however many ask, D424),
-//! and `hsfs` as `hsctl dataset`.
+//! filesystems made and deleted (D472, D474), and `hsfs` as `hsctl
+//! dataset`.
 
 use hyperstor_test::*;
 
@@ -258,7 +259,7 @@ fn datasets_are_named_in_projects_and_inherit_properties() {
             .unwrap(),
     );
     assert!(u.code == 2 && u.has("usage: hsfs"), "{}", u.out);
-    c.hsfs(&["destroy", "acme"]).expect(2);
+    c.hsfs(&["rename", "acme"]).expect(2);
 }
 
 /// `readonly=on` (D420): the volume's primaries refuse clients' writes,
@@ -394,4 +395,111 @@ fn a_name_is_taken_once_however_many_ask() {
     }
     create("dup").ok();
     create("early").ok();
+}
+
+/// Filesystems (D472, D474): made by `hsfs create` with their layout from
+/// `-o` or inherited, their names claimed among the project's datasets,
+/// listed with them, and deleted while empty, which frees the name.
+#[test]
+fn filesystems_are_made_in_projects_and_deleted_empty() {
+    let c = Cluster::all_in_one("filesystems", 3);
+    wait_for("every device's kind", 20, || {
+        let s = c.ctl(&["status", "--json"]);
+        (s.out.matches("\"kind\":\"file\"").count() == 3).then_some(())
+    });
+    c.ctl(&["pool", "create", "--name", "fast", "--classes", "file"])
+        .ok();
+    wait_for("pool fast in the map", 10, || {
+        c.ctl(&["pools"]).has("fast").then_some(())
+    });
+    let acme = made_id(&c.ctl(&["tenant", "create", "--name", "acme"]).ok());
+    let ml = made_id(
+        &c.ctl(&["project", "create", "--tenant", &acme, "--name", "ml"])
+            .ok(),
+    );
+    c.hsfs(&["set", "pool=fast", "stripe=4", "acme/ml"]).ok();
+
+    // Its layout: the project's pool and stripe width, chunk by default.
+    let made = c.hsfs(&["create", "acme/ml/home"]).ok();
+    assert!(made.has("filesystem acme/ml/home "), "{}", made.out);
+    let list = json(
+        &c.hsfs(&["list", "-t", "filesystem", "acme", "--json"])
+            .ok()
+            .out,
+    );
+    let fs = &list["datasets"][0];
+    assert_eq!(
+        (&fs["name"], &fs["kind"], &fs["pool_name"]),
+        (&"acme/ml/home".into(), &"filesystem".into(), &"fast".into()),
+        "{list}"
+    );
+    let id = fs["id"].as_str().unwrap().to_string();
+    assert_eq!(id.len(), 32, "{list}");
+    assert!(made.has(&id), "{}", made.out);
+    let got = json(&c.hsfs(&["get", "all", "acme/ml/home", "--json"]).ok().out);
+    let prop = |n: &str| {
+        got["properties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == n)
+            .cloned()
+            .unwrap_or_else(|| panic!("{n}: {got}"))
+    };
+    assert_eq!(got["kind"], "filesystem");
+    assert_eq!(prop("stripe")["source"], "acme/ml");
+    assert_eq!(prop("stripe")["enforced"], true);
+    assert_eq!(prop("chunk")["enforced"], true);
+
+    // `-o` sets a layout's property; the tenant's default project is `-`.
+    c.hsfs(&["create", "-o", "chunk=1M", "-o", "pool=1", "acme/-/scratch"])
+        .ok();
+    let all = c.hsfs(&["list", "acme"]).ok();
+    assert!(all.has("acme/default/scratch"), "{}", all.out);
+
+    // A name is the project's, whatever kind has it.
+    let r = c.hsfs(&["create", "acme/ml/home"]);
+    assert!(r.code == 1 && r.has("unique in its project"), "{}", r.out);
+    let r = c.ctl(&[
+        "create-volume",
+        "--size",
+        "1M",
+        "--name",
+        "home",
+        "--project",
+        &ml,
+    ]);
+    assert!(r.code == 1 && r.has("unique in its project"), "{}", r.out);
+    // Refused: a chunk that isn't a power of two, a pool that isn't, a
+    // tenant that isn't, and a filesystem without a project's path.
+    c.hsfs(&["create", "-o", "chunk=3K", "acme/ml/a"]).expect(1);
+    c.hsfs(&["create", "-o", "pool=nowhere", "acme/ml/a"])
+        .expect(1);
+    c.hsfs(&["create", "nobody/ml/a"]).expect(1);
+    c.hsfs(&["create", "acme/ml"]).expect(1);
+    // Not an argument create takes, or a kind it makes.
+    c.hsfs(&["create", "-o", "quota=1T", "acme/ml/a"]).expect(2);
+    c.ctl(&[
+        "dataset",
+        "create",
+        "--dataset",
+        "acme/ml/a",
+        "--kind",
+        "volume",
+    ])
+    .expect(2);
+
+    // Deleted while empty, by name or id; its name is free again.
+    c.hsfs(&["destroy", "acme/ml/home"]).ok();
+    c.ctl(&["dataset", "destroy", "--dataset", "acme/ml/home"])
+        .expect(1);
+    let left = json(
+        &c.hsfs(&["list", "-t", "filesystem", "acme", "--json"])
+            .ok()
+            .out,
+    );
+    assert_eq!(left["datasets"].as_array().unwrap().len(), 1, "{left}");
+    let scratch = left["datasets"][0]["id"].as_str().unwrap().to_string();
+    c.ctl(&["dataset", "destroy", "--dataset", &scratch]).ok();
+    c.hsfs(&["create", "acme/ml/home"]).ok();
 }

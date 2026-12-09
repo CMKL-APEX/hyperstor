@@ -697,6 +697,12 @@ fn redirects_name_the_leaders_address_on_the_callers_network() {
         .join()
         .unwrap()
     };
+    // The follower may not have heard from the new leader yet.
+    let t = Instant::now();
+    while redirect(maps[f]).is_empty() {
+        assert!(t.elapsed() < Duration::from_secs(10), "no leader known");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert_eq!(redirect(maps[f]), maps[l].to_string());
     // The leader's row reaches the follower through the group.
     let t = Instant::now();

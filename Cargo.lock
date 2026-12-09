@@ -1641,6 +1641,7 @@ dependencies = [
  "hyperstor-client",
  "hyperstor-codec",
  "hyperstor-fabric",
+ "hyperstor-fsmeta",
  "hyperstor-kv",
  "hyperstor-map",
  "hyperstor-pki",

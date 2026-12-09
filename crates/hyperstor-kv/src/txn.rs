@@ -379,6 +379,9 @@ pub enum StopAfter {
     Prewrite,
     /// The primary committed; the other keys' locks left.
     Primary,
+    /// As `Primary`, but the commit answers [`KvError::Stopped`], as a
+    /// client that lost the answer would see it (D473).
+    Lost,
 }
 
 /// A transaction (§35.4): reads at its start, writes kept until
@@ -818,6 +821,14 @@ impl<'a> Txn<'a> {
     /// Its start timestamp: what it reads.
     pub fn start(&self) -> u64 {
         self.start
+    }
+
+    /// The first key it wrote, by table, row and column: what
+    /// [`Store::outcome`] asks after when its commit's outcome is unknown
+    /// (D473). None if it wrote nothing.
+    pub fn primary(&self) -> Option<(&Table, &[u8], &[u8])> {
+        let (id, row, column) = self.first.as_ref()?;
+        Some((&self.tables[id], row, column))
     }
 
     /// Stops its commit short, as a client that stops would.
@@ -1423,8 +1434,10 @@ impl<'a> Txn<'a> {
                 "the primary's range kept changing".into(),
             ));
         }
-        if self.stop == Some(StopAfter::Primary) {
-            return Ok(c);
+        match self.stop {
+            Some(StopAfter::Primary) => return Ok(c),
+            Some(StopAfter::Lost) => return Err(KvError::Stopped),
+            _ => {}
         }
         let rest: Vec<Locked> = others
             .into_iter()
