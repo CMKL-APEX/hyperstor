@@ -455,6 +455,12 @@ pub enum Admin {
         op: NameOp,
         reply: VolumeReply<NameDone>,
     },
+    /// Filesystems, made, read and deleted as a client of the key-value
+    /// store (D472, D474).
+    Filesystems {
+        op: FsOp,
+        reply: VolumeReply<FsDone>,
+    },
     /// The trash: what's in it, restore, purge (19-administration.md §23.9.3).
     Trash {
         op: TrashOp,
@@ -987,6 +993,86 @@ async fn run_name_op(
             names.mark_complete().await.map_err(fault)?;
             NameDone::Complete(true)
         }
+    })
+}
+
+/// What the API does with filesystems ([`Admin::Filesystems`], D474).
+#[derive(Debug)]
+pub enum FsOp {
+    /// Makes it, its table's ranges in `index_pool`, its root directory
+    /// owned by `uid` and `gid` with permissions `mode`.
+    Create {
+        info: hyperstor_fsmeta::FsInfo,
+        index_pool: u32,
+        uid: u32,
+        gid: u32,
+        mode: u16,
+    },
+    List,
+    Get(u128),
+    /// Deletes it if it holds nothing but its root.
+    Delete(u128),
+}
+
+#[derive(Debug)]
+pub enum FsDone {
+    Made(hyperstor_fsmeta::FsInfo),
+    List(Vec<hyperstor_fsmeta::FsInfo>),
+    Got(Option<hyperstor_fsmeta::FsInfo>),
+    Deleted,
+}
+
+/// Runs a filesystem operation as a client of the cluster (D474).
+async fn run_fs_op(
+    c: std::rc::Rc<hyperstor_client::Client>,
+    op: FsOp,
+) -> Result<FsDone, (VolumeFault, String)> {
+    use hyperstor_fsmeta::{Creds, Errno, Fs, FsError};
+    use hyperstor_kv::KvError;
+    let store = hyperstor_kv::Store::open(c, hyperstor_kv::FS_STORE);
+    let fault = |e: FsError| {
+        let kind = match &e {
+            FsError::Errno(Errno::NotEmpty) => VolumeFault::InUse,
+            FsError::Kv(KvError::TableExists(_)) => VolumeFault::Exists,
+            FsError::Kv(KvError::NoTable(_)) => VolumeFault::NotFound,
+            _ => VolumeFault::Unavailable,
+        };
+        (kind, format!("filesystems: {e}"))
+    };
+    Ok(match op {
+        FsOp::Create {
+            info,
+            index_pool,
+            uid,
+            gid,
+            mode,
+        } => {
+            let owner = Creds {
+                uid,
+                gid,
+                groups: Vec::new(),
+            };
+            let fs = Fs::make(&store, &info, index_pool, &owner, mode)
+                .await
+                .map_err(fault)?;
+            FsDone::Made(fs.info().clone())
+        }
+        FsOp::List => FsDone::List(Fs::list(&store).await.map_err(fault)?),
+        FsOp::Get(id) => FsDone::Got(
+            Fs::open(&store, id)
+                .await
+                .map_err(fault)?
+                .map(|f| f.info().clone()),
+        ),
+        FsOp::Delete(id) => match Fs::open(&store, id).await.map_err(fault)? {
+            Some(fs) => {
+                fs.destroy().await.map_err(fault)?;
+                FsDone::Deleted
+            }
+            None => {
+                return Err((VolumeFault::NotFound, format!("no filesystem {id:032x}")));
+            }
+        },
     })
 }
 
@@ -4426,6 +4512,17 @@ impl Meta {
                             let c = c.await?;
                             c.refresh_map().await.map_err(volume_fault)?;
                             run_bucket_op(c, op).await
+                        };
+                        let _ = reply.send(r.await);
+                    });
+                }
+                Admin::Filesystems { op, reply } => {
+                    let c = connect(client.clone());
+                    hyperstor_reactor::spawn(async move {
+                        let r = async {
+                            let c = c.await?;
+                            c.refresh_map().await.map_err(volume_fault)?;
+                            run_fs_op(c, op).await
                         };
                         let _ = reply.send(r.await);
                     });

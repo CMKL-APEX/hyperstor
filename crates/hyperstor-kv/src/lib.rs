@@ -37,6 +37,8 @@ pub const NS_KV: u8 = 4;
 pub const S3_STORE: u64 = 1;
 /// Datasets' names in their projects (29-hsfs.md §32.3, D424).
 pub const DATASETS_STORE: u64 = 2;
+/// Filesystems' tables, one each, `fs/<id>` (29-hsfs.md §32.4, D472).
+pub const FS_STORE: u64 = 3;
 
 /// Entries read per lookup.
 const PAGE: u32 = 1000;

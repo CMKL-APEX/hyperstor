@@ -10,7 +10,7 @@ use super::realms::Scope;
 use super::{Api, audit, volume_result, with_reason};
 use crate::datasets::{self, Entry, Id, Kind, Level, Path, Props, Source, Unresolved};
 use crate::tenancy::Tenancy;
-use crate::{Admin, BucketDone, BucketOp, NameDone, NameOp};
+use crate::{Admin, BucketDone, BucketOp, FsDone, FsOp, NameDone, NameOp};
 use connectrpc::{ConnectError, RequestContext, ServiceRequest, ServiceResult};
 use hyperstor_api::proto::hyperstor::v1 as pb;
 use hyperstor_api::{DatasetService, DatasetServiceExt};
@@ -60,6 +60,21 @@ impl Api {
                 project: tenancy.bucket_project(b.tenant, b.project),
                 name: b.name,
                 pool: b.data_pool,
+            });
+        }
+        let FsDone::List(filesystems) = self.fs_op(FsOp::List).await? else {
+            return Err(ConnectError::internal(
+                "a filesystem list answered otherwise",
+            ));
+        };
+        for f in filesystems {
+            let tenant = tenancy.tenant_of(f.tenant, f.project);
+            out.push(Entry {
+                id: Id::Filesystem(f.id),
+                tenant,
+                project: tenancy.project_of(tenant, f.project),
+                name: f.name,
+                pool: f.layout.pool,
             });
         }
         let (map, ..) = self.published().await?;
@@ -240,6 +255,38 @@ impl Api {
         )))
     }
 
+    async fn fs_op(&self, op: FsOp) -> Result<FsDone, ConnectError> {
+        volume_result(self.fs_op_raw(op).await?)
+    }
+
+    #[allow(clippy::type_complexity)]
+    async fn fs_op_raw(
+        &self,
+        op: FsOp,
+    ) -> Result<Option<Result<FsDone, (crate::VolumeFault, String)>>, ConnectError> {
+        let (reply, rx) = oneshot();
+        self.tx
+            .send(Admin::Filesystems { op, reply })
+            .map_err(|_| ConnectError::unavailable("map service stopped"))?;
+        Ok(rx.recv().await)
+    }
+
+    /// Property `name` as `tenant`'s `project` inherits it, if set.
+    async fn inherited(
+        &self,
+        tenant: u32,
+        project: u32,
+        name: &str,
+    ) -> Result<Option<String>, ConnectError> {
+        let tenancy = self.tenancy().await?;
+        let tenant = tenancy.tenant_of(tenant, project);
+        let project = tenancy.project_of(tenant, project);
+        let props = self.realm_rows("properties", datasets::load).await?;
+        Ok(props
+            .get(&datasets::chain(None, tenant, project), name)
+            .map(|v| v.to_string()))
+    }
+
     async fn name_op(&self, op: NameOp) -> Result<NameDone, ConnectError> {
         let (reply, rx) = oneshot();
         self.tx
@@ -289,6 +336,7 @@ impl Api {
             let owner = match e.id {
                 Id::Volume(id) => Owner::Volume(id),
                 Id::Bucket(_) => Owner::Bucket,
+                Id::Filesystem(id) => Owner::Filesystem(id),
             };
             let claim = NameOp::Claim {
                 project: e.project,
@@ -512,7 +560,7 @@ impl Api {
                     tenant: e.tenant,
                     reached: match id {
                         Id::Bucket(_) => scope.bucket_in(e.tenant, e.project),
-                        Id::Volume(_) => scope.container(e.tenant, e.project),
+                        Id::Volume(_) | Id::Filesystem(_) => scope.container(e.tenant, e.project),
                     },
                 }
             }
@@ -631,7 +679,7 @@ impl DatasetService for Api {
             .zip(qualified)
             .filter(|(e, _)| match e.id {
                 Id::Bucket(_) => scope.bucket_in(e.tenant, e.project),
-                Id::Volume(_) => scope.container(e.tenant, e.project),
+                Id::Volume(_) | Id::Filesystem(_) => scope.container(e.tenant, e.project),
             })
             .filter(|(e, _)| kind.is_none_or(|k| e.id.kind() == k))
             .filter(|(e, _)| {
@@ -641,7 +689,7 @@ impl DatasetService for Api {
                 name: datasets::full_name(&tenancy, e, q),
                 kind: e.id.kind().name().into(),
                 id: match e.id {
-                    Id::Volume(v) => format!("{v:032x}"),
+                    Id::Volume(v) | Id::Filesystem(v) => format!("{v:032x}"),
                     Id::Bucket(b) => b.to_string(),
                 },
                 tenant: e.tenant,
@@ -819,5 +867,253 @@ impl DatasetService for Api {
             ..Default::default()
         }
         .into())
+    }
+
+    async fn create_filesystem(
+        &self,
+        ctx: RequestContext,
+        req: ServiceRequest<'_, pb::CreateFilesystemRequest>,
+    ) -> ServiceResult<pb::CreateFilesystemResponse> {
+        const OP: &str = "CreateFilesystem";
+        let mut target = format!("filesystem {}", req.dataset);
+        if !req.pool.is_empty() {
+            target.push_str(&format!(" pool {}", req.pool));
+        }
+        let (who, reach) = self.authorize_in(&ctx, OP, &target, true)?;
+        let refuse = |e: ConnectError| {
+            super::refused(&who, OP, &target, &e);
+            Err(e)
+        };
+        if req.mode > 0o7777 {
+            return refuse(invalid(format!("mode {:o}: at most 07777", req.mode)));
+        }
+        let mut parts = req.dataset.splitn(3, '/');
+        let (Some(tname), Some(pname), Some(name)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return refuse(invalid(format!(
+                "{:?}: a filesystem is named tenant/project/name",
+                req.dataset
+            )));
+        };
+        if name.is_empty() || name.contains('@') {
+            return refuse(invalid(format!(
+                "{name:?}: a filesystem's name is not empty and has no @"
+            )));
+        }
+        let scope = self.scope(reach).await?;
+        let tenancy = self.tenancy().await?;
+        let entries = self.datasets(&tenancy).await?;
+        // A filesystem belongs to one tenant (20-tenants.md §24.3); its
+        // project names it, or it is in the tenant's default project.
+        let place = match pname {
+            "-" => datasets::resolve(&tenancy, &entries, tname).map(|p| match p {
+                Path::Tenant(t) => Some((t, 0)),
+                _ => None,
+            }),
+            _ => datasets::resolve(&tenancy, &entries, &format!("{tname}/{pname}")).map(
+                |p| match p {
+                    Path::Project(p) => Some((tenancy.tenant_of(0, p), p)),
+                    _ => None,
+                },
+            ),
+        };
+        let (tenant, project) = match place {
+            Ok(Some((t, p))) if t != 0 && scope.container(t, p) => {
+                super::project_owner(&tenancy, t, p, &who, OP, &target)?
+            }
+            _ => {
+                return refuse(not_found(&format!("tenant or project of {}", req.dataset)));
+            }
+        };
+        let (map, ..) = self.published().await?;
+        let pool = match req.pool {
+            "" => match self.default_pool(tenant, project).await? {
+                Some(p) => p,
+                None => {
+                    return refuse(with_reason(
+                        ConnectError::invalid_argument(
+                            "name a pool, or set the pool property of the filesystem's \
+                             project or tenant",
+                        ),
+                        "no_pool",
+                    ));
+                }
+            },
+            p => match map
+                .pools
+                .iter()
+                .find(|(id, pool)| pool.name == p || id.to_string() == p)
+            {
+                Some((&id, _)) if id != hyperstor_map::META_POOL => id,
+                _ => return refuse(not_found(&format!("pool {p}"))),
+            },
+        };
+        if !map.pools.contains_key(&pool) {
+            return refuse(not_found(&format!("pool {pool}")));
+        }
+        let realms = self.realms().await?;
+        if !realms.may_use(realms.realm_of(tenant), pool) {
+            return refuse(with_reason(
+                ConnectError::failed_precondition(format!(
+                    "realm {} of tenant {tenant} may not use pool {pool}",
+                    realms.name(realms.realm_of(tenant)),
+                )),
+                "pool_not_in_realm",
+            ));
+        }
+        let chunk = match req.chunk {
+            0 => match self.inherited(tenant, project, "chunk").await? {
+                Some(v) => datasets::parse_size(&v).unwrap_or(4 << 20) as u32,
+                None => 4 << 20,
+            },
+            c if c.is_power_of_two() && (4096..=64 << 20).contains(&c) => c,
+            c => {
+                return refuse(invalid(format!(
+                    "chunk {c}: a power of two from 4096 to 64 MiB"
+                )));
+            }
+        };
+        let stripe = match req.stripe {
+            0 => match self.inherited(tenant, project, "stripe").await? {
+                Some(v) => v.parse().unwrap_or(16),
+                None => 16,
+            },
+            w @ 1..=256 => w,
+            w => return refuse(invalid(format!("stripe {w}: from 1 to 256"))),
+        };
+        let random = || u128::from_be_bytes(super::admin::random_bytes(16).try_into().unwrap());
+        let info = hyperstor_fsmeta::FsInfo {
+            id: random(),
+            name: name.to_string(),
+            tenant,
+            project,
+            lineage: random(),
+            created_ms: hyperstor_s3::now_ms(),
+            layout: hyperstor_fsmeta::Layout {
+                pool,
+                chunk,
+                stripe,
+            },
+        };
+        // Unique in its project: claimed for its id before it is made,
+        // freed if it isn't (D424, D474).
+        let owner = Owner::Filesystem(info.id);
+        self.claim_name(tenant, project, name, owner, &who, OP, &target)
+            .await?;
+        let r = self
+            .fs_op(FsOp::Create {
+                info: info.clone(),
+                index_pool: hyperstor_map::META_POOL,
+                uid: req.uid,
+                gid: req.gid,
+                mode: if req.mode == 0 {
+                    0o755
+                } else {
+                    req.mode as u16
+                },
+            })
+            .await;
+        audit(
+            &who,
+            OP,
+            &target,
+            &match &r {
+                Ok(_) => format!("ok, filesystem {:032x}", info.id),
+                Err(e) => format!("failed: {}", e.message.as_deref().unwrap_or("")),
+            },
+        );
+        if r.is_err() {
+            self.release_name(tenant, project, name, owner).await;
+        }
+        r?;
+        let entry = Entry {
+            id: Id::Filesystem(info.id),
+            tenant,
+            project,
+            name: info.name.clone(),
+            pool,
+        };
+        let names = self.realm_names(&scope).await;
+        Ok(pb::CreateFilesystemResponse {
+            filesystem: buffa::MessageField::some(pb::Dataset {
+                name: datasets::full_name(&tenancy, &entry, false),
+                kind: Kind::Filesystem.name().into(),
+                id: format!("{:032x}", info.id),
+                tenant,
+                project,
+                realm: names.realm_name(tenant),
+                pool,
+                pool_name: pool_name(&map, &pool.to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .into())
+    }
+
+    async fn delete_filesystem(
+        &self,
+        ctx: RequestContext,
+        req: ServiceRequest<'_, pb::DeleteFilesystemRequest>,
+    ) -> ServiceResult<pb::DeleteFilesystemResponse> {
+        const OP: &str = "DeleteFilesystem";
+        let target = format!("filesystem {}", req.dataset);
+        let (who, reach) = self.authorize_in(&ctx, OP, &target, true)?;
+        let refuse = |e: ConnectError| {
+            super::refused(&who, OP, &target, &e);
+            Err(e)
+        };
+        let scope = self.scope(reach).await?;
+        let tenancy = self.tenancy().await?;
+        let entries = self.datasets(&tenancy).await?;
+        let hex = req.dataset.len() == 32 && req.dataset.bytes().all(|b| b.is_ascii_hexdigit());
+        let id = match datasets::resolve(&tenancy, &entries, req.dataset) {
+            Ok(Path::Dataset(Id::Filesystem(id))) => Some(id),
+            _ if hex => u128::from_str_radix(req.dataset, 16).ok(),
+            _ => None,
+        };
+        // One outside answers as one that doesn't exist (D244).
+        let Some(e) = id.and_then(|id| {
+            entries
+                .iter()
+                .find(|e| e.id == Id::Filesystem(id) && scope.container(e.tenant, e.project))
+        }) else {
+            return refuse(not_found(&format!("filesystem {}", req.dataset)));
+        };
+        let Id::Filesystem(id) = e.id else {
+            unreachable!("found as a filesystem")
+        };
+        let FsDone::Got(found) = self.fs_op(FsOp::Get(id)).await? else {
+            return Err(ConnectError::internal(
+                "a filesystem read answered otherwise",
+            ));
+        };
+        let Some(info) = found else {
+            return refuse(not_found(&format!("filesystem {}", req.dataset)));
+        };
+        let r = self.fs_op_raw(FsOp::Delete(id)).await?;
+        audit(
+            &who,
+            OP,
+            &target,
+            &match &r {
+                Some(Ok(_)) => "ok".into(),
+                Some(Err((_, e))) => format!("failed: {e}"),
+                None => "failed: map service stopped".into(),
+            },
+        );
+        if let Some(Err((crate::VolumeFault::InUse, _))) = r {
+            return Err(with_reason(
+                ConnectError::failed_precondition(format!(
+                    "filesystem {} isn't empty",
+                    req.dataset
+                )),
+                "filesystem_not_empty",
+            ));
+        }
+        volume_result(r)?;
+        self.release_name(info.tenant, info.project, &info.name, Owner::Filesystem(id))
+            .await;
+        Ok(pb::DeleteFilesystemResponse::default().into())
     }
 }
