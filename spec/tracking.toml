@@ -2088,6 +2088,12 @@ spec = ["D462", "I543", "33-index-io.md §36.9"]
 status = "done"
 tests = ["hyperstor_engine::shard::tests::reads_planned_on_a_miss_restart_and_leave_nothing_in_flight", "cluster::client_reads_plan_with_index_pages_read_in_batches"]
 
+[[milestone.item]]
+what = "#571: usage walks (D155, D335) step through a PG without index reads in the reactor's own calls, the leaves a step misses read in batches through the ring (D462)"
+spec = ["D462", "I544", "33-index-io.md §36.9"]
+status = "done"
+tests = ["cluster::usage_walks_read_the_index_in_batches"]
+
 [[milestone]]
 id = "AD0"
 title = "Administration API, identities and CLI"
