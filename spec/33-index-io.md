@@ -5,8 +5,8 @@ design documents (see [README.md](README.md)).
 
 **Status: designed; the hybrid chosen (D462–D464, settled 2026-12-07;
 05-decision-log.md points 397, 399 and 400; hyperstor#571); R0 built
-(I535), R1 built (I539), R2 built (I542), R3 built (I543);
-R4 next.**
+(I535), R1 built (I539), R2 built (I542), R3 built (I543); usage walks
+the same way (I544); R4 next.**
 It compares two ways to stop the on-device index's page reads from
 holding a reactor, prefetching and resumable operations, and a hybrid
 of them.

@@ -44,7 +44,7 @@ design is split by topic, with section numbers kept across files.
   §35, D446, D466); HS14 H2a, hsfs's metadata core (`hyperstor-fsmeta`,
   a library on those transactions: every namespace operation and POSIX's
   permissions; 29-hsfs.md §32.4, D467–D471), and the first part of H2b,
-  filesystems as datasets made by the map service (D472–D474, I544). `spec/01-implementation-notes.md` has
+  filesystems as datasets made by the map service (D472–D474, I545). `spec/01-implementation-notes.md` has
   what was built, the decisions taken while building it (I1…), what to
   discuss with the owner, and bugs the tests found;
   `spec/02-benchmarks.md` has the measurements.

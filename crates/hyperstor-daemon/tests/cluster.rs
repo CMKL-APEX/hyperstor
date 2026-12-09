@@ -2213,6 +2213,104 @@ fn client_reads_plan_with_index_pages_read_in_batches() {
     c.stop();
 }
 
+/// Usage walks (D155, D335) step through a PG without reading the index in
+/// the reactor's own calls (D462): the block-map leaves a step misses are
+/// read in a batch through the ring, the step runs again, and only a step
+/// that needed no page counts. Nodes started again with the smallest index
+/// cache (64 pages), under a volume whose maps fill many more, report what
+/// a recount finds, head and snapshot-only bytes apart, with few index
+/// pages read in the walks' own calls.
+#[test]
+fn usage_walks_read_the_index_in_batches() {
+    const CHUNKS: u64 = 64;
+    const RUNS: u64 = 128;
+    SPACE_EVERY.with(|s| s.set(std::time::Duration::from_millis(200)));
+    TREE_FORMAT.with(|f| f.set(true));
+    INDEX_CACHE.with(|c| c.set(1));
+    let mut c = Cluster::start(3, 1);
+    let meta = c.meta_addr;
+    with_client(meta, 5, move |cl| async move {
+        let v = cl
+            .create_volume(POOL, CHUNKS * CHUNK as u64, None, "cold")
+            .await
+            .unwrap();
+        // Every other block: a run each, so the block maps fill many
+        // leaves; then a snapshot, and a quarter of the runs written again.
+        let a = cl.attach(v.id).await.unwrap();
+        for ch in 0..CHUNKS {
+            for r in 0..RUNS {
+                let at = ch * CHUNK as u64 + 2 * r * 4096;
+                a.write(at, vec![(r % 251) as u8; 4096]).await.unwrap();
+            }
+        }
+        a.detach().await.unwrap();
+        cl.snapshot(v.id, "s").await.unwrap();
+        let a = cl.attach(v.id).await.unwrap();
+        for ch in 0..CHUNKS {
+            for r in (0..RUNS).step_by(4) {
+                let at = ch * CHUNK as u64 + 2 * r * 4096;
+                a.write(at, vec![7; 4096]).await.unwrap();
+            }
+        }
+        a.detach().await.unwrap();
+        wait_backfilled(&cl).await;
+    });
+    for n in 0..3 {
+        c.kill(n);
+        c.restart(n);
+    }
+    assert!(c.meta_tx.send(MetaCmd::ForgetSpace).is_ok());
+    let ms: Vec<_> = (0..3)
+        .map(|n| c.nodes[n].as_ref().unwrap().metrics[0].1.clone())
+        .collect();
+    use std::sync::atomic::Ordering::Relaxed;
+    let want = std::thread::spawn(move || {
+        block_on(async move {
+            let cl = Client::connect(meta, 6).await.unwrap();
+            wait_backfilled(&cl).await;
+            space_recount(&cl).await.0
+        })
+    })
+    .join()
+    .unwrap();
+    assert!(
+        want.values().any(|&(h, s)| h > 0 && s > 0),
+        "head and snapshot-only blocks: {want:?}"
+    );
+    let t = std::time::Instant::now();
+    loop {
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(c.meta_tx.send(MetaCmd::Space(tx)).is_ok());
+        let view = rx.recv().unwrap().unwrap();
+        let got: std::collections::BTreeMap<u128, (u64, u64)> = view
+            .volumes
+            .iter()
+            .map(|v| (v.id, (v.head_bytes / 4096, v.snapshot_bytes / 4096)))
+            .collect();
+        if got == want && view.complete {
+            break;
+        }
+        assert!(
+            t.elapsed().as_secs() < 60,
+            "counts {got:?} complete {}, recount {want:?}",
+            view.complete
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    // Index 5 is `IndexPath::Usage`; counted since the restarts.
+    let sync: u64 = ms.iter().map(|m| m.index_sync_reads[5].load(Relaxed)).sum();
+    let ring: u64 = ms.iter().map(|m| m.index_ring_reads.load(Relaxed)).sum();
+    eprintln!(
+        "usage walks: {sync} index pages read in their calls; {ring} through the ring in all"
+    );
+    assert!(ring > 0, "pages read in batches");
+    assert!(
+        sync <= 20,
+        "usage walks read {sync} index pages in their calls ({ring} batched in all)"
+    );
+    c.stop();
+}
+
 /// Deep scrub that meets index damage it can't repair fails the shard
 /// (D268, D453), and the node reports the device failed at once, so its
 /// PGs' other copies rebuild its data, rather than when a client's I/O
