@@ -39,6 +39,17 @@ members, as long as there are at least `min_size` of them. Below
 - **As built** (HS2, 01-implementation-notes.md I104): the read lease is the
   map lease (D89). A primary whose copy fails its checksums fetches a
   member's copy, replaces its own with it, and serves the read from it.
+- **The answer's checksums are the stored ones** (I545, D41). A read's
+  answer carries the CRC32C of each 4 KiB block of its data, which the
+  client checks. They are the CRCs the node has just checked the blocks
+  against, each from its index (through layers, each block's own
+  layer's), not computed again from the buffer, and the data is sent
+  from the buffer the device read into. So the CRCs on the wire cover
+  the memory from the node's check on: data damaged between that check
+  and the wire fails the client's check, where CRCs computed again from
+  the damaged bytes would have matched them. A hole, a block whose
+  deferred write is still in memory and an object never written have no
+  device read to check; theirs are computed from the bytes sent.
 
 ### 8.3 The PG log
 
