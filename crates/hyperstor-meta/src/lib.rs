@@ -1398,6 +1398,32 @@ type StuckPgs = Vec<(u32, u32, u64)>;
 /// peer.
 pub type Stuck = Vec<(u32, u32, u32, u64)>;
 
+/// What a storage node did with an encrypted session the map service
+/// asked it to keep, before encryption is turned on (D414, #515).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kept {
+    /// Kept, and a ping answered through it.
+    Yes,
+    /// Dropped or kept plain: its kernel lacks the `tls` module.
+    Dropped,
+    /// Dropped or plain, but its map is older than the map service's: it
+    /// may not be in `allow` yet, so it refused TLS for now.
+    Behind,
+    /// No answer in time: a slow node, not a sign of either.
+    NoAnswer,
+}
+
+impl Kept {
+    /// A drop by a node whose map is `behind` says nothing yet.
+    fn or_behind(self, behind: bool) -> Kept {
+        if self == Kept::Dropped && behind {
+            Kept::Behind
+        } else {
+            self
+        }
+    }
+}
+
 /// How long a device's stuck report counts: devices send one about every
 /// second while any PG is stuck.
 const STUCK_FOR: Duration = Duration::from_secs(3);
@@ -5518,6 +5544,9 @@ impl Meta {
                     .into(),
             );
         }
+        // A node whose map is older than this one may not be in `allow`
+        // yet, and then refuses TLS: it is asked again, not blamed (#515).
+        let epoch = self.published.borrow().epoch;
         let targets: Vec<(u32, SocketAddr)> = {
             let map = self.published.borrow();
             map.devices
@@ -5537,7 +5566,7 @@ impl Meta {
                         id: 0,
                         instance: 0,
                     };
-                    let (c, _) = hyperstor_rpc::Conn::open(
+                    let (c, answer) = hyperstor_rpc::Conn::open(
                         addr,
                         hyperstor_rpc::CONNECT_TIMEOUT,
                         &hello,
@@ -5548,11 +5577,12 @@ impl Meta {
                     let v = c.version();
                     c.kill();
                     if v < hyperstor_proto::ENCRYPT_VERSION {
-                        return Some((v, false));
+                        return Some((v, Kept::Yes));
                     }
                     // Kept, and a ping answered through it: a node that
                     // failed to hand the session to its kernel has
-                    // dropped it by then.
+                    // dropped it by then (closed, not slow). One that
+                    // is slow to answer on a loaded host is only silent.
                     let kept = match hyperstor_rpc::Conn::open(
                         addr,
                         hyperstor_rpc::CONNECT_TIMEOUT,
@@ -5562,31 +5592,42 @@ impl Meta {
                     .await
                     {
                         Ok((c, _)) => {
-                            let ok = c.encrypted()
-                                && c.call_within(
+                            let encrypted = c.encrypted();
+                            let ping = c
+                                .call_within(
                                     &hyperstor_proto::Msg::Ping,
                                     &[],
                                     hyperstor_rpc::CONNECT_TIMEOUT,
                                 )
-                                .await
-                                .is_ok();
+                                .await;
                             c.kill();
-                            ok
+                            match ping {
+                                Err(hyperstor_rpc::RpcError::Timeout) => Kept::NoAnswer,
+                                Ok(_) if encrypted => Kept::Yes,
+                                _ => Kept::Dropped,
+                            }
                         }
-                        Err(_) => false,
+                        Err(hyperstor_rpc::RpcError::Timeout) => Kept::NoAnswer,
+                        Err(_) => Kept::Dropped,
                     };
-                    Some((v, kept))
+                    let behind = match answer {
+                        hyperstor_proto::Msg::HelloOk { map_epoch, .. } => map_epoch < epoch,
+                        _ => false,
+                    };
+                    Some((v, kept.or_behind(behind)))
                 });
                 (node, task)
             })
             .collect();
-        let (mut silent, mut old, mut plain) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut silent, mut old, mut plain, mut behind) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (node, task) in asked {
             match task.await {
-                None => silent.push(node.to_string()),
+                None | Some((_, Kept::NoAnswer)) => silent.push(node.to_string()),
                 Some((v, _)) if v < hyperstor_proto::ENCRYPT_VERSION => old.push(node.to_string()),
-                Some((_, false)) => plain.push(node.to_string()),
-                Some(_) => {}
+                Some((_, Kept::Dropped)) => plain.push(node.to_string()),
+                Some((_, Kept::Behind)) => behind.push(node.to_string()),
+                Some((_, Kept::Yes)) => {}
             }
         }
         if !old.is_empty() {
@@ -5605,6 +5646,12 @@ impl Meta {
             return Err(format!(
                 "storage node(s) {} are up and didn't answer: try again once they answer",
                 silent.join(", ")
+            ));
+        }
+        if !behind.is_empty() {
+            return Err(format!(
+                "storage node(s) {} haven't this map yet, so may not take TLS: try again in a moment",
+                behind.join(", ")
             ));
         }
         Ok(())
@@ -6439,6 +6486,17 @@ pub fn valid_class(c: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// #515: only a node whose map is current is blamed for dropping an
+    /// encrypted session; one behind is asked again, and a slow one is
+    /// only silent.
+    #[test]
+    fn a_drop_by_a_node_behind_is_asked_again() {
+        assert_eq!(Kept::Dropped.or_behind(true), Kept::Behind);
+        assert_eq!(Kept::Dropped.or_behind(false), Kept::Dropped);
+        assert_eq!(Kept::Yes.or_behind(true), Kept::Yes);
+        assert_eq!(Kept::NoAnswer.or_behind(true), Kept::NoAnswer);
+    }
     use super::*;
     use hyperstor_placement::Domain;
 

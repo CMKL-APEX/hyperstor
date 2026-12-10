@@ -254,7 +254,10 @@ TLS unless its address is on a network marked trusted (26-networks.md
   the map's format 25. It is also refused (D414, I463) in mode `off`,
   while the map service member's kernel lacks TLS, and while a node
   that is up doesn't keep an encrypted session the member asks for and
-  answer a ping through it; such nodes are named.
+  answer a ping through it; such nodes are named. A node that doesn't
+  answer in time, or drops the session while its map is older than the
+  member's (it may not be in `allow` yet), is named as one to try again
+  for, not as one lacking TLS (I557).
 
 **Who decides** (D406; protocol version 12):
 
