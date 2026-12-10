@@ -1641,6 +1641,12 @@ message CreateFilesystemRequest {
   uint32 uid = 5;
   uint32 gid = 6;
   uint32 mode = 7;
+  // Where its metadata table goes (D481), a pool by its name or number;
+  // empty: its project's or tenant's `index_pool` property, else its
+  // data pool. Never the `.meta` pool nor a cache pool; refused in a pool
+  // the tenant's realm may not use. A pool that requires capabilities
+  // (D371) keeps clients off it, and serves metadata servers (D479).
+  string index_pool = 8 [json_name = "index_pool"];
 }
 
 message CreateFilesystemResponse {

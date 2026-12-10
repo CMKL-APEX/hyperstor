@@ -673,7 +673,13 @@ hsfs destroy acme/ml/home           # only while it holds nothing
   in a tenant's project (`acme/-/name` for the tenant's default one).
   Their files' layout is fixed when made: `-o pool=`, `-o chunk=` and
   `-o stripe=`, or else the project's or tenant's `pool`, `chunk` and
-  `stripe`, else 4 MiB chunks over 16 placement groups. `hsfs destroy`
+  `stripe`, else 4 MiB chunks over 16 placement groups. Its metadata
+  goes in its index pool: `-o index_pool=`, else the project's or
+  tenant's `index_pool`, else its data pool; never `.meta`, nor a cache
+  pool. Make that pool require capabilities (`hsctl pool set
+  --capabilities on`) and only the cluster's own services reach the
+  metadata on storage nodes, while mounts reach their files' data with
+  the capabilities their metadata server gives them. `hsfs destroy`
   deletes one only while it holds nothing (`filesystem_not_empty`).
   Mounting them comes with the metadata servers and the mount.
 
@@ -700,7 +706,8 @@ hsfs destroy acme/ml/home           # only while it holds nothing
   snapshots can still be taken and deleted. On a bucket, its gateways
   refuse writes and deletes of objects (`AccessDenied`) and serve
   reads; the bucket itself can still be deleted.
-- **`chunk` and `stripe`** act on filesystems made after they are set.
+- **`chunk`, `stripe` and `index_pool`** act on filesystems made after
+  they are set.
 - **The others** (`quota`, `refquota`, `reservation`, `compression`, `encryption`, `reads`, `weight`,
   `class`, `snapdir`, `nfs`, `s3`, `sync`) are kept and shown, marked
   *not enforced yet*: set a tenant's plan now, and each is applied as

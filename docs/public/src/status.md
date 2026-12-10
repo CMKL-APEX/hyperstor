@@ -225,7 +225,7 @@ covered by tests that run on every change.
 | hsfs H2b, part 2a: sessions and open files in the metadata (sessions begun, renewed, ended past their time and dropped; opens counted per session and kept both ways; a file without links kept while a live session has it open; writes committed at close as a size that only grows under its data version), and the `fsmeta` certificate role | Done |
 | hsfs H2b, part 2b1: `hyperstor-fsmeta` servers over hyperstor-rpc (protocol 16: `FsCall`, `FsReply`): mounts checked against the host's realms, every call bound to its session's client and host, read-only sessions, heartbeats listed in the cluster map (format 29, once every node reads it) and dropped when silent, sessions renewed and swept (ended, client blocklisted, opens dropped, orphans reclaimed), and the client's side moving to another server when one fails | Done |
 | hsfs H2b, part 2b2: sealed capabilities issued at mount and renewal, `fsmeta` join tokens, and the server installed, with its mutual TLS end to end | Done |
-| hsfs H2b, part 2c: storage nodes serve `fsmeta` certificates the metadata store in pools that require capabilities, and filesystems' index pools require them | Planned |
+| hsfs H2b, part 2c: in pools that require capabilities, storage nodes serve the cluster's services (`node`, `meta`, `fsmeta`) objects that are no dataset's chunk; a filesystem's metadata in an index pool chosen at creation (`index_pool`), never `.meta` | Done |
 
 ## HS15: Tenancy: quotas and fair share between tenants
 

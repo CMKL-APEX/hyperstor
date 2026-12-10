@@ -1119,7 +1119,10 @@ fn main() {
             && (a.properties.iter().any(|p| {
                 !matches!(
                     p.split_once('='),
-                    Some(("pool", _)) | Some(("chunk", _)) | Some(("stripe", _))
+                    Some(("pool", _))
+                        | Some(("index_pool", _))
+                        | Some(("chunk", _))
+                        | Some(("stripe", _))
                 )
             }) || {
                 let mut n: Vec<&str> = a.properties.iter().map(|p| &p[..p.find('=').unwrap_or(0)]).collect();
@@ -3782,6 +3785,7 @@ where
                 .create_filesystem(pb::CreateFilesystemRequest {
                     dataset: dataset(),
                     pool: prop("pool").unwrap_or_default().to_string(),
+                    index_pool: prop("index_pool").unwrap_or_default().to_string(),
                     chunk,
                     stripe,
                     ..Default::default()
