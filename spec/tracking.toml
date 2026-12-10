@@ -986,6 +986,20 @@ tests = [
 ]
 
 [[milestone.item]]
+what = "The payload region (HS_PAYLOAD_ARENA_MB), off by default: named payload buffers only (a client's read, a received payload) are pieces of one region each side of the RDMA transport registers once; pieces in it are read into, written from and lent where they are; pieces of one size only; in place and copied counted by kind"
+spec = ["13-protocol.md §13.2", "D30", "I553"]
+status = "done"
+tests = [
+    "hyperstor_codec::arena::tests::a_piece_comes_from_its_size_and_goes_back_to_it",
+    "hyperstor_codec::arena::tests::a_size_with_none_free_gives_none_and_takes_no_other",
+    "hyperstor_codec::arena::tests::too_small_a_region_is_none",
+    "payload::payload_buffers_are_pieces_of_the_region_and_no_other_buffers_are",
+    "payload::a_read_for_the_wire_is_planned_into_a_piece_of_the_region",
+    "payload::payloads_go_through_the_region_and_every_piece_comes_back",
+    "hyperstor_rpc::transport::tests::payloads_in_the_arena_move_where_they_are",
+]
+
+[[milestone.item]]
 what = "Writes in operation lists (S3 object data) carry the writer's CRCs to every copy's media, checked on arrival; plain writes to peers of the protocol before"
 spec = ["13-protocol.md §13.1", "D279", "I323"]
 status = "done"

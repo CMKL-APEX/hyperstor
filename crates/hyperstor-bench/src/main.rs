@@ -830,6 +830,10 @@ fn client_workload(meta: std::net::SocketAddr, label: &str, secs: f64, cpu: usiz
                 continue;
             }
             let stages = hyperstor_client::rpc::stage::snapshot();
+            let verbs = (
+                hyperstor_client::rpc::verbs::in_place(),
+                hyperstor_client::rpc::verbs::copied(),
+            );
             let lats = Rc::new(RefCell::new(Vec::new()));
             let cpu = cpu_time();
             let t = Instant::now();
@@ -876,6 +880,24 @@ fn client_workload(meta: std::net::SocketAddr, label: &str, secs: f64, cpu: usiz
             let stages = hyperstor_client::rpc::stage::report(&stages);
             if !stages.is_empty() {
                 eprintln!("{name}: stages, µs a time (times): {stages}");
+            }
+            // How the pieces of large payloads moved by RDMA in this
+            // process, where it has a payload region
+            // (HS_PAYLOAD_ARENA_MB): with no copy of its own, and
+            // through a bulk buffer.
+            if hyperstor_client::rpc::verbs::region_bytes().is_some() {
+                let now = (
+                    hyperstor_client::rpc::verbs::in_place(),
+                    hyperstor_client::rpc::verbs::copied(),
+                );
+                let moved: Vec<String> = hyperstor_client::rpc::verbs::MOVES
+                    .iter()
+                    .enumerate()
+                    .map(|(k, kind)| {
+                        format!("{kind} {}/{}", now.0[k] - verbs.0[k], now.1[k] - verbs.1[k])
+                    })
+                    .collect();
+                eprintln!("{name}: RDMA pieces in place/copied: {}", moved.join("; "));
             }
             row(&name, n, elapsed, len, &mut l);
         }

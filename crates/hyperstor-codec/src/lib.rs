@@ -8,6 +8,7 @@
 use thiserror::Error;
 
 pub mod align;
+pub mod arena;
 pub mod iobuf;
 
 pub use align::{AlignedBuf, BLOCK};

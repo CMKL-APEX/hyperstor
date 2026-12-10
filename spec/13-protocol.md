@@ -133,6 +133,22 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
     read, the server writes into the client's buffer; for a write, the
     server reads from it. The client names its buffer by address,
     length and rkey. No server rkey ever leaves the server (D13).
+  - **the payload region** (I553; off unless a process asks for one,
+    `HS_PAYLOAD_ARENA_MB`): a process may put the payloads it sends and
+    receives in one region of memory that each side of its transport
+    registers once. Data then moves from and into the buffers that
+    already hold it, with no copy through the transport's own: a node
+    plans a client's read into a piece of the region and writes the
+    answer from there; a server reads a write's payload into a piece,
+    which the engine writes from and a primary lends on to its replicas
+    as it is. Only buffers asked for by name are pieces (a client's
+    read, a payload being received). A payload takes a piece of the
+    smallest size that holds it, and the allocator's memory when none of
+    that size is free. The region is no more reachable than the
+    transport's own buffers: it is registered for local use, and lent
+    only through a window bound for one session onto one piece. A read's
+    answer still lands in a buffer of the client's transport and is
+    copied out of it.
 - **Flow control** is by credits. Each side grants the other a number of
   receive buffers at setup and returns credits in every reply. A sender
   without credits queues, so receivers never see receiver-not-ready

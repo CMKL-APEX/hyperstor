@@ -4396,7 +4396,7 @@ impl Shard {
     /// The device reads hold the caller's thread, and end before anything
     /// else can change the shard.
     pub fn read(&self, key: &ObjKey, off: u64, len: u64) -> Result<AlignedBuf, EngineError> {
-        let plan = self.plan_object(key, off, len)?;
+        let plan = self.plan_object(key, off, len, false)?;
         self.tree_error()?;
         self.read_through(plan)
     }
@@ -4410,12 +4410,33 @@ impl Shard {
         off: u64,
         len: u64,
     ) -> Result<ReadPlan, EngineError> {
-        let plan = self.plan_object(key, off, len)?;
+        let plan = self.plan_object(key, off, len, false)?;
         self.tree_error()?;
         self.track(plan)
     }
 
-    fn plan_object(&self, key: &ObjKey, off: u64, len: u64) -> Result<ReadPlan, EngineError> {
+    /// [`Shard::read_begin`], for a read whose buffer goes to the wire
+    /// as it is (a client's read): it is a payload buffer by name
+    /// ([`AlignedBuf::payload`]), a piece of the payload region where
+    /// the process has one.
+    pub fn read_payload_begin(
+        &mut self,
+        key: &ObjKey,
+        off: u64,
+        len: u64,
+    ) -> Result<ReadPlan, EngineError> {
+        let plan = self.plan_object(key, off, len, true)?;
+        self.tree_error()?;
+        self.track(plan)
+    }
+
+    fn plan_object(
+        &self,
+        key: &ObjKey,
+        off: u64,
+        len: u64,
+        payload: bool,
+    ) -> Result<ReadPlan, EngineError> {
         self.check()?;
         if !off.is_multiple_of(BLOCK as u64) || !len.is_multiple_of(BLOCK as u64) {
             return Err(EngineError::Unaligned);
@@ -4427,7 +4448,7 @@ impl Shard {
         let lb0 = off / BLOCK as u64;
         let locs = o.lookup_range(lb0, len / BLOCK as u64);
         Ok(
-            self.plan_read(off, len, |lb| match locs[(lb - lb0) as usize] {
+            self.plan_read(off, len, payload, |lb| match locs[(lb - lb0) as usize] {
                 Loc::Mapped { pblock, crc } => Some((pblock, crc)),
                 Loc::Hole => None,
             }),
@@ -4529,14 +4550,20 @@ impl Shard {
 
     /// Plans reading `[off, off + len)` with `locate` saying where each
     /// logical block is (physical block and CRC; none: a hole). Blocks
-    /// whose deferred write is still in memory are copied now.
+    /// whose deferred write is still in memory are copied now. With
+    /// `payload` the buffer is a payload buffer by name
+    /// ([`AlignedBuf::payload`]).
     fn plan_read(
         &self,
         off: u64,
         len: u64,
+        payload: bool,
         locate: impl Fn(u64) -> Option<(u64, u32)>,
     ) -> ReadPlan {
-        let mut out = AlignedBuf::zeroed(len as usize);
+        let mut out = match payload {
+            true => AlignedBuf::payload(len as usize),
+            false => AlignedBuf::zeroed(len as usize),
+        };
         let lb0 = off / BLOCK as u64;
         let n = len / BLOCK as u64;
         // (first logical block, first physical block, count) of each run
@@ -5043,7 +5070,7 @@ impl Shard {
         off: u64,
         len: u64,
     ) -> Result<AlignedBuf, EngineError> {
-        let plan = self.plan_layered(layers, off, len)?;
+        let plan = self.plan_layered(layers, off, len, false)?;
         self.read_through(plan)
     }
 
@@ -5054,11 +5081,29 @@ impl Shard {
         off: u64,
         len: u64,
     ) -> Result<ReadPlan, EngineError> {
-        let plan = self.plan_layered(layers, off, len)?;
+        let plan = self.plan_layered(layers, off, len, false)?;
         self.track(plan)
     }
 
-    fn plan_layered(&self, layers: &[ObjKey], off: u64, len: u64) -> Result<ReadPlan, EngineError> {
+    /// [`Shard::read_layered_begin`], into a payload buffer by name, as
+    /// [`Shard::read_payload_begin`].
+    pub fn read_layered_payload_begin(
+        &mut self,
+        layers: &[ObjKey],
+        off: u64,
+        len: u64,
+    ) -> Result<ReadPlan, EngineError> {
+        let plan = self.plan_layered(layers, off, len, true)?;
+        self.track(plan)
+    }
+
+    fn plan_layered(
+        &self,
+        layers: &[ObjKey],
+        off: u64,
+        len: u64,
+        payload: bool,
+    ) -> Result<ReadPlan, EngineError> {
         self.check()?;
         if !off.is_multiple_of(BLOCK as u64) || !len.is_multiple_of(BLOCK as u64) {
             return Err(EngineError::Unaligned);
@@ -5073,7 +5118,7 @@ impl Shard {
         if objs.is_empty() {
             return Err(EngineError::NotFound);
         }
-        Ok(self.plan_read(off, len, |lb| {
+        Ok(self.plan_read(off, len, payload, |lb| {
             objs.iter().find_map(|o| match o.lookup(lb) {
                 Loc::Mapped { pblock, crc } => Some((pblock, crc)),
                 Loc::Hole => None,

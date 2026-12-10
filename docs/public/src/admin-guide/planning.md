@@ -165,6 +165,15 @@ of TCP over IPoIB:
   they are next used; requests in flight are retried.
   `hyperstor_rdma_connections_total` on each node counts the sessions it
   served that moved.
+- A payload region (off by default) lets sessions on queue pairs move
+  large payloads from and into the buffers that hold them, with no copy
+  of the transport's own. Set `HS_PAYLOAD_ARENA_MB=512` (the region's
+  size in MiB, 16 or more) in the environment of each storage node and
+  client. Each reactor registers it with its InfiniBand device when it
+  starts, twice on a storage node, and says so in the log; the memory
+  is locked, so the locked-memory limit must allow it (the units
+  lift it). `hyperstor_rdma_copied_total` on a node counts the payloads
+  that still went through a copy.
 - RoCE isn't supported yet.
 
 Nodes ping each other on every endpoint. When a port fails, its
