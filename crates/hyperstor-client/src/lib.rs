@@ -1474,9 +1474,18 @@ impl Client {
                 })
             })
             .collect();
-        let mut out = vec![0u8; len as usize];
+        let mut parts = Vec::with_capacity(handles.len());
         for h in handles {
-            let (roff, p) = h.await?;
+            parts.push(h.await?);
+        }
+        // A read that came whole in one piece is returned as it came.
+        if let [(0, p)] = &mut parts[..]
+            && p.len() == len as usize
+        {
+            return Ok(std::mem::take(p));
+        }
+        let mut out = vec![0u8; len as usize];
+        for (roff, p) in parts {
             out[roff as usize..roff as usize + p.len()].copy_from_slice(&p);
         }
         Ok(out)
@@ -1586,10 +1595,21 @@ impl Client {
                 })
             })
             .collect();
+        let mut parts = Vec::with_capacity(handles.len());
+        for h in handles {
+            parts.push(h.await?);
+        }
+        // As a plain read: one that came whole in one piece is returned
+        // as it came.
+        if data
+            && let [(0, p, sources)] = &mut parts[..]
+            && p.len() == len as usize
+        {
+            return Ok((std::mem::take(p), std::mem::take(sources)));
+        }
         let mut out = vec![0u8; if data { len as usize } else { 0 }];
         let mut all = Vec::with_capacity((len / BLOCK) as usize);
-        for h in handles {
-            let (roff, p, sources) = h.await?;
+        for (roff, p, sources) in parts {
             if data {
                 out[roff as usize..roff as usize + p.len()].copy_from_slice(&p);
             }

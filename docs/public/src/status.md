@@ -160,6 +160,7 @@ covered by tests that run on every change.
 | CRC32C at hardware speed (`crc32c` 0.6.9): 41 µs per MiB, from 184 | Done |
 | CRC32C by the faster library for the CPU: `crc-fast` with AVX-512 VPCLMULQDQ or on Arm (about 2× on a 4 KiB block), `crc32c` elsewhere | Done |
 | The engine takes the CRCs that came with write data, checked on arrival, instead of computing them again | Done |
+| A read's answer carries the CRCs its blocks were checked against, plain and layered, in the buffer the device read into; a hole, a block still in memory and an object never written have theirs computed from the bytes sent | Done |
 | Writes in operation lists (S3 object data) carry the writer's CRCs to every copy's media, checked on arrival; plain writes to peers of the protocol before | Done |
 | Buffers not zeroed before they are overwritten: frames' receive buffers and the engine's aligned copies of write data | Done |
 | Write data received into a block-aligned buffer, shared with the frames to replicas, and written by the engine from it: no copy on the primary or its replicas | Done |

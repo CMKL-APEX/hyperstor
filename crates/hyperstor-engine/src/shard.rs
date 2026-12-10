@@ -993,6 +993,29 @@ impl ReadPlan {
         }
         Ok(buf)
     }
+
+    /// [`ReadPlan::finish`], with the CRC of each 4 KiB block of the
+    /// data, as an answer to a read carries them. A block read from the
+    /// device has the CRC it was just checked against, not one computed
+    /// again: whatever happens to the bytes from here on, the reader's
+    /// own check finds it. A hole's, or that of a block still in memory,
+    /// is computed here.
+    pub fn finish_crcs(self, buf: AlignedBuf) -> Result<(AlignedBuf, Vec<u32>), EngineError> {
+        let mut known: Vec<Option<u32>> = vec![None; buf.len() / BLOCK];
+        for &(lb, crc) in &self.crcs {
+            let i = (lb - self.lb0) as usize;
+            if crc32c(&buf[i * BLOCK..(i + 1) * BLOCK]) != crc {
+                return Err(EngineError::Checksum { lblock: lb });
+            }
+            known[i] = Some(crc);
+        }
+        let crcs = known
+            .iter()
+            .enumerate()
+            .map(|(i, c)| c.unwrap_or_else(|| crc32c(&buf[i * BLOCK..(i + 1) * BLOCK])))
+            .collect();
+        Ok((buf, crcs))
+    }
 }
 
 /// Whether `blk` starts like a shard superblock of either format: a device
@@ -6239,6 +6262,132 @@ mod tests {
             sh.dev.read(dev_off, &mut buf[at..at + len]).unwrap();
         }
         buf
+    }
+
+    /// A block whose deferred write is still in memory, waiting or being
+    /// written in place, has no device read to check: its CRC in a read's
+    /// answer is computed from the bytes the read copied, and is the one
+    /// the index holds for it, which a read finds once it is written.
+    #[test]
+    fn a_reads_crcs_cover_blocks_still_in_memory() {
+        let mut sh = small_shard(512);
+        sh.set_defer_max(DEFER_MAX);
+        let a = key(1);
+        let len = 6 * BLOCK as u64;
+        // Blocks 0 to 3 and 5 are on the device; 4 is a hole.
+        put(&mut sh, &a, 0, vec![1; 4 * BLOCK]);
+        put(&mut sh, &a, 5 * BLOCK as u64, vec![5; BLOCK]);
+        sh.apply_deferred().unwrap();
+        // A small overwrite of block 1 is deferred: it waits in memory.
+        put(&mut sh, &a, BLOCK as u64, vec![7; BLOCK]);
+        assert_eq!(sh.pending_blocks(), 1);
+        let mut want = vec![1u8; 4 * BLOCK];
+        want[BLOCK..2 * BLOCK].fill(7);
+        want.extend(vec![0u8; BLOCK]);
+        want.extend(vec![5u8; BLOCK]);
+        let stored = |sh: &Shard| -> Vec<u32> {
+            let o = sh.index.objects.get(&a).unwrap();
+            (0..6)
+                .map(|lb| match o.lookup(lb) {
+                    Loc::Mapped { crc, .. } => crc,
+                    Loc::Hole => crc32c(&[0u8; BLOCK]),
+                })
+                .collect()
+        };
+        let read = |sh: &mut Shard| {
+            let mut plan = sh.read_begin(&a, 0, len).unwrap();
+            let from_device: usize = plan.ios().iter().map(|io| io.2).sum();
+            let buf = complete(sh, &mut plan);
+            sh.read_end(&plan);
+            let (got, crcs) = plan.finish_crcs(buf).unwrap();
+            assert_eq!(got[..], want[..]);
+            let computed: Vec<u32> = got.chunks(BLOCK).map(crc32c).collect();
+            assert_eq!(crcs, computed);
+            assert_eq!(crcs, stored(sh));
+            from_device / BLOCK
+        };
+        // Waiting: block 1 comes from memory, four blocks from the device.
+        assert_eq!(read(&mut sh), 4);
+        // Being written in place: reads still find it in memory.
+        sh.stage_deferred();
+        assert_eq!(sh.pending_blocks(), 0);
+        assert_eq!(sh.applying.len(), 1);
+        assert_eq!(read(&mut sh), 4);
+        // Written: it is read from the device and checked as the others.
+        sh.write_staged().unwrap();
+        assert!(sh.applying.is_empty());
+        assert_eq!(read(&mut sh), 5);
+    }
+
+    /// A layered read's CRCs are those of its data too: each block's is
+    /// the one its own layer stores for it, and a block no layer holds
+    /// has that of zeros. A block that fails its layer's check fails the
+    /// read.
+    #[test]
+    fn a_layered_reads_crcs_are_those_of_its_data() {
+        let mut sh = small_shard(512);
+        sh.set_defer_max(0);
+        let (top, under) = (key(1), key(2));
+        // The lower layer holds blocks 0 to 3; the upper one block 1 and
+        // block 5; no layer holds block 4.
+        put(&mut sh, &under, 0, vec![1; 4 * BLOCK]);
+        put(&mut sh, &top, BLOCK as u64, vec![7; BLOCK]);
+        put(&mut sh, &top, 5 * BLOCK as u64, vec![5; BLOCK]);
+        let layers = [top.clone(), under.clone()];
+        let mut want = vec![1u8; 4 * BLOCK];
+        want[BLOCK..2 * BLOCK].fill(7);
+        want.extend(vec![0u8; BLOCK]);
+        want.extend(vec![5u8; BLOCK]);
+        let mut plan = sh.read_layered_begin(&layers, 0, 6 * BLOCK as u64).unwrap();
+        let buf = complete(&sh, &mut plan);
+        sh.read_end(&plan);
+        let (got, crcs) = plan.finish_crcs(buf).unwrap();
+        assert_eq!(got[..], want[..]);
+        let computed: Vec<u32> = got.chunks(BLOCK).map(crc32c).collect();
+        assert_eq!(crcs, computed);
+
+        // Block 1 is the upper layer's: damage to it is found by the
+        // upper layer's CRC, though the lower layer holds a block there.
+        let mut plan = sh.read_layered_begin(&layers, 0, 6 * BLOCK as u64).unwrap();
+        let mut buf = complete(&sh, &mut plan);
+        sh.read_end(&plan);
+        buf[BLOCK + 9] ^= 1;
+        assert!(matches!(
+            plan.finish_crcs(buf),
+            Err(EngineError::Checksum { lblock: 1 })
+        ));
+    }
+
+    /// A read's CRCs are those its blocks were checked against, and a
+    /// hole's computed: together, those of its data, block by block. A
+    /// block that fails its check fails the read all the same.
+    #[test]
+    fn a_reads_crcs_are_those_of_its_data() {
+        let mut sh = small_shard(512);
+        sh.set_defer_max(0);
+        let a = key(1);
+        // Blocks 0, 1, 4 and 5 are written; 2 and 3 are a hole.
+        let bytes = |m: usize| (0..2 * BLOCK).map(|i| (i % m) as u8).collect::<Vec<u8>>();
+        put(&mut sh, &a, 0, bytes(251));
+        put(&mut sh, &a, 4 * BLOCK as u64, bytes(241));
+        let mut plan = sh.read_begin(&a, 0, 6 * BLOCK as u64).unwrap();
+        let buf = complete(&sh, &mut plan);
+        sh.read_end(&plan);
+        let (got, crcs) = plan.finish_crcs(buf).unwrap();
+        assert_eq!(got[..2 * BLOCK], bytes(251)[..]);
+        assert!(got[2 * BLOCK..4 * BLOCK].iter().all(|b| *b == 0));
+        assert_eq!(got[4 * BLOCK..], bytes(241)[..]);
+        let computed: Vec<u32> = got.chunks(BLOCK).map(crc32c).collect();
+        assert_eq!(crcs, computed);
+
+        let mut plan = sh.read_begin(&a, 0, 6 * BLOCK as u64).unwrap();
+        let mut buf = complete(&sh, &mut plan);
+        sh.read_end(&plan);
+        buf[5 * BLOCK + 7] ^= 1;
+        assert!(matches!(
+            plan.finish_crcs(buf),
+            Err(EngineError::Checksum { lblock: 5 })
+        ));
     }
 
     /// D190: an extent freed while a read that may use it is in flight

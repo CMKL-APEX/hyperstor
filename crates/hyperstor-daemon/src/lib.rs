@@ -3369,7 +3369,7 @@ impl ShardState {
                         me.metrics.read_latency.observe(arrived.elapsed());
                         metrics::ShardMetrics::add(&me.metrics.reads, 1);
                         metrics::ShardMetrics::add(&me.metrics.read_bytes, p.len() as u64);
-                        let _ = tx.send(Frame::owned(req, &m, p));
+                        let _ = tx.send(Frame::shared(req, &m, &p));
                     });
                 }
                 // Cut off from the map service (test hook): its messages
@@ -3438,7 +3438,7 @@ impl ShardState {
                         me.metrics.read_latency.observe(arrived.elapsed());
                         metrics::ShardMetrics::add(&me.metrics.reads, 1);
                         metrics::ShardMetrics::add(&me.metrics.read_bytes, p.len() as u64);
-                        let _ = tx.send(Frame::owned(req, &m, p));
+                        let _ = tx.send(Frame::shared(req, &m, &p));
                     });
                 }
                 Msg::Sources {
@@ -3540,7 +3540,7 @@ impl ShardState {
                             Some(l) => me.read_at_as(to, key, l, off, len, true, false).await,
                             None => me.read_as(to, key, off, len, false).await,
                         };
-                        let _ = tx.send(Frame::owned(req, &m, p));
+                        let _ = tx.send(Frame::shared(req, &m, &p));
                     });
                 }
                 Msg::Fetch { to, key } => {
@@ -4210,7 +4210,8 @@ impl ShardState {
     }
 
     /// A read of a volume chunk at an epoch, through its versions and its
-    /// clone parents (D101).
+    /// clone parents (D101). As [`Self::read`], what was read is the
+    /// engine's buffer as it is.
     async fn read_at(
         &self,
         to: Target,
@@ -4219,7 +4220,7 @@ impl ShardState {
         off: u64,
         len: u64,
         data: bool,
-    ) -> (Msg, Vec<u8>) {
+    ) -> (Msg, IoBuf) {
         self.read_at_as(to, key, layers, off, len, data, true).await
     }
 
@@ -4235,17 +4236,20 @@ impl ShardState {
         len: u64,
         data: bool,
         primary: bool,
-    ) -> (Msg, Vec<u8>) {
+    ) -> (Msg, IoBuf) {
         if let Err(m) = self.read_len(len) {
-            return (m, Vec::new());
+            return (m, IoBuf::default());
         }
         let pg = match self.read_check(&to, primary).await {
             Ok(p) => p,
-            Err(m) => return (m, Vec::new()),
+            Err(m) => return (m, IoBuf::default()),
         };
         self.shard.idle().await;
         let Ok(keyed) = self.layer_keys(&to, &key, &layers) else {
-            return (err(Code::Invalid, &self.map(), "bad namespace"), Vec::new());
+            return (
+                err(Code::Invalid, &self.map(), "bad namespace"),
+                IoBuf::default(),
+            );
         };
         let keys: Vec<ObjKey> = keyed.iter().map(|(k, _)| k.clone()).collect();
         // Where each block comes from, for the client's cache (D102).
@@ -4263,21 +4267,28 @@ impl ShardState {
                     crcs: Vec::new(),
                     sources,
                 },
-                Vec::new(),
+                IoBuf::default(),
             );
         }
         let r = self
-            .device_read(ReadKind::Client, |sh| {
+            .device_read_crcs(ReadKind::Client, |sh| {
                 sh.read_layered_begin(&keys, off, len)
             })
             .await;
-        let data = match r {
-            Ok(b) => b.to_vec(),
-            Err(EngineError::NotFound) => vec![0; len as usize],
+        let (data, crcs) = match r {
+            // The engine's buffer as it is, and the CRCs its blocks were
+            // checked against, each one its layer's.
+            Ok((b, crcs)) => (IoBuf::from(b), crcs),
+            // No layer exists: reads as zeros.
+            Err(EngineError::NotFound) => {
+                let zeros = vec![0; len as usize];
+                let crcs = block_crcs(&zeros);
+                (zeros.into(), crcs)
+            }
             Err(EngineError::Checksum { lblock }) => {
                 return (
                     err(Code::Checksum, &self.map(), format!("block {lblock}")),
-                    Vec::new(),
+                    IoBuf::default(),
                 );
             }
             Err(e) if primary && timed_out(&e) => {
@@ -4288,22 +4299,17 @@ impl ShardState {
                     off,
                     len,
                 };
-                return self.read_elsewhere(&pg, m, &e).await;
+                let (m, p) = self.read_elsewhere(&pg, m, &e).await;
+                return (m, p.into());
             }
             Err(e) => {
                 if matches!(e, EngineError::Io(_) | EngineError::Poisoned) && !timed_out(&e) {
                     self.failed.set(true);
                 }
-                return (err(Code::Io, &self.map(), e.to_string()), Vec::new());
+                return (err(Code::Io, &self.map(), e.to_string()), IoBuf::default());
             }
         };
-        (
-            Msg::ReadAtOk {
-                crcs: block_crcs(&data),
-                sources,
-            },
-            data,
-        )
+        (Msg::ReadAtOk { crcs, sources }, data)
     }
 
     /// Deletes the versions of `key`'s name with epochs from `from` to
@@ -8251,7 +8257,9 @@ impl ShardState {
         (Msg::FetchPartOk { found: true, next }, encode_object(&obj))
     }
 
-    async fn read(&self, to: Target, key: WireKey, off: u64, len: u64) -> (Msg, Vec<u8>) {
+    /// What was read is the engine's buffer as it is: the frame that
+    /// answers shares it.
+    async fn read(&self, to: Target, key: WireKey, off: u64, len: u64) -> (Msg, IoBuf) {
         self.read_as(to, key, off, len, true).await
     }
 
@@ -8264,19 +8272,22 @@ impl ShardState {
         off: u64,
         len: u64,
         primary: bool,
-    ) -> (Msg, Vec<u8>) {
+    ) -> (Msg, IoBuf) {
         if let Err(m) = self.read_len(len) {
-            return (m, Vec::new());
+            return (m, IoBuf::default());
         }
         let pg = match self.read_check(&to, primary).await {
             Ok(p) => p,
-            Err(m) => return (m, Vec::new()),
+            Err(m) => return (m, IoBuf::default()),
         };
         let Ok(okey) = engine_key(&to, &key) else {
-            return (err(Code::Invalid, &self.map(), "bad namespace"), Vec::new());
+            return (
+                err(Code::Invalid, &self.map(), "bad namespace"),
+                IoBuf::default(),
+            );
         };
         let mut r = self
-            .device_read(ReadKind::Client, |sh| sh.read_begin(&okey, off, len))
+            .device_read_crcs(ReadKind::Client, |sh| sh.read_begin(&okey, off, len))
             .await;
         // A block that fails its checksum (09-replication.md §8.2): this copy
         // is replaced by a member's, and the read served from it.
@@ -8294,14 +8305,16 @@ impl ShardState {
                     .await
                 {
                     r = self
-                        .device_read(ReadKind::Client, |sh| sh.read_begin(&okey, off, len))
+                        .device_read_crcs(ReadKind::Client, |sh| sh.read_begin(&okey, off, len))
                         .await;
                     break;
                 }
             }
         }
-        let data = match r {
-            Ok(b) => b.to_vec(),
+        let (data, crcs) = match r {
+            // The engine's buffer as it is, and the CRCs its blocks were
+            // checked against.
+            Ok((b, crcs)) => (IoBuf::from(b), crcs),
             // A cache pool's miss is a miss: the caller recomputes (D45).
             Err(EngineError::NotFound)
                 if self.map().pools.get(&to.pool).map(|p| p.kind)
@@ -8309,15 +8322,19 @@ impl ShardState {
             {
                 return (
                     err(Code::NotFound, &self.map(), "not in the cache"),
-                    Vec::new(),
+                    IoBuf::default(),
                 );
             }
             // Never written: reads as zeros.
-            Err(EngineError::NotFound) => vec![0; len as usize],
+            Err(EngineError::NotFound) => {
+                let zeros = vec![0; len as usize];
+                let crcs = block_crcs(&zeros);
+                (zeros.into(), crcs)
+            }
             Err(EngineError::Checksum { lblock }) => {
                 return (
                     err(Code::Checksum, &self.map(), format!("block {lblock}")),
-                    Vec::new(),
+                    IoBuf::default(),
                 );
             }
             Err(e) if primary && timed_out(&e) => {
@@ -8328,21 +8345,17 @@ impl ShardState {
                     off,
                     len,
                 };
-                return self.read_elsewhere(&pg, m, &e).await;
+                let (m, p) = self.read_elsewhere(&pg, m, &e).await;
+                return (m, p.into());
             }
             Err(e) => {
                 if matches!(e, EngineError::Io(_) | EngineError::Poisoned) && !timed_out(&e) {
                     self.failed.set(true);
                 }
-                return (err(Code::Io, &self.map(), e.to_string()), Vec::new());
+                return (err(Code::Io, &self.map(), e.to_string()), IoBuf::default());
             }
         };
-        (
-            Msg::ReadOk {
-                crcs: block_crcs(&data),
-            },
-            data,
-        )
+        (Msg::ReadOk { crcs }, data)
     }
 
     /// A read's answer carries its data in one frame, so a read is at
@@ -8431,8 +8444,29 @@ impl ShardState {
     async fn device_read(
         &self,
         kind: ReadKind,
-        mut plan: impl FnMut(&mut hyperstor_engine::Shard) -> Result<ReadPlan, EngineError>,
+        plan: impl FnMut(&mut hyperstor_engine::Shard) -> Result<ReadPlan, EngineError>,
     ) -> Result<AlignedBuf, EngineError> {
+        self.device_read_as(kind, plan, ReadPlan::finish).await
+    }
+
+    /// [`Self::device_read`], with the CRC of each block of what was read
+    /// ([`ReadPlan::finish_crcs`]).
+    async fn device_read_crcs(
+        &self,
+        kind: ReadKind,
+        plan: impl FnMut(&mut hyperstor_engine::Shard) -> Result<ReadPlan, EngineError>,
+    ) -> Result<(AlignedBuf, Vec<u32>), EngineError> {
+        self.device_read_as(kind, plan, ReadPlan::finish_crcs).await
+    }
+
+    /// [`Self::device_read`], with `finish` making the result of the plan
+    /// and the buffer its reads landed in.
+    async fn device_read_as<T>(
+        &self,
+        kind: ReadKind,
+        mut plan: impl FnMut(&mut hyperstor_engine::Shard) -> Result<ReadPlan, EngineError>,
+        finish: impl FnOnce(ReadPlan, AlignedBuf) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
         let _slot = self.shard.read_slot(kind).await;
         // Planned without index reads (D462, #571 R3): the pages a plan
         // misses are read through the ring and it is planned again; a
@@ -8468,7 +8502,7 @@ impl ShardState {
         };
         let buf = plan.take_buf();
         if plan.ios().is_empty() {
-            return plan.finish(buf);
+            return finish(plan, buf);
         }
         let ios = plan.ios().to_vec();
         let delay = self
@@ -8511,7 +8545,7 @@ impl ShardState {
         match r {
             Ok(r) => {
                 self.read_timeouts.set(0);
-                plan.finish(r?)
+                finish(plan, r?)
             }
             Err(_) => {
                 metrics::ShardMetrics::add(&self.metrics.read_timeouts, 1);
