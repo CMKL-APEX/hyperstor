@@ -12763,6 +12763,19 @@ const HSFS_LAYOUT: hyperstor_fsmeta::Layout = hyperstor_fsmeta::Layout {
     stripe: 4,
 };
 
+/// Filesystem `id`'s record, named `name`, in no tenant.
+fn hsfs_info(id: u128, name: &str) -> hyperstor_fsmeta::FsInfo {
+    hyperstor_fsmeta::FsInfo {
+        id,
+        name: name.into(),
+        tenant: 0,
+        project: 0,
+        lineage: id,
+        created_ms: 0,
+        layout: HSFS_LAYOUT,
+    }
+}
+
 /// Splits filesystem table `t` so its operations cross ranges: the
 /// root's entries in two, and inodes apart from entries.
 async fn hsfs_split(cl: &Client, store: u64, t: &hyperstor_kv::Table) {
@@ -12780,7 +12793,8 @@ async fn hsfs_split(cl: &Client, store: u64, t: &hyperstor_kv::Table) {
 /// directory has one name, its parent pointer matches it, its link count
 /// counts its subdirectories, and the root is above it; other inodes'
 /// link counts count their names, and a file without one is an orphan;
-/// nothing else is left. Its inodes and entries.
+/// each open record is kept by inode and by session, for a session
+/// there is; nothing else is left. Its inodes and entries.
 #[allow(clippy::type_complexity)]
 async fn hsfs_consistent(
     s: &hyperstor_kv::Store,
@@ -12799,6 +12813,8 @@ async fn hsfs_consistent(
     let mut names = BTreeMap::new();
     let mut orphans = BTreeSet::new();
     let mut counter = 0;
+    // Open records by inode and by session, each as (inode, session).
+    let (mut sessions, mut opens, mut opened) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let mut from = Vec::new();
     loop {
         let scan = Scan {
@@ -12825,6 +12841,15 @@ async fn hsfs_consistent(
                     orphans.insert(keys::orphan_ino(&r.row).unwrap());
                 }
                 b'n' => counter = be(col(keys::COUNTER).unwrap()),
+                b's' => {
+                    sessions.insert(keys::session_id(&r.row).unwrap());
+                }
+                b'p' => {
+                    opens.insert((be(&r.row[1..]), keys::second(&r.row).unwrap()));
+                }
+                b'q' => {
+                    opened.insert((keys::second(&r.row).unwrap(), be(&r.row[1..])));
+                }
                 _ => panic!("a stray row {:?}", r.row),
             }
         }
@@ -12882,6 +12907,11 @@ async fn hsfs_consistent(
     for o in &orphans {
         assert_eq!(inodes[o].nlink, 0);
     }
+    // Each open is found both ways, and only for a session there is.
+    assert_eq!(opens, opened, "open records by inode and by session");
+    for (_, session) in &opens {
+        assert!(sessions.contains(session), "an open of no session");
+    }
     (inodes, names)
 }
 
@@ -12907,18 +12937,18 @@ fn hsfs_metadata_follows_posix_rules() {
         block_on(async move {
             let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
             let root = Creds::root();
-            let fs = Fs::make(&s, b"home", POOL, HSFS_LAYOUT, &root, 0o755)
+            let fs = Fs::make(&s, &hsfs_info(1, "home"), POOL, &root, 0o755)
                 .await
                 .unwrap();
             assert!(
-                s.table(&table_name(b"home"))
+                s.table(&table_name(1))
                     .await
                     .unwrap()
                     .unwrap()
                     .transactional
             );
             assert!(matches!(
-                Fs::make(&s, b"home", POOL, HSFS_LAYOUT, &root, 0o755).await,
+                Fs::make(&s, &hsfs_info(1, "home"), POOL, &root, 0o755).await,
                 Err(FsError::Kv(hyperstor_kv::KvError::TableExists(_)))
             ));
             let r = fs.getattr(ROOT).await.unwrap();
@@ -13314,10 +13344,285 @@ fn hsfs_metadata_follows_posix_rules() {
             assert_eq!(got, want);
 
             // Opened again, it hands out new inode numbers.
-            let again = Fs::open(&s, b"home").await.unwrap().unwrap();
+            let again = Fs::open(&s, 1).await.unwrap().unwrap();
             let (n, _) = again.create(&root, ROOT, b"later", 0o644).await.unwrap();
             assert!(n > many);
-            assert!(Fs::open(&s, b"none").await.unwrap().is_none());
+            assert!(Fs::open(&s, 2).await.unwrap().is_none());
+            hsfs_consistent(&s, fs.table()).await;
+
+            // Filesystems are listed by id with their records; only an
+            // empty one is deleted (D472, D474).
+            let other = Fs::make(&s, &hsfs_info(2, "scratch"), POOL, &root, 0o1777)
+                .await
+                .unwrap();
+            assert_eq!(other.getattr(ROOT).await.unwrap().perm, 0o1777);
+            assert_eq!(
+                Fs::list(&s).await.unwrap(),
+                vec![hsfs_info(1, "home"), hsfs_info(2, "scratch")]
+            );
+            assert!(other.holds_nothing().await.unwrap());
+            assert!(!again.holds_nothing().await.unwrap());
+            assert_eq!(again.destroy().await, e(Errno::NotEmpty));
+            other.mkdir(&root, ROOT, b"d", 0o755).await.unwrap();
+            other.rmdir(&root, ROOT, b"d").await.unwrap();
+            other.destroy().await.unwrap();
+            assert!(Fs::open(&s, 2).await.unwrap().is_none());
+            assert_eq!(Fs::list(&s).await.unwrap(), vec![hsfs_info(1, "home")]);
+        })
+    })
+    .join()
+    .unwrap();
+    drop(c);
+}
+
+/// A commit whose outcome the metadata library lost is settled before
+/// it answers (D473): an operation stopped after its prewrite runs again
+/// once its locks are undone, and one whose primary committed answers as
+/// committed, so neither answers `EEXIST` or `ENOENT` for its own change.
+#[test]
+fn hsfs_metadata_settles_lost_commits() {
+    use hyperstor_fsmeta::{Creds, Fs, Kind, ROOT};
+    use hyperstor_kv::Store;
+    use hyperstor_kv::txn::StopAfter;
+    const STORE: u64 = 18;
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    std::thread::spawn(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            let root = Creds::root();
+            let fs = Fs::make(&s, &hsfs_info(1, "lost"), POOL, &root, 0o755)
+                .await
+                .unwrap();
+            // Entries, inodes and orphans in ranges of their own, so each
+            // change below commits in two phases.
+            hsfs_split(s.client(), STORE, fs.table()).await;
+
+            // Stopped after its prewrite: undone, then made again.
+            fs.stop_next_commit(StopAfter::Prewrite);
+            let a = fs.mkdir(&root, ROOT, b"a", 0o755).await.unwrap();
+            // The primary committed, the answer lost: done once.
+            fs.stop_next_commit(StopAfter::Lost);
+            let b = fs.mkdir(&root, ROOT, b"b", 0o755).await.unwrap();
+            fs.stop_next_commit(StopAfter::Lost);
+            let (f, _) = fs.create(&root, a.0, b"f", 0o644).await.unwrap();
+            fs.stop_next_commit(StopAfter::Prewrite);
+            fs.link(&root, f, b.0, b"g").await.unwrap();
+            fs.stop_next_commit(StopAfter::Lost);
+            fs.unlink(&root, a.0, b"f").await.unwrap();
+            fs.stop_next_commit(StopAfter::Lost);
+            fs.rmdir(&root, ROOT, b"a").await.unwrap();
+
+            assert!(fs.lookup(&root, ROOT, b"a").await.is_err());
+            assert_eq!(fs.lookup(&root, ROOT, b"b").await.unwrap().0, b.0);
+            let g = fs.lookup(&root, b.0, b"g").await.unwrap();
+            assert_eq!((g.0, g.1.kind, g.1.nlink), (f, Kind::File, 1));
+            assert_eq!(fs.getattr(ROOT).await.unwrap().nlink, 3);
+            let (inodes, names) = hsfs_consistent(&s, fs.table()).await;
+            assert_eq!((inodes.len(), names.len()), (3, 2));
+        })
+    })
+    .join()
+    .unwrap();
+    drop(c);
+}
+
+/// Sessions and open files (F5, F7, F11): a file without links is kept
+/// while a live session has it open, and reclaimed once none has; writes
+/// are committed as a size that only grows under the data version they
+/// were made under; a read-only session opens nothing for writing; a
+/// session past its time is ended, refuses its client from then on and
+/// drops its opens; an open racing a reclaim never both succeed.
+#[test]
+fn hsfs_sessions_keep_open_files_and_end() {
+    use hyperstor_fsmeta::{Creds, Errno, Fs, FsError, ROOT, SetAttr, Time, Written, now_ms};
+    use hyperstor_kv::Store;
+    use std::time::Duration;
+    const STORE: u64 = 19;
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    fn e<T>(n: Errno) -> Result<T, FsError> {
+        Err(FsError::Errno(n))
+    }
+    std::thread::spawn(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            let root = Creds::root();
+            let user = Creds::user(1000, 1000);
+            let fs = Fs::make(&s, &hsfs_info(4, "open"), POOL, &root, 0o777)
+                .await
+                .unwrap();
+            hsfs_split(s.client(), STORE, fs.table()).await;
+            let long = Duration::from_secs(60);
+            let a = fs
+                .begin_session(1, 101, "host-a", false, long)
+                .await
+                .unwrap();
+            assert_eq!((a.client, a.host.as_str(), a.ended), (101, "host-a", false));
+            assert_eq!(
+                fs.begin_session(1, 102, "host-b", false, long).await,
+                e(Errno::Exist)
+            );
+            let ro = fs
+                .begin_session(3, 103, "host-c", true, long)
+                .await
+                .unwrap();
+
+            let (d, _) = fs.mkdir(&user, ROOT, b"d", 0o755).await.unwrap();
+            let (f, _) = fs.create(&user, d, b"f", 0o644).await.unwrap();
+            // Opens check the session, the kind and the mode bits.
+            assert_eq!(
+                fs.open_file(&user, 9, f, true, false).await,
+                e(Errno::Stale)
+            );
+            assert_eq!(
+                fs.open_file(&user, a.id, d, true, false).await,
+                e(Errno::IsDir)
+            );
+            assert_eq!(
+                fs.open_file(&user, ro.id, f, true, true).await,
+                e(Errno::RoFs)
+            );
+            let other = Creds::user(1001, 1001);
+            assert_eq!(
+                fs.open_file(&other, a.id, f, true, true).await,
+                e(Errno::Acces)
+            );
+            fs.open_file(&user, a.id, f, true, true).await.unwrap();
+            fs.open_file(&user, a.id, f, true, false).await.unwrap();
+            let b = fs
+                .begin_session(2, 102, "host-b", false, long)
+                .await
+                .unwrap();
+            fs.open_file(&other, b.id, f, true, false).await.unwrap();
+            fs.open_file(&other, ro.id, f, true, false).await.unwrap();
+
+            // Writes commit as a size that only grows (F5, §32.5).
+            let at = Time::now();
+            let w = |end, version| Written {
+                end,
+                version,
+                mtime: at,
+            };
+            assert_eq!(
+                fs.commit_written(a.id, f, &w(4096, 0)).await.unwrap().size,
+                4096
+            );
+            assert_eq!(
+                fs.commit_written(a.id, f, &w(100, 0)).await.unwrap().size,
+                4096
+            );
+            assert_eq!(
+                fs.commit_written(b.id, f, &w(8192, 0)).await,
+                e(Errno::Stale)
+            );
+            // A truncate moves the data version: writes made before it
+            // don't grow the file again.
+            let cut = SetAttr {
+                size: Some(10),
+                ..Default::default()
+            };
+            assert_eq!(fs.setattr(&user, f, &cut).await.unwrap().data_version, 1);
+            let stale = fs.commit_written(a.id, f, &w(8192, 0)).await.unwrap();
+            // The truncate's later time stays: times only move forward.
+            assert!(stale.size == 10 && stale.mtime > at, "{stale:?}");
+            assert_eq!(
+                fs.commit_written(a.id, f, &w(20, 1)).await.unwrap().size,
+                20
+            );
+            let closed = fs
+                .close_file(a.id, f, true, Some(&w(8192, 0)))
+                .await
+                .unwrap();
+            assert_eq!(closed.size, 20);
+            // Only a's open for reading is left: it commits no writes.
+            assert_eq!(fs.commit_written(a.id, f, &w(30, 1)).await, e(Errno::Stale));
+
+            // Unlinked while open: kept while any live session has it.
+            fs.unlink(&user, d, b"f").await.unwrap();
+            assert_eq!(fs.orphans(10).await.unwrap(), [f]);
+            assert!(!fs.reclaim(f).await.unwrap());
+            fs.close_file(a.id, f, false, None).await.unwrap();
+            assert_eq!(fs.close_file(a.id, f, false, None).await, e(Errno::Stale));
+            fs.close_file(ro.id, f, false, None).await.unwrap();
+            assert!(!fs.reclaim(f).await.unwrap(), "b has it open");
+            assert_eq!(fs.getattr(f).await.unwrap().size, 20);
+
+            // A sweep before b's time leaves it; one after ends it (the
+            // sweep's clock stands in for b's time passing). Ended, it
+            // is stale everywhere, holds nothing open, and drops its opens.
+            assert!(
+                fs.end_session(b.id, Some(now_ms()))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(fs.open_anywhere(f).await.unwrap());
+            let ended = fs
+                .end_session(b.id, Some(b.expires_ms + 1))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(ended.ended && ended.client == 102);
+            assert!(
+                fs.end_session(a.id, Some(now_ms()))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!fs.open_anywhere(f).await.unwrap());
+            assert_eq!(fs.renew_session(b.id, long).await, e(Errno::Stale));
+            assert_eq!(
+                fs.open_file(&other, b.id, f, true, false).await,
+                e(Errno::Stale)
+            );
+            assert_eq!(fs.close_file(b.id, f, false, None).await, e(Errno::Stale));
+            hsfs_consistent(&s, fs.table()).await;
+            assert_eq!(fs.drop_session(b.id).await.unwrap(), [f]);
+            assert!(fs.session(b.id).await.unwrap().is_none());
+            assert!(fs.reclaim(f).await.unwrap());
+            assert_eq!(fs.getattr(f).await, e(Errno::NoEnt));
+            assert!(fs.orphans(10).await.unwrap().is_empty());
+            let renewed = fs.renew_session(a.id, long).await.unwrap();
+            assert!(renewed.expires_ms >= a.expires_ms);
+
+            // An open racing a reclaim: one or the other.
+            for round in 0..12u64 {
+                let name = format!("g{round}");
+                let (g, _) = fs.create(&user, d, name.as_bytes(), 0o644).await.unwrap();
+                fs.unlink(&user, d, name.as_bytes()).await.unwrap();
+                let racers = [0u64, 1].map(|i| {
+                    spawn(async move {
+                        let s = Store::open(Client::connect(meta, 20 + i).await.unwrap(), STORE);
+                        let fs = Fs::open(&s, 4).await.unwrap().unwrap();
+                        match i {
+                            0 => fs
+                                .open_file(&Creds::user(1000, 1000), 1, g, true, false)
+                                .await
+                                .is_ok(),
+                            _ => fs.reclaim(g).await.unwrap(),
+                        }
+                    })
+                });
+                let mut won = Vec::new();
+                for r in racers {
+                    won.push(r.await);
+                }
+                assert!(!(won[0] && won[1]), "round {round}: opened and reclaimed");
+                if won[0] {
+                    assert_eq!(fs.getattr(g).await.unwrap().nlink, 0);
+                    fs.close_file(a.id, g, false, None).await.unwrap();
+                }
+                fs.reclaim(g).await.unwrap();
+                assert_eq!(fs.getattr(g).await, e(Errno::NoEnt));
+            }
+
+            // An unmount ends its session at once.
+            for id in [a.id, ro.id] {
+                assert!(fs.end_session(id, None).await.unwrap().unwrap().ended);
+                fs.drop_session(id).await.unwrap();
+            }
+            assert!(fs.sessions().await.unwrap().is_empty());
             hsfs_consistent(&s, fs.table()).await;
         })
     })
@@ -13572,10 +13877,16 @@ async fn hsfs_model_run(meta: SocketAddr, seed: u64) {
     const NAMES: [&[u8]; 4] = [b"a", b"b", b"c", b"d"];
     let mut rng = SmallRng::seed_from_u64(seed);
     let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
-    let name = format!("model{seed}").into_bytes();
-    let fs = Fs::make(&s, &name, POOL, HSFS_LAYOUT, &Creds::root(), 0o755)
-        .await
-        .unwrap();
+    let name = format!("model{seed}");
+    let fs = Fs::make(
+        &s,
+        &hsfs_info(100 + seed as u128, &name),
+        POOL,
+        &Creds::root(),
+        0o755,
+    )
+    .await
+    .unwrap();
     hsfs_split(s.client(), STORE, fs.table()).await;
     let root = Creds::root();
     let mut m = FsModel::new();
@@ -13794,7 +14105,7 @@ fn hsfs_metadata_stays_consistent_under_concurrent_clients() {
         block_on(async move {
             let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
             let root = Creds::root();
-            let fs = Fs::make(&s, b"busy", POOL, HSFS_LAYOUT, &root, 0o777)
+            let fs = Fs::make(&s, &hsfs_info(3, "busy"), POOL, &root, 0o777)
                 .await
                 .unwrap();
             hsfs_split(s.client(), STORE, fs.table()).await;
@@ -13814,7 +14125,7 @@ fn hsfs_metadata_stays_consistent_under_concurrent_clients() {
                 let moves = plan.map(|(from, name, into)| {
                     spawn(async move {
                         let s = Store::open(Client::connect(meta, 10 + into).await.unwrap(), STORE);
-                        let fs = Fs::open(&s, b"busy").await.unwrap().unwrap();
+                        let fs = Fs::open(&s, 3).await.unwrap().unwrap();
                         let flags = RenameFlags::default();
                         fs.rename(&Creds::root(), from, name, into, name, flags)
                             .await
@@ -13850,12 +14161,12 @@ fn hsfs_metadata_stays_consistent_under_concurrent_clients() {
                 let (r, _) = fs.mkdir(&root, ROOT, b"r", 0o777).await.unwrap();
                 let rm = spawn(async move {
                     let s = Store::open(Client::connect(meta, 30).await.unwrap(), STORE);
-                    let fs = Fs::open(&s, b"busy").await.unwrap().unwrap();
+                    let fs = Fs::open(&s, 3).await.unwrap().unwrap();
                     fs.rmdir(&Creds::root(), ROOT, b"r").await
                 });
                 let mk = spawn(async move {
                     let s = Store::open(Client::connect(meta, 31).await.unwrap(), STORE);
-                    let fs = Fs::open(&s, b"busy").await.unwrap().unwrap();
+                    let fs = Fs::open(&s, 3).await.unwrap().unwrap();
                     fs.create(&Creds::root(), r, b"f", 0o666).await.map(|_| ())
                 });
                 let (rm, mk) = (rm.await, mk.await);
@@ -13876,7 +14187,7 @@ fn hsfs_metadata_stays_consistent_under_concurrent_clients() {
                 .map(|w| {
                     spawn(async move {
                         let s = Store::open(Client::connect(meta, 20 + w).await.unwrap(), STORE);
-                        let fs = Fs::open(&s, b"busy").await.unwrap().unwrap();
+                        let fs = Fs::open(&s, 3).await.unwrap().unwrap();
                         let root = Creds::root();
                         let mut rng = SmallRng::seed_from_u64(w);
                         let names: [&[u8]; 3] = [b"x", b"y", b"z"];

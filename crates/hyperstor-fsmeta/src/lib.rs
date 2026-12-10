@@ -12,20 +12,26 @@
 //! moves a directory locks every ancestor of its target it reads (D425),
 //! so two renames can't make a cycle between them.
 //!
-//! The metadata server (`hyperstor-fsmeta`, H2b) holds the sessions,
-//! open files and capabilities; this library holds what they act on.
+//! Clients' sessions and the files they have open are rows of the same
+//! table ([`session`]); the metadata server (`hyperstor-fsmeta`, H2b)
+//! renews and ends them, blocklists the clients of those that end, and
+//! issues capabilities.
 
 pub mod attr;
 pub mod errno;
+pub mod info;
 pub mod keys;
 pub mod perm;
+pub mod session;
 
 pub use attr::{Attr, Kind, Layout, S_ISGID, S_ISUID, S_ISVTX, Time};
 pub use errno::{Errno, FsError, Result};
+pub use info::{FsInfo, table_id, table_name};
 pub use perm::Creds;
+pub use session::{Session, Written, now_ms};
 
 use attr::{MODE_BITS, decode_entry, encode_entry};
-use hyperstor_kv::txn::{MAX_VALUE, Txn};
+use hyperstor_kv::txn::{MAX_VALUE, StopAfter, Txn};
 use hyperstor_kv::{KvError, Scan, Store, Table};
 use hyperstor_reactor::time::sleep;
 use keys::*;
@@ -50,13 +56,6 @@ const ATTEMPTS: u32 = 500;
 /// Steps up from a directory to the root before its parents are taken
 /// for a loop, which a sound table never has.
 const DEPTH_MAX: usize = 1 << 16;
-
-/// Filesystem `name`'s table.
-pub fn table_name(name: &[u8]) -> Vec<u8> {
-    let mut t = b"fs/".to_vec();
-    t.extend_from_slice(name);
-    t
-}
 
 /// How a rename treats its target.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -108,9 +107,11 @@ pub struct DirEntry {
 pub struct Fs<'s> {
     store: &'s Store,
     table: Table,
-    layout: Layout,
+    info: FsInfo,
     /// The next inode number to hand out, and the end of its block.
     ids: Cell<(u64, u64)>,
+    /// Where the next commit stops short, for tests of D473.
+    stop: Cell<Option<StopAfter>>,
 }
 
 /// The inodes one attempt at an operation read and changed: each read
@@ -200,39 +201,39 @@ fn touch(at: Time) -> impl FnOnce(&mut Attr) {
 }
 
 impl<'s> Fs<'s> {
-    fn with(store: &'s Store, table: Table, layout: Layout) -> Fs<'s> {
+    fn with(store: &'s Store, table: Table, info: FsInfo) -> Fs<'s> {
         Fs {
             store,
             table,
-            layout,
+            info,
             ids: Cell::new((0, 0)),
+            stop: Cell::new(None),
         }
     }
 
-    /// Makes filesystem `name`, its table's ranges in `index_pool` and
-    /// its files' data as `layout` says; its root owned by `owner`, with
-    /// permissions `perm`.
+    /// Makes filesystem `info` (D472, D474): its table's ranges in
+    /// `index_pool`, its root directory owned by `owner` with permissions
+    /// `perm`. [`KvError::TableExists`] if its id is taken.
     pub async fn make(
         store: &'s Store,
-        name: &[u8],
+        info: &FsInfo,
         index_pool: u32,
-        layout: Layout,
         owner: &Creds,
         perm: u16,
     ) -> Result<Fs<'s>> {
         let t = store
             .create_transactional_table(
-                &table_name(name),
+                &table_name(info.id),
                 index_pool,
-                layout.pool,
-                &layout.encode(),
+                info.layout.pool,
+                &info.encode(),
             )
             .await?;
-        let fs = Fs::with(store, t, layout);
+        let fs = Fs::with(store, t, info.clone());
         let at = Time::now();
         fs.run(async |x| {
             let t = &fs.table;
-            let mut root = Attr::new(Kind::Dir, perm, owner.uid, owner.gid, at);
+            let mut root = Attr::new(Kind::Dir, perm & MODE_BITS, owner.uid, owner.gid, at);
             root.nlink = 2;
             root.parent = ROOT;
             x.put(t, &inode(ROOT), ATTR, &root.encode())?;
@@ -243,32 +244,94 @@ impl<'s> Fs<'s> {
         Ok(fs)
     }
 
-    /// Filesystem `name`, if it exists.
-    pub async fn open(store: &'s Store, name: &[u8]) -> Result<Option<Fs<'s>>> {
-        let Some(t) = store.table(&table_name(name)).await? else {
+    /// Filesystem `id`, if it exists.
+    pub async fn open(store: &'s Store, id: u128) -> Result<Option<Fs<'s>>> {
+        let Some(t) = store.table(&table_name(id)).await? else {
             return Ok(None);
         };
-        let layout = Layout::decode(&t.info)?;
-        Ok(Some(Fs::with(store, t, layout)))
+        let info = FsInfo::decode(&t.info)?;
+        Ok(Some(Fs::with(store, t, info)))
+    }
+
+    /// Every filesystem in `store`, by id.
+    pub async fn list(store: &Store) -> Result<Vec<FsInfo>> {
+        let mut out = Vec::new();
+        let mut from = info::TABLE_PREFIX.to_vec();
+        loop {
+            let page = store.tables(&from, 256).await?;
+            let more = page.len() == 256;
+            for t in &page {
+                if !t.name.starts_with(info::TABLE_PREFIX) {
+                    return Ok(out);
+                }
+                if table_id(&t.name).is_some() {
+                    out.push(FsInfo::decode(&t.info)?);
+                }
+            }
+            match page.last() {
+                Some(t) if more => {
+                    from = t.name.clone();
+                    from.push(0);
+                }
+                _ => return Ok(out),
+            }
+        }
+    }
+
+    /// Whether it holds nothing but its root: no entries, no file kept
+    /// for a session that has it open (F11), and no session.
+    pub async fn holds_nothing(&self) -> Result<bool> {
+        let x = self.store.begin().await?;
+        Ok(self.is_empty(&x, ROOT).await?
+            && self.orphans(1).await?.is_empty()
+            && self.sessions().await?.is_empty())
+    }
+
+    /// Deletes it if it holds nothing ([`Fs::holds_nothing`]), else
+    /// `ENOTEMPTY`. Its data (H2c) has none to remove then.
+    pub async fn destroy(self) -> Result<()> {
+        if !self.holds_nothing().await? {
+            return Err(Errno::NotEmpty.into());
+        }
+        self.store.delete_table(&self.table.name).await?;
+        Ok(())
+    }
+
+    /// Stops the next commit short at `at`, as a server that lost the
+    /// answer or its connection would see it (tests of D473).
+    #[doc(hidden)]
+    pub fn stop_next_commit(&self, at: StopAfter) {
+        self.stop.set(Some(at));
     }
 
     pub fn table(&self) -> &Table {
         &self.table
     }
 
+    pub fn info(&self) -> &FsInfo {
+        &self.info
+    }
+
     /// New files' layout.
     pub fn layout(&self) -> Layout {
-        self.layout
+        self.info.layout
     }
 
     /// Runs `f` in a transaction and commits it, from the start again
     /// while it conflicts. An error from `f` returns at once, with
-    /// nothing written.
+    /// nothing written. A commit whose outcome is lost is settled before
+    /// answering (D473): `f`'s answer if it committed, else `f` again.
     async fn run<T>(&self, mut f: impl AsyncFnMut(&mut Txn<'s>) -> Result<T>) -> Result<T> {
         for i in 0..ATTEMPTS {
             let mut x = self.store.begin().await?;
             let v = f(&mut x).await?;
+            if let Some(at) = self.stop.take() {
+                x.stop_after(at);
+            }
             let start = x.start();
+            let primary = x
+                .primary()
+                .map(|(t, row, column)| (t.clone(), row.to_vec(), column.to_vec()));
             match x.commit().await {
                 Ok(_) => return Ok(v),
                 Err(KvError::Conflict) => {
@@ -277,7 +340,21 @@ impl<'s> Fs<'s> {
                     let cap = 1u64 << i.min(6);
                     sleep(Duration::from_millis(start % cap)).await;
                 }
-                Err(e) => return Err(e.into()),
+                // Nothing was written: too slow to commit.
+                Err(KvError::TooLong) => {}
+                Err(e) => {
+                    let Some((t, row, column)) = primary else {
+                        return Err(e.into());
+                    };
+                    if self
+                        .store
+                        .outcome(&t, &row, &column, start)
+                        .await?
+                        .is_some()
+                    {
+                        return Ok(v);
+                    }
+                }
             }
         }
         Err(KvError::Exhausted(ATTEMPTS as usize, "conflicts on every attempt".into()).into())
@@ -521,7 +598,7 @@ impl<'s> Fs<'s> {
                         a.perm |= S_ISGID;
                     }
                 }
-                Kind::File => a.layout = Some(self.layout),
+                Kind::File => a.layout = Some(self.info.layout),
                 Kind::Char | Kind::Block => a.rdev = rdev,
                 Kind::Symlink => {
                     a.target = target.to_vec();
@@ -992,12 +1069,12 @@ impl<'s> Fs<'s> {
             .collect())
     }
 
-    /// Removes orphan `ino`, once no session has it open (the metadata
-    /// server's to know, H2b): whether it was one.
+    /// Removes orphan `ino` unless a live session has it open (F11):
+    /// whether it did. An open of it racing this conflicts with it.
     pub async fn reclaim(&self, ino: u64) -> Result<bool> {
         self.run(async |x| {
             let t = &self.table;
-            if x.get(t, &orphan(ino), ORPHAN).await?.is_none() {
+            if x.get(t, &orphan(ino), ORPHAN).await?.is_none() || self.is_open(x, ino).await? {
                 return Ok(false);
             }
             let mut w = Work::default();
@@ -1030,7 +1107,6 @@ mod tests {
         );
         assert!(check_name(&[b'a'; NAME_MAX]).is_ok());
         assert!(check_name("ünï".as_bytes()).is_ok());
-        assert_eq!(table_name(b"home"), b"fs/home");
     }
 
     #[test]

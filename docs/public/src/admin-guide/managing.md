@@ -653,8 +653,8 @@ to the read roles.
 
 ## Datasets and their properties
 
-A dataset is a volume or a bucket (and, once hsfs's filesystems are
-built, a filesystem), named `tenant/project/name`. Properties set on a
+A dataset is a volume, a filesystem or a bucket, named
+`tenant/project/name`. Properties set on a
 tenant apply to all its projects and datasets, those set on a project
 to its datasets, unless set below. `hsfs`, installed beside
 `hsctl`, takes the same commands in the order `zfs` users type
@@ -665,15 +665,25 @@ hsfs list acme                      # hsctl dataset list --under acme
 hsfs set pool=fast acme/ml          # hsctl dataset set --dataset acme/ml --property pool=fast
 hsfs get all acme/ml/train-disk     # each value and where it comes from
 hsfs inherit pool acme/ml           # back to the tenant's
+hsfs create acme/ml/home            # a filesystem, its layout inherited
+hsfs destroy acme/ml/home           # only while it holds nothing
 ```
 
+- **Filesystems** are made with `hsfs create` (`hsctl dataset create`)
+  in a tenant's project (`acme/-/name` for the tenant's default one).
+  Their files' layout is fixed when made: `-o pool=`, `-o chunk=` and
+  `-o stripe=`, or else the project's or tenant's `pool`, `chunk` and
+  `stripe`, else 4 MiB chunks over 16 placement groups. `hsfs destroy`
+  deletes one only while it holds nothing (`filesystem_not_empty`).
+  Mounting them comes with the metadata servers and the mount.
+
 - **Names** are unique in a project: a volume, clone, copy or bucket may
-  not take a name another volume or bucket of its project has
+  not take a name another dataset of its project has
   (`dataset_exists`; S3 answers `BucketAlreadyExists`). A copy named by none is `NAME-copy`; a volume
   back from the trash whose name was taken, `NAME-restored`. Volumes in
   no project (glidex's image volumes) are not checked. Two datasets
-  that shared a name before are listed as `name@<volume id>` and
-  `name@bucket`, and addressed that way, until one is renamed. Several
+  that shared a name before are listed as `name@<volume id>`,
+  `name@<filesystem id>` and `name@bucket`, and addressed that way, until one is renamed. Several
   creates of one name at once make one dataset; the others are refused.
   A create that stops halfway (its member restarting) holds its name
   for up to 10 minutes. Upgrade every map service member before relying
@@ -690,8 +700,8 @@ hsfs inherit pool acme/ml           # back to the tenant's
   snapshots can still be taken and deleted. On a bucket, its gateways
   refuse writes and deletes of objects (`AccessDenied`) and serve
   reads; the bucket itself can still be deleted.
-- **The others** (`quota`, `refquota`, `reservation`, `chunk`,
-  `stripe`, `compression`, `encryption`, `reads`, `weight`,
+- **`chunk` and `stripe`** act on filesystems made after they are set.
+- **The others** (`quota`, `refquota`, `reservation`, `compression`, `encryption`, `reads`, `weight`,
   `class`, `snapdir`, `nfs`, `s3`, `sync`) are kept and shown, marked
   *not enforced yet*: set a tenant's plan now, and each is applied as
   it is built.

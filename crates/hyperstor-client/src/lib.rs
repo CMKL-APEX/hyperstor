@@ -346,10 +346,11 @@ pub fn refuse_revoked(c: &Conn, addr: std::net::SocketAddr) -> RpcError {
 ///
 /// - Before the handshake: `Hello`, `Ping` and `StartTls`, and in mode
 ///   `allow` everything, as before authentication (a migration state).
-/// - `host`, `s3`, `admin` and `mgmt` certificates send clients'
-///   messages only. `mgmt` because a management client moves volume
-///   data with its own certificate today (`hsctl write-volume`,
-///   glidex's image import); see I451.
+/// - `host`, `s3`, `fsmeta`, `admin` and `mgmt` certificates send
+///   clients' messages only: a metadata server is a client of the
+///   key–value store and blocklists clients (D476). `mgmt` because a
+///   management client moves volume data with its own certificate today
+///   (`hsctl write-volume`, glidex's image import); see I451.
 /// - A `node` certificate sends those and nodes' messages, its reports
 ///   only as its own node: a report's node, or its device's node by
 ///   `map`, must be the certificate's.
@@ -382,7 +383,13 @@ pub fn may_send(
         Sender::Any => true,
         Sender::Client => matches!(
             who.role,
-            Role::Host | Role::S3 | Role::Admin | Role::Mgmt | Role::Node | Role::Meta
+            Role::Host
+                | Role::S3
+                | Role::Fsmeta
+                | Role::Admin
+                | Role::Mgmt
+                | Role::Node
+                | Role::Meta
         ),
         Sender::Node | Sender::NodeOrMeta => matches!(who.role, Role::Node | Role::Meta),
         Sender::Meta => who.role == Role::Meta,
@@ -1913,5 +1920,21 @@ mod tests {
     fn a_member_s_backoff_doubles_to_its_cap() {
         let waits: Vec<u64> = (1..=8).map(|f| member_backoff(f).as_secs()).collect();
         assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30, 30]);
+    }
+
+    /// A metadata server's certificate (D476) sends clients' messages,
+    /// such as a blocklist or a key–value read, and nothing of a node's.
+    #[test]
+    fn a_metadata_server_sends_clients_messages_only() {
+        let who = rpc::Identity {
+            cluster: "c".into(),
+            role: rpc::Role::Fsmeta,
+            id: "fs-1".into(),
+        };
+        let map = ClusterMap::new(1);
+        let ok = |m: &Msg| may_send(true, Some(&who), m, &map);
+        assert!(ok(&Msg::Blocklist { ids: vec![7] }).is_ok());
+        assert!(ok(&Msg::Timestamps { count: 1 }).is_ok());
+        assert!(ok(&Msg::Heartbeat { node: 1 }).is_err());
     }
 }

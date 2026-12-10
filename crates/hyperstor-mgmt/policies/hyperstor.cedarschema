@@ -203,6 +203,13 @@ namespace Hyperstor {
   action "DatasetService.InheritDatasetProperty" in [Action::"store"] appliesTo {
     principal: [User], resource: [Cluster], context: { "auth": Auth }
   };
+  // Filesystems, made and deleted empty (D474).
+  action "DatasetService.CreateFilesystem" in [Action::"store"] appliesTo {
+    principal: [User], resource: [Cluster], context: { "auth": Auth }
+  };
+  action "DatasetService.DeleteFilesystem" in [Action::"store"] appliesTo {
+    principal: [User], resource: [Cluster], context: { "auth": Auth }
+  };
   action "ClusterService.SetScrubSettings" in [Action::"store"] appliesTo {
     principal: [User], resource: [Cluster], context: { "auth": Auth }
   };

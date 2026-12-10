@@ -45,6 +45,10 @@ pub enum Role {
     /// An orchestrator such as glidex's scheduler: claims ports, and
     /// reads ports and its claims (26-networks.md §29.9, D205).
     Orchestrator,
+    /// An hsfs metadata server (`hyperstor-fsmeta`, D476): reads the
+    /// sealing keys, blocklists clients, heartbeats as a metadata server,
+    /// and calls storage nodes as a client.
+    Fsmeta,
 }
 
 impl Role {
@@ -58,6 +62,7 @@ impl Role {
             Role::S3 => "s3",
             Role::Metrics => "metrics",
             Role::Orchestrator => "orchestrator",
+            Role::Fsmeta => "fsmeta",
         }
     }
 
@@ -71,6 +76,7 @@ impl Role {
             "s3" => Role::S3,
             "metrics" => Role::Metrics,
             "orchestrator" => Role::Orchestrator,
+            "fsmeta" => Role::Fsmeta,
             _ => return None,
         })
     }
@@ -1369,12 +1375,15 @@ mod tests {
         assert!(!Role::Metrics.may_administer());
         assert_eq!(Role::parse("metrics"), Some(Role::Metrics));
         assert_eq!(Role::parse("orchestrator"), Some(Role::Orchestrator));
+        assert_eq!(Role::parse("fsmeta"), Some(Role::Fsmeta));
+        assert_eq!(Role::Fsmeta.as_str(), "fsmeta");
         for r in [
             Role::Node,
             Role::Meta,
             Role::Host,
             Role::S3,
             Role::Orchestrator,
+            Role::Fsmeta,
         ] {
             assert!(!r.may_administer());
         }

@@ -2249,3 +2249,18 @@ directory.
 | 405 | Its own binary (recommended); inside `hyperstord`; inside the map service's members | Its own binary | D469 |
 | 406 | Our own FUSE code, `/dev/fuse` and io_uring chosen at mount (recommended); io_uring only; the `fuser` crate | io_uring only | D470 |
 | 407 | Strict: every entry change rewrites the parent's inode (recommended); a `hyperstor-kv` assertion that a key or range is unchanged, first; coarse times, no guard | Strict | D471 |
+
+## hsfs H2b, the metadata servers (2026-12-09)
+
+After H2a, from its open points (01-implementation-notes.md I541): where
+filesystems' tables live and how a dataset names its table, and what a
+server does with a commit whose outcome it lost. Then, before building
+H2b: how a filesystem is made, and how clients find the servers.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 408 | A store of their own (store 3), each table `fs/<id>` by a random 128-bit id the name index records (recommended); beside S3's buckets in store 1; one store per filesystem; tables by name | Store 3, by id | D472 |
+| 409 | The server settles it with `Store::outcome` before answering (recommended); answer `EIO`; retry the operation | Settle it | D473 |
+| 410 | The map service, through the cluster API (recommended); a metadata server, the API forwarding; tests only until the mount | The map service | D474 |
+| 411 | Servers heartbeat to the map service, which lists the live ones in the cluster map (recommended); a registry in `hyperstor-kv`; addresses at mount | The cluster map | D475 |
+| 412 | (2026-12-10) What certificate the server runs with: a new `fsmeta` role, its own join tokens, allowed the sealing keys, blocklisting, heartbeats and the key–value store (recommended); a storage node's certificate on storage hosts | A role of its own | D476 |
