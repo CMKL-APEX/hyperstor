@@ -17,6 +17,7 @@ use hyperstor_map::ClusterMap;
 use hyperstor_proto::{Code, Msg, Target, VERSION, WireKey, block_crcs, verify_crcs};
 use hyperstor_reactor::spawn;
 use hyperstor_reactor::time::sleep;
+use rpc::stage::{self, Stage};
 use rpc::{Conn, RpcError};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1311,6 +1312,9 @@ impl Client {
         off: u64,
         data: Vec<u8>,
     ) -> Result<(), ClientError> {
+        // A large write is timed stage by stage, where stages are
+        // ([`stage`]).
+        let whole = stage::start(data.len());
         let pieces = self.pieces(pool, off, data.len() as u64)?;
         // Each piece is sent from `data` as it is when large (HS5b, I324).
         let data = hyperstor_codec::IoBuf::from(data);
@@ -1321,13 +1325,16 @@ impl Client {
                 let data = data.clone();
                 spawn(async move {
                     let range = roff as usize..(roff + n) as usize;
+                    let summing = stage::start(range.len());
                     let crcs = block_crcs(&data[range.clone()]);
+                    stage::add(Stage::ClientCrcs, summing);
                     let route = Route::Chunk {
                         lineage,
                         chunk,
                         branch,
                         epoch,
                     };
+                    let asked = stage::start(range.len());
                     let (msg, _) = me
                         .send_primary(
                             pool,
@@ -1344,7 +1351,10 @@ impl Client {
                         )
                         .await?;
                     match msg {
-                        Msg::WriteOk { .. } => Ok(()),
+                        Msg::WriteOk { .. } => {
+                            stage::add(Stage::ClientWriteAnswer, asked);
+                            Ok(())
+                        }
                         m => Err(ClientError::Rpc(RpcError::Protocol(format!(
                             "unexpected {m:?}"
                         )))),
@@ -1355,6 +1365,7 @@ impl Client {
         for h in handles {
             h.await?;
         }
+        stage::add(Stage::ClientWrite, whole);
         Ok(())
     }
 
@@ -1442,6 +1453,9 @@ impl Client {
         off: u64,
         len: u64,
     ) -> Result<Vec<u8>, ClientError> {
+        // A large read is timed stage by stage, where stages are
+        // ([`stage`]).
+        let whole = stage::start(len as usize);
         let pieces = self.pieces(pool, off, len)?;
         let handles: Vec<_> = pieces
             .into_iter()
@@ -1454,6 +1468,7 @@ impl Client {
                         branch: 0,
                         epoch: 0,
                     };
+                    let asked = stage::start(n as usize);
                     let (msg, payload) = me
                         .to_primary(pool, route, 0, &[], &|to, key| Msg::Read {
                             to,
@@ -1464,7 +1479,10 @@ impl Client {
                         .await?;
                     match msg {
                         Msg::ReadOk { crcs } => {
+                            stage::add(Stage::ClientAnswer, asked);
+                            let checking = stage::start(payload.len());
                             verify_crcs(&payload, &crcs).map_err(|_| ClientError::Checksum)?;
+                            stage::add(Stage::ClientVerify, checking);
                             Ok((roff, payload))
                         }
                         m => Err(ClientError::Rpc(RpcError::Protocol(format!(
@@ -1482,12 +1500,16 @@ impl Client {
         if let [(0, p)] = &mut parts[..]
             && p.len() == len as usize
         {
+            stage::add(Stage::ClientRead, whole);
             return Ok(std::mem::take(p));
         }
+        let copying = stage::start(len as usize);
         let mut out = vec![0u8; len as usize];
         for (roff, p) in parts {
             out[roff as usize..roff as usize + p.len()].copy_from_slice(&p);
         }
+        stage::add(Stage::ClientCopy, copying);
+        stage::add(Stage::ClientRead, whole);
         Ok(out)
     }
 
@@ -1548,6 +1570,9 @@ impl Client {
         len: u64,
         data: bool,
     ) -> Result<(Vec<u8>, Vec<(u32, u64)>), ClientError> {
+        // Timed as a plain read is ([`Self::read`]), when it reads data.
+        let large = move |n: u64| if data { n as usize } else { 0 };
+        let whole = stage::start(large(len));
         let pieces = self.pieces(pool, off, len)?;
         let layers: Rc<Vec<(u32, u64, u64)>> = Rc::new(layers.to_vec());
         let handles: Vec<_> = pieces
@@ -1561,6 +1586,7 @@ impl Client {
                         branch: 0,
                         epoch: 0,
                     };
+                    let asked = stage::start(large(n));
                     let (msg, payload) = me
                         .to_primary(pool, route, lease, &[], &|to, key| {
                             let layers = layers.to_vec();
@@ -1585,7 +1611,10 @@ impl Client {
                         .await?;
                     match msg {
                         Msg::ReadAtOk { crcs, sources } if sources.len() as u64 == n / BLOCK => {
+                            stage::add(Stage::ClientAnswer, asked);
+                            let checking = stage::start(payload.len());
                             verify_crcs(&payload, &crcs).map_err(|_| ClientError::Checksum)?;
+                            stage::add(Stage::ClientVerify, checking);
                             Ok((roff, payload, sources))
                         }
                         m => Err(ClientError::Rpc(RpcError::Protocol(format!(
@@ -1605,8 +1634,10 @@ impl Client {
             && let [(0, p, sources)] = &mut parts[..]
             && p.len() == len as usize
         {
+            stage::add(Stage::ClientRead, whole);
             return Ok((std::mem::take(p), std::mem::take(sources)));
         }
+        let copying = stage::start(large(len));
         let mut out = vec![0u8; if data { len as usize } else { 0 }];
         let mut all = Vec::with_capacity((len / BLOCK) as usize);
         for (roff, p, sources) in parts {
@@ -1615,6 +1646,8 @@ impl Client {
             }
             all.extend(sources);
         }
+        stage::add(Stage::ClientCopy, copying);
+        stage::add(Stage::ClientRead, whole);
         Ok((out, all))
     }
 

@@ -37,6 +37,7 @@ mod shard_cell;
 pub mod space;
 use shard_cell::ReadKind;
 
+use hyperstor_client::rpc::stage::{Spans, Stage};
 use hyperstor_client::rpc::{CALL_TIMEOUT, Conn, Frame, Link, Transport};
 use hyperstor_client::volume::{
     DELEGATES_ATTR, Holder, LEASE_ATTR, decode_delegates, decode_holder, encode_delegates,
@@ -3364,12 +3365,15 @@ impl ShardState {
                     let (pool, pg, vol) = (to.pool, to.pg, heat::volume_of(&key.name));
                     spawn(async move {
                         let arrived = std::time::Instant::now();
-                        let (m, p) = me.read(to, key, off, len).await;
+                        let spans = Spans::begin(len as usize);
+                        let (m, p) = me.read(to, key, off, len, &spans).await;
                         me.heat.request(pool, pg, vol, false, p.len() as u64);
                         me.metrics.read_latency.observe(arrived.elapsed());
                         metrics::ShardMetrics::add(&me.metrics.reads, 1);
                         metrics::ShardMetrics::add(&me.metrics.read_bytes, p.len() as u64);
-                        let _ = tx.send(Frame::shared(req, &m, &p));
+                        let f = Frame::shared(req, &m, &p);
+                        read_timed(spans, len, &p);
+                        let _ = tx.send(f);
                     });
                 }
                 // Cut off from the map service (test hook): its messages
@@ -3433,12 +3437,15 @@ impl ShardState {
                     let (pool, pg, vol) = (to.pool, to.pg, heat::volume_of(&key.name));
                     spawn(async move {
                         let arrived = std::time::Instant::now();
-                        let (m, p) = me.read_at(to, key, layers, off, len, true).await;
+                        let spans = Spans::begin(len as usize);
+                        let (m, p) = me.read_at(to, key, layers, off, len, true, &spans).await;
                         me.heat.request(pool, pg, vol, false, p.len() as u64);
                         me.metrics.read_latency.observe(arrived.elapsed());
                         metrics::ShardMetrics::add(&me.metrics.reads, 1);
                         metrics::ShardMetrics::add(&me.metrics.read_bytes, p.len() as u64);
-                        let _ = tx.send(Frame::shared(req, &m, &p));
+                        let f = Frame::shared(req, &m, &p);
+                        read_timed(spans, len, &p);
+                        let _ = tx.send(f);
                     });
                 }
                 Msg::Sources {
@@ -3448,7 +3455,9 @@ impl ShardState {
                     off,
                     len,
                 } => {
-                    let (m, p) = self.read_at(to, key, layers, off, len, false).await;
+                    let (m, p) = self
+                        .read_at(to, key, layers, off, len, false, &Spans::off())
+                        .await;
                     reply(&m, &p);
                 }
                 Msg::Versions { to, key } => {
@@ -3536,11 +3545,17 @@ impl ShardState {
                     // queued before it (D190).
                     let (me, tx, req) = (self.clone(), tx.clone(), h.req);
                     spawn(async move {
+                        let spans = Spans::begin(len as usize);
                         let (m, p) = match layers {
-                            Some(l) => me.read_at_as(to, key, l, off, len, true, false).await,
-                            None => me.read_as(to, key, off, len, false).await,
+                            Some(l) => {
+                                me.read_at_as(to, key, l, off, len, true, false, &spans)
+                                    .await
+                            }
+                            None => me.read_as(to, key, off, len, false, &spans).await,
                         };
-                        let _ = tx.send(Frame::shared(req, &m, &p));
+                        let f = Frame::shared(req, &m, &p);
+                        read_timed(spans, len, &p);
+                        let _ = tx.send(f);
                     });
                 }
                 Msg::Fetch { to, key } => {
@@ -3616,6 +3631,9 @@ impl ShardState {
         tx: Sender<Frame>,
     ) {
         let arrived = std::time::Instant::now();
+        // A large write is timed stage by stage, where stages are
+        // ([`Spans`]).
+        let spans = Spans::begin(data.len());
         // Every write is answered once: an error is counted here, success
         // is timed where it's answered.
         let counts = self.metrics.clone();
@@ -3629,9 +3647,11 @@ impl ShardState {
             Ok(p) => p,
             Err(m) => return send(m),
         };
+        spans.mark();
         if verify_crcs(&data, &crcs).is_err() {
             return send(err(Code::Checksum, &self.map(), "payload checksum"));
         }
+        spans.lap(Stage::NodeWriteVerify);
         let Ok(okey) = engine_key(&to, &key) else {
             return send(err(Code::Invalid, &self.map(), "bad namespace"));
         };
@@ -3691,6 +3711,7 @@ impl ShardState {
                 (*d, c.start_shared(&repl, &data))
             })
             .collect();
+        spans.mark();
         let local = self.enqueue(OpList {
             key: okey,
             ops: vec![Op::Write {
@@ -3715,12 +3736,26 @@ impl ShardState {
         let me2 = self.clone();
         spawn(async move {
             let r = local.await;
+            spans.lap(Stage::NodeWriteCommit);
             let m = me2.metrics.clone();
             let failed = me2.await_replicas(to, remote, deadline).await;
+            spans.lap(Stage::NodeWriteReplicas);
             let m2 = me2.clone();
             let _inflight = InflightGuard(me2, (to.pool, to.pg));
             let ok = r.is_ok() && failed.is_none();
             let failed_dev = m2.failed.get();
+            if ok {
+                // Counted before the answer goes: whoever gets it finds
+                // its stages counted.
+                spans.end(
+                    Stage::NodeWrite,
+                    &[
+                        Stage::NodeWriteVerify,
+                        Stage::NodeWriteCommit,
+                        Stage::NodeWriteReplicas,
+                    ],
+                );
+            }
             send(match (r, failed) {
                 (Ok(c), None) => Msg::WriteOk {
                     revision: c.revision,
@@ -4212,6 +4247,7 @@ impl ShardState {
     /// A read of a volume chunk at an epoch, through its versions and its
     /// clone parents (D101). As [`Self::read`], what was read is the
     /// engine's buffer as it is.
+    #[allow(clippy::too_many_arguments)]
     async fn read_at(
         &self,
         to: Target,
@@ -4220,8 +4256,10 @@ impl ShardState {
         off: u64,
         len: u64,
         data: bool,
+        spans: &Spans,
     ) -> (Msg, IoBuf) {
-        self.read_at_as(to, key, layers, off, len, data, true).await
+        self.read_at_as(to, key, layers, off, len, data, true, spans)
+            .await
     }
 
     /// [`Self::read_at`] by the primary, or by a member for the primary
@@ -4236,6 +4274,7 @@ impl ShardState {
         len: u64,
         data: bool,
         primary: bool,
+        spans: &Spans,
     ) -> (Msg, IoBuf) {
         if let Err(m) = self.read_len(len) {
             return (m, IoBuf::default());
@@ -4271,7 +4310,7 @@ impl ShardState {
             );
         }
         let r = self
-            .device_read_crcs(ReadKind::Client, |sh| {
+            .device_read_crcs(ReadKind::Client, spans, |sh| {
                 sh.read_layered_begin(&keys, off, len)
             })
             .await;
@@ -4283,6 +4322,7 @@ impl ShardState {
             Err(EngineError::NotFound) => {
                 let zeros = vec![0; len as usize];
                 let crcs = block_crcs(&zeros);
+                spans.lap(Stage::NodeFinish);
                 (zeros.into(), crcs)
             }
             Err(EngineError::Checksum { lblock }) => {
@@ -5476,18 +5516,23 @@ impl ShardState {
         data: IoBuf,
         tx: Sender<Frame>,
     ) {
+        // Timed stage by stage as a client's write is ([`Self::write`]).
+        let spans = Spans::begin(data.len());
         let send = move |m: Msg| {
             let _ = tx.send(Frame::new(req, &m, &[]));
         };
         if let Err(m) = self.check(&to, false).await {
             return send(m);
         }
+        spans.mark();
         if verify_crcs(&data, &crcs).is_err() {
             return send(err(Code::Checksum, &self.map(), "payload checksum"));
         }
+        spans.lap(Stage::NodeReplVerify);
         let Ok(okey) = engine_key(&to, &key) else {
             return send(err(Code::Invalid, &self.map(), "bad namespace"));
         };
+        spans.mark();
         let local = self.enqueue(OpList {
             key: okey,
             ops: vec![Op::Write {
@@ -5497,7 +5542,15 @@ impl ShardState {
             }],
         });
         spawn(async move {
-            send(match local.await {
+            let r = local.await;
+            spans.lap(Stage::NodeReplCommit);
+            if r.is_ok() {
+                spans.end(
+                    Stage::NodeRepl,
+                    &[Stage::NodeReplVerify, Stage::NodeReplCommit],
+                );
+            }
+            send(match r {
                 Ok(c) => Msg::ReplOk {
                     revision: c.revision,
                 },
@@ -8258,9 +8311,17 @@ impl ShardState {
     }
 
     /// What was read is the engine's buffer as it is: the frame that
-    /// answers shares it.
-    async fn read(&self, to: Target, key: WireKey, off: u64, len: u64) -> (Msg, IoBuf) {
-        self.read_as(to, key, off, len, true).await
+    /// answers shares it. `spans` adds up the read's stages
+    /// ([`read_timed`]).
+    async fn read(
+        &self,
+        to: Target,
+        key: WireKey,
+        off: u64,
+        len: u64,
+        spans: &Spans,
+    ) -> (Msg, IoBuf) {
+        self.read_as(to, key, off, len, true, spans).await
     }
 
     /// [`Self::read`] by the primary, or by a member for the primary
@@ -8272,6 +8333,7 @@ impl ShardState {
         off: u64,
         len: u64,
         primary: bool,
+        spans: &Spans,
     ) -> (Msg, IoBuf) {
         if let Err(m) = self.read_len(len) {
             return (m, IoBuf::default());
@@ -8287,7 +8349,7 @@ impl ShardState {
             );
         };
         let mut r = self
-            .device_read_crcs(ReadKind::Client, |sh| sh.read_begin(&okey, off, len))
+            .device_read_crcs(ReadKind::Client, spans, |sh| sh.read_begin(&okey, off, len))
             .await;
         // A block that fails its checksum (09-replication.md §8.2): this copy
         // is replaced by a member's, and the read served from it.
@@ -8305,7 +8367,9 @@ impl ShardState {
                     .await
                 {
                     r = self
-                        .device_read_crcs(ReadKind::Client, |sh| sh.read_begin(&okey, off, len))
+                        .device_read_crcs(ReadKind::Client, spans, |sh| {
+                            sh.read_begin(&okey, off, len)
+                        })
                         .await;
                     break;
                 }
@@ -8329,6 +8393,7 @@ impl ShardState {
             Err(EngineError::NotFound) => {
                 let zeros = vec![0; len as usize];
                 let crcs = block_crcs(&zeros);
+                spans.lap(Stage::NodeFinish);
                 (zeros.into(), crcs)
             }
             Err(EngineError::Checksum { lblock }) => {
@@ -8446,24 +8511,31 @@ impl ShardState {
         kind: ReadKind,
         plan: impl FnMut(&mut hyperstor_engine::Shard) -> Result<ReadPlan, EngineError>,
     ) -> Result<AlignedBuf, EngineError> {
-        self.device_read_as(kind, plan, ReadPlan::finish).await
+        self.device_read_as(kind, &Spans::off(), plan, ReadPlan::finish)
+            .await
     }
 
     /// [`Self::device_read`], with the CRC of each block of what was read
-    /// ([`ReadPlan::finish_crcs`]).
+    /// ([`ReadPlan::finish_crcs`]): a client's read, whose stages `spans`
+    /// adds up.
     async fn device_read_crcs(
         &self,
         kind: ReadKind,
+        spans: &Spans,
         plan: impl FnMut(&mut hyperstor_engine::Shard) -> Result<ReadPlan, EngineError>,
     ) -> Result<(AlignedBuf, Vec<u32>), EngineError> {
-        self.device_read_as(kind, plan, ReadPlan::finish_crcs).await
+        self.device_read_as(kind, spans, plan, ReadPlan::finish_crcs)
+            .await
     }
 
     /// [`Self::device_read`], with `finish` making the result of the plan
-    /// and the buffer its reads landed in.
+    /// and the buffer its reads landed in. `spans` gets the read's
+    /// stages as far as it comes: everything up to the plan, the
+    /// device's reads if there are any, and `finish`.
     async fn device_read_as<T>(
         &self,
         kind: ReadKind,
+        spans: &Spans,
         mut plan: impl FnMut(&mut hyperstor_engine::Shard) -> Result<ReadPlan, EngineError>,
         finish: impl FnOnce(ReadPlan, AlignedBuf) -> Result<T, EngineError>,
     ) -> Result<T, EngineError> {
@@ -8486,8 +8558,8 @@ impl ShardState {
                 }
             }
         }
-        let mut plan = match planned {
-            Some(p) => p?,
+        let plan = match planned {
+            Some(p) => p,
             None => {
                 let mut sh = self.shard.get_mut().await;
                 let before = sh.index_reads();
@@ -8497,12 +8569,18 @@ impl ShardState {
                     ReadKind::Background => IndexPath::Background,
                 };
                 self.index_note(path, before, sh.index_reads());
-                plan?
+                plan
             }
         };
+        spans.lap(Stage::NodePlan);
+        let mut plan = plan?;
         let buf = plan.take_buf();
         if plan.ios().is_empty() {
-            return finish(plan, buf);
+            // Holes and blocks still in memory: nothing is read from
+            // the device.
+            let done = finish(plan, buf);
+            spans.lap(Stage::NodeFinish);
+            return done;
         }
         let ios = plan.ios().to_vec();
         let delay = self
@@ -8535,6 +8613,7 @@ impl ShardState {
         self.heat.begin();
         let began = std::time::Instant::now();
         let r = hyperstor_reactor::time::timeout(limit, io).await;
+        spans.lap(Stage::NodeDevice);
         self.heat.end(
             hyperstor_proto::perf::Service::READ,
             began.elapsed(),
@@ -8545,7 +8624,9 @@ impl ShardState {
         match r {
             Ok(r) => {
                 self.read_timeouts.set(0);
-                finish(plan, r?)
+                let done = finish(plan, r?);
+                spans.lap(Stage::NodeFinish);
+                done
             }
             Err(_) => {
                 metrics::ShardMetrics::add(&self.metrics.read_timeouts, 1);
@@ -8617,6 +8698,18 @@ fn held_by(
 
 /// Whether a read was abandoned on the read timeout (D190), which alone
 /// doesn't fail the device.
+/// A client's read is answered: its stages are counted together if the
+/// answer carries what was asked for ([`Spans`]); a read that failed
+/// counts nothing.
+fn read_timed(spans: Spans, len: u64, payload: &IoBuf) {
+    if payload.len() as u64 == len {
+        spans.end(
+            Stage::NodeRead,
+            &[Stage::NodePlan, Stage::NodeDevice, Stage::NodeFinish],
+        );
+    }
+}
+
 fn timed_out(e: &EngineError) -> bool {
     matches!(e, EngineError::Io(io) if io.kind() == std::io::ErrorKind::TimedOut)
 }
