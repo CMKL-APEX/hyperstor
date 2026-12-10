@@ -12118,11 +12118,20 @@ fn encryption_is_refused_until_every_node_keeps_an_encrypted_session() {
     assert!(e.contains("set the mode to allow first"), "{e}");
     c.data_tls(DataTls::Allow).unwrap();
     c.older.set_no_ktls(1, true);
-    // Right after, the map in `allow` may not be published yet.
+    // Right after, the map in `allow` may not be published yet, or not
+    // reached every node; on a loaded host a node may answer slowly. Each
+    // is "try again", not a node blamed (#515).
     let t0 = std::time::Instant::now();
     let e = loop {
         let e = c.data_tls_encrypt(DataTls::Allow, Some(true)).unwrap_err();
-        if !e.contains("isn't published yet") {
+        if ![
+            "isn't published yet",
+            "haven't this map yet",
+            "didn't answer",
+        ]
+        .iter()
+        .any(|w| e.contains(w))
+        {
             break e;
         }
         assert!(t0.elapsed() < std::time::Duration::from_secs(20), "{e}");
