@@ -301,13 +301,13 @@ service OperationService {
 message CreateTokenRequest {
   // "node" (a storage host), "meta" (a map service member), "mgmt" (a
   // management client such as glidex's control plane, 04-decisions.md
-  // D122), "s3" (an S3 gateway, D233) or "metrics" (a scraper such as
-  // Prometheus, which may read the map service's /metrics and nothing
-  // else, D234).
+  // D122), "s3" (an S3 gateway, D233), "fsmeta" (an hsfs metadata
+  // server, D476) or "metrics" (a scraper such as Prometheus, which may
+  // read the map service's /metrics and nothing else, D234).
   string role = 1;
   // How long the token is valid; 0 means an hour. At most a week.
   uint32 ttl_seconds = 2 [json_name = "ttl_seconds"];
-  // "mgmt", "s3" and "metrics": the identity's name, which its
+  // "mgmt", "s3", "fsmeta" and "metrics": the identity's name, which its
   // certificate carries (hyperstor://<cluster>/<role>/<name>): 1-32 of
   // a-z, 0-9 and -.
   string name = 3;
@@ -365,7 +365,8 @@ message JoinRequest {
   uint32 member_id = 5 [json_name = "member_id"];
   repeated string member_ips = 6 [json_name = "member_ips"];
   // An S3 gateway: the addresses its certificate names, so it can serve
-  // HTTPS with it where the site brings none.
+  // HTTPS with it where the site brings none. A metadata server's too,
+  // where it answers TLS on the data path.
   repeated string gateway_ips = 7 [json_name = "gateway_ips"];
 }
 

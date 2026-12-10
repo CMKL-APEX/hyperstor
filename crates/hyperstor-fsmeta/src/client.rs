@@ -168,18 +168,27 @@ impl Mount {
                 root,
                 capability,
                 ..
-            } => Ok(Mount {
-                client,
-                fs,
-                readonly,
-                session,
-                info,
-                root,
-                ttl: Duration::from_millis(ttl_ms),
-                server: Cell::new(Some(at)),
-                capability: RefCell::new(capability),
-                gone: Cell::new(false),
-            }),
+            } => {
+                // Shown to every storage node (D363): pools that require
+                // capabilities serve the filesystem's chunks from then on.
+                if !capability.is_empty() {
+                    client
+                        .show_capability(info.lineage, 0, capability.clone())
+                        .await;
+                }
+                Ok(Mount {
+                    client,
+                    fs,
+                    readonly,
+                    session,
+                    info,
+                    root,
+                    ttl: Duration::from_millis(ttl_ms),
+                    server: Cell::new(Some(at)),
+                    capability: RefCell::new(capability),
+                    gone: Cell::new(false),
+                })
+            }
             a => Err(MountError::Unreachable(format!(
                 "{at} answered a mount with {a:?}"
             ))),
@@ -240,6 +249,9 @@ impl Mount {
         match self.call(&Creds::root(), Op::Renew).await {
             Ok(Answer::Renewed { capability, .. }) => {
                 if !capability.is_empty() {
+                    self.client
+                        .show_capability(self.info.lineage, 0, capability.clone())
+                        .await;
                     *self.capability.borrow_mut() = capability;
                 }
                 Ok(())
@@ -274,10 +286,12 @@ impl Mount {
         }
     }
 
-    /// Ends the session: the files only it held open go.
+    /// Ends the session: the files only it held open go, and new
+    /// connections show its capability no more.
     pub async fn unmount(&self) -> Result<(), Errno> {
         let r = self.call(&Creds::root(), Op::Unmount).await.map(|_| ());
         self.gone.set(true);
+        self.client.forget_capability(self.info.lineage, 0);
         r
     }
 }

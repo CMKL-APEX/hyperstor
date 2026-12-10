@@ -53,6 +53,15 @@
 //!   token of its own in a later run. The all-in-one cluster runs one and
 //!   sets the `default` placement to its pool once the map service
 //!   answers; `--no-s3` removes it.
+//! - `--fsmeta` adds `hyperstor-fsmeta`, an hsfs metadata server (29-hsfs.md
+//!   §32.4, D469, D476), listening on every address on `--fsmeta-port`
+//!   (8847, D477) and advertising `--address` (on a map service host, its
+//!   member's). Its `fsmeta` certificate is signed here on a map service
+//!   host (named `meta-N` after the member); elsewhere it comes from a join
+//!   with an `fsmeta` token (`hsctl token create --role fsmeta --name N`):
+//!   `install --join API --token-file F --role fsmeta --address IP` sets up
+//!   a host that only runs one, and a joined storage host takes `--fsmeta`
+//!   with a token of its own in a later run. `--no-fsmeta` removes it.
 //! - `uninstall` stops and removes the units and binaries; configuration
 //!   and data stay. It detaches `hyperstor-vhost`'s volumes first.
 //! - `root-backup --out FILE --passphrase-file F [--remove-key]` writes the
@@ -82,9 +91,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const USAGE: &str = "usage: hyperstor-install check|install|uninstall|root-backup|root-restore|format-device|convert-device [--all-in-one] [--cluster FILE] [--join API] [--token-file F] [--token T] [--address IP] [--reactors N] [--rack R] [--role R] [--node N] [--map ADDR] [--members LIST] [--member-id N] [--raft-port P] [--force] [--nodes N] [--size-gib G] [--data-dir DIR] [--api-port P] [--map-port P] [--node-port P] [--admin-port P] [--mgmt-port P] [--root DIR] [--no-start] [--json] [--out FILE] [--in FILE] [--passphrase-file F] [--remove-key] [--ui DIR] [--libblkid-deb DIR] [--mgmt-listen all|loopback] [--endpoints auto|off] [--client-networks auto|none|NAME,...] [--web-tls DIR] [--mgmt-hosts NAME,...] [--mgmt-proxy-ca FILE] [--mgmt-trusted-proxies CIDR,...] [--mgmt-proxy-only on|off] [--tailscale-cert] [--no-tailscale-cert] [--vhost] [--no-vhost] [--vhost-user NAME]... [--vhost-cpus auto|LIST] [--index-cache-mib auto|N] [--api-addresses IP,...] [--api IP:PORT,...] [--s3] [--no-s3] [--s3-port P] [--s3-tls DIR] [--s3-realm NAME] [--s3-domain NAME] [--device PATH]... [--device-address IP:PORT] [--remove-device ID]... [--path P] [--id D] [--force-format] [--index runs|tree]";
+const USAGE: &str = "usage: hyperstor-install check|install|uninstall|root-backup|root-restore|format-device|convert-device [--all-in-one] [--cluster FILE] [--join API] [--token-file F] [--token T] [--address IP] [--reactors N] [--rack R] [--role R] [--node N] [--map ADDR] [--members LIST] [--member-id N] [--raft-port P] [--force] [--nodes N] [--size-gib G] [--data-dir DIR] [--api-port P] [--map-port P] [--node-port P] [--admin-port P] [--mgmt-port P] [--root DIR] [--no-start] [--json] [--out FILE] [--in FILE] [--passphrase-file F] [--remove-key] [--ui DIR] [--libblkid-deb DIR] [--mgmt-listen all|loopback] [--endpoints auto|off] [--client-networks auto|none|NAME,...] [--web-tls DIR] [--mgmt-hosts NAME,...] [--mgmt-proxy-ca FILE] [--mgmt-trusted-proxies CIDR,...] [--mgmt-proxy-only on|off] [--tailscale-cert] [--no-tailscale-cert] [--vhost] [--no-vhost] [--vhost-user NAME]... [--vhost-cpus auto|LIST] [--index-cache-mib auto|N] [--api-addresses IP,...] [--api IP:PORT,...] [--s3] [--no-s3] [--s3-port P] [--s3-tls DIR] [--s3-realm NAME] [--s3-domain NAME] [--fsmeta] [--no-fsmeta] [--fsmeta-port P] [--device PATH]... [--device-address IP:PORT] [--remove-device ID]... [--path P] [--id D] [--force-format] [--index runs|tree]";
 
-const BINARIES: [&str; 8] = [
+const BINARIES: [&str; 9] = [
     "hyperstor-meta",
     "hyperstord",
     "hsctl",
@@ -93,6 +102,7 @@ const BINARIES: [&str; 8] = [
     "hyperstor-vhost",
     "hyperstor-smart",
     "hyperstor-s3",
+    "hyperstor-fsmeta",
 ];
 
 /// `hsfs`: a link to hsctl, which reads the name it is run by
@@ -221,6 +231,10 @@ struct Settings {
     /// The gateway's domains for virtual-hosted requests (D245),
     /// comma-separated; empty: path-style only.
     s3_domain: String,
+    /// Run `hyperstor-fsmeta` here (D476), besides the role.
+    fsmeta: bool,
+    /// Where it listens, on every address (D477).
+    fsmeta_port: u16,
     /// Block devices added to this host's nodes (D167, D168), as
     /// `ID@ADDR=PATH`, comma-separated; each becomes a `--shard`.
     devices: String,
@@ -273,6 +287,8 @@ impl Settings {
             s3_tls: String::new(),
             s3_realm: String::new(),
             s3_domain: String::new(),
+            fsmeta: false,
+            fsmeta_port: DEFAULT_FSMETA_PORT,
             devices: String::new(),
             removed_devices: String::new(),
         }
@@ -306,6 +322,11 @@ impl Settings {
     /// Whether this host runs `hyperstor-s3`.
     fn runs_s3(&self) -> bool {
         self.s3 || self.role == "s3"
+    }
+
+    /// Whether this host runs `hyperstor-fsmeta`.
+    fn runs_fsmeta(&self) -> bool {
+        self.fsmeta || self.role == "fsmeta"
     }
 
     fn vhost_users(&self) -> Vec<&str> {
@@ -363,6 +384,8 @@ impl Settings {
                 "s3_tls" => self.s3_tls = v.to_string(),
                 "s3_realm" => self.s3_realm = v.to_string(),
                 "s3_domain" => self.s3_domain = v.to_string(),
+                "fsmeta" => self.fsmeta = v == "true",
+                "fsmeta_port" => self.fsmeta_port = v.parse().unwrap_or(self.fsmeta_port),
                 "devices" => self.devices = v.to_string(),
                 "removed_devices" => self.removed_devices = v.to_string(),
                 _ => {}
@@ -466,6 +489,13 @@ impl Settings {
             format!(
                 "s3 = {}\ns3_port = {}\ns3_tls = {}\ns3_realm = {}\ns3_domain = {}\n",
                 self.s3, self.s3_port, self.s3_tls, self.s3_realm, self.s3_domain
+            )
+        } else {
+            String::new()
+        } + &if self.fsmeta || self.fsmeta_port != DEFAULT_FSMETA_PORT {
+            format!(
+                "fsmeta = {}\nfsmeta_port = {}\n",
+                self.fsmeta, self.fsmeta_port
             )
         } else {
             String::new()
@@ -580,6 +610,14 @@ fn main() {
                 given.insert("s3", "false".into());
                 continue;
             }
+            "--fsmeta" => {
+                given.insert("fsmeta", "true".into());
+                continue;
+            }
+            "--no-fsmeta" => {
+                given.insert("fsmeta", "false".into());
+                continue;
+            }
             "--vhost-user" => {
                 let u = val();
                 if !user_name_ok(&u) {
@@ -671,16 +709,19 @@ fn main() {
             "--s3-tls" => "s3_tls",
             "--s3-realm" => "s3_realm",
             "--s3-domain" => "s3_domain",
+            "--fsmeta-port" => "fsmeta_port",
             _ => usage(),
         };
         let v = val();
         let ok = match key {
             "nodes" => v.parse::<u32>().is_ok_and(|n| (1..=16).contains(&n)),
             "size_gib" => v.parse::<u64>().is_ok_and(|n| n >= 1),
-            "api_port" | "map_port" | "node_port" | "admin_port" | "mgmt_port" | "s3_port" => {
-                v.parse::<u16>().is_ok_and(|n| n > 0)
-            }
-            "role" => matches!(v.as_str(), "meta" | "storage" | "both" | "vhost" | "s3"),
+            "api_port" | "map_port" | "node_port" | "admin_port" | "mgmt_port" | "s3_port"
+            | "fsmeta_port" => v.parse::<u16>().is_ok_and(|n| n > 0),
+            "role" => matches!(
+                v.as_str(),
+                "meta" | "storage" | "both" | "vhost" | "s3" | "fsmeta"
+            ),
             "mgmt_listen" => matches!(v.as_str(), "all" | "loopback"),
             "mgmt_proxy_only" => matches!(v.as_str(), "on" | "off"),
             // Names, comma-separated (D277); empty: none beyond the host's.
@@ -858,12 +899,26 @@ fn main() {
                     && !root.join("etc/hyperstor/pki/s3.crt").exists()
                 {
                     if storage_joined && token.is_some() {
-                        join_gateway(&root, real, &mut s, token.as_deref());
+                        join_leaf(&root, real, &mut s, token.as_deref(), "s3");
                     } else {
                         eprintln!(
                             "hyperstor-install: the gateway needs an s3 token of its own: run again with --s3 --token-file F (hsctl token create --role s3 --name N)"
                         );
                         s.s3 = false;
+                    }
+                }
+                // Its metadata server likewise, with an fsmeta token.
+                if s.role == "storage"
+                    && s.runs_fsmeta()
+                    && !root.join("etc/hyperstor/pki/fsmeta.crt").exists()
+                {
+                    if storage_joined && token.is_some() && !s.runs_s3() {
+                        join_leaf(&root, real, &mut s, token.as_deref(), "fsmeta");
+                    } else {
+                        eprintln!(
+                            "hyperstor-install: the metadata server needs an fsmeta token of its own: run again with --fsmeta --token-file F (hsctl token create --role fsmeta --name N)"
+                        );
+                        s.fsmeta = false;
                     }
                 }
             }
@@ -1786,6 +1841,30 @@ PrivateTmp=yes
 WantedBy=multi-user.target
 ";
 
+const FSMETA_UNIT: &str = "\
+# Written by hyperstor-install. An hsfs metadata server (29-hsfs.md §32.4, D476).
+[Unit]
+Description=Hyperstor hsfs metadata server
+Documentation=https://github.com/CMKL-APEX/hyperstor
+After=network-online.target hyperstor-meta.service
+Wants=network-online.target
+
+[Service]
+User=hyperstor
+EnvironmentFile=/etc/hyperstor/fsmeta.env
+ExecStart=/usr/local/bin/hyperstor-fsmeta $HS_ARGS
+Restart=on-failure
+RestartSec=1
+LimitMEMLOCK=infinity
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+";
+
 const S3_UNIT: &str = "\
 # Written by hyperstor-install. The S3 gateway (14-s3.md §14.2, D233).
 [Unit]
@@ -1862,6 +1941,17 @@ struct Plan {
     cluster_key: bool,
     /// `hyperstor-s3`, if this host runs it (D233).
     s3: Option<S3Plan>,
+    /// `hyperstor-fsmeta`, if this host runs it (D476).
+    fsmeta: Option<FsmetaPlan>,
+}
+
+/// A metadata server's options (D476): the cluster API it fetches the
+/// sealing keys from, where it listens, and the address it advertises.
+#[derive(Debug, Clone, PartialEq)]
+struct FsmetaPlan {
+    api: String,
+    listen: String,
+    advertise: String,
 }
 
 /// A gateway's options (D233): the cluster API it reads keys from, the
@@ -1957,6 +2047,7 @@ fn plan(root: &Path, s: &Settings, cluster_file: Option<String>) -> Plan {
         fail("--vhost needs the map service's addresses: --map ADDR[,ADDR...]");
     }
     p.s3 = s.runs_s3().then(|| s3_plan(s, &p));
+    p.fsmeta = s.runs_fsmeta().then(|| fsmeta_plan(s, &p));
     p
 }
 
@@ -2002,6 +2093,59 @@ fn s3_plan(s: &Settings, p: &Plan) -> S3Plan {
         realm: s.s3_realm.clone(),
         domain: s.s3_domain.clone(),
     }
+}
+
+/// The metadata server's options (D476): the cluster API as the
+/// gateway's; it advertises `--address`, else the member's own map
+/// service address (loopback for the trial).
+fn fsmeta_plan(s: &Settings, p: &Plan) -> FsmetaPlan {
+    let api = if p.meta.is_some() {
+        p.api.clone()
+    } else {
+        s.join.clone()
+    };
+    if api.is_empty() || p.map.is_empty() {
+        fail(
+            "--fsmeta needs the cluster API: run it on a map service host, or on one joined with --join API",
+        );
+    }
+    let ip = if !s.address.is_empty() {
+        s.address
+            .parse::<std::net::IpAddr>()
+            .unwrap_or_else(|_| fail(&format!("--address {}: not an address", s.address)))
+    } else if let Some(m) = p.members.iter().find(|m| Some(m.id) == p.member_id) {
+        m.map.ip()
+    } else if let Some(a) = p
+        .map
+        .split(',')
+        .find_map(|a| a.parse::<std::net::SocketAddr>().ok())
+    {
+        a.ip()
+    } else {
+        fail("--fsmeta needs --address IP: where clients reach the metadata server")
+    };
+    FsmetaPlan {
+        api,
+        listen: format!("0.0.0.0:{}", s.fsmeta_port),
+        advertise: std::net::SocketAddr::new(ip, s.fsmeta_port).to_string(),
+    }
+}
+
+/// A host that only runs a metadata server (D476), joined with an
+/// `fsmeta` token: the map service's addresses came with its join.
+fn fsmeta_only_plan(s: &Settings) -> Plan {
+    if s.join.is_empty() {
+        fail(
+            "--role fsmeta needs --join API and an fsmeta token (hsctl token create --role fsmeta --name N)",
+        );
+    }
+    if s.map.is_empty() {
+        fail("this host's join left no map service addresses: join again with a new fsmeta token");
+    }
+    let mut p = vhost_only_plan(s);
+    p.vhost = None;
+    p.s3 = None;
+    p
 }
 
 /// A host that only runs an S3 gateway (D233), joined with an `s3` token:
@@ -2183,6 +2327,7 @@ fn vhost_only_plan(s: &Settings) -> Plan {
         vhost: None,
         cluster_key: false,
         s3: None,
+        fsmeta: None,
     }
 }
 
@@ -2235,6 +2380,7 @@ fn role_plan(root: &Path, s: &Settings, cluster_file: Option<String>) -> Plan {
             vhost: None,
             cluster_key: false,
             s3: None,
+            fsmeta: None,
             ui: false,
             tailscale: false,
             api: format!("127.0.0.1:{}", s.api_port),
@@ -2274,6 +2420,9 @@ fn role_plan(root: &Path, s: &Settings, cluster_file: Option<String>) -> Plan {
     }
     if s.role == "s3" {
         return s3_only_plan(s);
+    }
+    if s.role == "fsmeta" {
+        return fsmeta_only_plan(s);
     }
     if !s.join.is_empty() && s.role == "storage" {
         return joined_storage_plan(s);
@@ -2414,6 +2563,7 @@ fn role_plan(root: &Path, s: &Settings, cluster_file: Option<String>) -> Plan {
         vhost: None,
         cluster_key: false,
         s3: None,
+        fsmeta: None,
         ui: false,
         tailscale: false,
         api,
@@ -2452,6 +2602,7 @@ fn joined_storage_plan(s: &Settings) -> Plan {
         vhost: None,
         cluster_key: false,
         s3: None,
+        fsmeta: None,
         ui: false,
         tailscale: false,
         api: String::new(),
@@ -2484,8 +2635,9 @@ fn joined_storage_plan(s: &Settings) -> Plan {
 /// service's addresses in `s`; returns the cluster file for a map service
 /// member.
 fn join(root: &Path, real: bool, s: &mut Settings, token: Option<&str>) -> Option<String> {
-    if s.role == "s3" {
-        join_gateway(root, real, s, token);
+    if s.role == "s3" || s.role == "fsmeta" {
+        let role = s.role.clone();
+        join_leaf(root, real, s, token, &role);
         return None;
     }
     if s.role == "vhost" {
@@ -2914,6 +3066,11 @@ fn demote_host(root: &Path, real: bool, s: &mut Settings, force: bool, given_joi
     }
     if s.runs_s3() {
         fail("this host's S3 gateway runs on its member certificate: remove it first (--no-s3)");
+    }
+    if s.runs_fsmeta() {
+        fail(
+            "this host's metadata server has its certificate from this member: remove it first (--no-fsmeta)",
+        );
     }
     let id = s
         .member_id
@@ -3500,23 +3657,31 @@ fn join_host(root: &Path, real: bool, s: &mut Settings, token: Option<&str>) {
     );
 }
 
-/// An S3 gateway's identity (D233), on a host without the map service:
-/// joined with an `s3` token the first time, its certificate naming
+/// An S3 gateway's identity (D233) or a metadata server's (D476), `kind`
+/// `s3` or `fsmeta`, on a host without the map service: joined with a
+/// token of that role the first time, its certificate naming
 /// `--address`; renewed by later runs.
-fn join_gateway(root: &Path, real: bool, s: &mut Settings, token: Option<&str>) {
+fn join_leaf(root: &Path, real: bool, s: &mut Settings, token: Option<&str>, kind: &str) {
     let dir = under(root, "/etc/hyperstor/pki");
-    if dir.join("s3.crt").exists() {
+    if dir.join(format!("{kind}.crt")).exists() {
         return;
     }
+    let (what, role) = match kind {
+        "s3" => ("gateway", hyperstor_pki::Role::S3),
+        _ => ("metadata server", hyperstor_pki::Role::Fsmeta),
+    };
     let token = token.unwrap_or_else(|| {
-        fail("the gateway needs an s3 token: --token-file F (from hsctl token create --role s3 --name N)")
+        fail(&format!(
+            "the {what} needs an {kind} token: --token-file F (from hsctl token create --role {kind} --name N)"
+        ))
     });
     let (pin, _) = hyperstor_meta::api::parse_token(token)
         .unwrap_or_else(|| fail("the token isn't a hyperstor join token (hsj1-…)"));
-    let ip: std::net::IpAddr = s
-        .address
-        .parse()
-        .unwrap_or_else(|_| fail("--address IP is needed: where clients reach the gateway"));
+    let ip: std::net::IpAddr = s.address.parse().unwrap_or_else(|_| {
+        fail(&format!(
+            "--address IP is needed: where clients reach the {what}"
+        ))
+    });
     let (key, csr) = hyperstor_pki::new_request().unwrap_or_else(|e| fail(&format!("key: {e}")));
     let req = hyperstor_api::JoinRequest {
         token: token.trim().to_string(),
@@ -3532,8 +3697,10 @@ fn join_gateway(root: &Path, real: bool, s: &mut Settings, token: Option<&str>) 
             .map(|r| r.into_owned())
     })
     .unwrap_or_else(|e| fail(&format!("join through {}: {e}", s.join)));
-    if hyperstor_pki::identity_in(&r.certificate).map(|i| i.role) != Some(hyperstor_pki::Role::S3) {
-        fail("the token isn't an s3 token: make one with hsctl token create --role s3 --name N");
+    if hyperstor_pki::identity_in(&r.certificate).map(|i| i.role) != Some(role) {
+        fail(&format!(
+            "the token isn't an {kind} token: make one with hsctl token create --role {kind} --name N"
+        ));
     }
     if real {
         service_user(s);
@@ -3542,16 +3709,17 @@ fn join_gateway(root: &Path, real: bool, s: &mut Settings, token: Option<&str>) 
         converge(&dir.join(name), content.as_bytes(), mode);
     };
     write("root.crt", &r.root, 0o644);
-    write("s3.key", &key, 0o640);
-    write("s3.crt", &r.certificate, 0o644);
-    if real && !run("chgrp", &["hyperstor", "/etc/hyperstor/pki/s3.key"]) {
-        fail("chgrp hyperstor /etc/hyperstor/pki/s3.key failed");
+    write(&format!("{kind}.key"), &key, 0o640);
+    write(&format!("{kind}.crt"), &r.certificate, 0o644);
+    let k = format!("/etc/hyperstor/pki/{kind}.key");
+    if real && !run("chgrp", &["hyperstor", &k]) {
+        fail(&format!("chgrp hyperstor {k} failed"));
     }
     if s.map.is_empty() {
         s.map = r.map_addresses.clone();
     }
     println!(
-        "Joined cluster {} through {} as gateway {}.",
+        "Joined cluster {} through {} as {what} {}.",
         r.cluster_id, s.join, r.identity
     );
 }
@@ -4072,6 +4240,23 @@ fn files(s: &Settings, p: &Plan) -> Vec<(String, String, u32)> {
             ),
         ]);
     }
+    if let Some(f) = &p.fsmeta {
+        out.extend([
+            (
+                "/etc/hyperstor/fsmeta.env".to_string(),
+                format!(
+                    "HS_ARGS=--meta {} --api {} --identity /etc/hyperstor/pki --listen {} --advertise {}\n",
+                    p.map, f.api, f.listen, f.advertise
+                ),
+                0o644,
+            ),
+            (
+                "/etc/systemd/system/hyperstor-fsmeta.service".to_string(),
+                FSMETA_UNIT.to_string(),
+                0o644,
+            ),
+        ]);
+    }
     for node in &p.nodes {
         let n = node.n;
         let shards: Vec<String> = node
@@ -4424,6 +4609,7 @@ fn unit_binary(unit: &str) -> Option<&'static str> {
         "hyperstor-mgmt.service" => "hyperstor-mgmt",
         "hyperstor-authd.socket" | "hyperstor-authd.service" => "hyperstor-authd",
         "hyperstor-s3.service" => "hyperstor-s3",
+        "hyperstor-fsmeta.service" => "hyperstor-fsmeta",
         "hyperstor-vhost.service" => "hyperstor-vhost",
         _ => return None,
     })
@@ -4489,6 +4675,11 @@ fn units(p: &Plan) -> Vec<String> {
         )
         .chain(p.s3.iter().map(|_| "hyperstor-s3.service".to_string()))
         .chain(
+            p.fsmeta
+                .iter()
+                .map(|_| "hyperstor-fsmeta.service".to_string()),
+        )
+        .chain(
             p.vhost
                 .iter()
                 .map(|_| "hyperstor-vhost.service".to_string()),
@@ -4534,17 +4725,25 @@ fn remove_vhost(root: &Path, real: bool) -> Vec<String> {
 /// Stops and removes `hyperstor-s3` (`--no-s3`, uninstall); its
 /// certificate stays, as other certificates do.
 fn remove_s3(root: &Path, real: bool) -> Vec<String> {
-    let unit = "/etc/systemd/system/hyperstor-s3.service";
-    if !under(root, unit).exists() {
+    remove_service(root, real, "s3")
+}
+
+/// Stops and removes `hyperstor-NAME` and its `NAME.env`.
+fn remove_service(root: &Path, real: bool, name: &str) -> Vec<String> {
+    let unit = format!("/etc/systemd/system/hyperstor-{name}.service");
+    if !under(root, &unit).exists() {
         return Vec::new();
     }
     if real {
-        let _ = run("systemctl", &["disable", "--now", "hyperstor-s3.service"]);
+        let _ = run(
+            "systemctl",
+            &["disable", "--now", &format!("hyperstor-{name}.service")],
+        );
     }
     let mut removed = Vec::new();
-    for f in [unit, "/etc/hyperstor/s3.env"] {
-        if fs::remove_file(under(root, f)).is_ok() {
-            removed.push(f.to_string());
+    for f in [unit, format!("/etc/hyperstor/{name}.env")] {
+        if fs::remove_file(under(root, &f)).is_ok() {
+            removed.push(f);
         }
     }
     removed
@@ -4617,6 +4816,8 @@ const UI_DIR: &str = "/usr/local/share/hyperstor/ui";
 /// below the map service's 8849, since the all-in-one's ports per node
 /// (metrics from 8853, storage from 9100) grow upward.
 const DEFAULT_S3_PORT: u16 = 8848;
+/// The metadata servers' port (D477).
+const DEFAULT_FSMETA_PORT: u16 = 8847;
 
 /// Where a promoted host's member talks Raft (D288), as the pilot's and
 /// the installation guide's members do.
@@ -4932,15 +5133,21 @@ fn install(
             &p.server_ips,
             web.as_ref(),
             s3_names.as_ref(),
+            p.fsmeta.is_some(),
             &peers,
             &p.nodes.iter().map(|n| n.n).collect::<Vec<u32>>(),
             &client_host_name(),
             &mut changed,
         ));
         p.cluster_key = under(root, "/etc/hyperstor/pki/cluster.key").exists();
-    } else if p.s3.is_some() && renew_leaf(root, real, s, "s3") {
-        // A joined gateway's own certificate; it reads it at start.
-        restart.push("hyperstor-s3.service".into());
+    } else {
+        if p.s3.is_some() && renew_leaf(root, real, s, "s3") {
+            // A joined gateway's own certificate; it reads it at start.
+            restart.push("hyperstor-s3.service".into());
+        }
+        if p.fsmeta.is_some() && renew_leaf(root, real, s, "fsmeta") {
+            restart.push("hyperstor-fsmeta.service".into());
+        }
     }
     // The node's Tailscale certificate for mgmt (D109): granted by a
     // tailscaled drop-in, unless someone else holds the grant.
@@ -5014,6 +5221,11 @@ fn install(
         units_changed |= !removed.is_empty();
         changed.extend(removed.into_iter().map(|r| format!("removed {r}")));
     }
+    if p.fsmeta.is_none() {
+        let removed = remove_service(root, real && !no_start, "fsmeta");
+        units_changed |= !removed.is_empty();
+        changed.extend(removed.into_iter().map(|r| format!("removed {r}")));
+    }
     if fs::remove_file(under(root, OLD_UDEV_RULES)).is_ok() {
         changed.push(format!("removed {OLD_UDEV_RULES}"));
     }
@@ -5056,6 +5268,9 @@ fn install(
         if path.ends_with("hyperstor-s3.service") || path.ends_with("s3.env") {
             restart.push("hyperstor-s3.service".into());
         }
+        if path.ends_with("hyperstor-fsmeta.service") || path.ends_with("fsmeta.env") {
+            restart.push("hyperstor-fsmeta.service".into());
+        }
         if path.ends_with("cluster.txt") || path.ends_with("meta.env") {
             restart.push("hyperstor-meta.service".into());
         }
@@ -5084,6 +5299,7 @@ fn install(
             "hyperstor-mgmt" => u == "hyperstor-mgmt.service",
             "hyperstor-vhost" => u == "hyperstor-vhost.service",
             "hyperstor-s3" => u == "hyperstor-s3.service",
+            "hyperstor-fsmeta" => u == "hyperstor-fsmeta.service",
             _ => false,
         }));
         // The helper's service, not its socket, which stays: systemd hands
@@ -5402,6 +5618,7 @@ fn pki(
     server_ips: &[std::net::IpAddr],
     web: Option<&glidex_tls::LocalNames>,
     s3: Option<&glidex_tls::LocalNames>,
+    fsmeta: bool,
     peers: &[String],
     nodes: &[u32],
     host: &str,
@@ -5513,6 +5730,12 @@ fn pki(
         // names this host's names and addresses.
         leaves.push(("s3", Role::S3, member, true, "hyperstor"));
     }
+    // A metadata server's identity (D476), named after the member: it
+    // answers TLS on the data path at the member's addresses.
+    let fsmeta_id = format!("meta-{member}");
+    if fsmeta {
+        leaves.push(("fsmeta", Role::Fsmeta, &fsmeta_id, true, "hyperstor"));
+    }
     for (name, id) in &node_leaves {
         leaves.push((name, Role::Node, id, false, "hyperstor"));
     }
@@ -5596,6 +5819,7 @@ fn pki(
             "api" => restart.push("hyperstor-meta.service".to_string()),
             "mgmt" => restart.push("hyperstor-mgmt.service".to_string()),
             "s3" => restart.push("hyperstor-s3.service".to_string()),
+            "fsmeta" => restart.push("hyperstor-fsmeta.service".to_string()),
             _ => {}
         }
     }
@@ -6271,6 +6495,7 @@ fn uninstall(root: &Path, real: bool, s: &Settings) {
     // Its volumes detached first, so they don't stay held (D143).
     let mut removed = remove_vhost(root, real);
     removed.extend(remove_s3(root, real));
+    removed.extend(remove_service(root, real, "fsmeta"));
     if real {
         // What was installed: the map service if its options are, and
         // every storage node with an options file.
@@ -6709,7 +6934,7 @@ mod tests {
     /// installer gives anything else by default, for an all-in-one of up
     /// to 64 nodes (each node takes a metrics and a storage port).
     #[test]
-    fn the_default_s3_port_is_no_other_default_port() {
+    fn the_default_s3_and_fsmeta_ports_are_no_other_default_port() {
         let s = Settings::defaults();
         assert_eq!(s.s3_port, 8848);
         for nodes in 1..=64u16 {
@@ -6719,7 +6944,13 @@ mod tests {
                 .chain((0..nodes).map(|n| s.node_port + n))
                 .collect();
             assert!(!others.contains(&s.s3_port), "{nodes} nodes: {others:?}");
+            // Nor the metadata servers' (D477).
+            assert!(
+                !others.contains(&s.fsmeta_port) && s.fsmeta_port != s.s3_port,
+                "{nodes} nodes: {others:?}"
+            );
         }
+        assert_eq!(s.fsmeta_port, 8847);
     }
 
     /// D168: format-device formats a blank device with the installed
@@ -7312,6 +7543,7 @@ mod tests {
                 &["10.0.0.12".parse().unwrap()],
                 None,
                 None,
+                false,
                 &[],
                 nodes,
                 "hv-7",
@@ -7378,6 +7610,7 @@ mod tests {
             &ips(&["10.0.0.12"]),
             None,
             None,
+            false,
             &[],
             &[],
             "",
@@ -7397,6 +7630,7 @@ mod tests {
             &ips(&["10.0.0.12"]),
             None,
             None,
+            false,
             &[],
             &[],
             "",
@@ -7411,6 +7645,7 @@ mod tests {
             &ips(&["10.0.0.13"]),
             None,
             None,
+            false,
             &[],
             &[],
             "",
@@ -7441,6 +7676,7 @@ mod tests {
             &[],
             Some(&a),
             None,
+            false,
             &[],
             &[],
             "",
@@ -7464,6 +7700,7 @@ mod tests {
             &[],
             Some(&a),
             None,
+            false,
             &[],
             &[],
             "",
@@ -7479,6 +7716,7 @@ mod tests {
             &[],
             Some(&b),
             None,
+            false,
             &[],
             &[],
             "",

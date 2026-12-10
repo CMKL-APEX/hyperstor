@@ -224,7 +224,7 @@ covered by tests that run on every change.
 | hsfs H2b, part 1: filesystems as datasets: a table each in store 3 named by a random id, made by the map service (CreateFilesystem: name claimed in its project, tenant required, layout from the request or inherited properties) and deleted while empty (DeleteFilesystem), listed with datasets, `hsctl dataset create|destroy` and `hsfs create|destroy`; the metadata library settling commits whose outcome it lost | Done |
 | hsfs H2b, part 2a: sessions and open files in the metadata (sessions begun, renewed, ended past their time and dropped; opens counted per session and kept both ways; a file without links kept while a live session has it open; writes committed at close as a size that only grows under its data version), and the `fsmeta` certificate role | Done |
 | hsfs H2b, part 2b1: `hyperstor-fsmeta` servers over hyperstor-rpc (protocol 16: `FsCall`, `FsReply`): mounts checked against the host's realms, every call bound to its session's client and host, read-only sessions, heartbeats listed in the cluster map (format 29, once every node reads it) and dropped when silent, sessions renewed and swept (ended, client blocklisted, opens dropped, orphans reclaimed), and the client's side moving to another server when one fails | Done |
-| hsfs H2b, part 2b2: sealed capabilities issued at mount and renewal, `fsmeta` join tokens, the server installed, and its mutual TLS end to end | Planned |
+| hsfs H2b, part 2b2: sealed capabilities issued at mount and renewal, `fsmeta` join tokens, and the server installed, with its mutual TLS end to end | Done |
 
 ## HS15: Tenancy: quotas and fair share between tenants
 

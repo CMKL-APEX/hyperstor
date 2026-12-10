@@ -29,7 +29,7 @@ use std::process::{Child, Command, Output};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
-pub const BINARIES: [&str; 7] = [
+pub const BINARIES: [&str; 8] = [
     "hyperstor-install",
     "hyperstor-meta",
     "hyperstord",
@@ -37,6 +37,7 @@ pub const BINARIES: [&str; 7] = [
     "hyperstor-mgmt",
     "hyperstor-authd",
     "hyperstor-s3",
+    "hyperstor-fsmeta",
 ];
 
 /// The workspace root.

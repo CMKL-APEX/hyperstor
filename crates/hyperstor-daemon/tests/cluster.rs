@@ -14361,6 +14361,8 @@ fn hsfs_metadata_servers_serve_mounts_and_move_on() {
             ));
             let m = Rc::new(Mount::mount(one.clone(), FS, false).await.unwrap());
             assert_eq!((m.info().name.as_str(), m.root().nlink), ("served", 2));
+            // A server without sealing keys seals nothing.
+            assert!(m.capability().is_empty());
             hyperstor_reactor::spawn(m.clone().keep_alive());
             let user = Creds::user(1000, 1000);
             let entry = |a: Result<Answer, Errno>| match a {
@@ -14574,6 +14576,103 @@ fn hsfs_metadata_servers_serve_mounts_and_move_on() {
             assert!(!inodes.contains_key(&f));
             assert!(fs.sessions().await.unwrap().is_empty());
             stays.stop();
+        })
+    })
+    .join()
+    .unwrap();
+}
+
+/// H2b (D363, D476): a metadata server with sealing keys seals each mount
+/// a capability for its filesystem's data, bound to the client instance
+/// and host, read-write or read-only as the mount, until the session's
+/// expiry; the client shows it to storage nodes, so a pool that requires
+/// capabilities serves the mount its filesystem's lineage and nothing
+/// else; a renewal seals a later one.
+#[test]
+fn hsfs_mounts_carry_sealed_capabilities() {
+    use hyperstor_fsmeta::client::Mount;
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::{Creds, Fs};
+    use hyperstor_kv::Store;
+    use hyperstor_pki::seal::{Access, SealingKey, SealingKeys};
+    use hyperstor_reactor::time::sleep;
+    use std::time::{Duration, Instant};
+    const STORE: u64 = 21;
+    const FS: u128 = 6;
+    let c = Cluster::start(4, 1);
+    let keys = || SealingKeys::new(vec![SealingKey::new(1, [3; 32])]);
+    c.sealing.set(keys());
+    c.require_capabilities(POOL, true);
+    let meta = c.meta_addr;
+    let sealing = c.sealing.clone();
+    std::thread::spawn(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            // Its table in the `.meta` pool: one that requires capabilities
+            // serves only datasets' chunks (D371; I548).
+            Fs::make(&s, &hsfs_info(FS, "sealed"), 0, &Creds::root(), 0o777)
+                .await
+                .unwrap();
+            let mut o = Options::new("fs-c", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+            o.store = STORE;
+            o.heartbeat = Duration::from_millis(200);
+            o.sealing = Some(sealing);
+            let server = Server::start(o).unwrap();
+            let host = async |name: &str| {
+                let cl = Client::connect(meta, 6).await.unwrap();
+                cl.set_host(name);
+                cl
+            };
+            let one = host("h1").await;
+            let data = vec![0x5a; 8192];
+            // The nodes learn of the requirement with the map.
+            let until = Instant::now() + Duration::from_secs(20);
+            while one.write(POOL, FS, 0, data.clone()).await.is_ok() {
+                assert!(Instant::now() < until, "capabilities never required");
+                sleep(Duration::from_millis(50)).await;
+            }
+
+            let m = Mount::mount(one.clone(), FS, false).await.unwrap();
+            let opened = |sealed: &[u8], instance: u64, host: &str| {
+                keys().open(sealed, hyperstor_fsmeta::now_ms() / 1000, instance, host)
+            };
+            let cap = opened(&m.capability(), one.instance, "h1").unwrap();
+            assert_eq!(
+                (cap.tenant, cap.lineage, cap.branch, cap.access),
+                (0, FS, 0, Access::ReadWrite)
+            );
+            let session = hyperstor_fsmeta::now_ms() / 1000;
+            assert!(cap.expires_unix > session && cap.expires_unix <= session + 31);
+            // Bound to its client and host.
+            assert!(opened(&m.capability(), one.instance + 1, "h1").is_err());
+            assert!(opened(&m.capability(), one.instance, "h2").is_err());
+            // Shown by the mount: its lineage is served, no other.
+            one.write(POOL, FS, 0, data.clone()).await.unwrap();
+            assert!(one.read(POOL, FS, 0, 8192).await.unwrap() == data);
+            assert!(one.write(POOL, FS + 1, 0, data.clone()).await.is_err());
+
+            // A read-only mount: reads, no writes.
+            let two = host("h2").await;
+            let ro = Mount::mount(two.clone(), FS, true).await.unwrap();
+            let cap = opened(&ro.capability(), two.instance, "h2").unwrap();
+            assert_eq!(cap.access, Access::Read);
+            assert!(two.read(POOL, FS, 0, 8192).await.unwrap() == data);
+            assert!(two.write(POOL, FS, 0, data.clone()).await.is_err());
+
+            // A renewal seals a later one.
+            let before = opened(&m.capability(), one.instance, "h1")
+                .unwrap()
+                .expires_unix;
+            sleep(Duration::from_millis(1100)).await;
+            m.renew().await.unwrap();
+            let after = opened(&m.capability(), one.instance, "h1")
+                .unwrap()
+                .expires_unix;
+            assert!(after > before, "{before} then {after}");
+
+            assert_eq!(m.unmount().await, Ok(()));
+            assert_eq!(ro.unmount().await, Ok(()));
+            server.stop();
         })
     })
     .join()

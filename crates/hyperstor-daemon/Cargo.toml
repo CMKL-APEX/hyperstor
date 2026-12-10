@@ -23,7 +23,7 @@ hyperstor-proto = { path = "../hyperstor-proto" }
 hyperstor-reactor = { path = "../hyperstor-reactor" }
 # The sealing keys, fetched from the cluster API by a thread of their own
 # (D370): tokio never runs on a reactor (D3).
-hyperstor-api = { path = "../hyperstor-api", features = ["client"] }
+hyperstor-api = { path = "../hyperstor-api", features = ["client", "sealing"] }
 hyperstor-pki = { path = "../hyperstor-pki" }
 connectrpc = { version = "=0.9.1", default-features = false, features = ["json", "client", "client-tls"] }
 http = "1"
