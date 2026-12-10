@@ -813,6 +813,7 @@ fn client_workload(meta: std::net::SocketAddr, label: &str, secs: f64, cpu: usiz
             "{label}: idle, {:.2} s of CPU per s",
             (cpu_time() - cpu).as_secs_f64() / 2.0
         );
+        let filled_layers = RefCell::new(false);
         for (name, write, len, qd) in [
             ("4 KiB random writes", true, 4096u64, 1usize),
             ("4 KiB random writes", true, 4096, 32),
@@ -822,12 +823,38 @@ fn client_workload(meta: std::net::SocketAddr, label: &str, secs: f64, cpu: usiz
             ("1 MiB reads", false, 1 << 20, 1),
             ("1 MiB reads", false, 1 << 20, 2),
             ("1 MiB reads", false, 1 << 20, 4),
+            ("1 MiB layered reads", false, 1 << 20, 1),
+            ("1 MiB layered reads", false, 1 << 20, 4),
         ] {
             // HS_BENCH_ONLY="1 MiB reads, QD4" runs only the tests named.
-            if let Ok(only) = std::env::var("HS_BENCH_ONLY")
-                && !only.split(';').any(|o| o == format!("{name}, QD{qd}"))
-            {
-                continue;
+            // The layered reads run only when named: their fill writes
+            // another 768 MiB, more than a scratch cluster's devices hold
+            // beside the rest.
+            match std::env::var("HS_BENCH_ONLY") {
+                Ok(only) if !only.split(';').any(|o| o == format!("{name}, QD{qd}")) => {
+                    continue;
+                }
+                Err(_) if name.contains("layered") => continue,
+                _ => {}
+            }
+            // A volume with a snapshot: lineages 100.. written whole at
+            // epoch 1, then every other 64 KiB again at epoch 2, so each
+            // 1 MiB read takes half its blocks from each layer.
+            let layered = name.contains("layered");
+            if layered && !*filled_layers.borrow() {
+                for v in 0..vols {
+                    for off in (0..span).step_by(4 << 20) {
+                        cl.write_at(1, 100 + v, 0, 1, off, vec![0x31; 4 << 20])
+                            .await
+                            .unwrap();
+                    }
+                    for off in (0..span).step_by(128 << 10) {
+                        cl.write_at(1, 100 + v, 0, 2, off, vec![0x32; 64 << 10])
+                            .await
+                            .unwrap();
+                    }
+                }
+                *filled_layers.borrow_mut() = true;
             }
             let stages = hyperstor_client::rpc::stage::snapshot();
             let lats = Rc::new(RefCell::new(Vec::new()));
@@ -847,7 +874,17 @@ fn client_workload(meta: std::net::SocketAddr, label: &str, secs: f64, cpu: usiz
                             if write {
                                 cl.write(1, v, off, data.clone()).await.unwrap();
                             } else {
-                                std::hint::black_box(cl.read(1, v, off, len).await.unwrap());
+                                if layered {
+                                    let d = cl
+                                        .read_at(1, 100 + v, &[(0, 0, 2)], off, len)
+                                        .await
+                                        .unwrap();
+                                    assert_eq!(d[0], 0x32);
+                                    assert_eq!(d[64 << 10], 0x31);
+                                    std::hint::black_box(d);
+                                } else {
+                                    std::hint::black_box(cl.read(1, v, off, len).await.unwrap());
+                                }
                             }
                             lats.borrow_mut().push(s.elapsed());
                         }
