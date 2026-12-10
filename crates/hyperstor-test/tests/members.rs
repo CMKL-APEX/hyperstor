@@ -1033,11 +1033,21 @@ fn a_paused_follower_deposes_no_leader() {
         }
     }
     assert_eq!((still, after), (l, before), "the leader and its term");
+    // It called no election. Whether it asked the others first depends
+    // on what it ran first as it woke (#582): its election check, after
+    // a quiet longer than the lease, holds back and says so; the
+    // leader's queued heartbeats, and it has nothing to ask.
     let log = g.m[f].log();
     assert!(
-        log.contains("not calling an election"),
-        "the follower held back:\n{log}"
+        !log.contains("agree: calling an election"),
+        "the follower called an election:\n{log}"
     );
+    if !log.contains("not calling an election") {
+        eprintln!(
+            "member {} heard the leader again before its election check",
+            f + 1
+        );
+    }
     // A write still commits on every member.
     g.ctl(l, &["token", "create", "--role", "meta"]).ok();
 }
