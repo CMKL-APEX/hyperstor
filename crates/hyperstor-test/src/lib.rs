@@ -338,22 +338,38 @@ pub fn ctl_at(bin: &Path, api: &str, pki: &Path, args: &[&str]) -> Run {
     run_ctl(c, args)
 }
 
+/// How long [`run_ctl`] asks a change again while the map service answers
+/// that it isn't published yet.
+const NOT_PUBLISHED_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Runs `hsctl` with `args` after the options `c` has, with
 /// [`CTL_TIMEOUT`]; a failure names the command and how long it took.
+/// A change the map service couldn't confirm yet (`not_published`: no
+/// steady commit on a loaded host) is asked again for up to
+/// [`NOT_PUBLISHED_FOR`], as the installer asks `AddDevice` again (#528,
+/// #562); the run kept is the last one.
 fn run_ctl(mut c: Command, args: &[&str]) -> Run {
     let began = std::time::Instant::now();
-    let mut r = Run::of(
-        c.env("HYPERSTOR_TIMEOUT", CTL_TIMEOUT)
-            .args(args)
-            .output()
-            .unwrap(),
-    );
+    c.env("HYPERSTOR_TIMEOUT", CTL_TIMEOUT).args(args);
+    let mut r = loop {
+        let r = Run::of(c.output().unwrap());
+        if !not_published(&r) || began.elapsed() >= NOT_PUBLISHED_FOR {
+            break r;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    };
     r.what = format!(
         "hsctl {} ({} ms): ",
         args.join(" "),
         began.elapsed().as_millis()
     );
     r
+}
+
+/// Whether `hsctl` ended with the map service's `not_published`: the
+/// change may commit a moment later, so asking again is safe.
+fn not_published(r: &Run) -> bool {
+    r.code == 3 && r.out.contains("(not_published)")
 }
 
 /// Hard-links the built binaries into `root/usr/local/bin`, so an install
@@ -1380,5 +1396,31 @@ mod tests {
             .join(a.to_string());
         let f = std::fs::OpenOptions::new().write(true).open(lock).unwrap();
         assert!(f.try_lock().is_err(), "held by this process");
+    }
+}
+
+#[cfg(test)]
+mod not_published_tests {
+    use super::*;
+
+    fn run(code: i32, out: &str) -> Run {
+        Run {
+            code,
+            out: out.into(),
+            what: String::new(),
+        }
+    }
+
+    /// Only `not_published` is asked again (#562): other refusals and
+    /// successes are kept as they are.
+    #[test]
+    fn only_not_published_is_asked_again() {
+        let text = "hsctl: <loopback API>: the change isn't published yet (map epoch 9): \
+                    the map service can't commit; it is published if this member keeps \
+                    the lead (not_published)";
+        assert!(not_published(&run(3, text)));
+        assert!(!not_published(&run(0, "ok")));
+        assert!(!not_published(&run(3, "hsctl: refused (invalid)")));
+        assert!(!not_published(&run(2, text)));
     }
 }
