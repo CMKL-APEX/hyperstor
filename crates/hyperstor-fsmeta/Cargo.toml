@@ -7,9 +7,13 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+hyperstor-client = { path = "../hyperstor-client" }
 hyperstor-codec = { path = "../hyperstor-codec" }
 hyperstor-kv = { path = "../hyperstor-kv" }
+hyperstor-map = { path = "../hyperstor-map" }
+hyperstor-proto = { path = "../hyperstor-proto" }
 hyperstor-reactor = { path = "../hyperstor-reactor" }
+libc.workspace = true
 thiserror.workspace = true
 
 [lints]

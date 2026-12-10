@@ -10,6 +10,7 @@
 | [hyperstor-ublk](hyperstor-ublk.md) | A volume as a Linux block device |
 | [hyperstor-vhost](hyperstor-vhost.md) | Volumes as virtual machines' disks, over vhost-user-blk |
 | [hyperstor-s3](hyperstor-s3.md) | The S3 gateway: buckets and objects over HTTPS |
+| [hyperstor-fsmeta](hyperstor-fsmeta.md) | An hsfs metadata server |
 | [hyperstor-install](hyperstor-install.md) | Host checks and the installer |
 | [hyperstor-mgmt](hyperstor-mgmt.md) | The dashboard |
 | [hyperstor-authd](hyperstor-authd.md) | Checks people's passwords for the management service |

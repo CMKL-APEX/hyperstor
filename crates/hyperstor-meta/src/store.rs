@@ -228,6 +228,7 @@ fn head(map: &ClusterMap) -> Vec<u8> {
         readonly_buckets: map.readonly_buckets.clone(),
         upgrades: map.upgrades.clone(),
         tree_upgrades: map.tree_upgrades.clone(),
+        fsmeta: map.fsmeta.clone(),
         host_names: Default::default(),
     }
     .encode()

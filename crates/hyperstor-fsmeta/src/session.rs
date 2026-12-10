@@ -3,9 +3,10 @@
 //! they outlive any one metadata server.
 //!
 //! A session has a time-to-live its client renews. Once it is past, any
-//! server may end it: it marks the session ended, the server blocklists
-//! the session's client (D24), and then the session's open-file records
-//! are dropped. An open record counts only while its session is live,
+//! server may end it: it marks the session ended and expired, the server
+//! blocklists the session's client (D24), and then the session's
+//! open-file records are dropped. An unmount ends it at once, and its
+//! client, which is done, isn't blocklisted. An open record counts only while its session is live,
 //! so one left behind by an open that raced the ending holds nothing.
 //!
 //! `open` locks the inode it opens and `reclaim` rewrites it, so a file
@@ -48,8 +49,12 @@ pub struct Session {
     pub made_ms: u64,
     /// When it ends unless renewed.
     pub expires_ms: u64,
-    /// Ended: its client is (being) blocklisted and its opens dropped.
+    /// Ended: its opens are (being) dropped.
     pub ended: bool,
+    /// Ended because it passed its time, not by an unmount: its client is
+    /// blocklisted before its opens are dropped (D24), since it may still
+    /// be writing. A client that unmounted is done, and isn't.
+    pub expired: bool,
 }
 
 impl Session {
@@ -61,7 +66,8 @@ impl Session {
             .bool(self.readonly)
             .u64(self.made_ms)
             .u64(self.expires_ms)
-            .bool(self.ended);
+            .bool(self.ended)
+            .bool(self.expired);
         e.into_vec()
     }
 
@@ -78,6 +84,7 @@ impl Session {
             made_ms: d.u64()?,
             expires_ms: d.u64()?,
             ended: d.bool()?,
+            expired: d.bool()?,
         })
     }
 
@@ -161,6 +168,7 @@ impl<'s> Fs<'s> {
             made_ms: now,
             expires_ms: now + ttl.as_millis() as u64,
             ended: false,
+            expired: false,
         };
         self.run(async |x| {
             if self.session_in(x, id).await?.is_some() {
@@ -241,6 +249,7 @@ impl<'s> Fs<'s> {
                 return Ok(None);
             }
             s.ended = true;
+            s.expired = expired_by.is_some();
             x.put(&self.table, &session(id), ATTR, &s.encode())?;
             Ok(Some(s))
         })
@@ -461,8 +470,15 @@ mod tests {
             made_ms: 1,
             expires_ms: 30_001,
             ended: false,
+            expired: false,
         };
         assert_eq!(Session::decode(9, &s.encode()).unwrap(), s);
+        let gone = Session {
+            ended: true,
+            expired: true,
+            ..s.clone()
+        };
+        assert_eq!(Session::decode(9, &gone.encode()).unwrap(), gone);
         assert!(s.live(30_001) && !s.live(30_002));
         assert!(
             !Session {

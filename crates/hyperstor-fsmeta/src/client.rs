@@ -1,0 +1,283 @@
+//! A client's side of the metadata protocol (D468, D475): a mount of one
+//! filesystem, its session, and calls to whichever metadata server the
+//! cluster map lists, moving to another when one fails.
+//!
+//! The session is a row of the filesystem's table, not a server's state,
+//! so any server serves it: one that fails costs a call's time, not the
+//! mount. The client renews it every third of its time-to-live
+//! ([`Mount::keep_alive`]); a session that ended answers `ESTALE`, and
+//! the mount is then gone.
+//!
+//! A call whose answer was lost with its server is sent again to the
+//! next one. Most operations give the same answer twice; one that
+//! changes the namespace (a create, an unlink, a rename) may answer
+//! `EEXIST` or `ENOENT` for its own first try (I547).
+
+use crate::attr::Attr;
+use crate::errno::Errno;
+use crate::info::FsInfo;
+use crate::perm::Creds;
+use crate::wire::{Answer, Op, Request, decode_answer};
+use hyperstor_client::Client;
+use hyperstor_client::rpc::RpcError;
+use hyperstor_proto::Msg;
+use hyperstor_reactor::time::sleep;
+use std::cell::{Cell, RefCell};
+use std::net::SocketAddr;
+use std::rc::Rc;
+use std::time::Duration;
+
+/// How long one call may take at a server: an operation retries its
+/// conflicts there (`ATTEMPTS`) before answering.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a mount waits for a server to be listed, or to answer.
+const FIND_FOR: Duration = Duration::from_secs(30);
+
+/// A mounted filesystem.
+pub struct Mount {
+    client: Rc<Client>,
+    fs: u128,
+    readonly: bool,
+    session: u64,
+    info: FsInfo,
+    root: Attr,
+    ttl: Duration,
+    /// The server calls go to, while it answers.
+    server: Cell<Option<SocketAddr>>,
+    /// Its latest capability (D363): empty while servers hold no key.
+    capability: RefCell<Vec<u8>>,
+    /// Unmounted, or the session ended: `ESTALE` from now on.
+    gone: Cell<bool>,
+}
+
+/// Why a mount failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MountError {
+    /// The server refused it: `ENOENT` (no such filesystem), `EACCES`
+    /// (the host may not mount it, F12).
+    Refused(Errno),
+    /// No metadata server answered, or none is listed.
+    Unreachable(String),
+}
+
+impl std::fmt::Display for MountError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MountError::Refused(e) => write!(f, "refused: {e:?}"),
+            MountError::Unreachable(why) => write!(f, "no metadata server answered: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for MountError {}
+
+/// One attempt at a call on one server: its answer, or why the server
+/// didn't give one.
+async fn ask(client: &Client, at: SocketAddr, req: &[u8]) -> Result<Result<Answer, Errno>, String> {
+    let c = client.conn(at).await.map_err(|e| e.to_string())?;
+    match c.call_within(&Msg::FsCall, req, CALL_TIMEOUT).await {
+        Ok((Msg::FsReply, p)) => decode_answer(&p).map_err(|e| format!("{at}: {e}")),
+        // Blocklisted: nothing more is served to this client (D24).
+        Ok((
+            Msg::Error {
+                code: hyperstor_proto::Code::Blocklisted,
+                ..
+            },
+            _,
+        )) => Ok(Err(Errno::Stale)),
+        Ok((Msg::Error { detail, .. }, _)) => Err(format!("{at}: {detail}")),
+        Ok((m, _)) => Err(format!("{at}: unexpected {m:?}")),
+        Err(RpcError::Timeout) => {
+            c.kill();
+            Err(format!("{at}: no answer in {} s", CALL_TIMEOUT.as_secs()))
+        }
+        Err(e) => {
+            c.kill();
+            Err(format!("{at}: {e}"))
+        }
+    }
+}
+
+/// Sends `req` to `first`, else to each server the map lists in turn,
+/// until one answers or `within` passes. The server that answered too.
+async fn call_any(
+    client: &Client,
+    first: Option<SocketAddr>,
+    req: &[u8],
+    within: Duration,
+) -> Result<(SocketAddr, Result<Answer, Errno>), String> {
+    let until = std::time::Instant::now() + within;
+    let mut tried: Vec<SocketAddr> = Vec::new();
+    let mut last = "no metadata server is listed in the cluster map".to_string();
+    loop {
+        let listed: Vec<SocketAddr> = client.map().fsmeta.values().copied().collect();
+        let next = first
+            .filter(|a| !tried.contains(a) && listed.contains(a))
+            .or_else(|| {
+                // Spread clients over servers: start at a random one.
+                let n = listed.len();
+                let start = (hyperstor_client::random_u64() as usize).checked_rem(n)?;
+                (0..n)
+                    .map(|i| listed[(start + i) % n])
+                    .find(|a| !tried.contains(a))
+            });
+        match next {
+            Some(at) => match ask(client, at, req).await {
+                Ok(a) => return Ok((at, a)),
+                Err(why) => {
+                    last = why;
+                    tried.push(at);
+                }
+            },
+            None => {
+                if std::time::Instant::now() >= until {
+                    return Err(last);
+                }
+                // Every listed one failed, or none is: a newer map may list
+                // others.
+                tried.clear();
+                sleep(Duration::from_millis(200)).await;
+                let _ = client.refresh_map().await;
+            }
+        }
+        if std::time::Instant::now() >= until {
+            return Err(last);
+        }
+    }
+}
+
+impl Mount {
+    /// Mounts filesystem `fs` through `client`, whose instance and host
+    /// the session is bound to.
+    pub async fn mount(client: Rc<Client>, fs: u128, readonly: bool) -> Result<Mount, MountError> {
+        let req = Request {
+            fs,
+            session: 0,
+            creds: Creds::root(),
+            op: Op::Mount { readonly },
+        }
+        .encode();
+        let (at, answer) = call_any(&client, None, &req, FIND_FOR)
+            .await
+            .map_err(MountError::Unreachable)?;
+        match answer.map_err(MountError::Refused)? {
+            Answer::Mounted {
+                session,
+                ttl_ms,
+                info,
+                root,
+                capability,
+                ..
+            } => Ok(Mount {
+                client,
+                fs,
+                readonly,
+                session,
+                info,
+                root,
+                ttl: Duration::from_millis(ttl_ms),
+                server: Cell::new(Some(at)),
+                capability: RefCell::new(capability),
+                gone: Cell::new(false),
+            }),
+            a => Err(MountError::Unreachable(format!(
+                "{at} answered a mount with {a:?}"
+            ))),
+        }
+    }
+
+    pub fn session(&self) -> u64 {
+        self.session
+    }
+
+    pub fn info(&self) -> &FsInfo {
+        &self.info
+    }
+
+    /// The root's attributes at mount.
+    pub fn root(&self) -> &Attr {
+        &self.root
+    }
+
+    pub fn readonly(&self) -> bool {
+        self.readonly
+    }
+
+    /// The server calls go to now.
+    pub fn server(&self) -> Option<SocketAddr> {
+        self.server.get()
+    }
+
+    /// The latest capability for its data (D363).
+    pub fn capability(&self) -> Vec<u8> {
+        self.capability.borrow().clone()
+    }
+
+    /// Calls `op` as `creds`: its answer, `ESTALE` once the session has
+    /// ended (or the file isn't open in it), `EIO` when no server answers.
+    pub async fn call(&self, creds: &Creds, op: Op) -> Result<Answer, Errno> {
+        if self.gone.get() {
+            return Err(Errno::Stale);
+        }
+        let req = Request {
+            fs: self.fs,
+            session: self.session,
+            creds: creds.clone(),
+            op,
+        }
+        .encode();
+        match call_any(&self.client, self.server.get(), &req, CALL_TIMEOUT).await {
+            Ok((at, a)) => {
+                self.server.set(Some(at));
+                a
+            }
+            Err(_) => Err(Errno::Io),
+        }
+    }
+
+    /// Renews the session.
+    pub async fn renew(&self) -> Result<(), Errno> {
+        match self.call(&Creds::root(), Op::Renew).await {
+            Ok(Answer::Renewed { capability, .. }) => {
+                if !capability.is_empty() {
+                    *self.capability.borrow_mut() = capability;
+                }
+                Ok(())
+            }
+            // Its session ended (past its time, or blocklisted): the mount
+            // is gone. (`ESTALE` from other calls may only say a file isn't
+            // open in it.)
+            Err(Errno::Stale) => {
+                self.gone.set(true);
+                Err(Errno::Stale)
+            }
+            Err(e) => Err(e),
+            Ok(_) => Err(Errno::Io),
+        }
+    }
+
+    /// Whether the session ended: every call answers `ESTALE`.
+    pub fn is_gone(&self) -> bool {
+        self.gone.get()
+    }
+
+    /// Renews the session every third of its time-to-live until it ends.
+    pub async fn keep_alive(self: Rc<Self>) {
+        while !self.gone.get() {
+            sleep(self.ttl / 3).await;
+            if self.gone.get() {
+                return;
+            }
+            // A server that doesn't answer is retried at the next turn;
+            // the session lasts two more.
+            let _ = self.renew().await;
+        }
+    }
+
+    /// Ends the session: the files only it held open go.
+    pub async fn unmount(&self) -> Result<(), Errno> {
+        let r = self.call(&Creds::root(), Op::Unmount).await.map(|_| ());
+        self.gone.set(true);
+        r
+    }
+}

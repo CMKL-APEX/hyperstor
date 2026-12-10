@@ -1,0 +1,939 @@
+//! The metadata protocol (D468): what a client's `FsCall` carries to a
+//! metadata server, and its `FsReply` back, each in its frame's payload.
+//!
+//! A request names its filesystem and session, the caller's credentials
+//! (which the server checks the mode bits against, as an NFS server
+//! trusts a host's uids; 29-hsfs.md §32.6) and one operation. An answer
+//! is an error number, or what the operation gives.
+//!
+//! ```text
+//! request: u8 version (1), u128 filesystem, u64 session (0 to mount),
+//!          u32 uid, u32 gid, u32 n, n × u32 groups, u16 operation, its fields
+//! answer:  u8 version (1), i32 errno; if 0, u8 kind and its fields
+//! ```
+//!
+//! Integers are little-endian, as `hyperstor-codec` writes them; names,
+//! targets and values are length-prefixed bytes. Attributes are
+//! [`Attr::encode`]'s, so fields appended to an inode later reach clients
+//! that read them.
+
+use crate::attr::{Attr, Kind, Time};
+use crate::errno::{Errno, Result as FsResult};
+use crate::info::FsInfo;
+use crate::perm::Creds;
+use crate::session::Written;
+use crate::{DirEntry, RenameFlags, SetAttr, SetTime, XattrSet};
+use hyperstor_codec::{Dec, DecodeError, Enc};
+
+const V1: u8 = 1;
+/// The most groups a request carries: Linux's `NGROUPS_MAX`.
+pub const GROUPS_MAX: usize = 65536;
+/// The most entries one `readdir` answers with.
+pub const READDIR_MAX: u32 = 1024;
+
+/// One operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Op {
+    /// Begins a session on the filesystem (F7), read-only or not.
+    Mount {
+        readonly: bool,
+    },
+    /// Keeps the session live for another time-to-live.
+    Renew,
+    /// Ends the session at once.
+    Unmount,
+    Getattr {
+        ino: u64,
+    },
+    Access {
+        ino: u64,
+        mask: u16,
+    },
+    Lookup {
+        parent: u64,
+        name: Vec<u8>,
+    },
+    Mknod {
+        parent: u64,
+        name: Vec<u8>,
+        kind: Kind,
+        perm: u16,
+        rdev: u64,
+    },
+    Create {
+        parent: u64,
+        name: Vec<u8>,
+        perm: u16,
+    },
+    Mkdir {
+        parent: u64,
+        name: Vec<u8>,
+        perm: u16,
+    },
+    Symlink {
+        parent: u64,
+        name: Vec<u8>,
+        target: Vec<u8>,
+    },
+    Link {
+        ino: u64,
+        parent: u64,
+        name: Vec<u8>,
+    },
+    Unlink {
+        parent: u64,
+        name: Vec<u8>,
+    },
+    Rmdir {
+        parent: u64,
+        name: Vec<u8>,
+    },
+    Rename {
+        sparent: u64,
+        sname: Vec<u8>,
+        dparent: u64,
+        dname: Vec<u8>,
+        flags: RenameFlags,
+    },
+    Readdir {
+        ino: u64,
+        cursor: Option<Vec<u8>>,
+        limit: u32,
+    },
+    Readlink {
+        ino: u64,
+    },
+    Setattr {
+        ino: u64,
+        set: SetAttr,
+    },
+    Getxattr {
+        ino: u64,
+        name: Vec<u8>,
+    },
+    Listxattr {
+        ino: u64,
+    },
+    Setxattr {
+        ino: u64,
+        name: Vec<u8>,
+        value: Vec<u8>,
+        how: XattrSet,
+    },
+    Removexattr {
+        ino: u64,
+        name: Vec<u8>,
+    },
+    /// Opens a file in the session (F11).
+    Open {
+        ino: u64,
+        read: bool,
+        write: bool,
+    },
+    /// Commits what was written through a writing open (F5): `fsync`, or
+    /// the time limit.
+    Commit {
+        ino: u64,
+        written: Written,
+    },
+    /// Closes an open, committing what it wrote.
+    Close {
+        ino: u64,
+        writing: bool,
+        written: Option<Written>,
+    },
+}
+
+impl Op {
+    /// Whether it changes the filesystem: what a read-only session is
+    /// refused (`EROFS`). An open for writing is refused by the open
+    /// itself, and a commit or close needs one.
+    pub fn changes(&self) -> bool {
+        matches!(
+            self,
+            Op::Mknod { .. }
+                | Op::Create { .. }
+                | Op::Mkdir { .. }
+                | Op::Symlink { .. }
+                | Op::Link { .. }
+                | Op::Unlink { .. }
+                | Op::Rmdir { .. }
+                | Op::Rename { .. }
+                | Op::Setattr { .. }
+                | Op::Setxattr { .. }
+                | Op::Removexattr { .. }
+        )
+    }
+
+    /// Its name, for logs.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Op::Mount { .. } => "mount",
+            Op::Renew => "renew",
+            Op::Unmount => "unmount",
+            Op::Getattr { .. } => "getattr",
+            Op::Access { .. } => "access",
+            Op::Lookup { .. } => "lookup",
+            Op::Mknod { .. } => "mknod",
+            Op::Create { .. } => "create",
+            Op::Mkdir { .. } => "mkdir",
+            Op::Symlink { .. } => "symlink",
+            Op::Link { .. } => "link",
+            Op::Unlink { .. } => "unlink",
+            Op::Rmdir { .. } => "rmdir",
+            Op::Rename { .. } => "rename",
+            Op::Readdir { .. } => "readdir",
+            Op::Readlink { .. } => "readlink",
+            Op::Setattr { .. } => "setattr",
+            Op::Getxattr { .. } => "getxattr",
+            Op::Listxattr { .. } => "listxattr",
+            Op::Setxattr { .. } => "setxattr",
+            Op::Removexattr { .. } => "removexattr",
+            Op::Open { .. } => "open",
+            Op::Commit { .. } => "commit",
+            Op::Close { .. } => "close",
+        }
+    }
+}
+
+/// A call: who asks what of which filesystem, in which session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub fs: u128,
+    /// 0 for [`Op::Mount`].
+    pub session: u64,
+    pub creds: Creds,
+    pub op: Op,
+}
+
+/// What an operation gives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// A session begun: its id, when it ends unless renewed, how often to
+    /// renew it, the filesystem's record and its root's attributes, and a
+    /// capability for its data, sealed (D363; empty while the server holds
+    /// no sealing key).
+    Mounted {
+        session: u64,
+        expires_ms: u64,
+        ttl_ms: u64,
+        info: FsInfo,
+        root: Attr,
+        capability: Vec<u8>,
+    },
+    /// A session renewed, with its capability renewed too.
+    Renewed {
+        expires_ms: u64,
+        capability: Vec<u8>,
+    },
+    Done,
+    Attr(Attr),
+    Entry(u64, Attr),
+    /// A directory's entries, and whether it has more.
+    Entries(Vec<DirEntry>, bool),
+    Bytes(Vec<u8>),
+    Names(Vec<Vec<u8>>),
+}
+
+fn kind_of(b: u8) -> Result<Kind, DecodeError> {
+    Kind::decode(b).ok_or(DecodeError::Invalid {
+        field: "file kind",
+        value: b as u64,
+    })
+}
+
+fn time(e: &mut Enc, t: Time) {
+    e.u64(t.sec as u64).u32(t.nsec);
+}
+
+fn get_time(d: &mut Dec) -> Result<Time, DecodeError> {
+    Ok(Time {
+        sec: d.u64()? as i64,
+        nsec: d.u32()?,
+    })
+}
+
+fn set_time(e: &mut Enc, t: &Option<SetTime>) {
+    match t {
+        None => e.u8(0),
+        Some(SetTime::Now) => e.u8(1),
+        Some(SetTime::At(t)) => {
+            e.u8(2);
+            time(e, *t);
+            e
+        }
+    };
+}
+
+fn get_set_time(d: &mut Dec) -> Result<Option<SetTime>, DecodeError> {
+    Ok(match d.u8()? {
+        0 => None,
+        1 => Some(SetTime::Now),
+        2 => Some(SetTime::At(get_time(d)?)),
+        v => {
+            return Err(DecodeError::Invalid {
+                field: "time to set",
+                value: v as u64,
+            });
+        }
+    })
+}
+
+fn opt<T: Copy>(e: &mut Enc, v: Option<T>, f: impl FnOnce(&mut Enc, T)) {
+    match v {
+        Some(v) => {
+            e.bool(true);
+            f(e, v);
+        }
+        None => {
+            e.bool(false);
+        }
+    }
+}
+
+fn written(e: &mut Enc, w: &Written) {
+    e.u64(w.end).u64(w.version);
+    time(e, w.mtime);
+}
+
+fn get_written(d: &mut Dec) -> Result<Written, DecodeError> {
+    Ok(Written {
+        end: d.u64()?,
+        version: d.u64()?,
+        mtime: get_time(d)?,
+    })
+}
+
+impl Request {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut e = Enc::new();
+        e.u8(V1)
+            .u128(self.fs)
+            .u64(self.session)
+            .u32(self.creds.uid)
+            .u32(self.creds.gid)
+            .seq(&self.creds.groups, |e, g| {
+                e.u32(*g);
+            });
+        match &self.op {
+            Op::Mount { readonly } => e.u16(1).bool(*readonly),
+            Op::Renew => e.u16(2),
+            Op::Unmount => e.u16(3),
+            Op::Getattr { ino } => e.u16(4).u64(*ino),
+            Op::Access { ino, mask } => e.u16(5).u64(*ino).u16(*mask),
+            Op::Lookup { parent, name } => e.u16(6).u64(*parent).bytes(name),
+            Op::Mknod {
+                parent,
+                name,
+                kind,
+                perm,
+                rdev,
+            } => e
+                .u16(7)
+                .u64(*parent)
+                .bytes(name)
+                .u8(*kind as u8)
+                .u16(*perm)
+                .u64(*rdev),
+            Op::Create { parent, name, perm } => e.u16(8).u64(*parent).bytes(name).u16(*perm),
+            Op::Mkdir { parent, name, perm } => e.u16(9).u64(*parent).bytes(name).u16(*perm),
+            Op::Symlink {
+                parent,
+                name,
+                target,
+            } => e.u16(10).u64(*parent).bytes(name).bytes(target),
+            Op::Link { ino, parent, name } => e.u16(11).u64(*ino).u64(*parent).bytes(name),
+            Op::Unlink { parent, name } => e.u16(12).u64(*parent).bytes(name),
+            Op::Rmdir { parent, name } => e.u16(13).u64(*parent).bytes(name),
+            Op::Rename {
+                sparent,
+                sname,
+                dparent,
+                dname,
+                flags,
+            } => e
+                .u16(14)
+                .u64(*sparent)
+                .bytes(sname)
+                .u64(*dparent)
+                .bytes(dname)
+                .bool(flags.no_replace)
+                .bool(flags.exchange),
+            Op::Readdir { ino, cursor, limit } => {
+                e.u16(15).u64(*ino);
+                match cursor {
+                    Some(c) => e.bool(true).bytes(c),
+                    None => e.bool(false),
+                };
+                e.u32(*limit)
+            }
+            Op::Readlink { ino } => e.u16(16).u64(*ino),
+            Op::Setattr { ino, set } => {
+                e.u16(17).u64(*ino);
+                opt(&mut e, set.mode, |e, v| {
+                    e.u16(v);
+                });
+                opt(&mut e, set.uid, |e, v| {
+                    e.u32(v);
+                });
+                opt(&mut e, set.gid, |e, v| {
+                    e.u32(v);
+                });
+                opt(&mut e, set.size, |e, v| {
+                    e.u64(v);
+                });
+                set_time(&mut e, &set.atime);
+                set_time(&mut e, &set.mtime);
+                &mut e
+            }
+            Op::Getxattr { ino, name } => e.u16(18).u64(*ino).bytes(name),
+            Op::Listxattr { ino } => e.u16(19).u64(*ino),
+            Op::Setxattr {
+                ino,
+                name,
+                value,
+                how,
+            } => e.u16(20).u64(*ino).bytes(name).bytes(value).u8(match how {
+                XattrSet::Either => 0,
+                XattrSet::Create => 1,
+                XattrSet::Replace => 2,
+            }),
+            Op::Removexattr { ino, name } => e.u16(21).u64(*ino).bytes(name),
+            Op::Open { ino, read, write } => e.u16(22).u64(*ino).bool(*read).bool(*write),
+            Op::Commit { ino, written: w } => {
+                e.u16(23).u64(*ino);
+                written(&mut e, w);
+                &mut e
+            }
+            Op::Close {
+                ino,
+                writing,
+                written: w,
+            } => {
+                e.u16(24).u64(*ino).bool(*writing);
+                match w {
+                    Some(w) => {
+                        e.bool(true);
+                        written(&mut e, w);
+                    }
+                    None => {
+                        e.bool(false);
+                    }
+                }
+                &mut e
+            }
+        };
+        e.into_vec()
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Request, DecodeError> {
+        let mut d = Dec::new(b);
+        let v = d.u8()?;
+        if v != V1 {
+            return Err(DecodeError::Invalid {
+                field: "metadata request version",
+                value: v as u64,
+            });
+        }
+        let fs = d.u128()?;
+        let session = d.u64()?;
+        let uid = d.u32()?;
+        let gid = d.u32()?;
+        let groups = d.seq(4, |d| d.u32())?;
+        if groups.len() > GROUPS_MAX {
+            return Err(DecodeError::Invalid {
+                field: "groups",
+                value: groups.len() as u64,
+            });
+        }
+        let creds = Creds { uid, gid, groups };
+        let name = |d: &mut Dec| d.bytes().map(<[u8]>::to_vec);
+        let op = match d.u16()? {
+            1 => Op::Mount {
+                readonly: d.bool()?,
+            },
+            2 => Op::Renew,
+            3 => Op::Unmount,
+            4 => Op::Getattr { ino: d.u64()? },
+            5 => Op::Access {
+                ino: d.u64()?,
+                mask: d.u16()?,
+            },
+            6 => Op::Lookup {
+                parent: d.u64()?,
+                name: name(&mut d)?,
+            },
+            7 => Op::Mknod {
+                parent: d.u64()?,
+                name: name(&mut d)?,
+                kind: kind_of(d.u8()?)?,
+                perm: d.u16()?,
+                rdev: d.u64()?,
+            },
+            8 => Op::Create {
+                parent: d.u64()?,
+                name: name(&mut d)?,
+                perm: d.u16()?,
+            },
+            9 => Op::Mkdir {
+                parent: d.u64()?,
+                name: name(&mut d)?,
+                perm: d.u16()?,
+            },
+            10 => Op::Symlink {
+                parent: d.u64()?,
+                name: name(&mut d)?,
+                target: name(&mut d)?,
+            },
+            11 => Op::Link {
+                ino: d.u64()?,
+                parent: d.u64()?,
+                name: name(&mut d)?,
+            },
+            12 => Op::Unlink {
+                parent: d.u64()?,
+                name: name(&mut d)?,
+            },
+            13 => Op::Rmdir {
+                parent: d.u64()?,
+                name: name(&mut d)?,
+            },
+            14 => Op::Rename {
+                sparent: d.u64()?,
+                sname: name(&mut d)?,
+                dparent: d.u64()?,
+                dname: name(&mut d)?,
+                flags: RenameFlags {
+                    no_replace: d.bool()?,
+                    exchange: d.bool()?,
+                },
+            },
+            15 => Op::Readdir {
+                ino: d.u64()?,
+                cursor: if d.bool()? { Some(name(&mut d)?) } else { None },
+                limit: d.u32()?,
+            },
+            16 => Op::Readlink { ino: d.u64()? },
+            17 => {
+                let ino = d.u64()?;
+                let mode = if d.bool()? { Some(d.u16()?) } else { None };
+                let uid = if d.bool()? { Some(d.u32()?) } else { None };
+                let gid = if d.bool()? { Some(d.u32()?) } else { None };
+                let size = if d.bool()? { Some(d.u64()?) } else { None };
+                let atime = get_set_time(&mut d)?;
+                let mtime = get_set_time(&mut d)?;
+                Op::Setattr {
+                    ino,
+                    set: SetAttr {
+                        mode,
+                        uid,
+                        gid,
+                        size,
+                        atime,
+                        mtime,
+                    },
+                }
+            }
+            18 => Op::Getxattr {
+                ino: d.u64()?,
+                name: name(&mut d)?,
+            },
+            19 => Op::Listxattr { ino: d.u64()? },
+            20 => Op::Setxattr {
+                ino: d.u64()?,
+                name: name(&mut d)?,
+                value: name(&mut d)?,
+                how: match d.u8()? {
+                    0 => XattrSet::Either,
+                    1 => XattrSet::Create,
+                    2 => XattrSet::Replace,
+                    v => {
+                        return Err(DecodeError::Invalid {
+                            field: "setxattr flags",
+                            value: v as u64,
+                        });
+                    }
+                },
+            },
+            21 => Op::Removexattr {
+                ino: d.u64()?,
+                name: name(&mut d)?,
+            },
+            22 => Op::Open {
+                ino: d.u64()?,
+                read: d.bool()?,
+                write: d.bool()?,
+            },
+            23 => Op::Commit {
+                ino: d.u64()?,
+                written: get_written(&mut d)?,
+            },
+            24 => Op::Close {
+                ino: d.u64()?,
+                writing: d.bool()?,
+                written: if d.bool()? {
+                    Some(get_written(&mut d)?)
+                } else {
+                    None
+                },
+            },
+            v => {
+                return Err(DecodeError::Invalid {
+                    field: "metadata operation",
+                    value: v as u64,
+                });
+            }
+        };
+        d.finish()?;
+        Ok(Request {
+            fs,
+            session,
+            creds,
+            op,
+        })
+    }
+}
+
+/// An answer's encoding.
+pub fn encode_answer(a: &FsResult<Answer>) -> Vec<u8> {
+    let mut e = Enc::new();
+    e.u8(V1);
+    let a = match a {
+        Ok(a) => {
+            e.u32(0);
+            a
+        }
+        Err(crate::FsError::Errno(n)) => {
+            e.u32(n.code() as u32);
+            return e.into_vec();
+        }
+        Err(crate::FsError::Kv(_)) => {
+            e.u32(Errno::Io.code() as u32);
+            return e.into_vec();
+        }
+    };
+    match a {
+        Answer::Mounted {
+            session,
+            expires_ms,
+            ttl_ms,
+            info,
+            root,
+            capability,
+        } => e
+            .u8(1)
+            .u64(*session)
+            .u64(*expires_ms)
+            .u64(*ttl_ms)
+            .bytes(&info.encode())
+            .bytes(&root.encode())
+            .bytes(capability),
+        Answer::Renewed {
+            expires_ms,
+            capability,
+        } => e.u8(2).u64(*expires_ms).bytes(capability),
+        Answer::Done => e.u8(3),
+        Answer::Attr(a) => e.u8(4).bytes(&a.encode()),
+        Answer::Entry(ino, a) => e.u8(5).u64(*ino).bytes(&a.encode()),
+        Answer::Entries(entries, more) => e
+            .u8(6)
+            .seq(entries, |e, x| {
+                e.bytes(&x.name)
+                    .u64(x.ino)
+                    .u8(x.kind as u8)
+                    .bytes(&x.cursor);
+            })
+            .bool(*more),
+        Answer::Bytes(b) => e.u8(7).bytes(b),
+        Answer::Names(n) => e.u8(8).seq(n, |e, n| {
+            e.bytes(n);
+        }),
+    };
+    e.into_vec()
+}
+
+/// An answer's decoding: the operation's error, or what it gives.
+pub fn decode_answer(b: &[u8]) -> Result<std::result::Result<Answer, Errno>, DecodeError> {
+    let mut d = Dec::new(b);
+    let v = d.u8()?;
+    if v != V1 {
+        return Err(DecodeError::Invalid {
+            field: "metadata answer version",
+            value: v as u64,
+        });
+    }
+    let code = d.u32()? as i32;
+    if code != 0 {
+        d.finish()?;
+        return Ok(Err(Errno::from_code(code)));
+    }
+    let corrupt = |e: crate::FsError| DecodeError::Invalid {
+        field: match e {
+            crate::FsError::Kv(_) => "record",
+            crate::FsError::Errno(_) => "errno",
+        },
+        value: 0,
+    };
+    let a = match d.u8()? {
+        1 => Answer::Mounted {
+            session: d.u64()?,
+            expires_ms: d.u64()?,
+            ttl_ms: d.u64()?,
+            info: FsInfo::decode(d.bytes()?).map_err(corrupt)?,
+            root: Attr::decode(d.bytes()?).map_err(corrupt)?,
+            capability: d.bytes()?.to_vec(),
+        },
+        2 => Answer::Renewed {
+            expires_ms: d.u64()?,
+            capability: d.bytes()?.to_vec(),
+        },
+        3 => Answer::Done,
+        4 => Answer::Attr(Attr::decode(d.bytes()?).map_err(corrupt)?),
+        5 => {
+            let ino = d.u64()?;
+            Answer::Entry(ino, Attr::decode(d.bytes()?).map_err(corrupt)?)
+        }
+        6 => {
+            let entries = d.seq(14, |d| {
+                Ok(DirEntry {
+                    name: d.bytes()?.to_vec(),
+                    ino: d.u64()?,
+                    kind: kind_of(d.u8()?)?,
+                    cursor: d.bytes()?.to_vec(),
+                })
+            })?;
+            Answer::Entries(entries, d.bool()?)
+        }
+        7 => Answer::Bytes(d.bytes()?.to_vec()),
+        8 => Answer::Names(d.seq(4, |d| Ok(d.bytes()?.to_vec()))?),
+        v => {
+            return Err(DecodeError::Invalid {
+                field: "metadata answer",
+                value: v as u64,
+            });
+        }
+    };
+    d.finish()?;
+    Ok(Ok(a))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attr::Layout;
+
+    fn every_op() -> Vec<Op> {
+        let n = || b"name".to_vec();
+        let w = Written {
+            end: 8192,
+            version: 3,
+            mtime: Time { sec: 5, nsec: 6 },
+        };
+        vec![
+            Op::Mount { readonly: true },
+            Op::Renew,
+            Op::Unmount,
+            Op::Getattr { ino: 7 },
+            Op::Access { ino: 7, mask: 5 },
+            Op::Lookup {
+                parent: 1,
+                name: n(),
+            },
+            Op::Mknod {
+                parent: 1,
+                name: n(),
+                kind: Kind::Char,
+                perm: 0o600,
+                rdev: 0x0103,
+            },
+            Op::Create {
+                parent: 1,
+                name: n(),
+                perm: 0o644,
+            },
+            Op::Mkdir {
+                parent: 1,
+                name: n(),
+                perm: 0o755,
+            },
+            Op::Symlink {
+                parent: 1,
+                name: n(),
+                target: b"../t".to_vec(),
+            },
+            Op::Link {
+                ino: 9,
+                parent: 1,
+                name: n(),
+            },
+            Op::Unlink {
+                parent: 1,
+                name: n(),
+            },
+            Op::Rmdir {
+                parent: 1,
+                name: n(),
+            },
+            Op::Rename {
+                sparent: 1,
+                sname: n(),
+                dparent: 2,
+                dname: b"other".to_vec(),
+                flags: RenameFlags {
+                    no_replace: true,
+                    exchange: false,
+                },
+            },
+            Op::Readdir {
+                ino: 1,
+                cursor: None,
+                limit: 10,
+            },
+            Op::Readdir {
+                ino: 1,
+                cursor: Some(vec![1, 2]),
+                limit: 10,
+            },
+            Op::Readlink { ino: 4 },
+            Op::Setattr {
+                ino: 4,
+                set: SetAttr {
+                    mode: Some(0o640),
+                    uid: None,
+                    gid: Some(7),
+                    size: Some(0),
+                    atime: Some(SetTime::Now),
+                    mtime: Some(SetTime::At(Time { sec: 9, nsec: 1 })),
+                },
+            },
+            Op::Getxattr {
+                ino: 4,
+                name: b"user.a".to_vec(),
+            },
+            Op::Listxattr { ino: 4 },
+            Op::Setxattr {
+                ino: 4,
+                name: b"user.a".to_vec(),
+                value: vec![0; 3],
+                how: XattrSet::Replace,
+            },
+            Op::Removexattr {
+                ino: 4,
+                name: b"user.a".to_vec(),
+            },
+            Op::Open {
+                ino: 4,
+                read: true,
+                write: true,
+            },
+            Op::Commit { ino: 4, written: w },
+            Op::Close {
+                ino: 4,
+                writing: true,
+                written: Some(w),
+            },
+            Op::Close {
+                ino: 4,
+                writing: false,
+                written: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn requests_round_trip() {
+        for op in every_op() {
+            let r = Request {
+                fs: 0xfeed << 64 | 9,
+                session: 77,
+                creds: Creds {
+                    uid: 1000,
+                    gid: 100,
+                    groups: vec![4, 27],
+                },
+                op,
+            };
+            assert_eq!(Request::decode(&r.encode()).unwrap(), r, "{}", r.op.name());
+        }
+        // Damaged: refused, not misread.
+        let mut b = Request {
+            fs: 1,
+            session: 0,
+            creds: Creds::root(),
+            op: Op::Renew,
+        }
+        .encode();
+        b.push(0);
+        assert!(Request::decode(&b).is_err());
+        b.pop();
+        let n = b.len();
+        b[n - 1] = 99;
+        assert!(Request::decode(&b).is_err());
+    }
+
+    #[test]
+    fn answers_round_trip() {
+        let at = Time { sec: 3, nsec: 4 };
+        let attr = Attr::new(Kind::Dir, 0o755, 1, 2, at);
+        let info = FsInfo {
+            id: 5,
+            name: "fs".into(),
+            tenant: 1,
+            project: 2,
+            lineage: 9,
+            created_ms: 10,
+            layout: Layout {
+                pool: 1,
+                chunk: 4 << 20,
+                stripe: 4,
+            },
+        };
+        let answers = vec![
+            Answer::Mounted {
+                session: 3,
+                expires_ms: 4,
+                ttl_ms: 30_000,
+                info,
+                root: attr.clone(),
+                capability: vec![1; 40],
+            },
+            Answer::Renewed {
+                expires_ms: 9,
+                capability: Vec::new(),
+            },
+            Answer::Done,
+            Answer::Attr(attr.clone()),
+            Answer::Entry(12, attr),
+            Answer::Entries(
+                vec![DirEntry {
+                    name: b"a".to_vec(),
+                    ino: 3,
+                    kind: Kind::Symlink,
+                    cursor: vec![9, 9],
+                }],
+                true,
+            ),
+            Answer::Bytes(b"target".to_vec()),
+            Answer::Names(vec![b"user.a".to_vec(), b"user.b".to_vec()]),
+        ];
+        for a in answers {
+            assert_eq!(
+                decode_answer(&encode_answer(&Ok(a.clone()))).unwrap(),
+                Ok(a)
+            );
+        }
+        for n in [Errno::NoEnt, Errno::Stale, Errno::RoFs, Errno::Acces] {
+            assert_eq!(
+                decode_answer(&encode_answer(&Err(n.into()))).unwrap(),
+                Err(n)
+            );
+        }
+        // The store's failures reach a client as EIO.
+        let kv = crate::FsError::Kv(hyperstor_kv::KvError::Corrupt("x".into()));
+        assert_eq!(
+            decode_answer(&encode_answer(&Err(kv))).unwrap(),
+            Err(Errno::Io)
+        );
+        assert_eq!(Errno::from_code(9999), Errno::Io);
+    }
+}

@@ -13,7 +13,7 @@ holding the keys, and reactors checking capabilities in pools that
 require them; nothing issues a capability yet, and peers aren't told
 from clients until D25. I459: dataset names over volumes and buckets,
 every property kept and inherited, `pool` enforced, and `hsfs`; I461:
-`readonly` for volumes; I468: the name index; D387–D389 and D420–D421 settled 2026-11-27, D424 2026-11-28, points 351–353, 379, 380 and 384). H2's stages and choices, D467–D471, settled 2026-12-08 (points 403–407); H2a, the metadata core, is built (I541, open for review). D472–D475, H2b's, settled 2026-12-09 (points 408–411), and D476 (the `fsmeta` role) 2026-12-10 (point 412); its first parts, filesystems as datasets and sessions with open files in the metadata, are built (I545, I546). The order agreed with the owner (2026-11-25):
+`readonly` for volumes; I468: the name index; D387–D389 and D420–D421 settled 2026-11-27, D424 2026-11-28, points 351–353, 379, 380 and 384). H2's stages and choices, D467–D471, settled 2026-12-08 (points 403–407); H2a, the metadata core, is built (I541, open for review). D472–D475, H2b's, settled 2026-12-09 (points 408–411), and D476 (the `fsmeta` role) 2026-12-10 (point 412); its first parts, filesystems as datasets, sessions with open files in the metadata, and the metadata servers with their protocol and place in the map, are built (I545, I546, I547; D477, their port, open for review). The order agreed with the owner (2026-11-25):
 H0, then the data path's mutual TLS (D25), then H1 and H2. D360–D371 are settled with the owner
 (05-decision-log.md points 323–334, 2026-11-24 and 2026-11-25), D361 (the name `hsfs`)
 and D367 (no striping across clusters) among them. Host checks G62–G66
@@ -163,7 +163,20 @@ both commit. Close, `fsync` and the time limit commit what a client wrote
 (F5): the size grows to its highest write, never shrinks, and only under
 the data version it wrote under, so writes made before a truncate don't
 grow the file again. Servers run with certificates of their own role,
-`fsmeta` (D476). Every change to a directory's entries rewrites the
+`fsmeta` (D476).
+
+**Metadata servers (I547).** `hyperstor-fsmeta` serves `FsCall`s on the
+data path's framing (protocol 16, D468; port 8847 by default, D477) and
+heartbeats to the map service every 3 s; the map lists each by its
+certificate's id and address (format 29) until it is silent for 15 s,
+and only once every storage node reads that format. A client mounts by
+filesystem id through any listed server: the host's realms must take
+the filesystem's tenant (F12), and the session is bound to the client
+instance and host that began it. Later calls go to the server that
+last answered, else to another, and the session, a row of the table,
+serves on any. Each server sweeps every filesystem: a session past its
+expiry by 2 s is ended, its client blocklisted, its opens dropped and
+the files only it held reclaimed. An unmount blocklists nothing. Every change to a directory's entries rewrites the
 directory's inode (times, and link count for subdirectories), so `rmdir`
 and a create in that directory share a key and can't both commit under
 snapshot isolation. A directory's inode keeps its parent; a rename that

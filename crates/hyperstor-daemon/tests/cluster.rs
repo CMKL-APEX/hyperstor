@@ -72,6 +72,9 @@ enum MetaCmd {
     Space(std::sync::mpsc::Sender<Result<hyperstor_meta::space::SpaceView, String>>),
     /// Forgets the primaries' space reports, as a new leader would.
     ForgetSpace,
+    /// How long a metadata server may be silent before the map drops it
+    /// (D475).
+    FsmetaSilent(std::time::Duration),
     /// Splits a pool to the PG count given (D187).
     /// The addresses nodes serve without a certificate (§33.4).
     Unauthenticated(std::sync::mpsc::Sender<Vec<hyperstor_meta::UnauthenticatedPeer>>),
@@ -527,6 +530,7 @@ impl Cluster {
                             let _ = tx.send(meta.space_view());
                         }
                         MetaCmd::ForgetSpace => meta.forget_space_reports(),
+                        MetaCmd::FsmetaSilent(d) => meta.set_fsmeta_silent(d),
                         MetaCmd::Perf(tx) => {
                             let _ = tx.send(meta.perf());
                         }
@@ -13563,7 +13567,7 @@ fn hsfs_sessions_keep_open_files_and_end() {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(ended.ended && ended.client == 102);
+            assert!(ended.ended && ended.expired && ended.client == 102);
             assert!(
                 fs.end_session(a.id, Some(now_ms()))
                     .await
@@ -13619,7 +13623,8 @@ fn hsfs_sessions_keep_open_files_and_end() {
 
             // An unmount ends its session at once.
             for id in [a.id, ro.id] {
-                assert!(fs.end_session(id, None).await.unwrap().unwrap().ended);
+                let s = fs.end_session(id, None).await.unwrap().unwrap();
+                assert!(s.ended && !s.expired);
                 fs.drop_session(id).await.unwrap();
             }
             assert!(fs.sessions().await.unwrap().is_empty());
@@ -14282,4 +14287,295 @@ fn hsfs_metadata_stays_consistent_under_concurrent_clients() {
     .join()
     .unwrap();
     drop(c);
+}
+
+/// H2b (D468, D475, F7, F11, F12): metadata servers heartbeat into the
+/// map, which lists them while they do; a client mounts through one, its
+/// calls answered there and moved to the other when it stops, the session
+/// being the table's, not a server's. A session serves only the client
+/// instance and host that began it; a read-only one changes nothing. A
+/// client that stops renewing is swept: its session ended, its client
+/// blocklisted and a file only it held open reclaimed. An unmount ends a
+/// session at once without blocklisting its client.
+#[test]
+fn hsfs_metadata_servers_serve_mounts_and_move_on() {
+    use hyperstor_fsmeta::client::{Mount, MountError};
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::wire::{Answer, Op, Request, decode_answer};
+    use hyperstor_fsmeta::{Creds, Errno, Fs, ROOT};
+    use hyperstor_kv::Store;
+    use hyperstor_reactor::time::sleep;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+    const STORE: u64 = 20;
+    const FS: u128 = 5;
+    let c = Cluster::start(4, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    let ttl = Duration::from_secs(3);
+    let opts = move |id: &str| {
+        let mut o = Options::new(id, "127.0.0.1:0".parse().unwrap(), vec![meta]);
+        o.store = STORE;
+        o.ttl = ttl;
+        o.heartbeat = Duration::from_millis(200);
+        o.sweep = Duration::from_millis(500);
+        o
+    };
+    std::thread::spawn(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            let fs = Fs::make(&s, &hsfs_info(FS, "served"), POOL, &Creds::root(), 0o777)
+                .await
+                .unwrap();
+            hsfs_split(s.client(), STORE, fs.table()).await;
+            // Listed while they heartbeat.
+            let a = Server::start(opts("fs-a")).unwrap();
+            let b = Server::start(opts("fs-b")).unwrap();
+            let listed = async |cl: &Client, n: usize| {
+                let until = Instant::now() + Duration::from_secs(20);
+                loop {
+                    cl.refresh_map().await.unwrap();
+                    if cl.map().fsmeta.len() == n {
+                        return cl.map().fsmeta.clone();
+                    }
+                    assert!(Instant::now() < until, "{:?}", cl.map().fsmeta);
+                    sleep(Duration::from_millis(100)).await;
+                }
+            };
+            let host = async |name: &str| {
+                let cl = Client::connect(meta, 6).await.unwrap();
+                cl.set_host(name);
+                cl
+            };
+            let one = host("host-1").await;
+            let servers = listed(&one, 2).await;
+            assert_eq!(servers["fs-a"], a.addr());
+            assert_eq!(servers["fs-b"], b.addr());
+
+            // Mount, and work through it.
+            assert!(matches!(
+                Mount::mount(one.clone(), 99, false).await,
+                Err(MountError::Refused(Errno::NoEnt))
+            ));
+            let m = Rc::new(Mount::mount(one.clone(), FS, false).await.unwrap());
+            assert_eq!((m.info().name.as_str(), m.root().nlink), ("served", 2));
+            hyperstor_reactor::spawn(m.clone().keep_alive());
+            let user = Creds::user(1000, 1000);
+            let entry = |a: Result<Answer, Errno>| match a {
+                Ok(Answer::Entry(ino, attr)) => (ino, attr),
+                a => panic!("{a:?}"),
+            };
+            let (d, _) = entry(
+                m.call(
+                    &user,
+                    Op::Mkdir {
+                        parent: ROOT,
+                        name: b"d".to_vec(),
+                        perm: 0o755,
+                    },
+                )
+                .await,
+            );
+            let (f, _) = entry(
+                m.call(
+                    &user,
+                    Op::Create {
+                        parent: d,
+                        name: b"f".to_vec(),
+                        perm: 0o644,
+                    },
+                )
+                .await,
+            );
+            assert_eq!(
+                entry(
+                    m.call(
+                        &user,
+                        Op::Lookup {
+                            parent: d,
+                            name: b"f".to_vec()
+                        }
+                    )
+                    .await
+                )
+                .0,
+                f
+            );
+            // The server checks the mode bits itself.
+            assert_eq!(
+                m.call(
+                    &Creds::user(2000, 2000),
+                    Op::Create {
+                        parent: d,
+                        name: b"g".to_vec(),
+                        perm: 0o644
+                    }
+                )
+                .await,
+                Err(Errno::Acces)
+            );
+            match m
+                .call(
+                    &user,
+                    Op::Readdir {
+                        ino: d,
+                        cursor: None,
+                        limit: 10,
+                    },
+                )
+                .await
+            {
+                Ok(Answer::Entries(e, false)) => {
+                    let names: Vec<&[u8]> = e.iter().map(|e| &e.name[..]).collect();
+                    assert_eq!(names, [&b"f"[..]]);
+                }
+                a => panic!("{a:?}"),
+            }
+
+            // A read-only mount changes nothing.
+            let ro = Mount::mount(host("host-1").await, FS, true).await.unwrap();
+            assert_eq!(
+                ro.call(
+                    &user,
+                    Op::Mkdir {
+                        parent: ROOT,
+                        name: b"no".to_vec(),
+                        perm: 0o755
+                    }
+                )
+                .await,
+                Err(Errno::RoFs)
+            );
+            assert_eq!(
+                ro.call(
+                    &user,
+                    Op::Open {
+                        ino: f,
+                        read: false,
+                        write: true
+                    }
+                )
+                .await,
+                Err(Errno::RoFs)
+            );
+            assert!(matches!(
+                ro.call(&user, Op::Getattr { ino: f }).await,
+                Ok(Answer::Attr(_))
+            ));
+            // Before it would expire: it isn't kept alive.
+            assert_eq!(ro.unmount().await, Ok(()));
+
+            // A session serves only the instance and host that began it.
+            let other = host("host-2").await;
+            let req = Request {
+                fs: FS,
+                session: m.session(),
+                creds: user.clone(),
+                op: Op::Getattr { ino: f },
+            }
+            .encode();
+            let conn = other.conn(m.server().unwrap()).await.unwrap();
+            let (reply, p) = conn
+                .call(&hyperstor_proto::Msg::FsCall, &req)
+                .await
+                .unwrap();
+            assert!(matches!(reply, hyperstor_proto::Msg::FsReply), "{reply:?}");
+            assert_eq!(decode_answer(&p).unwrap(), Err(Errno::Stale));
+
+            // Its server stops: calls move to the other, and the map drops
+            // the one that went silent.
+            let first = m.server().unwrap();
+            let (gone, stays) = if first == a.addr() { (a, b) } else { (b, a) };
+            gone.stop();
+            assert!(matches!(
+                m.call(&user, Op::Getattr { ino: f }).await,
+                Ok(Answer::Attr(_))
+            ));
+            assert_eq!(m.server(), Some(stays.addr()));
+            assert_eq!(listed(&one, 1).await.values().next(), Some(&stays.addr()));
+
+            // A client that stops renewing: swept, blocklisted, and the
+            // file only it held open reclaimed.
+            let lost = host("host-3").await;
+            let l = Mount::mount(lost.clone(), FS, false).await.unwrap();
+            assert!(matches!(
+                l.call(
+                    &user,
+                    Op::Open {
+                        ino: f,
+                        read: true,
+                        write: true
+                    }
+                )
+                .await,
+                Ok(Answer::Attr(_))
+            ));
+            assert_eq!(
+                m.call(
+                    &user,
+                    Op::Unlink {
+                        parent: d,
+                        name: b"f".to_vec()
+                    }
+                )
+                .await,
+                Ok(Answer::Done)
+            );
+            assert!(matches!(
+                m.call(&user, Op::Getattr { ino: f }).await,
+                Ok(Answer::Attr(a)) if a.nlink == 0
+            ));
+            let until = Instant::now() + Duration::from_secs(30);
+            loop {
+                match m.call(&user, Op::Getattr { ino: f }).await {
+                    Err(Errno::NoEnt) => break,
+                    Ok(Answer::Attr(_)) => {}
+                    a => panic!("{a:?}"),
+                }
+                assert!(Instant::now() < until, "the orphan is still there");
+                sleep(Duration::from_millis(200)).await;
+            }
+            assert_eq!(l.renew().await, Err(Errno::Stale));
+            assert!(l.is_gone());
+            // Blocklisted: nothing more is served to it, by any server, once
+            // the server's map has it (within a heartbeat).
+            let conn = lost.conn(stays.addr()).await.unwrap();
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                let (reply, _) = conn
+                    .call(&hyperstor_proto::Msg::FsCall, &req)
+                    .await
+                    .unwrap();
+                match reply {
+                    hyperstor_proto::Msg::Error {
+                        code: hyperstor_proto::Code::Blocklisted,
+                        ..
+                    } => break,
+                    hyperstor_proto::Msg::FsReply => {}
+                    m => panic!("{m:?}"),
+                }
+                assert!(Instant::now() < until, "not refused");
+                sleep(Duration::from_millis(100)).await;
+            }
+
+            // The mount kept alive lived through it all; an unmount ends it
+            // and leaves its client free to mount again.
+            assert!(!m.is_gone());
+            assert_eq!(m.unmount().await, Ok(()));
+            assert_eq!(
+                m.call(&user, Op::Getattr { ino: d }).await,
+                Err(Errno::Stale)
+            );
+            let again = Mount::mount(one.clone(), FS, false).await.unwrap();
+            assert_eq!(again.unmount().await, Ok(()));
+            let (inodes, _) = hsfs_consistent(&s, fs.table()).await;
+            assert!(!inodes.contains_key(&f));
+            assert!(fs.sessions().await.unwrap().is_empty());
+            stays.stop();
+        })
+    })
+    .join()
+    .unwrap();
 }

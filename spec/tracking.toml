@@ -1398,8 +1398,20 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "hsfs H2b, part 2b: `hyperstor-fsmeta` servers over hyperstor-rpc: sessions renewed and swept with blocklisting, sealed capabilities, servers in the cluster map, the client's side, `fsmeta` join tokens, installed"
-spec = ["29-hsfs.md §32.10", "00-filesystem.md F7", "D363", "D468", "D469", "D475", "D476"]
+what = "hsfs H2b, part 2b1: `hyperstor-fsmeta` servers over hyperstor-rpc (protocol 16: `FsCall`, `FsReply`): mounts checked against the host's realms, every call bound to its session's client and host, read-only sessions, heartbeats listed in the cluster map (format 29, once every node reads it) and dropped when silent, sessions renewed and swept (ended, client blocklisted, opens dropped, orphans reclaimed), and the client's side moving to another server when one fails"
+spec = ["29-hsfs.md §32.4", "00-filesystem.md F7", "00-filesystem.md F11", "00-filesystem.md F12", "D468", "D469", "D475", "D476", "I547"]
+status = "done"
+tests = [
+    "cluster::hsfs_metadata_servers_serve_mounts_and_move_on",
+    "hyperstor_fsmeta::wire::tests::requests_round_trip",
+    "hyperstor_fsmeta::wire::tests::answers_round_trip",
+    "hyperstor_map::port_tests::metadata_servers_travel_only_while_listed",
+    "hyperstor_client::tests::a_metadata_server_heartbeats_as_itself_only",
+]
+
+[[milestone.item]]
+what = "hsfs H2b, part 2b2: sealed capabilities issued at mount and renewal, `fsmeta` join tokens, the server installed, and its mutual TLS end to end"
+spec = ["29-hsfs.md §32.6", "D363", "D370", "D476"]
 status = "planned"
 
 [[milestone]]

@@ -1,0 +1,754 @@
+//! The metadata server (D469): clients' calls over `hyperstor-rpc`
+//! (D468), sessions renewed and swept, and heartbeats to the map service
+//! (D475).
+//!
+//! A plain thread accepts connections and hands them in turn to reactor
+//! threads, each with its own cluster client and filesystems. A
+//! connection begins as a storage node's does (`Hello`, TLS where the
+//! cluster's mode asks for it, the client's host) and then carries
+//! `FsCall`s, each answered on its own as it finishes.
+//!
+//! Every call but a mount names a session, which must be live and the
+//! caller's: the same client instance, from the same host. A server keeps
+//! the sessions it has seen with their expiry, and reads one from the
+//! table only once that has passed, so most calls check nothing remote.
+//! A session another server renewed is read again; one that another
+//! ended can only have expired first (sweeps wait [`SWEEP_GRACE`] past
+//! the expiry), or have been unmounted by its own client.
+//!
+//! The first reactor also heartbeats and sweeps: every filesystem's
+//! sessions past their time (and [`SWEEP_GRACE`]) are ended, their
+//! clients blocklisted, their opens dropped and the files only they held
+//! reclaimed, and orphans no session holds are reclaimed. Servers sweep
+//! side by side; the transactions keep them from doing anything twice.
+
+use crate::wire::{Answer, Op, READDIR_MAX, Request, encode_answer};
+use crate::{Errno, Fs, FsError, ROOT, Result, now_ms};
+use hyperstor_client::Client;
+use hyperstor_client::rpc::{self, Frame, TlsIdentity};
+use hyperstor_kv::Store;
+use hyperstor_map::{ClusterMap, DataTls};
+use hyperstor_proto::{Code, Msg};
+use hyperstor_reactor::chan::{Sender, channel};
+use hyperstor_reactor::net::TcpStream;
+use hyperstor_reactor::spawn;
+use hyperstor_reactor::time::sleep;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::net::{SocketAddr, TcpListener};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// A session's time-to-live (F7): a client renews it every third of it.
+pub const SESSION_TTL: Duration = Duration::from_secs(30);
+/// How long past its expiry a sweep leaves a session: the servers'
+/// clocks may differ by this much without ending a live one.
+pub const SWEEP_GRACE: Duration = Duration::from_secs(2);
+/// How often a server heartbeats (D475).
+pub const HEARTBEAT: Duration = Duration::from_secs(3);
+/// How often the first reactor sweeps.
+pub const SWEEP: Duration = Duration::from_secs(10);
+/// Orphans reclaimed per filesystem per sweep.
+const ORPHANS_PER_SWEEP: usize = 256;
+
+/// How a server runs.
+#[derive(Clone)]
+pub struct Options {
+    /// Its certificate's id, as it heartbeats (D475).
+    pub id: String,
+    /// Where it listens.
+    pub listen: SocketAddr,
+    /// Where clients reach it, as the map lists it: `listen` (with the
+    /// port bound) unless that is a wildcard address.
+    pub advertise: Option<SocketAddr>,
+    /// The map service's members.
+    pub meta: Vec<SocketAddr>,
+    pub reactors: usize,
+    /// The store filesystems' tables are in: `hyperstor_kv::FS_STORE`.
+    pub store: u64,
+    pub ttl: Duration,
+    pub heartbeat: Duration,
+    pub sweep: Duration,
+    /// Its identity on the data path (D25, D476): answered with, and
+    /// called with. None: unauthenticated, for a cluster in mode `off`.
+    pub identity: Option<TlsIdentity>,
+}
+
+impl Options {
+    pub fn new(id: &str, listen: SocketAddr, meta: Vec<SocketAddr>) -> Options {
+        Options {
+            id: id.to_string(),
+            listen,
+            advertise: None,
+            meta,
+            reactors: 2,
+            store: hyperstor_kv::FS_STORE,
+            ttl: SESSION_TTL,
+            heartbeat: HEARTBEAT,
+            sweep: SWEEP,
+            identity: None,
+        }
+    }
+}
+
+/// A running server: stopped when told, or dropped.
+pub struct Server {
+    addr: SocketAddr,
+    /// Where the accepting thread is woken to stop: the bound address,
+    /// on loopback where that is a wildcard.
+    wake: SocketAddr,
+    stop: Arc<AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Server {
+    /// Binds, connects every reactor to the cluster, and starts serving.
+    pub fn start(o: Options) -> std::result::Result<Server, String> {
+        let listener = TcpListener::bind(o.listen).map_err(|e| format!("{}: {e}", o.listen))?;
+        let bound = listener.local_addr().map_err(|e| e.to_string())?;
+        let addr = o.advertise.unwrap_or(bound);
+        if addr.ip().is_unspecified() {
+            return Err(format!(
+                "listening on {bound}: name the address clients reach it at"
+            ));
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let instance = hyperstor_client::random_u64().max(1);
+        let mut to = Vec::new();
+        let mut threads = Vec::new();
+        for n in 0..o.reactors.max(1) {
+            let (tx, rx) = channel::<std::net::TcpStream>();
+            let (ready, up) = std::sync::mpsc::channel();
+            let o = o.clone();
+            let stop = stop.clone();
+            threads.push(std::thread::spawn(move || {
+                hyperstor_reactor::block_on(async move {
+                    let id = hyperstor_client::random_u64() | 1;
+                    let client = match Client::connect_members_with(
+                        o.meta.clone(),
+                        id,
+                        instance,
+                        o.identity.clone(),
+                    )
+                    .await
+                    {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let _ = ready.send(Err(format!("map service: {e}")));
+                            return;
+                        }
+                    };
+                    if let Some(i) = &o.identity {
+                        client.set_identity(i.clone());
+                    }
+                    let _ = ready.send(Ok(()));
+                    // For the life of the thread: filesystems borrow it.
+                    let store: &'static Store = Box::leak(Box::new(Store::open(client, o.store)));
+                    let local = Rc::new(Local {
+                        store,
+                        fss: RefCell::default(),
+                        sessions: RefCell::default(),
+                        o: o.clone(),
+                        addr,
+                    });
+                    if n == 0 {
+                        spawn(heartbeats(local.clone(), stop.clone()));
+                        spawn(sweeps(local.clone(), stop.clone()));
+                    } else {
+                        spawn(follow_map(local.clone(), stop.clone()));
+                    }
+                    let mut rx = rx;
+                    while let Some(s) = rx.recv().await {
+                        spawn(serve_conn(local.clone(), TcpStream::from_std(s)));
+                    }
+                })
+            }));
+            up.recv()
+                .map_err(|_| "a reactor thread stopped".to_string())??;
+            to.push(tx);
+        }
+        let flag = stop.clone();
+        threads.push(std::thread::spawn(move || {
+            let mut next = 0;
+            for s in listener.incoming() {
+                if flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(s) = s else { continue };
+                let _ = s.set_nodelay(true);
+                if to[next % to.len()].send(s).is_err() {
+                    break;
+                }
+                next += 1;
+            }
+            // Dropping the senders ends every reactor's loop, and with it
+            // its connections.
+        }));
+        let mut wake = bound;
+        if wake.ip().is_unspecified() {
+            wake.set_ip(match wake {
+                SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+                SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+            });
+        }
+        Ok(Server {
+            addr,
+            wake,
+            stop,
+            threads,
+        })
+    }
+
+    /// Where clients reach it.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Stops serving and waits for its threads: its connections close.
+    pub fn stop(mut self) {
+        self.halt();
+    }
+
+    fn halt(&mut self) {
+        if self.stop.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        // Wakes the accepting thread.
+        let _ = std::net::TcpStream::connect(self.wake);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.halt();
+    }
+}
+
+/// A session as this reactor last read it.
+#[derive(Clone)]
+struct Seen {
+    client: u64,
+    host: String,
+    readonly: bool,
+    expires_ms: u64,
+}
+
+/// One reactor's state.
+struct Local {
+    store: &'static Store,
+    fss: RefCell<HashMap<u128, Rc<Fs<'static>>>>,
+    sessions: RefCell<HashMap<(u128, u64), Seen>>,
+    o: Options,
+    addr: SocketAddr,
+}
+
+/// Who called, as its connection says.
+#[derive(Clone)]
+struct Caller {
+    /// Its client instance, from `Hello`: what the blocklist names.
+    instance: u64,
+    /// Its host: its certificate's, or the name it gave.
+    host: String,
+}
+
+impl Local {
+    fn client(&self) -> &Rc<Client> {
+        self.store.client()
+    }
+
+    fn map(&self) -> Rc<ClusterMap> {
+        self.client().map()
+    }
+
+    /// Filesystem `id`, opened once per reactor; `ENOENT` if there is none.
+    async fn fs(&self, id: u128) -> Result<Rc<Fs<'static>>> {
+        if let Some(f) = self.fss.borrow().get(&id) {
+            return Ok(f.clone());
+        }
+        let Some(f) = Fs::open(self.store, id).await? else {
+            return Err(Errno::NoEnt.into());
+        };
+        let f = Rc::new(f);
+        self.fss.borrow_mut().insert(id, f.clone());
+        Ok(f)
+    }
+
+    /// Session `sid` of filesystem `fs_id`, live and `who`'s; `ESTALE`
+    /// otherwise.
+    async fn session(&self, fs: &Fs<'static>, fs_id: u128, sid: u64, who: &Caller) -> Result<Seen> {
+        let now = now_ms();
+        let cached = self
+            .sessions
+            .borrow()
+            .get(&(fs_id, sid))
+            .filter(|s| s.expires_ms >= now)
+            .cloned();
+        let seen = match cached {
+            Some(s) => s,
+            None => match fs.session(sid).await? {
+                Some(s) if s.live(now) => {
+                    let seen = Seen {
+                        client: s.client,
+                        host: s.host,
+                        readonly: s.readonly,
+                        expires_ms: s.expires_ms,
+                    };
+                    self.sessions
+                        .borrow_mut()
+                        .insert((fs_id, sid), seen.clone());
+                    seen
+                }
+                _ => {
+                    self.sessions.borrow_mut().remove(&(fs_id, sid));
+                    return Err(Errno::Stale.into());
+                }
+            },
+        };
+        if seen.client != who.instance || seen.host != who.host {
+            return Err(Errno::Stale.into());
+        }
+        Ok(seen)
+    }
+
+    /// Answers one call.
+    async fn call(&self, r: Request, who: &Caller) -> Result<Answer> {
+        let fs = self.fs(r.fs).await?;
+        let c = &r.creds;
+        if let Op::Mount { readonly } = r.op {
+            let map = self.map();
+            let info = fs.info();
+            // F12: the host's realms (D251, D259).
+            if !map.host_may_attach(&who.host, map.volume_tenant(info.tenant, info.project)) {
+                return Err(Errno::Acces.into());
+            }
+            let s = loop {
+                let sid = hyperstor_client::random_u64().max(1);
+                match fs
+                    .begin_session(sid, who.instance, &who.host, readonly, self.o.ttl)
+                    .await
+                {
+                    Err(FsError::Errno(Errno::Exist)) => continue,
+                    r => break r?,
+                }
+            };
+            self.sessions.borrow_mut().insert(
+                (r.fs, s.id),
+                Seen {
+                    client: s.client,
+                    host: s.host.clone(),
+                    readonly,
+                    expires_ms: s.expires_ms,
+                },
+            );
+            return Ok(Answer::Mounted {
+                session: s.id,
+                expires_ms: s.expires_ms,
+                ttl_ms: self.o.ttl.as_millis() as u64,
+                info: fs.info().clone(),
+                root: fs.getattr(ROOT).await?,
+                capability: Vec::new(),
+            });
+        }
+        let seen = self.session(&fs, r.fs, r.session, who).await?;
+        if seen.readonly && r.op.changes() {
+            return Err(Errno::RoFs.into());
+        }
+        let sid = r.session;
+        Ok(match r.op {
+            Op::Mount { .. } => unreachable!("answered above"),
+            Op::Renew => {
+                let s = fs.renew_session(sid, self.o.ttl).await?;
+                if let Some(seen) = self.sessions.borrow_mut().get_mut(&(r.fs, sid)) {
+                    seen.expires_ms = s.expires_ms;
+                }
+                Answer::Renewed {
+                    expires_ms: s.expires_ms,
+                    capability: Vec::new(),
+                }
+            }
+            Op::Unmount => {
+                self.sessions.borrow_mut().remove(&(r.fs, sid));
+                fs.end_session(sid, None).await?;
+                for ino in fs.drop_session(sid).await? {
+                    fs.reclaim(ino).await?;
+                }
+                Answer::Done
+            }
+            Op::Getattr { ino } => Answer::Attr(fs.getattr(ino).await?),
+            Op::Access { ino, mask } => {
+                fs.access(c, ino, mask).await?;
+                Answer::Done
+            }
+            Op::Lookup { parent, name } => {
+                let (ino, a) = fs.lookup(c, parent, &name).await?;
+                Answer::Entry(ino, a)
+            }
+            Op::Mknod {
+                parent,
+                name,
+                kind,
+                perm,
+                rdev,
+            } => {
+                let (ino, a) = fs.mknod(c, parent, &name, kind, perm, rdev).await?;
+                Answer::Entry(ino, a)
+            }
+            Op::Create { parent, name, perm } => {
+                let (ino, a) = fs.create(c, parent, &name, perm).await?;
+                Answer::Entry(ino, a)
+            }
+            Op::Mkdir { parent, name, perm } => {
+                let (ino, a) = fs.mkdir(c, parent, &name, perm).await?;
+                Answer::Entry(ino, a)
+            }
+            Op::Symlink {
+                parent,
+                name,
+                target,
+            } => {
+                let (ino, a) = fs.symlink(c, parent, &name, &target).await?;
+                Answer::Entry(ino, a)
+            }
+            Op::Link { ino, parent, name } => Answer::Attr(fs.link(c, ino, parent, &name).await?),
+            Op::Unlink { parent, name } => {
+                fs.unlink(c, parent, &name).await?;
+                Answer::Done
+            }
+            Op::Rmdir { parent, name } => {
+                fs.rmdir(c, parent, &name).await?;
+                Answer::Done
+            }
+            Op::Rename {
+                sparent,
+                sname,
+                dparent,
+                dname,
+                flags,
+            } => {
+                fs.rename(c, sparent, &sname, dparent, &dname, flags)
+                    .await?;
+                Answer::Done
+            }
+            Op::Readdir { ino, cursor, limit } => {
+                let limit = limit.clamp(1, READDIR_MAX) as usize;
+                let (entries, more) = fs.readdir(c, ino, cursor.as_deref(), limit).await?;
+                Answer::Entries(entries, more)
+            }
+            Op::Readlink { ino } => Answer::Bytes(fs.readlink(ino).await?),
+            Op::Setattr { ino, set } => Answer::Attr(fs.setattr(c, ino, &set).await?),
+            Op::Getxattr { ino, name } => Answer::Bytes(fs.getxattr(c, ino, &name).await?),
+            Op::Listxattr { ino } => Answer::Names(fs.listxattr(c, ino).await?),
+            Op::Setxattr {
+                ino,
+                name,
+                value,
+                how,
+            } => {
+                fs.setxattr(c, ino, &name, &value, how).await?;
+                Answer::Done
+            }
+            Op::Removexattr { ino, name } => {
+                fs.removexattr(c, ino, &name).await?;
+                Answer::Done
+            }
+            Op::Open { ino, read, write } => {
+                Answer::Attr(fs.open_file(c, sid, ino, read, write).await?)
+            }
+            Op::Commit { ino, written } => {
+                Answer::Attr(fs.commit_written(sid, ino, &written).await?)
+            }
+            Op::Close {
+                ino,
+                writing,
+                written,
+            } => {
+                let a = fs.close_file(sid, ino, writing, written.as_ref()).await?;
+                // The last open of a file without links: it goes now
+                // (F11), unless another session still holds it.
+                if a.nlink == 0 {
+                    fs.reclaim(ino).await?;
+                }
+                Answer::Attr(a)
+            }
+        })
+    }
+
+    /// What a connection to `local` answers `StartTls` with.
+    fn answering(&self, local: Option<SocketAddr>) -> rpc::AnswererTls {
+        let map = self.map();
+        if map.data_tls == DataTls::Off {
+            return None;
+        }
+        let encrypt = local.is_some_and(|a| map.encrypts(a.ip()));
+        self.o
+            .identity
+            .as_ref()
+            .map(|i| i.answering(encrypt, map.data_tls == DataTls::Require))
+    }
+}
+
+fn error(map: &ClusterMap, code: Code, detail: &str) -> Msg {
+    Msg::Error {
+        code,
+        map_epoch: map.epoch,
+        detail: detail.to_string(),
+    }
+}
+
+/// Serves one connection until it closes.
+async fn serve_conn(l: Rc<Local>, s: TcpStream) {
+    let s = Rc::new(s);
+    let (tx, rx) = channel::<Frame>();
+    spawn(rpc::writer(s.clone(), rx));
+    let mut peer: Option<rpc::tls::Peer> = None;
+    let mut checked = 0;
+    let mut who = Caller {
+        instance: 0,
+        host: String::new(),
+    };
+    loop {
+        let Ok((h, msg, payload)) = rpc::read_request(&s, None).await else {
+            return;
+        };
+        let map = l.map();
+        let reply =
+            |tx: &Sender<Frame>, m: &Msg, p: &[u8]| tx.send(Frame::new(h.req, m, p)).is_ok();
+        // A certificate revoked since the handshake (D384).
+        if let Some(p) = &peer
+            && map.epoch != checked
+        {
+            checked = map.epoch;
+            if hyperstor_client::cert_revoked(&map, p) {
+                let _ = s.shutdown();
+                return;
+            }
+        }
+        if let Err(why) = hyperstor_client::may_send(
+            map.data_tls == DataTls::Require,
+            peer.as_ref().map(|p| &p.who),
+            &msg,
+            &map,
+        ) {
+            if !reply(&tx, &error(&map, Code::Denied, &why), &[]) {
+                return;
+            }
+            continue;
+        }
+        match msg {
+            Msg::Hello { instance, .. } => {
+                who.instance = instance;
+                let ok = Msg::HelloOk {
+                    version: hyperstor_proto::VERSION,
+                    node: 0,
+                    map_epoch: map.epoch,
+                };
+                if !reply(&tx, &ok, &[]) {
+                    return;
+                }
+            }
+            Msg::StartTls | Msg::StartTlsOffer { .. } => {
+                let offer = match msg {
+                    Msg::StartTlsOffer { encrypt } => Some(encrypt),
+                    _ => None,
+                };
+                let no = error(
+                    &map,
+                    Code::Invalid,
+                    "this metadata server doesn't start TLS: it has no identity, or the cluster's mode is off",
+                );
+                let tls = l.answering(s.local_addr().ok());
+                match rpc::answer_start_tls(&s, &tx, h.req, &tls, no, offer).await {
+                    Ok(Some(p)) if hyperstor_client::cert_revoked(&map, &p) => {
+                        let _ = s.shutdown();
+                        return;
+                    }
+                    Ok(p) => {
+                        checked = map.epoch;
+                        // A host is who its certificate says (D377).
+                        if let Some(p) = &p
+                            && p.who.role == rpc::Role::Host
+                        {
+                            who.host = p.who.id.clone();
+                        }
+                        peer = p;
+                    }
+                    Err(_) => {
+                        let _ = s.shutdown();
+                        return;
+                    }
+                }
+            }
+            Msg::Host { name } => {
+                // A host certificate's name stands (may_send refused
+                // another); others name their host.
+                if !peer.as_ref().is_some_and(|p| p.who.role == rpc::Role::Host) {
+                    who.host = name;
+                }
+                if !reply(
+                    &tx,
+                    &Msg::Noted {
+                        map_epoch: map.epoch,
+                    },
+                    &[],
+                ) {
+                    return;
+                }
+            }
+            // Its capabilities are for storage nodes.
+            Msg::Capability { .. } => {
+                if !reply(
+                    &tx,
+                    &Msg::Noted {
+                        map_epoch: map.epoch,
+                    },
+                    &[],
+                ) {
+                    return;
+                }
+            }
+            Msg::Ping => {
+                if !reply(&tx, &Msg::Pong, &[]) {
+                    return;
+                }
+            }
+            Msg::FsCall => {
+                // A blocklisted client gets nothing more (D24).
+                let refusal = if who.instance == 0 {
+                    Some(error(&map, Code::Invalid, "say Hello first"))
+                } else if map.blocked(who.instance) {
+                    Some(error(
+                        &map,
+                        Code::Blocklisted,
+                        "this client instance is blocklisted",
+                    ))
+                } else {
+                    None
+                };
+                if let Some(m) = refusal {
+                    if !reply(&tx, &m, &[]) {
+                        return;
+                    }
+                    continue;
+                }
+                let (l, tx, who) = (l.clone(), tx.clone(), who.clone());
+                spawn(async move {
+                    let answer = match Request::decode(&payload) {
+                        Ok(r) => l.call(r, &who).await,
+                        Err(_) => Err(Errno::Inval.into()),
+                    };
+                    let _ = tx.send(Frame::new(h.req, &Msg::FsReply, &encode_answer(&answer)));
+                });
+            }
+            _ => {
+                let m = error(&map, Code::Invalid, "a metadata server answers FsCall");
+                if !reply(&tx, &m, &[]) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Heartbeats to the map service until stopped, and follows the map.
+async fn heartbeats(l: Rc<Local>, stop: Arc<AtomicBool>) {
+    let mut failing = false;
+    while !stop.load(Ordering::Relaxed) {
+        let beat = Msg::FsHeartbeat {
+            id: l.o.id.clone(),
+            addr: l.addr.to_string(),
+        };
+        match l.client().call_meta(&beat).await {
+            Ok((Msg::Noted { map_epoch }, _)) => {
+                if failing {
+                    eprintln!("hyperstor-fsmeta: {}: heartbeats answered again", l.o.id);
+                    failing = false;
+                }
+                if map_epoch > l.map().epoch {
+                    let _ = l.client().refresh_map().await;
+                }
+            }
+            r => {
+                if !failing {
+                    let why = match r {
+                        Ok((Msg::Error { detail, .. }, _)) => detail,
+                        Ok((m, _)) => format!("{m:?}"),
+                        Err(e) => e.to_string(),
+                    };
+                    eprintln!("hyperstor-fsmeta: {}: heartbeat: {why}", l.o.id);
+                    failing = true;
+                }
+                let _ = l.client().refresh_map().await;
+            }
+        }
+        sleep(l.o.heartbeat).await;
+    }
+}
+
+/// Keeps a reactor's map current, for the blocklist and realms it
+/// checks: the first reactor's heartbeats do it there.
+async fn follow_map(l: Rc<Local>, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Relaxed) {
+        sleep(l.o.heartbeat).await;
+        let _ = l.client().refresh_map().await;
+    }
+}
+
+/// Sweeps until stopped.
+async fn sweeps(l: Rc<Local>, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Relaxed) {
+        sleep(l.o.sweep).await;
+        if let Err(e) = sweep(&l).await {
+            eprintln!("hyperstor-fsmeta: {}: sweep: {e}", l.o.id);
+        }
+    }
+}
+
+/// One sweep of every filesystem: sessions past their time ended, their
+/// clients blocklisted, their opens dropped; orphans reclaimed.
+async fn sweep(l: &Local) -> std::result::Result<(), String> {
+    let grace = SWEEP_GRACE.as_millis() as u64;
+    let e = |e: FsError| e.to_string();
+    for info in Fs::list(l.store).await.map_err(e)? {
+        let fs = l.fs(info.id).await.map_err(e)?;
+        let cutoff = now_ms().saturating_sub(grace);
+        for s in fs.sessions().await.map_err(e)? {
+            if !s.ended && s.expires_ms >= cutoff {
+                continue;
+            }
+            let s = if s.ended {
+                s
+            } else {
+                match fs.end_session(s.id, Some(cutoff)).await.map_err(e)? {
+                    Some(s) => s,
+                    // Renewed meanwhile.
+                    None => continue,
+                }
+            };
+            l.sessions.borrow_mut().remove(&(info.id, s.id));
+            // Its client may still be writing: fenced before its opens go
+            // (D24). Kept for the next sweep if the blocklist fails.
+            if s.expired && s.client != 0 {
+                l.client()
+                    .blocklist(&[s.client])
+                    .await
+                    .map_err(|e| format!("blocklisting client {:x}: {e}", s.client))?;
+                eprintln!(
+                    "hyperstor-fsmeta: filesystem {}: session {:x} of host {:?} expired; client {:x} blocklisted",
+                    info.name, s.id, s.host, s.client
+                );
+            }
+            for ino in fs.drop_session(s.id).await.map_err(e)? {
+                fs.reclaim(ino).await.map_err(e)?;
+            }
+        }
+        for ino in fs.orphans(ORPHANS_PER_SWEEP).await.map_err(e)? {
+            fs.reclaim(ino).await.map_err(e)?;
+        }
+    }
+    Ok(())
+}

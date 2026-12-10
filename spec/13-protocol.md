@@ -81,6 +81,16 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   and the payload of an answer to a `Read` or a `ReadAt` is written
   into the buffers that request named. A frame that names none goes in
   chunks as before, as do all frames to a peer of version 14.
+- **hsfs metadata servers** (version 16, D468, D475, I547). A server's
+  `FsHeartbeat { id, addr }` to the map service's leader every 3 s,
+  answered `Noted`, or `Error` with `Unavailable` while a storage node
+  that is up speaks an older version: the map lists servers (format 29)
+  only once every node reads it. A client's `FsCall`, after `Hello`, TLS
+  and `Host` as to a storage node, carries one metadata request in its
+  payload, `hyperstor-fsmeta`'s encoding (`wire`), and is answered
+  `FsReply` with the answer in its payload, or `Error` (`Blocklisted`
+  for a blocklisted client). A server answers nothing else but `Ping`,
+  and storage nodes answer `FsCall` as unknown.
 - **Capabilities** (version 7, D363, D371, I442). `Capability { sealed }`,
   after `Hello` and `Host`: a sealed capability the connection keeps,
   answered `Noted`, or `Error` with `Denied` (code 14) and why it doesn't

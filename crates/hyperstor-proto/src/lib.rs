@@ -33,8 +33,14 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// timestamp, [`Msg::Timestamps`] and [`Code::ReadAfter`] (D431, D446).
 /// 14: [`Msg::StartRdma`] (13-protocol.md §13.2). 15: large payloads of a
 /// session moved to RDMA go by reads and writes that the answerer
-/// starts (13-protocol.md §13.2, D13).
-pub const VERSION: u16 = 15;
+/// starts (13-protocol.md §13.2, D13). 16: hsfs metadata servers
+/// ([`Msg::FsHeartbeat`], [`Msg::FsCall`], [`Msg::FsReply`]; D468, D475)
+/// and the map's format 29 that lists them.
+pub const VERSION: u16 = 16;
+/// The first version that decodes [`Msg::FsHeartbeat`] and reads a map
+/// listing metadata servers (format 29, D475): what the map service wants
+/// of every storage node that is up before it lists one.
+pub const FSMETA_VERSION: u16 = 16;
 /// The first version whose sessions on RDMA move large payloads by
 /// reads and writes, and name buffers for them in their chunks.
 pub const BULK_VERSION: u16 = 15;
@@ -495,6 +501,22 @@ pub enum Msg {
         node: u32,
         name: String,
     },
+    /// hsfs metadata server to map service: it serves at `addr` (an IP
+    /// address and port) under its certificate's id `id` (D475), every
+    /// 3 s. The map lists it until it is silent for 15 s. Answered
+    /// `Noted`; [`Code::Unavailable`] while a storage node that is up
+    /// can't read a map that lists one ([`FSMETA_VERSION`]); an older map
+    /// service refuses it as unknown.
+    FsHeartbeat {
+        id: String,
+        addr: String,
+    },
+    /// Client to hsfs metadata server: one call, its request in the
+    /// payload as `hyperstor-fsmeta` encodes it (D468). Answered
+    /// `FsReply`, or `Error`.
+    FsCall,
+    /// Its answer, in the payload.
+    FsReply,
     /// Storage device to map service: the addresses whose connections it
     /// served without a certificate in the last minutes, with how many
     /// each (D373; 30-data-path-tls.md §33.4), every 10 s while the
@@ -1066,6 +1088,9 @@ mod kind {
     pub const LOOKUP_READ: u16 = 112;
     pub const START_RDMA: u16 = 113;
     pub const START_RDMA_OK: u16 = 114;
+    pub const FS_HEARTBEAT: u16 = 115;
+    pub const FS_CALL: u16 = 116;
+    pub const FS_REPLY: u16 = 117;
 }
 
 /// Who may send a message once connections authenticate (D377;
@@ -1087,6 +1112,8 @@ pub enum Sender {
     /// A storage node or the map service: both ask a node for a PG's
     /// digests.
     NodeOrMeta,
+    /// An hsfs metadata server (D476): its heartbeats.
+    Fsmeta,
 }
 
 /// Whom a storage node's report says it is from (D377): what must be the
@@ -1137,6 +1164,7 @@ impl Msg {
             | Msg::StartTlsOk
             | Msg::StartTlsEncrypted
             | Msg::StartRdmaOk { .. }
+            | Msg::FsReply
             | Msg::PushOk
             | Msg::DigestsOk
             | Msg::HoldsOk
@@ -1185,7 +1213,9 @@ impl Msg {
             | Msg::Quiesced { .. }
             | Msg::Snapshot { .. }
             | Msg::Quiesce { .. }
+            | Msg::FsCall
             | Msg::Release { .. } => Sender::Client,
+            Msg::FsHeartbeat { .. } => Sender::Fsmeta,
             Msg::Repl { .. }
             | Msg::ReplExec { .. }
             | Msg::Push { .. }
@@ -1357,6 +1387,9 @@ impl Msg {
             Msg::StartRdma { .. } => START_RDMA,
             Msg::StartRdmaOk { .. } => START_RDMA_OK,
             Msg::NodeHost { .. } => NODE_HOST,
+            Msg::FsHeartbeat { .. } => FS_HEARTBEAT,
+            Msg::FsCall => FS_CALL,
+            Msg::FsReply => FS_REPLY,
             Msg::Unauthenticated { .. } => UNAUTHENTICATED,
             Msg::Lease { .. } => LEASE,
             Msg::LeaseOk { .. } => LEASE_OK,
@@ -1581,6 +1614,9 @@ impl Msg {
             }
             Msg::NodeHost { node, name } => {
                 e.u32(*node).str(name);
+            }
+            Msg::FsHeartbeat { id, addr } => {
+                e.str(id).str(addr);
             }
             Msg::Unauthenticated { device, peers } => {
                 e.u32(*device).seq(peers, |e, (addr, n)| {
@@ -1850,7 +1886,7 @@ impl Msg {
                 e.u32(*known).u64(*heads);
             }
             Msg::PerfReport { report } => report.encode(e),
-            Msg::LeaderState => {}
+            Msg::LeaderState | Msg::FsCall | Msg::FsReply => {}
             Msg::LeaderStateOk {
                 heard,
                 inconsistent,
@@ -2143,6 +2179,12 @@ impl Msg {
                 node: d.u32()?,
                 name: d.str()?.to_string(),
             },
+            FS_HEARTBEAT => Msg::FsHeartbeat {
+                id: d.str()?.to_string(),
+                addr: d.str()?.to_string(),
+            },
+            FS_CALL => Msg::FsCall,
+            FS_REPLY => Msg::FsReply,
             UNAUTHENTICATED => Msg::Unauthenticated {
                 device: d.u32()?,
                 peers: d.seq(8, |d| Ok((d.str()?.to_string(), d.u32()?)))?,
@@ -3130,6 +3172,12 @@ mod tests {
             Msg::Capability {
                 sealed: vec![1, 2, 3],
             },
+            Msg::FsHeartbeat {
+                id: "fsmeta-1".into(),
+                addr: "127.0.0.1:7450".into(),
+            },
+            Msg::FsCall,
+            Msg::FsReply,
             Msg::StartTls,
             Msg::StartTlsOk,
             Msg::StartTlsOffer { encrypt: true },

@@ -1573,9 +1573,13 @@ dependencies = [
 name = "hyperstor-fsmeta"
 version = "0.1.0"
 dependencies = [
+ "hyperstor-client",
  "hyperstor-codec",
  "hyperstor-kv",
+ "hyperstor-map",
+ "hyperstor-proto",
  "hyperstor-reactor",
+ "libc",
  "thiserror 2.0.21",
 ]
 

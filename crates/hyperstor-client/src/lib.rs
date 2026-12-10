@@ -393,6 +393,7 @@ pub fn may_send(
         ),
         Sender::Node | Sender::NodeOrMeta => matches!(who.role, Role::Node | Role::Meta),
         Sender::Meta => who.role == Role::Meta,
+        Sender::Fsmeta => who.role == Role::Fsmeta,
     };
     if !allowed {
         return Err(format!(
@@ -420,6 +421,15 @@ pub fn may_send(
                 node.map_or("?".into(), |n| n.to_string())
             ));
         }
+    }
+    // A metadata server heartbeats as its certificate's id (D475).
+    if let Msg::FsHeartbeat { id, .. } = msg
+        && *id != who.id
+    {
+        return Err(format!(
+            "{} may not heartbeat as metadata server {id:?}",
+            who.uri()
+        ));
     }
     if who.role == Role::Host
         && let Msg::Host { name } = msg
@@ -461,11 +471,18 @@ pub fn expected_peer(
                     .flatten()
             })
         });
-    let ok = match device {
-        Some(node) => {
+    // A metadata server the map lists there (D475): its own certificate.
+    let fsmeta = map
+        .fsmeta
+        .iter()
+        .find(|(_, a)| **a == addr)
+        .map(|(id, _)| id);
+    let ok = match (device, fsmeta) {
+        (Some(node), _) => {
             who.role == Role::Meta || (who.role == Role::Node && who.id == node.to_string())
         }
-        None => who.role == Role::Meta,
+        (None, Some(id)) => who.role == Role::Fsmeta && who.id == *id,
+        (None, None) => who.role == Role::Meta,
     };
     if ok {
         return Ok(());
@@ -474,9 +491,10 @@ pub fn expected_peer(
     Err(RpcError::Protocol(format!(
         "{addr} is {}, not {}",
         who.uri(),
-        match device {
-            Some(node) => format!("storage node {node}"),
-            None => "the map service".into(),
+        match (device, fsmeta) {
+            (Some(node), _) => format!("storage node {node}"),
+            (None, Some(id)) => format!("metadata server {id}"),
+            (None, None) => "the map service".into(),
         }
     )))
 }
@@ -1936,5 +1954,38 @@ mod tests {
         assert!(ok(&Msg::Blocklist { ids: vec![7] }).is_ok());
         assert!(ok(&Msg::Timestamps { count: 1 }).is_ok());
         assert!(ok(&Msg::Heartbeat { node: 1 }).is_err());
+    }
+
+    /// D475, D476: only a metadata server's certificate heartbeats as one,
+    /// and only as its own id.
+    #[test]
+    fn a_metadata_server_heartbeats_as_itself_only() {
+        let as_role = |role, id: &str| rpc::Identity {
+            cluster: "c".into(),
+            role,
+            id: id.into(),
+        };
+        let map = ClusterMap::new(1);
+        let beat = |id: &str| Msg::FsHeartbeat {
+            id: id.into(),
+            addr: "127.0.0.1:7450".into(),
+        };
+        let fsmeta = as_role(rpc::Role::Fsmeta, "fs-1");
+        assert!(may_send(true, Some(&fsmeta), &beat("fs-1"), &map).is_ok());
+        let e = may_send(true, Some(&fsmeta), &beat("fs-2"), &map).unwrap_err();
+        assert!(e.contains("may not heartbeat as metadata server"), "{e}");
+        for role in [rpc::Role::Host, rpc::Role::Node, rpc::Role::S3] {
+            assert!(may_send(true, Some(&as_role(role, "fs-1")), &beat("fs-1"), &map).is_err());
+        }
+        // A client's call to a metadata server is a client's.
+        assert!(
+            may_send(
+                true,
+                Some(&as_role(rpc::Role::Host, "h")),
+                &Msg::FsCall,
+                &map
+            )
+            .is_ok()
+        );
     }
 }

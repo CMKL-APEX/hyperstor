@@ -18,11 +18,14 @@
 //! issues capabilities.
 
 pub mod attr;
+pub mod client;
 pub mod errno;
 pub mod info;
 pub mod keys;
 pub mod perm;
+pub mod server;
 pub mod session;
+pub mod wire;
 
 pub use attr::{Attr, Kind, Layout, S_ISGID, S_ISUID, S_ISVTX, Time};
 pub use errno::{Errno, FsError, Result};
