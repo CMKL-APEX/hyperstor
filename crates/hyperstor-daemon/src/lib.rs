@@ -3372,7 +3372,7 @@ impl ShardState {
                         metrics::ShardMetrics::add(&me.metrics.reads, 1);
                         metrics::ShardMetrics::add(&me.metrics.read_bytes, p.len() as u64);
                         let f = Frame::shared(req, &m, &p);
-                        read_timed(spans, len, &p);
+                        read_timed(spans, &m, len, &p);
                         let _ = tx.send(f);
                     });
                 }
@@ -3444,7 +3444,7 @@ impl ShardState {
                         metrics::ShardMetrics::add(&me.metrics.reads, 1);
                         metrics::ShardMetrics::add(&me.metrics.read_bytes, p.len() as u64);
                         let f = Frame::shared(req, &m, &p);
-                        read_timed(spans, len, &p);
+                        read_timed(spans, &m, len, &p);
                         let _ = tx.send(f);
                     });
                 }
@@ -3554,7 +3554,7 @@ impl ShardState {
                             None => me.read_as(to, key, off, len, false, &spans).await,
                         };
                         let f = Frame::shared(req, &m, &p);
-                        read_timed(spans, len, &p);
+                        read_timed(spans, &m, len, &p);
                         let _ = tx.send(f);
                     });
                 }
@@ -4339,6 +4339,9 @@ impl ShardState {
                     off,
                     len,
                 };
+                // A member's read answers: it counts its own stages, this
+                // read none.
+                spans.abandon();
                 let (m, p) = self.read_elsewhere(&pg, m, &e).await;
                 return (m, p.into());
             }
@@ -8366,6 +8369,8 @@ impl ShardState {
                     .repair_own(to, &okey, m, "read: a block failed its checksum")
                     .await
                 {
+                    // The repair is in the whole, not in the read's parts.
+                    spans.mark();
                     r = self
                         .device_read_crcs(ReadKind::Client, spans, |sh| {
                             sh.read_begin(&okey, off, len)
@@ -8410,6 +8415,9 @@ impl ShardState {
                     off,
                     len,
                 };
+                // A member's read answers: it counts its own stages, this
+                // read none.
+                spans.abandon();
                 let (m, p) = self.read_elsewhere(&pg, m, &e).await;
                 return (m, p.into());
             }
@@ -8698,20 +8706,21 @@ fn held_by(
 
 /// Whether a read was abandoned on the read timeout (D190), which alone
 /// doesn't fail the device.
+fn timed_out(e: &EngineError) -> bool {
+    matches!(e, EngineError::Io(io) if io.kind() == std::io::ErrorKind::TimedOut)
+}
+
 /// A client's read is answered: its stages are counted together if the
-/// answer carries what was asked for ([`Spans`]); a read that failed
-/// counts nothing.
-fn read_timed(spans: Spans, len: u64, payload: &IoBuf) {
-    if payload.len() as u64 == len {
+/// answer is a read's and carries what was asked for ([`Spans`]); a read
+/// that failed counts nothing, nor one a member answered
+/// ([`Spans::abandon`]).
+fn read_timed(spans: Spans, m: &Msg, len: u64, payload: &IoBuf) {
+    if matches!(m, Msg::ReadOk { .. } | Msg::ReadAtOk { .. }) && payload.len() as u64 == len {
         spans.end(
             Stage::NodeRead,
             &[Stage::NodePlan, Stage::NodeDevice, Stage::NodeFinish],
         );
     }
-}
-
-fn timed_out(e: &EngineError) -> bool {
-    matches!(e, EngineError::Io(io) if io.kind() == std::io::ErrorKind::TimedOut)
 }
 
 /// Decrements a PG's count of unanswered writes when dropped.
