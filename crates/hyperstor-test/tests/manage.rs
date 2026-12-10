@@ -958,7 +958,11 @@ fn installed_devices_report_the_new_format() {
         let n = c.ctl(&["nodes"]).ok();
         (n.has("2>6") && n.has(">6 converts to the on-device index")).then_some(())
     });
-    let s = c.ctl(&["status", "--json"]).ok();
+    // Status exits 1 while health warns, as it may here on a loaded host
+    // (PGs still backfilling after a node was slow to start, #611): only
+    // the devices' state is checked.
+    let s = c.ctl(&["status", "--json"]);
+    assert!(s.code == 0 || s.code == 1, "{}", s.out);
     assert!(s.has("\"tree_asked\":true"), "{}", s.out);
     c.ctl(&["device", "upgrade", "--all", "--index", "btree"])
         .expect(2);
