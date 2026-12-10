@@ -1416,7 +1416,13 @@ status = "done"
 tests = [
     "cluster::hsfs_mounts_carry_sealed_capabilities",
     "fsmeta::metadata_servers_install_and_join",
+    "hyperstor_fsmeta::client::tests::the_strongest_valid_capability_is_shown",
 ]
+
+[[milestone.item]]
+what = "hsfs H2b, part 2c: storage nodes serve `fsmeta` certificates the metadata store in pools that require capabilities, and filesystems' index pools require them"
+spec = ["29-hsfs.md §32.6", "D371", "D479"]
+status = "planned"
 
 [[milestone]]
 id = "HS15"

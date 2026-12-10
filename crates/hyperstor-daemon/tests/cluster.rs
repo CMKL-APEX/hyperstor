@@ -14587,7 +14587,8 @@ fn hsfs_metadata_servers_serve_mounts_and_move_on() {
 /// and host, read-write or read-only as the mount, until the session's
 /// expiry; the client shows it to storage nodes, so a pool that requires
 /// capabilities serves the mount its filesystem's lineage and nothing
-/// else; a renewal seals a later one.
+/// else; a renewal seals a later one. A client's mounts of one filesystem
+/// share what it shows, the strongest (D480).
 #[test]
 fn hsfs_mounts_carry_sealed_capabilities() {
     use hyperstor_fsmeta::client::Mount;
@@ -14669,6 +14670,13 @@ fn hsfs_mounts_carry_sealed_capabilities() {
                 .unwrap()
                 .expires_unix;
             assert!(after > before, "{before} then {after}");
+
+            // A read-only mount on the same client takes nothing from its
+            // read-write one (D480), shown later or unmounted.
+            let also = Mount::mount(one.clone(), FS, true).await.unwrap();
+            one.write(POOL, FS, 0, data.clone()).await.unwrap();
+            assert_eq!(also.unmount().await, Ok(()));
+            one.write(POOL, FS, 0, data.clone()).await.unwrap();
 
             assert_eq!(m.unmount().await, Ok(()));
             assert_eq!(ro.unmount().await, Ok(()));

@@ -13,7 +13,7 @@ holding the keys, and reactors checking capabilities in pools that
 require them; nothing issues a capability yet, and peers aren't told
 from clients until D25. I459: dataset names over volumes and buckets,
 every property kept and inherited, `pool` enforced, and `hsfs`; I461:
-`readonly` for volumes; I468: the name index; D387–D389 and D420–D421 settled 2026-11-27, D424 2026-11-28, points 351–353, 379, 380 and 384). H2's stages and choices, D467–D471, settled 2026-12-08 (points 403–407); H2a, the metadata core, is built (I541, open for review). D472–D475, H2b's, settled 2026-12-09 (points 408–411), and D476 (the `fsmeta` role) 2026-12-10 (point 412); its first parts, filesystems as datasets, sessions with open files in the metadata, the metadata servers with their protocol and place in the map, and their sealed capabilities, join tokens and installation, are built (I545, I546, I547, I548; D477, their port, open for review). The order agreed with the owner (2026-11-25):
+`readonly` for volumes; I468: the name index; D387–D389 and D420–D421 settled 2026-11-27, D424 2026-11-28, points 351–353, 379, 380 and 384). H2's stages and choices, D467–D471, settled 2026-12-08 (points 403–407); H2a, the metadata core, is built (I541, open for review). D472–D475, H2b's, settled 2026-12-09 (points 408–411), D476 (the `fsmeta` role) 2026-12-10 (point 412), and D478–D480 (one token per identity, the `fsmeta` exemption in pools that require capabilities, mounts sharing a capability) 2026-12-10 (points 413–415); its first parts, filesystems as datasets, sessions with open files in the metadata, the metadata servers with their protocol and place in the map, and their sealed capabilities, join tokens and installation, are built (I545, I546, I547, I548; D477, their port, open for review). The order agreed with the owner (2026-11-25):
 H0, then the data path's mutual TLS (D25), then H1 and H2. D360–D371 are settled with the owner
 (05-decision-log.md points 323–334, 2026-11-24 and 2026-11-25), D361 (the name `hsfs`)
 and D367 (no striping across clusters) among them. Host checks G62–G66
@@ -172,7 +172,10 @@ filesystem's lineage (§32.6, D363): read-write or read-only as the
 mount, bound to the client instance and host, until the session's
 expiry. A renewal seals a later one. The client shows it to storage
 nodes, so a pool that requires capabilities serves the mount its
-filesystem's data and nothing else. `hyperstor-install --fsmeta`
+filesystem's data and nothing else; of its mounts of one filesystem,
+it shows the strongest capability still valid (D480). Storage nodes are
+to serve metadata servers their store in such pools too, so that
+filesystems' index pools keep clients off the metadata (D479). `hyperstor-install --fsmeta`
 installs the server: on a map service host with a certificate signed
 there (`meta-N`), elsewhere from an `fsmeta` join token
 (`--role fsmeta`, or `--fsmeta` on a joined storage host).
