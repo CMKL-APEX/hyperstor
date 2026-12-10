@@ -2263,3 +2263,4 @@ H2b: how a filesystem is made, and how clients find the servers.
 | 409 | The server settles it with `Store::outcome` before answering (recommended); answer `EIO`; retry the operation | Settle it | D473 |
 | 410 | The map service, through the cluster API (recommended); a metadata server, the API forwarding; tests only until the mount | The map service | D474 |
 | 411 | Servers heartbeat to the map service, which lists the live ones in the cluster map (recommended); a registry in `hyperstor-kv`; addresses at mount | The cluster map | D475 |
+| 412 | (2026-12-10) What certificate the server runs with: a new `fsmeta` role, its own join tokens, allowed the sealing keys, blocklisting, heartbeats and the key–value store (recommended); a storage node's certificate on storage hosts | A role of its own | D476 |

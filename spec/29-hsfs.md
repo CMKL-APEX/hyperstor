@@ -13,7 +13,7 @@ holding the keys, and reactors checking capabilities in pools that
 require them; nothing issues a capability yet, and peers aren't told
 from clients until D25. I459: dataset names over volumes and buckets,
 every property kept and inherited, `pool` enforced, and `hsfs`; I461:
-`readonly` for volumes; I468: the name index; D387–D389 and D420–D421 settled 2026-11-27, D424 2026-11-28, points 351–353, 379, 380 and 384). H2's stages and choices, D467–D471, settled 2026-12-08 (points 403–407); H2a, the metadata core, is built (I541, open for review). D472–D475, H2b's, settled 2026-12-09 (points 408–411); its first part, filesystems as datasets, is built (I545). The order agreed with the owner (2026-11-25):
+`readonly` for volumes; I468: the name index; D387–D389 and D420–D421 settled 2026-11-27, D424 2026-11-28, points 351–353, 379, 380 and 384). H2's stages and choices, D467–D471, settled 2026-12-08 (points 403–407); H2a, the metadata core, is built (I541, open for review). D472–D475, H2b's, settled 2026-12-09 (points 408–411), and D476 (the `fsmeta` role) 2026-12-10 (point 412); its first parts, filesystems as datasets and sessions with open files in the metadata, are built (I545, I546). The order agreed with the owner (2026-11-25):
 H0, then the data path's mutual TLS (D25), then H1 and H2. D360–D371 are settled with the owner
 (05-decision-log.md points 323–334, 2026-11-24 and 2026-11-25), D361 (the name `hsfs`)
 and D367 (no striping across clusters) among them. Host checks G62–G66
@@ -152,7 +152,18 @@ F2); `n`, the inode counter, read for a block of 1,024 at a time (F3);
 `o` and an inode, a file without links kept until reclaimed (F11).
 Each operation is one transaction, retried from its start while it
 conflicts; one whose commit outcome is lost is settled before it answers
-(D473). Every change to a directory's entries rewrites the
+(D473). Clients' sessions are rows of the same table (`s`, F7): a
+client id for the blocklist, the authenticated host, read-only or not, and
+an expiry its client renews. Once past it, any server ends the session,
+blocklists its client (D24) and drops its opens. A session's opens of a
+file are rows kept by inode (`p`) and by session (`q`); one counts only
+while its session is live, and a file without links is kept while one
+does (F11). An open locks the inode a reclaim rewrites, so the two can't
+both commit. Close, `fsync` and the time limit commit what a client wrote
+(F5): the size grows to its highest write, never shrinks, and only under
+the data version it wrote under, so writes made before a truncate don't
+grow the file again. Servers run with certificates of their own role,
+`fsmeta` (D476). Every change to a directory's entries rewrites the
 directory's inode (times, and link count for subdirectories), so `rmdir`
 and a create in that directory share a key and can't both commit under
 snapshot isolation. A directory's inode keeps its parent; a rename that

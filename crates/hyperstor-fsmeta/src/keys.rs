@@ -8,6 +8,9 @@
 //! | `d` parent hash name | `e` | the child's inode and kind |
 //! | `n` | `n` | the next block of inode numbers (F3) |
 //! | `o` inode | `o` | a file without links, kept until reclaimed (F11) |
+//! | `s` session | `a` | a client's session (F7) |
+//! | `p` inode session | `p` | the session has the file open (F11) |
+//! | `q` session inode | `p` | the same, found by session |
 
 use hyperstor_codec::crc32c;
 
@@ -15,6 +18,8 @@ pub const ATTR: &[u8] = b"a";
 pub const ENTRY: &[u8] = b"e";
 pub const COUNTER: &[u8] = b"n";
 pub const ORPHAN: &[u8] = b"o";
+pub const SESSIONS: &[u8] = b"s";
+pub const OPEN: &[u8] = b"p";
 /// Extended attributes' columns begin with this.
 pub const XATTR: u8 = b'x';
 
@@ -59,6 +64,48 @@ pub fn orphan_ino(row: &[u8]) -> Option<u64> {
     Some(u64::from_be_bytes(row.get(1..9)?.try_into().ok()?))
 }
 
+pub fn session(id: u64) -> Vec<u8> {
+    let mut k = SESSIONS.to_vec();
+    k.extend_from_slice(&id.to_be_bytes());
+    k
+}
+
+pub fn session_id(row: &[u8]) -> Option<u64> {
+    Some(u64::from_be_bytes(row.get(1..9)?.try_into().ok()?))
+}
+
+/// The sessions that have `ino` open begin with this.
+pub fn opens_of(ino: u64) -> Vec<u8> {
+    let mut k = OPEN.to_vec();
+    k.extend_from_slice(&ino.to_be_bytes());
+    k
+}
+
+pub fn open(ino: u64, session: u64) -> Vec<u8> {
+    let mut k = opens_of(ino);
+    k.extend_from_slice(&session.to_be_bytes());
+    k
+}
+
+/// The files `session` has open begin with this.
+pub fn opened_by(session: u64) -> Vec<u8> {
+    let mut k = vec![b'q'];
+    k.extend_from_slice(&session.to_be_bytes());
+    k
+}
+
+pub fn opened(session: u64, ino: u64) -> Vec<u8> {
+    let mut k = opened_by(session);
+    k.extend_from_slice(&ino.to_be_bytes());
+    k
+}
+
+/// The second number of a `p` or `q` row: the session of an open, or
+/// the inode a session has open.
+pub fn second(row: &[u8]) -> Option<u64> {
+    Some(u64::from_be_bytes(row.get(9..17)?.try_into().ok()?))
+}
+
 pub fn xattr(name: &[u8]) -> Vec<u8> {
     let mut k = vec![XATTR];
     k.extend_from_slice(name);
@@ -79,5 +126,13 @@ mod tests {
         assert!(entry(7, &[0xff; 255]) < entries(8));
         assert!(entry(u64::MAX, &[0xff; 255]) < inode(0));
         assert_eq!(orphan_ino(&orphan(42)), Some(42));
+        assert_eq!(session_id(&session(5)), Some(5));
+        assert!(open(7, 5).starts_with(&opens_of(7)));
+        assert_eq!(second(&open(7, 5)), Some(5));
+        assert_eq!(second(&opened(5, 7)), Some(7));
+        // Sessions and opens sort apart from everything else.
+        assert!(orphan(u64::MAX) < opens_of(0));
+        assert!(open(u64::MAX, u64::MAX) < opened_by(0));
+        assert!(opened(u64::MAX, u64::MAX) < session(0));
     }
 }

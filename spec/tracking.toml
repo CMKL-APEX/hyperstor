@@ -1387,8 +1387,19 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "hsfs H2b, part 2: `hyperstor-fsmeta` servers over hyperstor-rpc: sessions with expiry and blocklisting, open files, size and data versions at close, sealed capabilities, servers in the cluster map, the client's side, installed"
-spec = ["29-hsfs.md §32.10", "00-filesystem.md F5", "00-filesystem.md F7", "00-filesystem.md F11", "D363", "D468", "D469", "D475"]
+what = "hsfs H2b, part 2a: sessions and open files in the metadata (sessions begun, renewed, ended past their time and dropped; opens counted per session and kept both ways; a file without links kept while a live session has it open; writes committed at close as a size that only grows under its data version), and the `fsmeta` certificate role"
+spec = ["29-hsfs.md §32.4", "00-filesystem.md F5", "00-filesystem.md F7", "00-filesystem.md F11", "D476", "I546"]
+status = "done"
+tests = [
+    "cluster::hsfs_sessions_keep_open_files_and_end",
+    "hyperstor_fsmeta::session::tests::records_round_trip",
+    "hyperstor_fsmeta::session::tests::written_grows_the_size_only_under_its_version",
+    "hyperstor_client::tests::a_metadata_server_sends_clients_messages_only",
+]
+
+[[milestone.item]]
+what = "hsfs H2b, part 2b: `hyperstor-fsmeta` servers over hyperstor-rpc: sessions renewed and swept with blocklisting, sealed capabilities, servers in the cluster map, the client's side, `fsmeta` join tokens, installed"
+spec = ["29-hsfs.md §32.10", "00-filesystem.md F7", "D363", "D468", "D469", "D475", "D476"]
 status = "planned"
 
 [[milestone]]

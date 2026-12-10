@@ -12,19 +12,23 @@
 //! moves a directory locks every ancestor of its target it reads (D425),
 //! so two renames can't make a cycle between them.
 //!
-//! The metadata server (`hyperstor-fsmeta`, H2b) holds the sessions,
-//! open files and capabilities; this library holds what they act on.
+//! Clients' sessions and the files they have open are rows of the same
+//! table ([`session`]); the metadata server (`hyperstor-fsmeta`, H2b)
+//! renews and ends them, blocklists the clients of those that end, and
+//! issues capabilities.
 
 pub mod attr;
 pub mod errno;
 pub mod info;
 pub mod keys;
 pub mod perm;
+pub mod session;
 
 pub use attr::{Attr, Kind, Layout, S_ISGID, S_ISUID, S_ISVTX, Time};
 pub use errno::{Errno, FsError, Result};
 pub use info::{FsInfo, table_id, table_name};
 pub use perm::Creds;
+pub use session::{Session, Written, now_ms};
 
 use attr::{MODE_BITS, decode_entry, encode_entry};
 use hyperstor_kv::txn::{MAX_VALUE, StopAfter, Txn};
@@ -274,11 +278,13 @@ impl<'s> Fs<'s> {
         }
     }
 
-    /// Whether it holds nothing but its root: no entries, and no file
-    /// kept for a session that has it open (F11).
+    /// Whether it holds nothing but its root: no entries, no file kept
+    /// for a session that has it open (F11), and no session.
     pub async fn holds_nothing(&self) -> Result<bool> {
         let x = self.store.begin().await?;
-        Ok(self.is_empty(&x, ROOT).await? && self.orphans(1).await?.is_empty())
+        Ok(self.is_empty(&x, ROOT).await?
+            && self.orphans(1).await?.is_empty()
+            && self.sessions().await?.is_empty())
     }
 
     /// Deletes it if it holds nothing ([`Fs::holds_nothing`]), else
@@ -1063,12 +1069,12 @@ impl<'s> Fs<'s> {
             .collect())
     }
 
-    /// Removes orphan `ino`, once no session has it open (the metadata
-    /// server's to know, H2b): whether it was one.
+    /// Removes orphan `ino` unless a live session has it open (F11):
+    /// whether it did. An open of it racing this conflicts with it.
     pub async fn reclaim(&self, ino: u64) -> Result<bool> {
         self.run(async |x| {
             let t = &self.table;
-            if x.get(t, &orphan(ino), ORPHAN).await?.is_none() {
+            if x.get(t, &orphan(ino), ORPHAN).await?.is_none() || self.is_open(x, ino).await? {
                 return Ok(false);
             }
             let mut w = Work::default();

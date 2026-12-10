@@ -23,7 +23,11 @@ pub enum Errno {
     NotDir = 20,
     IsDir = 21,
     Inval = 22,
+    /// Too many opens of one file by one session.
+    MFile = 24,
     /// An extended attribute's name is too long.
+    /// A write through a read-only session.
+    RoFs = 30,
     Range = 34,
     NameTooLong = 36,
     NotEmpty = 39,
@@ -32,6 +36,8 @@ pub enum Errno {
     /// No such extended attribute.
     NoData = 61,
     NotSup = 95,
+    /// The session ended, or the file isn't open in it: mount again.
+    Stale = 116,
 }
 
 impl Errno {
