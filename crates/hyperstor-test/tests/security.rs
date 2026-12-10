@@ -154,7 +154,9 @@ fn revoked_certificates_are_refused() {
         "{}",
         json.out
     );
-    c.ctl_via(Via::Socket, &["status"]).ok();
+    // Health may be settling after the io-tests (PGs backfilling on a
+    // loaded runner, #584): wait for ok, as at the start.
+    c.ctl_via(Via::Socket, &["status", "--wait", "60"]).ok();
     // A malformed serial is refused as such; the change is audited.
     let r = c.ctl(&["cert", "revoke", "--serial", "xyz"]).expect(1);
     assert!(r.has("(invalid_argument)"), "{}", r.out);
