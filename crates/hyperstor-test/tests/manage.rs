@@ -976,7 +976,7 @@ fn installed_devices_report_the_new_format() {
 fn a_ports_role_is_set_and_returned_to_its_default() {
     let c = Cluster::all_in_one("portrole", 1);
     let set = c
-        .ctl(&[
+        .ctl_again(&[
             "port", "role", "--node", "0", "--name", "ib9", "--role", "compute",
         ])
         .ok();
@@ -1000,7 +1000,7 @@ fn a_ports_role_is_set_and_returned_to_its_default() {
     c.ctl(&["port", "role", "--node", "0", "--role", "host"])
         .expect(2);
     let d = c
-        .ctl(&[
+        .ctl_again(&[
             "port", "role", "--node", "0", "--name", "ib9", "--role", "default",
         ])
         .ok();
@@ -2527,7 +2527,7 @@ fn scrub_settings_are_set_and_weakening_needs_a_reason() {
     // for a moment at the start (I284, I307): health ok first.
     c.ctl(&["status", "--wait", "60"]).ok();
     let r = c
-        .ctl(&[
+        .ctl_again(&[
             "scrub",
             "set",
             "--pool",
@@ -2559,7 +2559,7 @@ fn scrub_settings_are_set_and_weakening_needs_a_reason() {
     );
     assert!(c.ctl(&["status"]).ok().has("health  ok"));
     let r = c
-        .ctl(&[
+        .ctl_again(&[
             "scrub",
             "set",
             "--pool",
@@ -2587,7 +2587,7 @@ fn scrub_settings_are_set_and_weakening_needs_a_reason() {
         (a.has("hole_repair=report") && a.has("dry run before a fix")).then_some(())
     });
     // Back to the defaults: no reason needed, and the warning goes.
-    c.ctl(&["scrub", "set", "--pool", "1", "--hole-repair", "repair"])
+    c.ctl_again(&["scrub", "set", "--pool", "1", "--hole-repair", "repair"])
         .ok();
     wait_for("the warning to go", 20, || {
         c.ctl(&["status"]).has("health  ok").then_some(())

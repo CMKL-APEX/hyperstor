@@ -338,26 +338,16 @@ pub fn ctl_at(bin: &Path, api: &str, pki: &Path, args: &[&str]) -> Run {
     run_ctl(c, args)
 }
 
-/// How long [`run_ctl`] asks a change again while the map service answers
-/// that it isn't published yet.
-const NOT_PUBLISHED_FOR: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// Runs `hsctl` with `args` after the options `c` has, with
 /// [`CTL_TIMEOUT`]; a failure names the command and how long it took.
-/// A change the map service couldn't confirm yet (`not_published`: no
-/// steady commit on a loaded host) is asked again for up to
-/// [`NOT_PUBLISHED_FOR`], as the installer asks `AddDevice` again (#528,
-/// #562); the run kept is the last one.
 fn run_ctl(mut c: Command, args: &[&str]) -> Run {
     let began = std::time::Instant::now();
-    c.env("HYPERSTOR_TIMEOUT", CTL_TIMEOUT).args(args);
-    let mut r = loop {
-        let r = Run::of(c.output().unwrap());
-        if !not_published(&r) || began.elapsed() >= NOT_PUBLISHED_FOR {
-            break r;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    };
+    let mut r = Run::of(
+        c.env("HYPERSTOR_TIMEOUT", CTL_TIMEOUT)
+            .args(args)
+            .output()
+            .unwrap(),
+    );
     r.what = format!(
         "hsctl {} ({} ms): ",
         args.join(" "),
@@ -366,8 +356,13 @@ fn run_ctl(mut c: Command, args: &[&str]) -> Run {
     r
 }
 
-/// Whether `hsctl` ended with the map service's `not_published`: the
-/// change may commit a moment later, so asking again is safe.
+/// How long [`Cluster::ctl_again`] asks a change again while the map
+/// service answers that it isn't published yet.
+const NOT_PUBLISHED_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether `hsctl` ended with the map service's `not_published`: no
+/// steady commit yet (a loaded host), and the change may still commit a
+/// moment later.
 fn not_published(r: &Run) -> bool {
     r.code == 3 && r.out.contains("(not_published)")
 }
@@ -1229,6 +1224,22 @@ impl Cluster {
         c.arg0("hsfs");
         c.args(["--api", &self.api, "--tls", self.pki().to_str().unwrap()]);
         run_ctl(c, args)
+    }
+
+    /// `hsctl` as the administrator, for a change that ends the same when
+    /// asked twice (a setting, not a create): asked again every 500 ms for
+    /// up to 30 s while the map service answers `not_published`, as the
+    /// installer asks `AddDevice` again (#528, #562). Plain [`Cluster::ctl`]
+    /// for creates: once the first try commits, a second is refused.
+    pub fn ctl_again(&self, args: &[&str]) -> Run {
+        let began = std::time::Instant::now();
+        loop {
+            let r = self.ctl(args);
+            if !not_published(&r) || began.elapsed() >= NOT_PUBLISHED_FOR {
+                return r;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
     }
 
     pub fn ctl_via(&self, via: Via, args: &[&str]) -> Run {
