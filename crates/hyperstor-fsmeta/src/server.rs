@@ -24,10 +24,12 @@
 
 use crate::wire::{Answer, Op, READDIR_MAX, Request, encode_answer};
 use crate::{Errno, Fs, FsError, ROOT, Result, now_ms};
+use hyperstor_api::sealing::Sealing;
 use hyperstor_client::Client;
 use hyperstor_client::rpc::{self, Frame, TlsIdentity};
 use hyperstor_kv::Store;
 use hyperstor_map::{ClusterMap, DataTls};
+use hyperstor_pki::seal::{Access, Capability};
 use hyperstor_proto::{Code, Msg};
 use hyperstor_reactor::chan::{Sender, channel};
 use hyperstor_reactor::net::TcpStream;
@@ -74,6 +76,10 @@ pub struct Options {
     /// Its identity on the data path (D25, D476): answered with, and
     /// called with. None: unauthenticated, for a cluster in mode `off`.
     pub identity: Option<TlsIdentity>,
+    /// The sealing keys it seals capabilities with (D363), kept current
+    /// by [`hyperstor_api::sealing::start`]. None, or none held yet: mounts
+    /// get no capability, and pools that require one serve them nothing.
+    pub sealing: Option<Arc<Sealing>>,
 }
 
 impl Options {
@@ -89,6 +95,7 @@ impl Options {
             heartbeat: HEARTBEAT,
             sweep: SWEEP,
             identity: None,
+            sealing: None,
         }
     }
 }
@@ -315,6 +322,30 @@ impl Local {
         Ok(seen)
     }
 
+    /// A capability for filesystem `fs`'s data (D363), for `who` until
+    /// `expires_ms`: empty without a sealing key.
+    fn seal(&self, fs: &Fs<'static>, readonly: bool, who: &Caller, expires_ms: u64) -> Vec<u8> {
+        let Some(s) = &self.o.sealing else {
+            return Vec::new();
+        };
+        let map = self.map();
+        let info = fs.info();
+        let cap = Capability {
+            tenant: map.volume_tenant(info.tenant, info.project),
+            lineage: info.lineage,
+            branch: 0,
+            access: if readonly {
+                Access::Read
+            } else {
+                Access::ReadWrite
+            },
+            instance: who.instance,
+            host: who.host.clone(),
+            expires_unix: expires_ms.div_ceil(1000),
+        };
+        s.keys().seal(&cap).unwrap_or_default()
+    }
+
     /// Answers one call.
     async fn call(&self, r: Request, who: &Caller) -> Result<Answer> {
         let fs = self.fs(r.fs).await?;
@@ -351,7 +382,7 @@ impl Local {
                 ttl_ms: self.o.ttl.as_millis() as u64,
                 info: fs.info().clone(),
                 root: fs.getattr(ROOT).await?,
-                capability: Vec::new(),
+                capability: self.seal(&fs, readonly, who, s.expires_ms),
             });
         }
         let seen = self.session(&fs, r.fs, r.session, who).await?;
@@ -368,7 +399,7 @@ impl Local {
                 }
                 Answer::Renewed {
                     expires_ms: s.expires_ms,
-                    capability: Vec::new(),
+                    capability: self.seal(&fs, seen.readonly, who, s.expires_ms),
                 }
             }
             Op::Unmount => {
@@ -657,6 +688,8 @@ async fn serve_conn(l: Rc<Local>, s: TcpStream) {
 /// Heartbeats to the map service until stopped, and follows the map.
 async fn heartbeats(l: Rc<Local>, stop: Arc<AtomicBool>) {
     let mut failing = false;
+    // Logged as the map lists it and stops listing it.
+    let mut listed = false;
     while !stop.load(Ordering::Relaxed) {
         let beat = Msg::FsHeartbeat {
             id: l.o.id.clone(),
@@ -670,6 +703,16 @@ async fn heartbeats(l: Rc<Local>, stop: Arc<AtomicBool>) {
                 }
                 if map_epoch > l.map().epoch {
                     let _ = l.client().refresh_map().await;
+                }
+                let now = l.map().fsmeta.get(&l.o.id) == Some(&l.addr);
+                if now != listed {
+                    eprintln!(
+                        "hyperstor-fsmeta: {}: {} the map at epoch {}",
+                        l.o.id,
+                        if now { "listed in" } else { "not listed in" },
+                        l.map().epoch
+                    );
+                    listed = now;
                 }
             }
             r => {

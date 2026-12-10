@@ -268,7 +268,7 @@ fn main() {
     // a thread of their own (D370).
     let held = sealing.map(|src| {
         let held = sealing::Sealing::new();
-        sealing::start(node, held.clone(), src);
+        sealing::start(format!("hyperstord: node {node}"), held.clone(), src);
         held
     });
     let h = start(NodeConfig {

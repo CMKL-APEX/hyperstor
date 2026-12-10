@@ -12,6 +12,11 @@
 //! next one. Most operations give the same answer twice; one that
 //! changes the namespace (a create, an unlink, a rename) may answer
 //! `EEXIST` or `ENOENT` for its own first try (I547).
+//!
+//! A storage node keeps one capability per lineage on a connection, so a
+//! client's mounts of one filesystem share it (D480): each mount keeps
+//! what its server sealed it, and the client shows the strongest still
+//! valid, read-write before read-only, and forgets it with the last mount.
 
 use crate::attr::Attr;
 use crate::errno::Errno;
@@ -23,6 +28,7 @@ use hyperstor_client::rpc::RpcError;
 use hyperstor_proto::Msg;
 use hyperstor_reactor::time::sleep;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::Duration;
@@ -32,6 +38,29 @@ use std::time::Duration;
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a mount waits for a server to be listed, or to answer.
 const FIND_FOR: Duration = Duration::from_secs(30);
+
+/// One mount's capability, as the client keeps it (D480).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Held {
+    session: u64,
+    write: bool,
+    expires_ms: u64,
+    capability: Vec<u8>,
+}
+
+thread_local! {
+    /// What each client instance's mounts hold, by lineage: mounts and
+    /// their clients live on one reactor thread.
+    static HELD: RefCell<HashMap<(u64, u128), Vec<Held>>> = RefCell::new(HashMap::new());
+}
+
+/// The capability to show of those held at `now_ms`: read-write before
+/// read-only, then the latest expiry; none when all have expired.
+fn strongest(held: &[Held], now_ms: u64) -> Option<&Held> {
+    held.iter()
+        .filter(|h| h.expires_ms > now_ms && !h.capability.is_empty())
+        .max_by_key(|h| (h.write, h.expires_ms))
+}
 
 /// A mounted filesystem.
 pub struct Mount {
@@ -163,23 +192,29 @@ impl Mount {
         match answer.map_err(MountError::Refused)? {
             Answer::Mounted {
                 session,
+                expires_ms,
                 ttl_ms,
                 info,
                 root,
                 capability,
-                ..
-            } => Ok(Mount {
-                client,
-                fs,
-                readonly,
-                session,
-                info,
-                root,
-                ttl: Duration::from_millis(ttl_ms),
-                server: Cell::new(Some(at)),
-                capability: RefCell::new(capability),
-                gone: Cell::new(false),
-            }),
+            } => {
+                let m = Mount {
+                    client,
+                    fs,
+                    readonly,
+                    session,
+                    info,
+                    root,
+                    ttl: Duration::from_millis(ttl_ms),
+                    server: Cell::new(Some(at)),
+                    capability: RefCell::new(capability.clone()),
+                    gone: Cell::new(false),
+                };
+                // Shown to every storage node (D363): pools that require
+                // capabilities serve the filesystem's chunks from then on.
+                m.hold(Some((expires_ms, capability))).await;
+                Ok(m)
+            }
             a => Err(MountError::Unreachable(format!(
                 "{at} answered a mount with {a:?}"
             ))),
@@ -238,9 +273,13 @@ impl Mount {
     /// Renews the session.
     pub async fn renew(&self) -> Result<(), Errno> {
         match self.call(&Creds::root(), Op::Renew).await {
-            Ok(Answer::Renewed { capability, .. }) => {
+            Ok(Answer::Renewed {
+                expires_ms,
+                capability,
+            }) => {
                 if !capability.is_empty() {
-                    *self.capability.borrow_mut() = capability;
+                    *self.capability.borrow_mut() = capability.clone();
+                    self.hold(Some((expires_ms, capability))).await;
                 }
                 Ok(())
             }
@@ -249,6 +288,7 @@ impl Mount {
             // open in it.)
             Err(Errno::Stale) => {
                 self.gone.set(true);
+                self.hold(None).await;
                 Err(Errno::Stale)
             }
             Err(e) => Err(e),
@@ -274,10 +314,73 @@ impl Mount {
         }
     }
 
-    /// Ends the session: the files only it held open go.
+    /// Ends the session: the files only it held open go, and its
+    /// capability with them, unless another mount of the filesystem holds
+    /// one (D480).
     pub async fn unmount(&self) -> Result<(), Errno> {
         let r = self.call(&Creds::root(), Op::Unmount).await.map(|_| ());
         self.gone.set(true);
+        self.hold(None).await;
         r
+    }
+
+    /// Records this mount's capability (`Some((expires_ms, sealed))`) or
+    /// drops it (`None`), then shows storage nodes the strongest the
+    /// client's mounts of the filesystem hold, or forgets it with none.
+    async fn hold(&self, now: Option<(u64, Vec<u8>)>) {
+        let key = (self.client.instance, self.info.lineage);
+        let show = HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            let held = h.entry(key).or_default();
+            held.retain(|x| x.session != self.session);
+            if let Some((expires_ms, capability)) = now {
+                held.push(Held {
+                    session: self.session,
+                    write: !self.readonly,
+                    expires_ms,
+                    capability,
+                });
+            }
+            let show = strongest(held, crate::now_ms()).map(|x| x.capability.clone());
+            if held.is_empty() {
+                h.remove(&key);
+            }
+            show
+        });
+        match show {
+            Some(c) => self.client.show_capability(self.info.lineage, 0, c).await,
+            None => self.client.forget_capability(self.info.lineage, 0),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held(session: u64, write: bool, expires_ms: u64) -> Held {
+        Held {
+            session,
+            write,
+            expires_ms,
+            capability: vec![session as u8],
+        }
+    }
+
+    #[test]
+    fn the_strongest_valid_capability_is_shown() {
+        // Read-write before read-only, whatever their expiry.
+        let h = [held(1, false, 900), held(2, true, 500)];
+        assert_eq!(strongest(&h, 100).map(|x| x.session), Some(2));
+        // An expired one counts for nothing.
+        assert_eq!(strongest(&h, 600).map(|x| x.session), Some(1));
+        assert_eq!(strongest(&h, 900), None);
+        // Of two alike, the later.
+        let h = [held(1, true, 500), held(2, true, 700)];
+        assert_eq!(strongest(&h, 100).map(|x| x.session), Some(2));
+        // An empty one (no sealing key) is never shown.
+        let mut e = held(3, true, 900);
+        e.capability.clear();
+        assert_eq!(strongest(&[e], 100), None);
     }
 }

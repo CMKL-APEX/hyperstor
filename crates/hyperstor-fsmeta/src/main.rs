@@ -1,17 +1,20 @@
-//! `hyperstor-fsmeta --meta ADDR[,ADDR...] (--identity DIR | --id NAME) [--listen ADDR] [--advertise ADDR] [--reactors N]`
+//! `hyperstor-fsmeta --meta ADDR[,ADDR...] (--identity DIR --api ADDR[,ADDR...] | --id NAME) [--listen ADDR] [--advertise ADDR] [--reactors N]`
 //!
 //! An hsfs metadata server (D469; 29-hsfs.md §32.4), until SIGINT or
 //! SIGTERM. `--identity DIR` holds `fsmeta.crt`, `fsmeta.key` and
 //! `root.crt`: a certificate of role `fsmeta` (D476), whose id names the
-//! server. `--id` names it instead in a cluster whose data path is
-//! unauthenticated (mode `off`).
+//! server, and with which it fetches the sealing keys from the cluster
+//! API at `--api` to seal clients' capabilities (D363). `--id` names it
+//! instead in a cluster whose data path is unauthenticated (mode `off`),
+//! where it seals none.
 
+use hyperstor_api::sealing::{self, Sealing};
 use hyperstor_fsmeta::server::{Options, Server};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: hyperstor-fsmeta --meta ADDR[,ADDR...] (--identity DIR | --id NAME) [--listen ADDR] [--advertise ADDR] [--reactors N]";
+const USAGE: &str = "usage: hyperstor-fsmeta --meta ADDR[,ADDR...] (--identity DIR --api ADDR[,ADDR...] | --id NAME) [--listen ADDR] [--advertise ADDR] [--reactors N]";
 
 /// Where it listens unless told: below the S3 gateway's 8848 (D477).
 const PORT: u16 = 8847;
@@ -39,6 +42,7 @@ fn main() {
     let known = [
         "--meta",
         "--identity",
+        "--api",
         "--id",
         "--listen",
         "--advertise",
@@ -59,8 +63,9 @@ fn main() {
     };
     let Some(meta) = get("--meta") else { usage() };
     let meta: Vec<SocketAddr> = meta.split(',').map(addr).collect();
-    let (id, identity) = match (get("--identity"), get("--id")) {
+    let (id, identity, sealing) = match (get("--identity"), get("--id")) {
         (Some(dir), None) => {
+            let Some(api) = get("--api") else { usage() };
             let dir = PathBuf::from(dir);
             let tls = hyperstor_client::rpc::TlsIdentity::load(&dir, &["fsmeta".into()])
                 .unwrap_or_else(|e| fail(format!("{}: {e}", dir.display())));
@@ -72,9 +77,31 @@ fn main() {
                 ));
             }
             hyperstor_client::set_process_identity(tls.clone());
-            (tls.who.id.clone(), Some(tls))
+            // The same certificate for the cluster API: only a node's, a
+            // member's or a metadata server's is served the keys.
+            let (chain, key, root) = hyperstor_pki::identity_files(&dir, &["fsmeta".into()])
+                .unwrap_or_else(|e| fail(format!("{}: {e}", dir.display())));
+            let api_tls = hyperstor_pki::client_config(&chain, &key, &root)
+                .unwrap_or_else(|e| fail(format!("{}: {e}", dir.display())));
+            let held = Sealing::new();
+            sealing::start(
+                format!("hyperstor-fsmeta: {}", tls.who.id),
+                held.clone(),
+                sealing::Source {
+                    addrs: api.split(',').map(str::to_string).collect(),
+                    tls: std::sync::Arc::new(api_tls),
+                    every: sealing::EVERY,
+                    retry: sealing::RETRY,
+                },
+            );
+            (tls.who.id.clone(), Some(tls), Some(held))
         }
-        (None, Some(id)) => (id, None),
+        (None, Some(id)) => {
+            if get("--api").is_some() {
+                usage();
+            }
+            (id, None, None)
+        }
         _ => usage(),
     };
     let listen = get("--listen")
@@ -83,6 +110,7 @@ fn main() {
     let mut o = Options::new(&id, listen, meta);
     o.advertise = get("--advertise").map(|a| addr(&a));
     o.identity = identity;
+    o.sealing = sealing;
     if let Some(n) = get("--reactors") {
         o.reactors = n
             .parse()

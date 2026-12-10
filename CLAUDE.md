@@ -46,15 +46,16 @@ design is split by topic, with section numbers kept across files.
   permissions; 29-hsfs.md §32.4, D467–D471), and the first part of H2b,
   filesystems as datasets made by the map service (D472–D474, I545),
   then sessions and open files in the metadata (I546), and the metadata
-  servers, their protocol and their place in the map (I547). `spec/01-implementation-notes.md` has
+  servers, their protocol and their place in the map (I547), with
+  sealed capabilities, join tokens and the installer (I548). `spec/01-implementation-notes.md` has
   what was built, the decisions taken while building it (I1…), what to
   discuss with the owner, and bugs the tests found;
   `spec/02-benchmarks.md` has the measurements.
-- **Settled with the project owner:** D1–D19, D38–D55, D61–D68, D69–D126, D127–D144, D147–D149, D150–D153, D154–D202, D214, D218–D230, D234, D235, D243–D275, D283, D286, D359–D404, D420, D421, D423, D424, D425–D432, D446, D465, D466, D467–D476 and D27 in 04-decisions.md, and the
+- **Settled with the project owner:** D1–D19, D38–D55, D61–D68, D69–D126, D127–D144, D147–D149, D150–D153, D154–D202, D214, D218–D230, D234, D235, D243–D275, D283, D286, D359–D404, D420, D421, D423, D424, D425–D432, D446, D465, D466, D467–D476, D478–D480 and D27 in 04-decisions.md, and the
   choices behind D28–D31 and D34–D37; I427 and I430 (I425 retired by
   D355) and host checks G60 and G61.
 - **Open for the owner's review:** D20–D26, D28–D37, D56–D60 and D66's merge
-  rule, D145, D146, D477, F1–F12 in detail, I1–I78, I80–I243, I246, I247, I249, I253, I254, I255, I256, I257, I259, I260, I261, I262, I263, I264, I265, I267, I268, I269, I271, I272, I279, I280, I292, I416, I439, I440, I441, I442, I443, I444, I445, I495, I538, I541, I545, I546, I547, I520 (format 6 as built: the whole index rebuilt on conversion, index scrub; D452, D453), every host check (G1–G46, G62–G69,
+  rule, D145, D146, D477, F1–F12 in detail, I1–I78, I80–I243, I246, I247, I249, I253, I254, I255, I256, I257, I259, I260, I261, I262, I263, I264, I265, I267, I268, I269, I271, I272, I279, I280, I292, I416, I439, I440, I441, I442, I443, I444, I445, I495, I538, I541, I545, I546, I547, I548, I520 (format 6 as built: the whole index rebuilt on conversion, index scrub; D452, D453), every host check (G1–G46, G62–G69,
   FG1–FG2), and points 97–103 (the engine's layout and AI workloads) and
   128–137 (S3 sooner) of `spec/05-decision-log.md`. Pools and devices at
   run time (`spec/24-pools-and-devices.md`, D163–D176, D184, D186–D188)

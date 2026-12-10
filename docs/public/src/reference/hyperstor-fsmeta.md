@@ -14,21 +14,22 @@ server when one fails, without remounting.
 > later stage.
 
 ```text
-usage: hyperstor-fsmeta --meta ADDR[,ADDR...] (--identity DIR | --id NAME) [--listen ADDR] [--advertise ADDR] [--reactors N]
+usage: hyperstor-fsmeta --meta ADDR[,ADDR...] (--identity DIR --api ADDR[,ADDR...] | --id NAME) [--listen ADDR] [--advertise ADDR] [--reactors N]
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--meta ADDR[,ADDR...]` | | The map service's members (their `--listen` addresses) |
 | `--identity DIR` | | The server's certificate, `fsmeta.crt` and `fsmeta.key`, of role `fsmeta`, and the cluster's `root.crt`. The certificate's id names the server in the cluster map. Needed in a cluster whose data path authenticates (`hsctl data-tls`) |
+| `--api ADDR[,ADDR...]` | | With `--identity`: the cluster API of the map service's members, tried in turn. The server fetches the sealing keys there at start and every 30 seconds, and seals each mount a capability for the filesystem's data, which storage nodes check in pools that require capabilities |
 | `--id NAME` | | Instead of `--identity`, in a cluster whose data path is unauthenticated (mode `off`): the server's name in the map, 1–32 of `a-z`, `0-9` and `-` |
 | `--listen ADDR` | `0.0.0.0:8847` | Where clients connect |
 | `--advertise ADDR` | `--listen`'s | The address the cluster map gives clients: needed when `--listen` is a wildcard address |
 | `--reactors N` | 2 | Threads that serve clients and talk to the cluster (1–64) |
 
 ```sh
-hyperstor-fsmeta --meta 192.0.2.10:8849 --identity /etc/hyperstor/pki \
-  --advertise 192.0.2.21:8847
+hyperstor-fsmeta --meta 192.0.2.10:8849 --api 192.0.2.10:8850 \
+  --identity /etc/hyperstor/pki --advertise 192.0.2.21:8847
 ```
 
 The server heartbeats to the map service every 3 seconds. The cluster

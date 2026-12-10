@@ -7,7 +7,11 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+# The sealing keys, fetched from the cluster API by a thread of their own
+# (D370, D476): tokio never runs on a reactor (D3).
+hyperstor-api = { path = "../hyperstor-api", features = ["sealing"] }
 hyperstor-client = { path = "../hyperstor-client" }
+hyperstor-pki = { path = "../hyperstor-pki" }
 hyperstor-codec = { path = "../hyperstor-codec" }
 hyperstor-kv = { path = "../hyperstor-kv" }
 hyperstor-map = { path = "../hyperstor-map" }

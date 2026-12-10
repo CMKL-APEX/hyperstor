@@ -1249,7 +1249,7 @@ tests = [
 what = "The `s3` role in the installer: `--s3`, `--role s3` with an s3 token, a gateway in the all-in-one cluster with its default placement (stage 3, second part)"
 spec = ["14-s3.md §14.7", "D233", "I269", "D247"]
 status = "done"
-tests = ["s3::a_gateway_joins_with_an_s3_token", "hyperstor_install::tests::the_default_s3_port_is_no_other_default_port"]
+tests = ["s3::a_gateway_joins_with_an_s3_token", "hyperstor_install::tests::the_default_s3_and_fsmeta_ports_are_no_other_default_port"]
 
 [[milestone.item]]
 what = "Realms on S3: realms and their tenants, pools listed per realm, placements per realm, a gateway per realm (before stage 4)"
@@ -1310,7 +1310,7 @@ tests = [
     "hyperstor_pki::seal::tests::any_change_to_a_sealed_capability_is_refused",
     "hyperstor_pki::seal::tests::two_keys_are_valid_through_a_rotation",
     "hyperstor_pki::seal::tests::nothing_seals_without_a_key_or_with_a_name_too_long",
-    "hyperstor_daemon::sealing::tests::a_node_holds_nothing_until_set_and_then_the_newest",
+    "hyperstor_api::sealing::tests::a_node_holds_nothing_until_set_and_then_the_newest",
     "hyperstor_daemon::metrics::tests::the_sealing_keys_held_are_counted",
 ]
 
@@ -1410,8 +1410,18 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "hsfs H2b, part 2b2: sealed capabilities issued at mount and renewal, `fsmeta` join tokens, the server installed, and its mutual TLS end to end"
+what = "hsfs H2b, part 2b2: sealed capabilities issued at mount and renewal, `fsmeta` join tokens, and the server installed, with its mutual TLS end to end"
 spec = ["29-hsfs.md §32.6", "D363", "D370", "D476"]
+status = "done"
+tests = [
+    "cluster::hsfs_mounts_carry_sealed_capabilities",
+    "fsmeta::metadata_servers_install_and_join",
+    "hyperstor_fsmeta::client::tests::the_strongest_valid_capability_is_shown",
+]
+
+[[milestone.item]]
+what = "hsfs H2b, part 2c: storage nodes serve `fsmeta` certificates the metadata store in pools that require capabilities, and filesystems' index pools require them"
+spec = ["29-hsfs.md §32.6", "D371", "D479"]
 status = "planned"
 
 [[milestone]]
