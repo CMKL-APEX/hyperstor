@@ -39,7 +39,7 @@ members, as long as there are at least `min_size` of them. Below
 - **As built** (HS2, 01-implementation-notes.md I104): the read lease is the
   map lease (D89). A primary whose copy fails its checksums fetches a
   member's copy, replaces its own with it, and serves the read from it.
-- **The answer's checksums are the stored ones** (I545, D41). A read's
+- **The answer's checksums are the stored ones** (I551, D41). A read's
   answer carries the CRC32C of each 4 KiB block of its data, which the
   client checks. They are the CRCs the node has just checked the blocks
   against, each from its index (through layers, each block's own

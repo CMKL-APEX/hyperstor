@@ -158,6 +158,17 @@ impl Walk {
         group.clear();
     }
 
+    /// Adds what another walk of the same PG counted, over objects this
+    /// one didn't walk: slices end between chunks, so their counts add.
+    pub fn merge(&mut self, part: &Walk) {
+        self.blocks += part.blocks;
+        for (&k, &(blocks, head)) in &part.branches {
+            let e = self.branches.entry(k).or_default();
+            e.0 += blocks;
+            e.1 += head;
+        }
+    }
+
     /// The PG's branches, in order.
     pub fn branches(&self) -> Vec<BranchBlocks> {
         let mut v: Vec<BranchBlocks> = self

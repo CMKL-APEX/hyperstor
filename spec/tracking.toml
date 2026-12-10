@@ -967,7 +967,7 @@ tests = [
 
 [[milestone.item]]
 what = "A read's answer carries the CRCs its blocks were checked against, plain and layered, in the buffer the device read into; a hole, a block still in memory and an object never written have theirs computed from the bytes sent"
-spec = ["D41", "I545", "09-replication.md §8.2"]
+spec = ["D41", "I551", "09-replication.md §8.2"]
 status = "done"
 tests = [
     "hyperstor_engine::shard::tests::a_reads_crcs_are_those_of_its_data",
@@ -2098,6 +2098,12 @@ what = "#571 R3: client and background reads plan without reading the index in t
 spec = ["D462", "I543", "33-index-io.md §36.9"]
 status = "done"
 tests = ["hyperstor_engine::shard::tests::reads_planned_on_a_miss_restart_and_leave_nothing_in_flight", "cluster::client_reads_plan_with_index_pages_read_in_batches"]
+
+[[milestone.item]]
+what = "#571: usage walks (D155, D335) step through a PG without index reads in the reactor's own calls, the leaves a step misses read in batches through the ring (D462)"
+spec = ["D462", "I544", "33-index-io.md §36.9"]
+status = "done"
+tests = ["cluster::usage_walks_read_the_index_in_batches"]
 
 [[milestone]]
 id = "AD0"

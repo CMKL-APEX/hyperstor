@@ -468,6 +468,9 @@ const INDEX_ROUNDS: usize = 4;
 /// Objects a walk of a PG warms at a time: their leaves are read through
 /// the ring together, as many reads in flight as objects (D464, G76).
 const WALK_BATCH: usize = 32;
+/// Objects a usage walk (D155) takes per attempt without index reads
+/// (D462): about as many block-map leaves as a batch read misses at most.
+const USAGE_STEP: usize = 256;
 /// The pause after a slice cut short by time: sizing then takes about a
 /// twentieth of the reactor.
 const LEAF_PAUSE: Duration = Duration::from_millis(100);
@@ -6569,16 +6572,21 @@ impl ShardState {
         heads: &hyperstor_proto::space::Heads,
     ) -> (u64, Vec<hyperstor_proto::space::BranchBlocks>) {
         let mut w = space::Walk::default();
-        w.budget = Some(space::SLICE_TIME);
         let mut after = None;
         loop {
-            let next = {
-                let sh = self.shard.get().await;
-                let before = sh.index_reads();
-                let next = w.step(sh.index(), pool, pg, after.as_ref(), space::SLICE, heads);
-                self.index_note(IndexPath::Usage, before, sh.index_reads());
-                next
-            };
+            // A step at a time, without index reads in this reactor's
+            // calls (D462): each attempt counts into a walk of its own,
+            // merged once it needed no page, so one dropped for a miss
+            // counts nothing.
+            let (next, part) = self
+                .off_reactor(IndexPath::Usage, |sh| {
+                    let mut part = space::Walk::default();
+                    part.budget = Some(space::SLICE_TIME);
+                    let next = part.step(sh.index(), pool, pg, after.as_ref(), USAGE_STEP, heads);
+                    (next, part)
+                })
+                .await;
+            w.merge(&part);
             match next {
                 Some(k) => after = Some(k),
                 None => return (w.blocks * hyperstor_engine::BLOCK as u64, w.branches()),

@@ -321,6 +321,7 @@ covered by tests that run on every change.
 | The index-read counter's other kind is worked out at one moment and never goes back (I540) | Done |
 | #571 R2: leaf sizing and PG walks (holds, digests) read the index pages they miss in batches through the reactor's io_uring and run again, falling back to their own reads after a few rounds (D462, D464) | Done |
 | #571 R3: client and background reads plan without reading the index in the reactor's own calls, the pages a plan misses read in batches through the ring and the plan made again; a plan that missed is never left in flight (D462) | Done |
+| #571: usage walks (D155, D335) step through a PG without index reads in the reactor's own calls, the leaves a step misses read in batches through the ring (D462) | Done |
 
 ## AD0: Administration API, identities and CLI
 
