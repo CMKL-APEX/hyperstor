@@ -3575,28 +3575,38 @@ fn keep_endpoints(root: &Path, s: &Settings, p: &mut Plan) {
     }
     let joined = !s.join.is_empty();
     let dir = under(root, "/etc/hyperstor/pki");
-    let read = |f: &str| fs::read_to_string(dir.join(f)).unwrap_or_default();
-    let who = if joined {
-        ["node", "admin"]
-            .into_iter()
-            .find(|w| dir.join(format!("{w}.crt")).exists())
+    // A joined host's own node certificates first, as hyperstord takes
+    // them (D378), then the storage host's and the administrator's; an
+    // expired one is passed over (#620).
+    let names: Vec<String> = if joined {
+        p.nodes
+            .iter()
+            .map(|n| format!("node-{}", n.n))
+            .chain(["node".to_string(), "admin".to_string()])
+            .collect()
+    } else if !p.api.is_empty() {
+        vec!["admin".to_string()]
     } else {
-        (!p.api.is_empty() && dir.join("admin.crt").exists()).then_some("admin")
+        Vec::new()
     };
-    let Some(who) = who else { return };
+    let Ok((chain, key, ca)) = hyperstor_pki::identity_files(&dir, &names) else {
+        if joined {
+            keep_previous_endpoints(root, p);
+        }
+        return;
+    };
     let api = if joined {
         s.join.clone()
     } else {
         p.api.clone()
     };
-    let tls = || {
-        hyperstor_pki::client_config(
-            &read(&format!("{who}.crt")),
-            &read(&format!("{who}.key")),
-            &read("root.crt"),
-        )
+    let tls = || hyperstor_pki::client_config(&chain, &key, &ca);
+    let Ok(t) = tls() else {
+        if joined {
+            keep_previous_endpoints(root, p);
+        }
+        return;
     };
-    let Ok(t) = tls() else { return };
     let status = api_call(&api, t, |c| async move {
         hyperstor_api::ClusterServiceClient::new(c.0, c.1)
             .get_status(hyperstor_api::GetStatusRequest::default())
@@ -3608,7 +3618,10 @@ fn keep_endpoints(root: &Path, s: &Settings, p: &mut Plan) {
         // A map service host installed before its map service runs.
         Err(_) if !joined => return,
         Err(e) => {
-            eprintln!("hyperstor-install: endpoints: reading the map through {api}: {e}");
+            eprintln!(
+                "hyperstor-install: endpoints: reading the map through {api}: {e}; keeping each node's endpoints and networks as they were"
+            );
+            keep_previous_endpoints(root, p);
             return;
         }
     };
@@ -3715,6 +3728,56 @@ fn keep_endpoints(root: &Path, s: &Settings, p: &mut Plan) {
         }
         own_networks(node, &networks);
     }
+}
+
+/// #620: when the map can't be read, each node keeps the `--endpoint`s
+/// and `--networks` its env file already has. Dropping them changed the
+/// file, so the run restarted the node without its data networks: it
+/// dialled peers off them and served none of the endpoints the map has
+/// for its devices, and the cluster saw it flap.
+fn keep_previous_endpoints(root: &Path, p: &mut Plan) {
+    for node in &mut p.nodes {
+        let f = under(root, &format!("/etc/hyperstor/node-{}.env", node.n));
+        let Ok(text) = fs::read_to_string(&f) else {
+            continue;
+        };
+        let (endpoints, networks) = env_endpoints(&text);
+        for e in endpoints {
+            if !node.endpoints.contains(&e) {
+                node.endpoints.push(e);
+            }
+        }
+        for n in networks {
+            if !node.networks.contains(&n) {
+                node.networks.push(n);
+            }
+        }
+    }
+}
+
+/// The `--endpoint D=ADDR` and `--networks A,B` of a node's env file.
+fn env_endpoints(text: &str) -> (Vec<(u32, std::net::SocketAddr)>, Vec<String>) {
+    let mut endpoints = Vec::new();
+    let mut networks = Vec::new();
+    let mut words = text.split_whitespace();
+    while let Some(w) = words.next() {
+        match w {
+            "--endpoint" => {
+                if let Some((d, a)) = words.next().and_then(|v| v.split_once('='))
+                    && let (Ok(d), Ok(a)) = (d.parse(), a.parse())
+                {
+                    endpoints.push((d, a));
+                }
+            }
+            "--networks" => {
+                if let Some(v) = words.next() {
+                    networks.extend(v.split(',').filter(|n| !n.is_empty()).map(String::from));
+                }
+            }
+            _ => {}
+        }
+    }
+    (endpoints, networks)
 }
 
 /// I517 (D215, D289): `node` reaches others on each data network one of its devices'
@@ -7053,6 +7116,70 @@ mod tests {
         assert!(
             !e.contains("--endpoint") && !e.contains("--networks"),
             "{e}"
+        );
+    }
+
+    /// #620: a joined host whose map can't be read, for want of a good
+    /// certificate or of an answer, keeps each node's `--endpoint`s and
+    /// `--networks` as its env file has them, so the run doesn't restart
+    /// the node off its data networks.
+    #[test]
+    fn endpoints_are_kept_when_the_map_cant_be_read() {
+        let cluster = "cluster 9\nnode 0 rack 0 192.0.2.1:9100 192.0.2.1:9101\n\
+                       pool 1 vol replicated size 1 min 1 pgs 8 domain host\n";
+        let root = tempfile::tempdir().unwrap();
+        let etc = root.path().join("etc/hyperstor");
+        fs::create_dir_all(etc.join("pki")).unwrap();
+        fs::write(
+            etc.join("node-0.env"),
+            "HS_ARGS=--node 0 --meta 192.0.2.9:8849 --shard 192.0.2.1:9100=/d/a:0 \
+             --endpoint 0=198.51.100.1:9100 --endpoint 1=198.51.100.1:9101 --networks fast,ib\n",
+        )
+        .unwrap();
+        let mut s = Settings::defaults();
+        s.role = "storage".into();
+        s.node = Some(0);
+        s.map = "192.0.2.9:8849".into();
+        s.address = "192.0.2.1".into();
+        // Nothing listens there.
+        s.join = "127.0.0.1:1".into();
+        let rendered = |s: &Settings| {
+            let mut p = plan(root.path(), s, Some(cluster.into()));
+            keep_endpoints(root.path(), s, &mut p);
+            files(s, &p)
+                .into_iter()
+                .find(|x| x.0 == "/etc/hyperstor/node-0.env")
+                .unwrap()
+                .1
+        };
+        let want =
+            " --endpoint 0=198.51.100.1:9100 --endpoint 1=198.51.100.1:9101 --networks fast,ib";
+        // No certificate to read the map with.
+        let e = rendered(&s);
+        assert!(e.contains(want), "{e}");
+        // A good certificate (the node's own), and no answer.
+        let ca_root = hyperstor_pki::new_root("9").unwrap();
+        let ca = hyperstor_pki::new_intermediate(&ca_root, "9").unwrap();
+        let who = hyperstor_pki::Identity {
+            cluster: "9".into(),
+            role: hyperstor_pki::Role::Node,
+            id: "0".into(),
+        };
+        let leaf = hyperstor_pki::issue(&ca, &who, &[], &[], hyperstor_pki::LEAF_DAYS).unwrap();
+        fs::write(etc.join("pki/root.crt"), &ca_root.cert).unwrap();
+        fs::write(etc.join("pki/node-0.crt"), &leaf.cert).unwrap();
+        fs::write(etc.join("pki/node-0.key"), &leaf.key).unwrap();
+        let e = rendered(&s);
+        assert!(e.contains(want), "{e}");
+        assert_eq!(
+            env_endpoints(want),
+            (
+                vec![
+                    (0, "198.51.100.1:9100".parse().unwrap()),
+                    (1, "198.51.100.1:9101".parse().unwrap())
+                ],
+                vec!["fast".to_string(), "ib".to_string()]
+            )
         );
     }
 

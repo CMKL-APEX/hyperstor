@@ -1768,6 +1768,12 @@ tests = [
 ]
 
 [[milestone.item]]
+what = "#620: a host's identity passes over an expired certificate for a later good one, the installer reads the map as the node's own certificate first, and keeps each node's endpoints and networks when it can't read the map"
+spec = ["I560"]
+status = "done"
+tests = ["hyperstor_pki::tests::identity_files_pass_over_an_expired_certificate", "hyperstor_install::tests::endpoints_are_kept_when_the_map_cant_be_read"]
+
+[[milestone.item]]
 what = "The fabric reconciler in the map service's leader: port roles as leases, weights from counters, dwell and revocation (stage 3; built: nodes' port reports with hyperstor's own bytes, the reconciler every 10 s in the leader, leases and weights in the map, senders weighting endpoints by their ports, roles set by the operator; G52 to tune it)"
 spec = ["26-networks.md §29.8", "D203", "D208", "D209", "D237", "D238", "G52", "I277"]
 status = "done"

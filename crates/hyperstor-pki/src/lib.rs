@@ -544,9 +544,13 @@ impl rustls::client::danger::ServerCertVerifier for Pinned {
 }
 
 /// A certificate, its key and the cluster's root, as PEM, from `dir`: the
-/// first of `names` whose key is there (`NAME.crt`, `NAME.key`), with
+/// first of `names` whose key is there (`NAME.crt`, `NAME.key`) and whose
+/// certificate hasn't expired, else the first whose key is there, with
 /// `root.crt`. How a service finds the identity its host has: a storage
-/// node's own before the host's (D378), a VM host's `host` (D375).
+/// node's own before the host's (D378), a VM host's `host` (D375). An
+/// expired one is passed over: a host promoted from storage to member
+/// kept a `node.crt` nothing renews any more, and presenting it failed
+/// every call (hyperstor#620).
 pub fn identity_files(
     dir: &std::path::Path,
     names: &[String],
@@ -554,9 +558,21 @@ pub fn identity_files(
     let read = |f: &str| {
         std::fs::read_to_string(dir.join(f)).map_err(|e| format!("{}: {e}", dir.join(f).display()))
     };
-    let name = names
+    let held: Vec<&String> = names
         .iter()
-        .find(|n| dir.join(format!("{n}.key")).exists())
+        .filter(|n| dir.join(format!("{n}.key")).exists())
+        .collect();
+    let live = |n: &&String| {
+        std::fs::read_to_string(dir.join(format!("{n}.crt")))
+            .ok()
+            .and_then(|pem| not_after(&pem).ok())
+            .is_some_and(|end| end > SystemTime::now())
+    };
+    let name = held
+        .iter()
+        .find(|n| live(n))
+        .or_else(|| held.first())
+        .copied()
         .ok_or_else(|| {
             let keys: Vec<String> = names.iter().map(|n| format!("{n}.key")).collect();
             format!("{}: no {}", dir.display(), keys.join(", "))
@@ -1038,6 +1054,52 @@ impl std::fmt::Debug for ClusterKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #620: an expired certificate is passed over for a later one that
+    /// is still good; with none good, the first held is still taken, so
+    /// the error is the certificate's, not a missing file's.
+    #[test]
+    fn identity_files_pass_over_an_expired_certificate() {
+        let root = new_root("42").unwrap();
+        let ca = new_intermediate(&root, "42").unwrap();
+        let good = issue(&ca, &admin(), &[], &[], LEAF_DAYS).unwrap();
+        let expired = {
+            let ca_key = KeyPair::from_pem(&ca.key).unwrap();
+            let issuer = Issuer::from_ca_cert_pem(&ca.cert, ca_key).unwrap();
+            let key = KeyPair::generate().unwrap();
+            let mut p = leaf_params(&admin(), &[], &[], LEAF_DAYS).unwrap();
+            let now = time::OffsetDateTime::now_utc();
+            p.not_before = now - time::Duration::days(31);
+            p.not_after = now - time::Duration::days(1);
+            let cert = p.signed_by(&key, &issuer).unwrap();
+            Pem {
+                cert: format!("{}{}", cert.pem(), ca.cert),
+                key: key.serialize_pem(),
+            }
+        };
+        let dir = std::env::temp_dir().join(format!("hs-pki-620-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |name: &str, p: &Pem| {
+            std::fs::write(dir.join(format!("{name}.crt")), &p.cert).unwrap();
+            std::fs::write(dir.join(format!("{name}.key")), &p.key).unwrap();
+        };
+        std::fs::write(dir.join("root.crt"), &root.cert).unwrap();
+        put("node", &expired);
+        put("node-3", &good);
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // The expired one first in the order: passed over.
+        let (chain, _, _) = identity_files(&dir, &names(&["node", "node-3"])).unwrap();
+        assert_eq!(chain, good.cert);
+        // The good one first: taken, as before.
+        let (chain, _, _) = identity_files(&dir, &names(&["node-3", "node"])).unwrap();
+        assert_eq!(chain, good.cert);
+        // Only the expired one: still taken.
+        let (chain, _, _) = identity_files(&dir, &names(&["node", "api"])).unwrap();
+        assert_eq!(chain, expired.cert);
+        assert!(identity_files(&dir, &names(&["api"])).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn admin() -> Identity {
         Identity {
