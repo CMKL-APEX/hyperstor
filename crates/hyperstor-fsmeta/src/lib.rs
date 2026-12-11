@@ -19,6 +19,7 @@
 
 pub mod attr;
 pub mod client;
+pub mod data;
 pub mod errno;
 pub mod info;
 pub mod keys;

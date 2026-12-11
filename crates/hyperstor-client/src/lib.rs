@@ -1841,6 +1841,44 @@ impl Client {
         }
     }
 
+    /// Writes `data` (whole blocks) at `off` (a block's start) of the
+    /// object `name` of namespace `ns` in `pool`, creating it if absent:
+    /// a file's chunk (D482), routed by its name as nodes place it.
+    pub async fn write_object(
+        &self,
+        pool: u32,
+        ns: u8,
+        name: &[u8],
+        off: u64,
+        data: &[u8],
+    ) -> Result<(), ClientError> {
+        if !off.is_multiple_of(BLOCK) || !(data.len() as u64).is_multiple_of(BLOCK) {
+            return Err(ClientError::Unaligned);
+        }
+        let crcs = block_crcs(data);
+        let (msg, _) = self
+            .send_primary(
+                pool,
+                Route::Object { ns, name },
+                0,
+                0,
+                Payload::Copy(data),
+                &|to, key| Msg::Write {
+                    to,
+                    key,
+                    off,
+                    crcs: crcs.clone(),
+                },
+            )
+            .await?;
+        match msg {
+            Msg::WriteOk { .. } => Ok(()),
+            m => Err(ClientError::Rpc(RpcError::Protocol(format!(
+                "unexpected {m:?}"
+            )))),
+        }
+    }
+
     /// Reads `len` bytes at `off` of object `name` of namespace `ns`, both
     /// multiples of 4096; past its end, zeros. A missing object is
     /// `Server { code: NotFound, .. }`.

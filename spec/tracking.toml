@@ -1429,6 +1429,26 @@ tests = [
     "datasets::filesystems_are_made_in_projects_and_deleted_empty",
 ]
 
+[[milestone.item]]
+what = "hsfs H2c, part 1: file chunks named by lineage, inode, chunk and layout in the `fs` namespace, placed in stripe groups from the name and split with it; capabilities over a mount's files' chunks; the client's striped reads and writes of any byte range, partial blocks merged"
+spec = ["29-hsfs.md §32.4", "29-hsfs.md §32.5", "D130", "D482"]
+status = "done"
+tests = [
+    "hyperstor_placement::tests::file_chunks_go_round_robin_over_their_stripe_group_and_split_in_two",
+    "hyperstor_fsmeta::data::tests::requests_are_cut_at_chunk_edges",
+    "cluster::hsfs_file_data_is_striped_and_read_back",
+]
+
+[[milestone.item]]
+what = "hsfs H2c, part 2: data versions at primaries: a high-water mark in the inode, fences per PG of each segment a truncate, deallocate or reclaim cuts, writes carrying their data version (G65)"
+spec = ["29-hsfs.md §32.5", "D365", "D483"]
+status = "planned"
+
+[[milestone.item]]
+what = "hsfs H2c, part 3: mounts reading and writing files through their sessions, sizes committed at close, deleted files' chunks reclaimed"
+spec = ["29-hsfs.md §32.4", "00-filesystem.md F5", "00-filesystem.md F11"]
+status = "planned"
+
 [[milestone]]
 id = "HS15"
 title = "Tenancy: quotas and fair share between tenants"
