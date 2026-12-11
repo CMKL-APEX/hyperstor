@@ -311,6 +311,7 @@ covered by tests that run on every change.
 | X4: a memory budget with eviction, the head map for long version chains, and the pilot's devices converted | In progress |
 | Format 6: every link to an index page carries the page's checksum (a Merkle tree): block-map and metadata trees, the bitmap's radix pages and overflow chains; the device flag and superblock; deep scrub of the index; the conversion from formats 3 to 5 | Done |
 | A device that fails for want of index pages logs what the round drew from the trees' page reserve: at its start, after its checkpoint step, and per list (op kinds, bytes, estimate) | Done |
+| #587: on a tree device with no free block, lists that only free space draw the trees' page reserve below its low mark, down to a floor kept for them, so deletes still go through | Done |
 | T3: the installer loads the kernel's `tls` module and checks it (`ktls`); `--encrypt on` refused until every node that is up keeps an encrypted session (D414, I463); G69's cost is measured (I462) | Done |
 | Leaf sizing (D408's gauges) stops a slice once it has held the reactor 5 ms, so a device with a cold on-device index isn't held past its peers' ping deadline | Done |
 | Backfill backs off after a failure (200 ms doubling to 30 s) and runs at most 8 at once to a target; a device answers at most 4 light Digests and Holds at once, and one that waited past the caller's deadline is answered Busy | Done |
