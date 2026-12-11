@@ -298,6 +298,138 @@ mod tests {
         panic!("queue pairs still held: {:?}", probe::sessions(dev));
     }
 
+    /// With a payload region (run with `HS_PAYLOAD_ARENA_MB=64`; the
+    /// crate's tests go without one otherwise): a payload in it is lent,
+    /// read into and written from where it is, and arrives whole; one
+    /// too long for it, or not in it, goes as before, and every piece is
+    /// counted by its way. Every piece of the region comes back, also
+    /// from a session that ended with payloads on their way.
+    #[test]
+    fn payloads_in_the_arena_move_where_they_are() {
+        use hyperstor_codec::{AlignedBuf, arena};
+        block_on(async {
+            let _port = probe::PORT.lock();
+            let Some((name, port)) = verbs::any_device() else {
+                return eprintln!("{NO_PORT}");
+            };
+            if arena::region().is_none() {
+                return eprintln!("skipped: no payload region (HS_PAYLOAD_ARENA_MB)");
+            }
+            let dev = (name.as_str(), port);
+            let spare = arena::spare();
+            let before = probe::faults(&name);
+            let counted = (verbs::in_place(), verbs::copied());
+            let (a, b) = verbs_pair().await.expect("a port");
+            let (tx, rx) = channel::<Frame>();
+            let out = a.clone();
+            spawn(async move { out.write_from(rx).await });
+            let (answers, rx) = channel::<Frame>();
+            let out = b.clone();
+            spawn(async move { out.write_from(rx).await });
+            // A payload buffer by name, as a node's read is planned in.
+            let in_arena = |p: &[u8]| {
+                let mut b = AlignedBuf::payload(p.len());
+                b[..p.len()].copy_from_slice(p);
+                IoBuf::aligned(b, p.len())
+            };
+            let fits = |n: usize| n <= arena::SIZES[arena::SIZES.len() - 1];
+            // Caller to answerer: the bytes, and whether the caller's
+            // payload is an aligned buffer.
+            let (mut req, mut reads) = (0, 0);
+            for (n, aligned) in [
+                (64 << 10, true),
+                (BULK, true),
+                (3 * BULK + 4096, true),
+                (BULK, false),
+                (70_000, false),
+                (MAX_DESCS * BULK, true),
+            ] {
+                req += 1;
+                let p = bytes(req, n);
+                let payload = match aligned {
+                    true => in_arena(&p),
+                    false => IoBuf::from(p.clone()),
+                };
+                assert_eq!(arena::holds(payload.as_ptr(), n), aligned && fits(n));
+                tx.send(Frame::shared(req, &Msg::Ping, &payload)).unwrap();
+                // The frame keeps it.
+                drop(payload);
+                let (h, _, got) = b.read_request().await.unwrap();
+                assert_eq!(h.req, req);
+                assert!(got[..] == p[..], "request {req}: {n} bytes arrived changed");
+                assert_eq!(arena::holds(got.as_ptr(), n), fits(n), "request {req}");
+                reads += n.div_ceil(BULK) as u64;
+            }
+            // Answerer to caller.
+            let mut writes = 0;
+            for (n, aligned) in [
+                (64 << 10, true),
+                (BULK, true),
+                (2 * BULK + 4096, true),
+                (BULK, false),
+            ] {
+                req += 1;
+                tx.send(Frame::new(req, &Msg::Ping, &[]).expecting(n))
+                    .unwrap();
+                let (h, _, _) = b.read_request().await.unwrap();
+                assert_eq!(h.req, req);
+                let p = bytes(req, n);
+                let payload = match aligned {
+                    true => in_arena(&p),
+                    false => IoBuf::from(p.clone()),
+                };
+                answers
+                    .send(Frame::shared(req, &Msg::Pong, &payload))
+                    .unwrap();
+                drop(payload);
+                let (h, msg, got) = a.read_frame().await.unwrap();
+                assert_eq!((h.req, msg), (req, Msg::Pong));
+                assert!(got == p, "answer {req}: {n} bytes arrived changed");
+                writes += n.div_ceil(BULK) as u64;
+            }
+            assert_eq!(verbs_of(&b).moved(), (reads, writes));
+            // By kind: read, written, lent, landed. In place: every
+            // request's pieces are read into its payload but the
+            // longest's eight; the three answers in the region are
+            // written from it; the three requests in it are lent from
+            // it. Copied: the rest, and every answer's pieces where
+            // they landed.
+            let now = (verbs::in_place(), verbs::copied());
+            assert_eq!([0, 1, 2, 3].map(|k| now.0[k] - counted.0[k]), [8, 5, 6, 0]);
+            assert_eq!([0, 1, 2, 3].map(|k| now.1[k] - counted.1[k]), [8, 1, 10, 6]);
+            assert_eq!(
+                probe::faults(&name),
+                before,
+                "nothing went wrong on the wire"
+            );
+            // A session that ends with payloads lent and being read.
+            for _ in 0..6 {
+                req += 1;
+                let p = in_arena(&bytes(req, 3 * BULK));
+                tx.send(Frame::shared(req, &Msg::Ping, &p).expecting(BULK))
+                    .unwrap();
+            }
+            assert_eq!(b.read_request().await.unwrap().0.req, req - 5);
+            b.shutdown();
+            drop((a, b, tx, answers));
+            settled(dev).await;
+            assert_eq!(probe::side(dev, false), Some(probe::IDLE));
+            assert_eq!(probe::side(dev, true), Some(probe::IDLE));
+            // Other tests take buffers of the arena too, for a while.
+            for _ in 0..500 {
+                if arena::spare()
+                    .iter()
+                    .zip(&spare)
+                    .all(|(now, was)| now >= was)
+                {
+                    return;
+                }
+                hyperstor_reactor::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the arena had {spare:?} free, now {:?}", arena::spare());
+        });
+    }
+
     /// Large payloads go by the answerer's reads and writes, every byte
     /// where it belongs and every frame in the order it was queued, small
     /// ones between them too; payloads of too many pieces, or with no

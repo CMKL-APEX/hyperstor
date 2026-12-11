@@ -1531,6 +1531,7 @@ dependencies = [
  "http",
  "hyperstor-api",
  "hyperstor-client",
+ "hyperstor-codec",
  "hyperstor-engine",
  "hyperstor-fabric",
  "hyperstor-fsmeta",

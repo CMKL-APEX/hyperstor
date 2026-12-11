@@ -162,6 +162,7 @@ covered by tests that run on every change.
 | The engine takes the CRCs that came with write data, checked on arrival, instead of computing them again | Done |
 | A read's answer carries the CRCs its blocks were checked against, plain and layered, in the buffer the device read into; a hole, a block still in memory and an object never written have theirs computed from the bytes sent | Done |
 | Stage timers for large reads and writes (HS_STAGE_TIMES), off by default: a node's read, write and replicated write count the whole and every part once an operation, so the parts' means add up; the client's and the RDMA transport's stages beside them; in a node's metrics and hyperstor-bench's output | Done |
+| The payload region (HS_PAYLOAD_ARENA_MB), off by default: named payload buffers only (a client's read, a received payload) are pieces of one region each side of the RDMA transport registers once; pieces in it are read into, written from and lent where they are; pieces of one size only; in place and copied counted by kind | Done |
 | Writes in operation lists (S3 object data) carry the writer's CRCs to every copy's media, checked on arrival; plain writes to peers of the protocol before | Done |
 | Buffers not zeroed before they are overwritten: frames' receive buffers and the engine's aligned copies of write data | Done |
 | Write data received into a block-aligned buffer, shared with the frames to replicas, and written by the engine from it: no copy on the primary or its replicas | Done |

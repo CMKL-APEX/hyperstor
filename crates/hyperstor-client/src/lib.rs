@@ -607,7 +607,46 @@ impl Client {
         id: u64,
         instance: u64,
     ) -> Result<Rc<Client>, ClientError> {
-        Self::connect_members_with(members, id, instance, PROCESS_IDENTITY.get().cloned()).await
+        let c = Self::connect_members_with(members, id, instance, PROCESS_IDENTITY.get().cloned())
+            .await?;
+        c.warm();
+        Ok(c)
+    }
+
+    /// With a payload region in the process (`hyperstor_codec::arena`):
+    /// registers it on this reactor's RDMA device now, for each address
+    /// of this host that reaches a storage node whose sessions move to
+    /// queue pairs, so the first such session doesn't hold the reactor
+    /// for it (`rpc::verbs::warm`). Nothing without a region.
+    fn warm(&self) {
+        if rpc::verbs::region_bytes().is_none() {
+            return;
+        }
+        let map = self.map();
+        let nodes = map
+            .devices
+            .values()
+            .map(|d| d.addr)
+            .chain(map.endpoints.values().flatten().map(|(_, a)| *a));
+        let mut warmed = Vec::new();
+        for node in nodes.filter(|a| map.rdma(a.ip()).is_some()) {
+            // This host's address on the way there: a UDP socket
+            // connected to the node has it, and sends nothing.
+            let any: std::net::SocketAddr = match node {
+                std::net::SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
+                std::net::SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+            };
+            let local = std::net::UdpSocket::bind(any).and_then(|u| {
+                u.connect(node)?;
+                u.local_addr()
+            });
+            if let Ok(local) = local
+                && !warmed.contains(&local.ip())
+            {
+                warmed.push(local.ip());
+                rpc::verbs::warm(local.ip(), false);
+            }
+        }
     }
 
     /// [`Self::connect_members_as`] with `identity` from its first

@@ -584,6 +584,32 @@ pub fn render(node: u32, shards: &[(u32, Arc<ShardMetrics>)]) -> String {
         }
     }
     o.push_str(&hist);
+    // The process's, not a shard's: how the pieces of large payloads
+    // moved by RDMA, where the process has a payload region
+    // (`rpc::verbs`). Without one every piece is copied, and nothing is
+    // said.
+    use hyperstor_client::rpc::verbs;
+    if verbs::region_bytes().is_some() {
+        for (name, help, values, kinds) in [
+            (
+                "hyperstor_rdma_in_place_total",
+                "Pieces of large payloads moved by RDMA in this process with no copy of its own: read into the payload's buffer, written from it, lent from it (HS_PAYLOAD_ARENA_MB).",
+                verbs::in_place(),
+                3,
+            ),
+            (
+                "hyperstor_rdma_copied_total",
+                "Pieces of large payloads moved by RDMA in this process through a bulk buffer: read, written, lent, and landed answers copied out (HS_PAYLOAD_ARENA_MB).",
+                verbs::copied(),
+                4,
+            ),
+        ] {
+            o.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n"));
+            for (kind, v) in verbs::MOVES.iter().zip(values).take(kinds) {
+                o.push_str(&format!("{name}{{node=\"{node}\",kind=\"{kind}\"}} {v}\n"));
+            }
+        }
+    }
     o
 }
 
@@ -730,9 +756,15 @@ mod tests {
         assert!(t.contains(
             "hyperstor_index_sync_read_microseconds_total{node=\"4\",device=\"4000\",kind=\"other\"} 0\n"
         ));
-        // Two more where stages are timed (HS_STAGE_TIMES).
+        // Two more where stages are timed (HS_STAGE_TIMES), and two
+        // where the process has a payload region (HS_PAYLOAD_ARENA_MB).
         let timed = 2 * hyperstor_client::rpc::stage::on() as usize;
-        assert_eq!(t.matches("# TYPE ").count(), 40 + timed);
+        let region = hyperstor_client::rpc::verbs::region_bytes().is_some();
+        assert_eq!(
+            t.matches("# TYPE ").count(),
+            40 + timed + 2 * region as usize
+        );
+        assert_eq!(t.contains("hyperstor_rdma_in_place_total"), region);
         // Histograms are cumulative and end at +Inf with the count.
         let c = Arc::new(ShardMetrics::default());
         for us in [10, 20, 100, 100_000] {

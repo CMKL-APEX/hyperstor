@@ -900,6 +900,11 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
                         if !kv_jobs.off {
                             spawn(st.clone().kv_ranges(kv_jobs));
                         }
+                        // A payload region is registered now, before
+                        // the reactor serves: not by its first session.
+                        if let Ok(a) = l.local_addr() {
+                            hyperstor_client::rpc::verbs::warm(a.ip(), true);
+                        }
                         spawn(st.clone().accept(l));
                         // The same reactor answers on each endpoint (D207),
                         // and its pings there (D210).
@@ -908,6 +913,9 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
                                 && let Ok(u) = l.local_addr().and_then(UdpSocket::bind)
                             {
                                 spawn(st.clone().udp_pings(Rc::new(u), node));
+                            }
+                            if let Ok(a) = l.local_addr() {
+                                hyperstor_client::rpc::verbs::warm(a.ip(), true);
                             }
                             spawn(st.clone().accept(TcpListener::from_std(l)));
                         }
@@ -4363,7 +4371,7 @@ impl ShardState {
         }
         let r = self
             .device_read_crcs(ReadKind::Client, spans, |sh| {
-                sh.read_layered_begin(&keys, off, len)
+                sh.read_layered_payload_begin(&keys, off, len)
             })
             .await;
         let (data, crcs) = match r {
@@ -8404,7 +8412,9 @@ impl ShardState {
             );
         };
         let mut r = self
-            .device_read_crcs(ReadKind::Client, spans, |sh| sh.read_begin(&okey, off, len))
+            .device_read_crcs(ReadKind::Client, spans, |sh| {
+                sh.read_payload_begin(&okey, off, len)
+            })
             .await;
         // A block that fails its checksum (09-replication.md §8.2): this copy
         // is replaced by a member's, and the read served from it.
@@ -8425,7 +8435,7 @@ impl ShardState {
                     spans.mark();
                     r = self
                         .device_read_crcs(ReadKind::Client, spans, |sh| {
-                            sh.read_begin(&okey, off, len)
+                            sh.read_payload_begin(&okey, off, len)
                         })
                         .await;
                     break;
@@ -8577,7 +8587,8 @@ impl ShardState {
 
     /// [`Self::device_read`], with the CRC of each block of what was read
     /// ([`ReadPlan::finish_crcs`]): a client's read, whose stages `spans`
-    /// adds up.
+    /// adds up. Its plans are made into payload buffers
+    /// (`read_payload_begin`), as what is read goes to the wire as it is.
     async fn device_read_crcs(
         &self,
         kind: ReadKind,
