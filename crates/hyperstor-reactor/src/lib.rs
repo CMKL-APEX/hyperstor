@@ -40,6 +40,35 @@ const EVENTFD_TOKEN: u64 = u64::MAX;
 /// Completions of cancel requests, which carry no operation of their own.
 const CANCEL_TOKEN: u64 = u64::MAX - 1;
 const RING_ENTRIES: u32 = 1024;
+/// How long a new reactor keeps asking for its ring while the kernel
+/// answers `ENOMEM` (#614). Every `block_on` opens a ring. On a loaded CI
+/// runner, where the cluster tests open and close one per client thread
+/// many times over, `io_uring_setup` has refused one with `ENOMEM` before
+/// any I/O, and the rerun passed: the memory was short for a moment, not
+/// for good. A refusal that lasts is still returned.
+const RING_ENOMEM_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Calls `setup` until it answers something other than `ENOMEM`, or
+/// `for_` has passed, sleeping 1 ms, then twice as long each time (at
+/// most 100 ms), between tries (#614).
+fn again_on_enomem<T>(
+    for_: std::time::Duration,
+    mut setup: impl FnMut() -> io::Result<T>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> io::Result<T> {
+    let mut slept = std::time::Duration::ZERO;
+    let mut pause = std::time::Duration::from_millis(1);
+    loop {
+        match setup() {
+            Err(e) if e.raw_os_error() == Some(libc::ENOMEM) && slept < for_ => {
+                sleep(pause);
+                slept += pause;
+                pause = (pause * 2).min(std::time::Duration::from_millis(100));
+            }
+            r => return r,
+        }
+    }
+}
 
 /// What an operation keeps alive until the kernel is done with it.
 pub(crate) enum Resource {
@@ -236,7 +265,11 @@ pub(crate) fn current() -> Rc<Inner> {
 
 impl Inner {
     fn new() -> io::Result<Rc<Self>> {
-        let ring = IoUring::new(RING_ENTRIES)?;
+        let ring = again_on_enomem(
+            RING_ENOMEM_FOR,
+            || IoUring::new(RING_ENTRIES),
+            std::thread::sleep,
+        )?;
         // SAFETY: eventfd returns a new descriptor or -1.
         let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
         if fd < 0 {
@@ -734,6 +767,42 @@ pub fn allowed_cpus() -> io::Result<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ring_refused_for_lack_of_memory_is_asked_again() {
+        let enomem = || io::Error::from_raw_os_error(libc::ENOMEM);
+        let for_ = std::time::Duration::from_secs(5);
+        // Refused twice, then served.
+        let mut tries = 0;
+        let mut slept = Vec::new();
+        let r = again_on_enomem(
+            for_,
+            || {
+                tries += 1;
+                if tries < 3 { Err(enomem()) } else { Ok(7) }
+            },
+            |d| slept.push(d),
+        );
+        assert_eq!(r.unwrap(), 7);
+        assert_eq!(slept, [1, 2].map(std::time::Duration::from_millis));
+        // Any other error is answered at once.
+        let mut tries = 0;
+        let r: io::Result<()> = again_on_enomem(
+            for_,
+            || {
+                tries += 1;
+                Err(io::Error::from_raw_os_error(libc::EPERM))
+            },
+            |_| panic!("slept on EPERM"),
+        );
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        assert_eq!(tries, 1);
+        // Refused for longer than `for_`: the last answer is returned.
+        let mut total = std::time::Duration::ZERO;
+        let r: io::Result<()> = again_on_enomem(for_, || Err(enomem()), |d| total += d);
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(libc::ENOMEM));
+        assert!(total >= for_ && total < for_ + std::time::Duration::from_millis(100));
+    }
 
     #[test]
     fn spawn_and_join() {
