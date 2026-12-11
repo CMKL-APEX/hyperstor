@@ -74,7 +74,10 @@ pub enum Stage {
     /// is done.
     NodeWriteReplicas,
     /// A node: a replicated write, from its request being taken up to
-    /// its answer being queued. The next two are its parts.
+    /// its answer being queued. The next two are its parts. Backfill's
+    /// copies come as replicated writes too and are counted here, though
+    /// no client's write waits for them; so are the replicas of a write
+    /// that then fails on its primary.
     NodeRepl,
     /// A node: a replicated write's payload checked against its CRCs.
     NodeReplVerify,
@@ -197,6 +200,8 @@ struct Run {
     /// Where the next lap starts.
     mark: Cell<Instant>,
     nanos: [Cell<u64>; STAGES],
+    /// Answered by someone else's work ([`Spans::abandon`]).
+    abandoned: Cell<bool>,
 }
 
 impl Spans {
@@ -207,6 +212,7 @@ impl Spans {
                 began: now,
                 mark: Cell::new(now),
                 nanos: [const { Cell::new(0) }; STAGES],
+                abandoned: Cell::new(false),
             })
         }))
     }
@@ -235,12 +241,25 @@ impl Spans {
         }
     }
 
+    /// The operation is answered by work that isn't its own, such as a
+    /// member's read after this node's timed out: [`Spans::end`] counts
+    /// nothing, as for an operation that failed, so the stages stay
+    /// about this process's own work and the member's are counted where
+    /// they ran.
+    pub fn abandon(&self) {
+        if let Some(r) = &self.0 {
+            r.abandoned.set(true);
+        }
+    }
+
     /// The operation ended well: `whole` ran from its start to now, and
     /// each of `parts` for what its laps added up to; each is counted
     /// once. An operation that fails is dropped instead, and counts
     /// nothing.
     pub fn end(self, whole: Stage, parts: &[Stage]) {
-        if let Some(r) = self.0 {
+        if let Some(r) = self.0
+            && !r.abandoned.get()
+        {
             record(whole, r.began.elapsed());
             for p in parts {
                 record(*p, Duration::from_nanos(r.nanos[*p as usize].get()));
@@ -359,6 +378,14 @@ mod tests {
         let spans = Spans::begin(LARGE);
         spans.lap(parts[0]);
         drop(spans);
+        assert_eq!(mine(), before);
+
+        // One answered by work that isn't its own counts nothing either,
+        // though it ends.
+        let spans = Spans::begin(LARGE);
+        spans.lap(parts[0]);
+        spans.abandon();
+        spans.end(whole, &parts);
         assert_eq!(mine(), before);
 
         // One that isn't timed counts nothing, on or off.

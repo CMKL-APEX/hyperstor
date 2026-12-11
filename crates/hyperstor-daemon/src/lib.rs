@@ -514,6 +514,46 @@ const UDP_KEYED_PONG: [u8; 4] = *b"HSK!";
 const UDP_PLAIN_LEN: usize = 12;
 /// How many addresses served without a certificate a device remembers.
 const UNAUTHENTICATED_KEPT: usize = 256;
+/// How often a device logs handshakes that failed (#519): a peer that
+/// gives up while a reactor is held fails one handshake per connection,
+/// several a minute, and one line a minute says as much.
+const TLS_FAILED_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// One line now and then for something that can happen many times a
+/// second (#519): the first is logged, and then at most one each
+/// `every`, saying how many were left out since.
+struct Quieted {
+    every: std::time::Duration,
+    /// When the last line was logged; None: never.
+    last: Option<std::time::Instant>,
+    /// Left out since then.
+    skipped: u64,
+}
+
+impl Quieted {
+    fn new(every: std::time::Duration) -> Self {
+        Self {
+            every,
+            last: None,
+            skipped: 0,
+        }
+    }
+
+    /// Whether to log this one, and if so how many were left out before
+    /// it.
+    fn note(&mut self, now: std::time::Instant) -> Option<u64> {
+        match self.last {
+            Some(l) if now.saturating_duration_since(l) < self.every => {
+                self.skipped += 1;
+                None
+            }
+            _ => {
+                self.last = Some(now);
+                Some(std::mem::take(&mut self.skipped))
+            }
+        }
+    }
+}
 const UDP_KEYED_LEN: usize = 17 + hyperstor_pki::seal::PING_MAC_LEN;
 
 /// A keyed ping or answer.
@@ -979,6 +1019,8 @@ struct ShardState {
     /// certificate (D373): how many, and when last. Reported to the map
     /// service ([`ShardState::unauthenticated_report`]).
     unauthenticated: RefCell<HashMap<std::net::IpAddr, (u32, std::time::Instant)>>,
+    /// Handshakes that failed, logged once a minute (#519).
+    tls_failed: RefCell<Quieted>,
     batches: Cell<u64>,
     /// Backfills this primary is running: (pool, pg, target) -> whether a
     /// write or push to the target failed meanwhile (the copy may then be
@@ -1861,6 +1903,7 @@ impl ShardState {
             udp_pings: RefCell::new(HashMap::new()),
             udp_pongs: RefCell::new(HashMap::new()),
             unauthenticated: RefCell::new(HashMap::new()),
+            tls_failed: RefCell::new(Quieted::new(TLS_FAILED_EVERY)),
             batches: Cell::new(0),
             backfills: RefCell::new(HashMap::new()),
             backfill_retry: RefCell::new(HashMap::new()),
@@ -2617,7 +2660,7 @@ impl ShardState {
     /// certificate (D384), saying so once in the log.
     fn refuse_revoked(&self, s: &TcpStream, p: &hyperstor_client::rpc::tls::Peer) {
         eprintln!(
-            "hyperstord: node {}: {} at {} shows the revoked certificate {}: connection dropped",
+            "hyperstord: device {}: {} at {} shows the revoked certificate {}: connection dropped",
             self.me,
             p.who.uri(),
             s.peer_addr().map_or("?".into(), |a| a.to_string()),
@@ -2887,6 +2930,9 @@ impl ShardState {
     }
 
     async fn serve(self: Rc<Self>, s: TcpStream) {
+        // The caller's address, taken now: once it has closed, the
+        // socket no longer knows it (#519).
+        let from = s.peer_addr().map_or("?".into(), |a| a.to_string());
         let s = Rc::new(s);
         // What carries the session's frames (13-protocol.md §13.2): the
         // connection itself. `s` stays the session's connection, for its
@@ -3010,11 +3056,7 @@ impl ShardState {
                     if !refused {
                         refused = true;
                         metrics::ShardMetrics::add(&self.metrics.refused, 1);
-                        eprintln!(
-                            "hyperstord: node {}: {} refused: {why}",
-                            self.me,
-                            s.peer_addr().map_or("?".into(), |a| a.to_string())
-                        );
+                        eprintln!("hyperstord: device {}: {from} refused: {why}", self.me);
                     }
                     reply(&err(Code::Denied, &map, &why), &[]);
                     continue;
@@ -3141,12 +3183,22 @@ impl ShardState {
                         }
                         // The stream is mid-handshake: nothing more can
                         // be read from it as frames.
+                        // A peer that gave up while this reactor was held
+                        // fails one per connection: logged once a minute.
                         Err(e) => {
-                            eprintln!(
-                                "hyperstord: node {}: TLS with {}: {e}",
-                                self.me,
-                                s.peer_addr().map_or("?".into(), |a| a.to_string())
-                            );
+                            let n = self.tls_failed.borrow_mut().note(std::time::Instant::now());
+                            match n {
+                                Some(0) => eprintln!(
+                                    "hyperstord: device {}: TLS with {from}: {e}",
+                                    self.me
+                                ),
+                                Some(n) => eprintln!(
+                                    "hyperstord: device {}: TLS with {from}: {e} \
+                                     ({n} more handshakes failed since the last such line)",
+                                    self.me
+                                ),
+                                None => {}
+                            }
                             let _ = s.shutdown();
                             return;
                         }
@@ -3380,7 +3432,7 @@ impl ShardState {
                         metrics::ShardMetrics::add(&me.metrics.reads, 1);
                         metrics::ShardMetrics::add(&me.metrics.read_bytes, p.len() as u64);
                         let f = Frame::shared(req, &m, &p);
-                        read_timed(spans, len, &p);
+                        read_timed(spans, &m, len, &p);
                         let _ = tx.send(f);
                     });
                 }
@@ -3452,7 +3504,7 @@ impl ShardState {
                         metrics::ShardMetrics::add(&me.metrics.reads, 1);
                         metrics::ShardMetrics::add(&me.metrics.read_bytes, p.len() as u64);
                         let f = Frame::shared(req, &m, &p);
-                        read_timed(spans, len, &p);
+                        read_timed(spans, &m, len, &p);
                         let _ = tx.send(f);
                     });
                 }
@@ -3562,7 +3614,7 @@ impl ShardState {
                             None => me.read_as(to, key, off, len, false, &spans).await,
                         };
                         let f = Frame::shared(req, &m, &p);
-                        read_timed(spans, len, &p);
+                        read_timed(spans, &m, len, &p);
                         let _ = tx.send(f);
                     });
                 }
@@ -4347,6 +4399,9 @@ impl ShardState {
                     off,
                     len,
                 };
+                // A member's read answers: it counts its own stages, this
+                // read none.
+                spans.abandon();
                 let (m, p) = self.read_elsewhere(&pg, m, &e).await;
                 return (m, p.into());
             }
@@ -8376,6 +8431,8 @@ impl ShardState {
                     .repair_own(to, &okey, m, "read: a block failed its checksum")
                     .await
                 {
+                    // The repair is in the whole, not in the read's parts.
+                    spans.mark();
                     r = self
                         .device_read_crcs(ReadKind::Client, spans, |sh| {
                             sh.read_payload_begin(&okey, off, len)
@@ -8420,6 +8477,9 @@ impl ShardState {
                     off,
                     len,
                 };
+                // A member's read answers: it counts its own stages, this
+                // read none.
+                spans.abandon();
                 let (m, p) = self.read_elsewhere(&pg, m, &e).await;
                 return (m, p.into());
             }
@@ -8709,20 +8769,21 @@ fn held_by(
 
 /// Whether a read was abandoned on the read timeout (D190), which alone
 /// doesn't fail the device.
+fn timed_out(e: &EngineError) -> bool {
+    matches!(e, EngineError::Io(io) if io.kind() == std::io::ErrorKind::TimedOut)
+}
+
 /// A client's read is answered: its stages are counted together if the
-/// answer carries what was asked for ([`Spans`]); a read that failed
-/// counts nothing.
-fn read_timed(spans: Spans, len: u64, payload: &IoBuf) {
-    if payload.len() as u64 == len {
+/// answer is a read's and carries what was asked for ([`Spans`]); a read
+/// that failed counts nothing, nor one a member answered
+/// ([`Spans::abandon`]).
+fn read_timed(spans: Spans, m: &Msg, len: u64, payload: &IoBuf) {
+    if matches!(m, Msg::ReadOk { .. } | Msg::ReadAtOk { .. }) && payload.len() as u64 == len {
         spans.end(
             Stage::NodeRead,
             &[Stage::NodePlan, Stage::NodeDevice, Stage::NodeFinish],
         );
     }
-}
-
-fn timed_out(e: &EngineError) -> bool {
-    matches!(e, EngineError::Io(io) if io.kind() == std::io::ErrorKind::TimedOut)
 }
 
 /// Decrements a PG's count of unanswered writes when dropped.
@@ -8907,6 +8968,25 @@ async fn push_all(conn: &Conn, parts: Vec<(Msg, Vec<u8>)>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_handshakes_are_logged_once_a_minute() {
+        use std::time::{Duration, Instant};
+        let mut q = super::Quieted::new(Duration::from_secs(60));
+        let t = Instant::now();
+        assert_eq!(q.note(t), Some(0), "the first is logged");
+        for i in 1..=5 {
+            assert_eq!(q.note(t + Duration::from_secs(i)), None);
+        }
+        assert_eq!(
+            q.note(t + Duration::from_secs(60)),
+            Some(5),
+            "a minute on, one line says how many were left out"
+        );
+        assert_eq!(q.note(t + Duration::from_secs(61)), None);
+        assert_eq!(q.note(t + Duration::from_secs(200)), Some(1));
+        assert_eq!(q.note(t + Duration::from_secs(400)), Some(0));
+    }
+
     use super::{Verdict, verdict};
 
     /// A failed backfill waits longer each time, up to half a minute, and
