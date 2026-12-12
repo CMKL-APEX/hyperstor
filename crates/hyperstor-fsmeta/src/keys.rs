@@ -7,6 +7,7 @@
 //! | `i` inode | `x` name | an extended attribute |
 //! | `d` parent hash name | `e` | the child's inode and kind |
 //! | `n` | `n` | the next block of inode numbers (F3) |
+//! | `c` inode | `c` | a truncate whose fences aren't all answered (D483) |
 //! | `o` inode | `o` | a file without links, kept until reclaimed (F11) |
 //! | `s` session | `a` | a client's session (F7) |
 //! | `p` inode session | `p` | the session has the file open (F11) |
@@ -17,6 +18,7 @@ use hyperstor_codec::crc32c;
 pub const ATTR: &[u8] = b"a";
 pub const ENTRY: &[u8] = b"e";
 pub const COUNTER: &[u8] = b"n";
+pub const CUT: &[u8] = b"c";
 pub const ORPHAN: &[u8] = b"o";
 pub const SESSIONS: &[u8] = b"s";
 pub const OPEN: &[u8] = b"p";
@@ -52,6 +54,12 @@ pub fn entry(parent: u64, name: &[u8]) -> Vec<u8> {
 /// An entry's name, from its row.
 pub fn entry_name(row: &[u8]) -> &[u8] {
     &row[13..]
+}
+
+pub fn cut(ino: u64) -> Vec<u8> {
+    let mut k = CUT.to_vec();
+    k.extend_from_slice(&ino.to_be_bytes());
+    k
 }
 
 pub fn orphan(ino: u64) -> Vec<u8> {
@@ -126,6 +134,8 @@ mod tests {
         assert!(entry(7, &[0xff; 255]) < entries(8));
         assert!(entry(u64::MAX, &[0xff; 255]) < inode(0));
         assert_eq!(orphan_ino(&orphan(42)), Some(42));
+        assert_eq!(orphan_ino(&cut(42)), Some(42));
+        assert!(cut(u64::MAX) < entries(0));
         assert_eq!(session_id(&session(5)), Some(5));
         assert!(open(7, 5).starts_with(&opens_of(7)));
         assert_eq!(second(&open(7, 5)), Some(5));

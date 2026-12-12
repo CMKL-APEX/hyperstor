@@ -1843,7 +1843,10 @@ impl Client {
 
     /// Writes `data` (whole blocks) at `off` (a block's start) of the
     /// object `name` of namespace `ns` in `pool`, creating it if absent:
-    /// a file's chunk (D482), routed by its name as nodes place it.
+    /// a file's chunk (D482), routed by its name as nodes place it. With
+    /// `version`, a file chunk's write under that data version (D483),
+    /// refused `Server { code: Truncated, .. }` once a truncate's fence
+    /// is newer; only to a primary that checks it.
     pub async fn write_object(
         &self,
         pool: u32,
@@ -1851,6 +1854,7 @@ impl Client {
         name: &[u8],
         off: u64,
         data: &[u8],
+        version: Option<u64>,
     ) -> Result<(), ClientError> {
         if !off.is_multiple_of(BLOCK) || !(data.len() as u64).is_multiple_of(BLOCK) {
             return Err(ClientError::Unaligned);
@@ -1861,18 +1865,63 @@ impl Client {
                 pool,
                 Route::Object { ns, name },
                 0,
-                0,
+                version.map_or(0, |_| hyperstor_proto::FS_DATA_VERSION),
                 Payload::Copy(data),
-                &|to, key| Msg::Write {
-                    to,
-                    key,
-                    off,
-                    crcs: crcs.clone(),
+                &|to, key| match version {
+                    None => Msg::Write {
+                        to,
+                        key,
+                        off,
+                        crcs: crcs.clone(),
+                    },
+                    Some(version) => Msg::FsWrite {
+                        to,
+                        key,
+                        off,
+                        crcs: crcs.clone(),
+                        version,
+                    },
                 },
             )
             .await?;
         match msg {
             Msg::WriteOk { .. } => Ok(()),
+            m => Err(ClientError::Rpc(RpcError::Protocol(format!(
+                "unexpected {m:?}"
+            )))),
+        }
+    }
+
+    /// Sends a file's fence `name` (D483) to its PG's primary in `pool`:
+    /// data version `version`, the file's chunks in the PG past byte
+    /// `from` dropped. Done when it returns; safe to send again.
+    pub async fn fence_file(
+        &self,
+        pool: u32,
+        name: &[u8],
+        version: u64,
+        from: u64,
+    ) -> Result<(), ClientError> {
+        let (msg, _) = self
+            .send_primary(
+                pool,
+                Route::Object {
+                    ns: hyperstor_placement::NS_FS,
+                    name,
+                },
+                0,
+                hyperstor_proto::FS_DATA_VERSION,
+                Payload::Copy(&[]),
+                &|to, key| Msg::FsFence {
+                    to,
+                    key,
+                    version,
+                    from,
+                },
+            )
+            .await?;
+        match msg {
+            Msg::ExecOk => Ok(()),
             m => Err(ClientError::Rpc(RpcError::Protocol(format!(
                 "unexpected {m:?}"
             )))),

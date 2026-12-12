@@ -35,8 +35,13 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// session moved to RDMA go by reads and writes that the answerer
 /// starts (13-protocol.md §13.2, D13). 16: hsfs metadata servers
 /// ([`Msg::FsHeartbeat`], [`Msg::FsCall`], [`Msg::FsReply`]; D468, D475)
-/// and the map's format 29 that lists them.
-pub const VERSION: u16 = 16;
+/// and the map's format 29 that lists them. 17: file data versions at
+/// primaries ([`Msg::FsWrite`], [`Msg::FsFence`], [`Code::Truncated`];
+/// D483).
+pub const VERSION: u16 = 17;
+/// The first version whose primaries take [`Msg::FsWrite`] and
+/// [`Msg::FsFence`] (D483).
+pub const FS_DATA_VERSION: u16 = 17;
 /// The first version that decodes [`Msg::FsHeartbeat`] and reads a map
 /// listing metadata servers (format 29, D475): what the map service wants
 /// of every storage node that is up before it lists one.
@@ -194,6 +199,10 @@ pub enum Code {
     /// served before it took the PG. `detail` is the primary's token, to
     /// send with the commit's next timestamp (D446).
     ReadAfter = 15,
+    /// A file chunk's write under a data version older than the file's
+    /// fence in the PG: a truncate cut it (D483). The client re-reads the
+    /// inode before writing again.
+    Truncated = 16,
 }
 
 impl Code {
@@ -213,6 +222,7 @@ impl Code {
             13 => Code::Fenced,
             14 => Code::Denied,
             15 => Code::ReadAfter,
+            16 => Code::Truncated,
             _ => Code::Invalid,
         }
     }
@@ -517,6 +527,30 @@ pub enum Msg {
     FsCall,
     /// Its answer, in the payload.
     FsReply,
+    /// Client to primary: [`Msg::Write`] to a file chunk (D482) under the
+    /// file's data version `version`: refused [`Code::Truncated`] when the
+    /// file's fence in the PG is newer, [`Code::Unavailable`] while a
+    /// fence of that version is still cutting (D483). Answered `WriteOk`.
+    FsWrite {
+        to: Target,
+        key: WireKey,
+        off: u64,
+        crcs: Vec<u32>,
+        version: u64,
+    },
+    /// Metadata server to primary: the fence `key` (a file's, for one
+    /// segment and stripe slot, D483) takes data version `version`; once
+    /// the file's writes in flight in the PG are answered, the file's
+    /// chunks in the PG past byte `from` are dropped (the one holding
+    /// `from` cut there). An older version than the fence's is answered
+    /// at once; the same version again cuts again only until one has
+    /// finished. Answered `ExecOk`.
+    FsFence {
+        to: Target,
+        key: WireKey,
+        version: u64,
+        from: u64,
+    },
     /// Storage device to map service: the addresses whose connections it
     /// served without a certificate in the last minutes, with how many
     /// each (D373; 30-data-path-tls.md §33.4), every 10 s while the
@@ -1091,6 +1125,8 @@ mod kind {
     pub const FS_HEARTBEAT: u16 = 115;
     pub const FS_CALL: u16 = 116;
     pub const FS_REPLY: u16 = 117;
+    pub const FS_WRITE: u16 = 118;
+    pub const FS_FENCE: u16 = 119;
 }
 
 /// Who may send a message once connections authenticate (D377;
@@ -1214,8 +1250,9 @@ impl Msg {
             | Msg::Snapshot { .. }
             | Msg::Quiesce { .. }
             | Msg::FsCall
+            | Msg::FsWrite { .. }
             | Msg::Release { .. } => Sender::Client,
-            Msg::FsHeartbeat { .. } => Sender::Fsmeta,
+            Msg::FsHeartbeat { .. } | Msg::FsFence { .. } => Sender::Fsmeta,
             Msg::Repl { .. }
             | Msg::ReplExec { .. }
             | Msg::Push { .. }
@@ -1291,6 +1328,7 @@ impl Msg {
     pub fn object_access(&self) -> Option<(&Target, &WireKey, bool)> {
         match self {
             Msg::Write { to, key, .. }
+            | Msg::FsWrite { to, key, .. }
             | Msg::Exec { to, key, .. }
             | Msg::DropVersions { to, key, .. }
             | Msg::Flatten { to, key, .. } => Some((to, key, true)),
@@ -1333,7 +1371,9 @@ impl Msg {
             | Msg::Sources { to, .. }
             | Msg::Versions { to, .. }
             | Msg::Watch { to, .. }
-            | Msg::Write { to, .. } => Some(to),
+            | Msg::Write { to, .. }
+            | Msg::FsWrite { to, .. }
+            | Msg::FsFence { to, .. } => Some(to),
             _ => None,
         }
     }
@@ -1390,6 +1430,8 @@ impl Msg {
             Msg::FsHeartbeat { .. } => FS_HEARTBEAT,
             Msg::FsCall => FS_CALL,
             Msg::FsReply => FS_REPLY,
+            Msg::FsWrite { .. } => FS_WRITE,
+            Msg::FsFence { .. } => FS_FENCE,
             Msg::Unauthenticated { .. } => UNAUTHENTICATED,
             Msg::Lease { .. } => LEASE,
             Msg::LeaseOk { .. } => LEASE_OK,
@@ -1887,6 +1929,29 @@ impl Msg {
             }
             Msg::PerfReport { report } => report.encode(e),
             Msg::LeaderState | Msg::FsCall | Msg::FsReply => {}
+            Msg::FsWrite {
+                to,
+                key,
+                off,
+                crcs: c,
+                version,
+            } => {
+                to.enc(e);
+                key.enc(e);
+                e.u64(*off);
+                crcs(e, c);
+                e.u64(*version);
+            }
+            Msg::FsFence {
+                to,
+                key,
+                version,
+                from,
+            } => {
+                to.enc(e);
+                key.enc(e);
+                e.u64(*version).u64(*from);
+            }
             Msg::LeaderStateOk {
                 heard,
                 inconsistent,
@@ -2185,6 +2250,19 @@ impl Msg {
             },
             FS_CALL => Msg::FsCall,
             FS_REPLY => Msg::FsReply,
+            FS_WRITE => Msg::FsWrite {
+                to: Target::dec(&mut d)?,
+                key: WireKey::dec(&mut d)?,
+                off: d.u64()?,
+                crcs: crcs(&mut d)?,
+                version: d.u64()?,
+            },
+            FS_FENCE => Msg::FsFence {
+                to: Target::dec(&mut d)?,
+                key: WireKey::dec(&mut d)?,
+                version: d.u64()?,
+                from: d.u64()?,
+            },
             UNAUTHENTICATED => Msg::Unauthenticated {
                 device: d.u32()?,
                 peers: d.seq(8, |d| Ok((d.str()?.to_string(), d.u32()?)))?,
@@ -3178,6 +3256,19 @@ mod tests {
             },
             Msg::FsCall,
             Msg::FsReply,
+            Msg::FsWrite {
+                to,
+                key: key.clone(),
+                off: 8192,
+                crcs: vec![3],
+                version: 5,
+            },
+            Msg::FsFence {
+                to,
+                key: key.clone(),
+                version: 6,
+                from: 12345,
+            },
             Msg::StartTls,
             Msg::StartTlsOk,
             Msg::StartTlsOffer { encrypt: true },

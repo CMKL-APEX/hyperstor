@@ -128,6 +128,14 @@ pub struct Attr {
     pub layout: Option<Layout>,
     /// A symlink's target.
     pub target: Vec<u8>,
+    /// A file's high-water mark (D483): the end, in bytes, of the last
+    /// 64 GiB segment a client may have written. A client raises it before
+    /// it first writes past it; a truncate fences the segments below it.
+    pub mark: u64,
+    /// A truncate's cut whose fences haven't all been answered: the data
+    /// version it made and the byte it cuts from (D483). Another truncate
+    /// waits for it.
+    pub cut: Option<(u64, u64)>,
 }
 
 impl Attr {
@@ -148,6 +156,8 @@ impl Attr {
             data_version: 0,
             layout: None,
             target: Vec::new(),
+            mark: 0,
+            cut: None,
         }
     }
 
@@ -174,6 +184,11 @@ impl Attr {
             None => e.bool(false),
         };
         e.bytes(&self.target);
+        e.u64(self.mark);
+        match self.cut {
+            Some((version, from)) => e.bool(true).u64(version).u64(from),
+            None => e.bool(false),
+        };
         e.into_vec()
     }
 
@@ -205,6 +220,17 @@ impl Attr {
             false => None,
         };
         let target = d.bytes()?.to_vec();
+        // Inodes written before D483 end here: no mark, no cut.
+        let (mark, cut) = if d.remaining() == 0 {
+            (0, None)
+        } else {
+            let mark = d.u64()?;
+            let cut = match d.bool()? {
+                true => Some((d.u64()?, d.u64()?)),
+                false => None,
+            };
+            (mark, cut)
+        };
         // Later fields are appended; a reader ignores those it doesn't know.
         Ok(Attr {
             kind,
@@ -221,6 +247,8 @@ impl Attr {
             data_version,
             layout,
             target,
+            mark,
+            cut,
         })
     }
 }
@@ -256,6 +284,14 @@ mod tests {
             stripe: 8,
         });
         assert_eq!(Attr::decode(&a.encode()).unwrap(), a);
+        // The mark and a pending cut (D483); an inode written before them
+        // has neither.
+        let mut cut = a.clone();
+        cut.mark = 2 << 36;
+        cut.cut = Some((4, 12345));
+        assert_eq!(Attr::decode(&cut.encode()).unwrap(), cut);
+        let before = a.encode();
+        assert_eq!(Attr::decode(&before[..before.len() - 9]).unwrap(), a);
         let mut l = Attr::new(Kind::Symlink, 0o777, 0, 0, Time::now());
         l.target = b"../there".to_vec();
         assert_eq!(Attr::decode(&l.encode()).unwrap(), l);

@@ -24,6 +24,10 @@ pub struct FileData {
     pub inode: u64,
     /// Its branch: 0 until clones (H3).
     pub branch: u32,
+    /// The data version its writes are made under (D483): the inode's,
+    /// as the writer opened it. A primary refuses a write once a
+    /// truncate's fence is newer.
+    pub version: u64,
     /// Bytes per chunk, a power of two from 4 KiB to 64 MiB.
     chunk: u64,
     stripe: u16,
@@ -56,6 +60,7 @@ impl FileData {
             lineage,
             inode,
             branch: 0,
+            version: 0,
             chunk,
             stripe,
             shift: chunk.trailing_zeros() as u8,
@@ -72,6 +77,45 @@ impl FileData {
             shift: self.shift,
         }
         .name(self.branch)
+    }
+
+    /// The fences of a cut at byte `from` under data version `version`
+    /// (D483), for every segment from `from`'s to the one ending at the
+    /// high-water mark `mark` (bytes): each segment's stripe slots, one
+    /// fence each, sent at once. Done when it returns: the file's chunks
+    /// past `from` are gone, and writes under older versions refused.
+    pub async fn fence(
+        &self,
+        c: &Rc<Client>,
+        version: u64,
+        from: u64,
+        mark: u64,
+    ) -> Result<(), ClientError> {
+        let per_segment = hyperstor_placement::SEGMENT_SHIFT - u32::from(self.shift);
+        let first = from >> hyperstor_placement::SEGMENT_SHIFT;
+        let last = mark.max(from.saturating_add(1)).saturating_sub(1)
+            >> hyperstor_placement::SEGMENT_SHIFT;
+        let mut handles = Vec::new();
+        for segment in first..=last {
+            for slot in 0..u64::from(self.stripe) {
+                let name = FileChunk {
+                    lineage: self.lineage,
+                    inode: self.inode,
+                    chunk: (segment << per_segment) + slot,
+                    stripe: self.stripe,
+                    shift: self.shift,
+                }
+                .fence_name(self.branch);
+                let (pool, c) = (self.pool, c.clone());
+                handles.push(hyperstor_reactor::spawn(async move {
+                    c.fence_file(pool, &name, version, from).await
+                }));
+            }
+        }
+        for h in handles {
+            h.await?;
+        }
+        Ok(())
     }
 
     /// `[off, off + len)` cut at chunks' edges.
@@ -165,7 +209,9 @@ impl FileData {
         let to = (p.at + p.len).div_ceil(BLOCK) * BLOCK;
         let name = self.chunk_name(p.chunk);
         if from == p.at && to == p.at + p.len {
-            return c.write_object(self.pool, NS_FS, &name, from, bytes).await;
+            return c
+                .write_object(self.pool, NS_FS, &name, from, bytes, Some(self.version))
+                .await;
         }
         // Partial blocks at either end: merged into what they hold. Read
         // once when one block holds both ends.
@@ -183,7 +229,8 @@ impl FileData {
         }
         let skip = (p.at - from) as usize;
         whole[skip..skip + bytes.len()].copy_from_slice(bytes);
-        c.write_object(self.pool, NS_FS, &name, from, &whole).await
+        c.write_object(self.pool, NS_FS, &name, from, &whole, Some(self.version))
+            .await
     }
 }
 
