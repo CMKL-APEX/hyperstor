@@ -2055,6 +2055,12 @@ status = "done"
 tests = ["hyperstor_engine::shard::tests::a_round_records_its_draws_on_the_trees_pages"]
 
 [[milestone.item]]
+what = "#587: on a tree device with no free block, lists that only free space draw the trees' page reserve below its low mark, down to a floor kept for them, so deletes still go through"
+spec = ["I560", "I513"]
+status = "done"
+tests = ["hyperstor_engine::shard::tests::a_device_without_room_still_frees_space"]
+
+[[milestone.item]]
 what = "T3: the installer loads the kernel's `tls` module and checks it (`ktls`); `--encrypt on` refused until every node that is up keeps an encrypted session (D414, I463); G69's cost is measured (I462)"
 spec = ["30-data-path-tls.md §33.10", "30-data-path-tls.md §33.11", "G69", "D407", "D414", "I462", "I463"]
 status = "done"

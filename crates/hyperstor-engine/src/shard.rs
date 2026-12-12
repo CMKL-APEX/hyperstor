@@ -69,6 +69,31 @@ pub const INDEX_CACHE_SHARE: u64 = 512;
 
 /// Pages a shard with a tree keeps ready for a round's changes.
 const TREE_RESERVE: u64 = 1024;
+/// Pages of the reserve kept for lists that only free space (#587): they
+/// may draw it below the low mark growth stops at, down to this. A delete
+/// of an object scattered over the device drew 15 to 22 (I529).
+const FREEING_FLOOR: u64 = 64;
+
+/// Whether a list only frees space or removes entries: deletes,
+/// truncates, zeroed ranges, removed attributes and keys, and checks
+/// (#587). Such a list takes no data blocks and few tree pages.
+fn only_frees(list: &OpList) -> bool {
+    !list.ops.is_empty()
+        && list.ops.iter().all(|op| {
+            matches!(
+                op,
+                Op::Delete
+                    | Op::Truncate(_)
+                    | Op::Zero { .. }
+                    | Op::RmAttr(_)
+                    | Op::KvDel(_)
+                    | Op::KvDelRange(..)
+                    | Op::AssertRevision(_)
+                    | Op::AssertExists
+                    | Op::AssertAbsent
+            )
+        })
+}
 
 /// Bytes of an object's keys and values a conversion writes into the
 /// metadata tree between top-ups of the reserve.
@@ -2987,6 +3012,13 @@ impl Shard {
             // over a full device took every PG on it down.
             match self.top_up_tree_pages_for(self.tree_bytes(list)) {
                 Ok(()) => {}
+                // A list that only frees space may draw the reserve below
+                // its low mark, down to a floor kept for such lists (#587):
+                // growth stops at the low mark, so without this a device
+                // with no free block could never free any.
+                Err(EngineError::NoSpace)
+                    if only_frees(list)
+                        && self.tree_pages.borrow().len() as u64 >= FREEING_FLOOR => {}
                 Err(EngineError::NoSpace) => {
                     lists.pop_front();
                     results.push(Err(OpError::NoSpace));
@@ -5305,6 +5337,121 @@ mod tests {
             ops: vec![Op::KvPut(b"after".to_vec(), b"1".to_vec())],
         }])
         .unwrap();
+    }
+
+    /// #587: on a tree device with no free block and its page reserve
+    /// below its low mark (growth refused there, I513), lists that only
+    /// free space still go through, down to a floor kept for them; past
+    /// the floor they are refused too, and the shard never fails.
+    #[test]
+    fn a_device_without_room_still_frees_space() {
+        let d: Arc<dyn BlockDev> = Arc::new(MemDev::new(16_384 * BLOCK as u64));
+        crate::format(
+            &d,
+            &crate::DeviceConfig {
+                device_id: 7,
+                cluster_id: 9,
+                shards: 1,
+                log_blocks: None,
+                features: crate::Features::with_tree(),
+            },
+        )
+        .unwrap();
+        let mut sh = crate::open(&d).unwrap().1.pop().unwrap();
+        sh.set_full_ratio(0);
+        let key = |i: u64| ObjKey::new(1, 3, Namespace::Vol, format!("f{i}").into_bytes(), 0);
+        let one = |sh: &mut Shard, i: u64, ops: Vec<Op>| {
+            sh.commit(vec![OpList { key: key(i), ops }])
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        let write = |sh: &mut Shard, i: u64| {
+            one(
+                sh,
+                i,
+                vec![
+                    Op::Write {
+                        off: 0,
+                        data: vec![i as u8; 4 * BLOCK].into(),
+                        crcs: None,
+                    },
+                    Op::KvPut(b"k".to_vec(), vec![1; 100]),
+                ],
+            )
+        };
+        for i in 0..400 {
+            write(&mut sh, i).unwrap();
+        }
+        // No free block, and the reserve drawn below half its target.
+        let stolen = sh.alloc.alloc(sh.alloc.free_blocks()).unwrap();
+        let low = sh.tree_reserve() / 2;
+        let taken: Vec<u64> = {
+            let mut r = sh.tree_pages.borrow_mut();
+            let keep = (low as usize - 1).min(r.len());
+            let n = r.len() - keep;
+            r.drain(..n).collect()
+        };
+        assert_eq!(
+            write(&mut sh, 1000),
+            Err(OpError::NoSpace),
+            "growth refused"
+        );
+        let kv_put = one(&mut sh, 0, vec![Op::KvPut(b"k2".to_vec(), vec![1; 100])]);
+        assert_eq!(kv_put, Err(OpError::NoSpace), "growth in the trees refused");
+        // Freeing lists of each kind go through; their blocks go back to
+        // the allocator, kept here so the reserve can't be topped up.
+        let freeing = [
+            vec![Op::Delete],
+            vec![Op::Truncate(0)],
+            vec![Op::Zero {
+                off: 0,
+                len: 4 * BLOCK as u64,
+            }],
+            vec![Op::KvDel(b"k".to_vec())],
+            vec![Op::RmAttr(b"absent".to_vec()), Op::Delete],
+        ];
+        let mut more = Vec::new();
+        let mut i = 0u64;
+        while i < 400 {
+            let r = one(&mut sh, i, freeing[i as usize % freeing.len()].clone());
+            let free = sh.alloc.free_blocks();
+            if free > 0 {
+                more.extend(sh.alloc.alloc(free).unwrap());
+            }
+            match r {
+                Ok(_) => {}
+                Err(OpError::NoSpace) => {
+                    assert!(
+                        (sh.tree_pages.borrow().len() as u64) < FREEING_FLOOR + 16,
+                        "refused only near the floor: {} left",
+                        sh.tree_pages.borrow().len()
+                    );
+                    break;
+                }
+                Err(e) => panic!("list {i}: {e:?}"),
+            }
+            i += 1;
+        }
+        assert!(i >= 50, "only {i} freeing lists went through");
+        assert!(
+            !sh.poisoned && sh.failure_note().is_none(),
+            "the shard never failed"
+        );
+        // Room again: growth goes through.
+        for (s, n) in stolen.into_iter().chain(more) {
+            sh.alloc.free(s, n);
+        }
+        sh.tree_pages.borrow_mut().extend(taken);
+        // A checkpoint stalled for want of room (as for any device) runs
+        // again with the next rounds; then growth is let through.
+        let mut rounds = 0;
+        while sh.ckpt_stalled {
+            one(&mut sh, 399, vec![Op::KvDel(b"absent".to_vec())]).unwrap();
+            rounds += 1;
+            assert!(rounds < 10_000, "no checkpoint completed");
+        }
+        write(&mut sh, 2000).expect("room again");
     }
 
     /// #571 R3: a client read planned without index reads, restarted on a
