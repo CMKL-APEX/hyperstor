@@ -55,6 +55,10 @@ impl Sealing {
 pub struct Source {
     pub addrs: Vec<String>,
     pub tls: Arc<hyperstor_pki::ClientConfig>,
+    /// Where `tls` came from, read again before each fetch, so a renewed
+    /// certificate is used without a restart: the directory and the node
+    /// ([`identity`]). None: `tls` as given.
+    pub from: Option<(std::path::PathBuf, u32)>,
     pub every: Duration,
     pub retry: Duration,
 }
@@ -185,9 +189,14 @@ pub fn start(node: u32, held: Arc<Sealing>, src: Source) -> std::thread::JoinHan
                     return;
                 }
             };
+            let mut src = src;
             rt.block_on(async {
                 let mut failing = false;
                 loop {
+                    // An identity that can't be read now keeps the last.
+                    if let Some(Ok(tls)) = src.from.as_ref().map(|(dir, n)| identity(dir, *n)) {
+                        src.tls = tls;
+                    }
                     match fetch(&src).await {
                         Ok(keys) => {
                             let (old, new) = held.set(keys);

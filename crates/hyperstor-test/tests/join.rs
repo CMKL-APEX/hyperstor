@@ -1257,7 +1257,32 @@ fn a_storage_host_is_promoted_and_a_member_demoted() {
     assert!(r.has("Member 4 is a voter."), "{}", r.out);
     let conf = std::fs::read_to_string(host.join("etc/hyperstor/install.conf")).unwrap();
     assert!(!conf.contains("member_pending"), "{conf}");
+    assert!(conf.contains("storage_joined = true"), "{conf}");
     assert_eq!(voters(&apis[0], &pkis[0]).len(), 4);
+
+    // Known as a promoted host without `node.crt`, which nothing renews
+    // for it any more: a run with it moved aside changes nothing (on the
+    // pilot this failed, "the cluster file has no node 3").
+    let node_env = host.join("etc/hyperstor/node-3.env");
+    // The node's own arguments; `--meta` follows the member list.
+    let own = || -> Vec<String> {
+        std::fs::read_to_string(&node_env)
+            .unwrap()
+            .split_whitespace()
+            .filter(|a| !a.contains(','))
+            .map(String::from)
+            .collect()
+    };
+    let before = own();
+    for f in ["node.crt", "node.key"] {
+        std::fs::rename(hpki.join(f), hpki.join(format!("{f}.aside"))).unwrap();
+    }
+    let r = install(&host, &[]).ok();
+    assert!(!r.has("has no node"), "{}", r.out);
+    assert_eq!(own(), before, "its node's settings stay");
+    for f in ["node.crt", "node.key"] {
+        std::fs::rename(hpki.join(format!("{f}.aside")), hpki.join(f)).unwrap();
+    }
 
     // Demote the member whose API the promoted host joined through, the
     // leader as it happens (tokens and joins are the leader's): its node's

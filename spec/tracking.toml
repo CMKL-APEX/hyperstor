@@ -987,7 +987,7 @@ tests = [
 
 [[milestone.item]]
 what = "The payload region (HS_PAYLOAD_ARENA_MB), off by default: named payload buffers only (a client's read, a received payload) are pieces of one region; pieces of one size only; a size that is no region's is refused and said; in place and copied counted by kind"
-spec = ["13-protocol.md §13.2", "D30", "I553", "I564"]
+spec = ["13-protocol.md §13.2", "D30", "I553", "I565"]
 status = "done"
 tests = [
     "hyperstor_codec::arena::tests::a_piece_comes_from_its_size_and_goes_back_to_it",
@@ -1001,7 +1001,7 @@ tests = [
 
 [[milestone.item]]
 what = "The payload region on queue pairs: each side of the RDMA transport registers it once, a calling side only where it has windows to lend through; pieces in it are read into, written from and lent where they are. Its tests need an InfiniBand port, which CI doesn't have; none yet ends a session with an answer being written from a piece"
-spec = ["13-protocol.md §13.2", "D30", "I553", "I564"]
+spec = ["13-protocol.md §13.2", "D30", "I553", "I565"]
 status = "partial"
 tests = [
     "hyperstor_rpc::transport::tests::payloads_in_the_arena_move_where_they_are",
@@ -1781,6 +1781,18 @@ what = "#620: a host's identity passes over an expired certificate for a later g
 spec = ["I561"]
 status = "done"
 tests = ["hyperstor_pki::tests::identity_files_pass_over_an_expired_certificate", "hyperstor_install::tests::endpoints_are_kept_when_the_map_cant_be_read"]
+
+[[milestone.item]]
+what = "A host that joined as a storage host is recorded in install.conf, so a promoted host runs without node.crt"
+spec = ["I563"]
+status = "done"
+tests = ["hyperstor_install::tests::a_storage_join_is_recorded_and_outlives_node_crt"]
+
+[[milestone.item]]
+what = "Storage nodes, VM hosts and ublk hosts take a renewed certificate in without a restart"
+spec = ["I564"]
+status = "done"
+tests = ["renewal::nodes_and_clients_take_a_renewed_certificate_without_a_restart"]
 
 [[milestone.item]]
 what = "The fabric reconciler in the map service's leader: port roles as leases, weights from counters, dwell and revocation (stage 3; built: nodes' port reports with hyperstor's own bytes, the reconciler every 10 s in the leader, leases and weights in the map, senders weighting endpoints by their ports, roles set by the operator; G52 to tune it)"

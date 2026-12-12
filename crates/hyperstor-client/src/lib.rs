@@ -272,6 +272,10 @@ pub struct Client {
     /// Its identity on the data path (D25, D373); None: it never asks
     /// for TLS.
     identity: RefCell<Option<rpc::TlsIdentity>>,
+    /// The generation of the process's identity ([`process_identity`])
+    /// `identity` is, while it follows it: renewed certificates reach new
+    /// connections without a restart. 0: it doesn't follow it.
+    follows: std::cell::Cell<u64>,
     /// The sealed capabilities it shows each storage node it connects to
     /// (D363), by lineage and branch.
     capabilities: RefCell<HashMap<(u128, u32), Vec<u8>>>,
@@ -284,13 +288,21 @@ pub struct Client {
 }
 
 /// The identity every client made in this process starts with
-/// ([`set_process_identity`]).
-static PROCESS_IDENTITY: std::sync::OnceLock<rpc::TlsIdentity> = std::sync::OnceLock::new();
+/// ([`set_process_identity`]), the certificate it came from (PEM, empty
+/// when given directly) and its generation, which each renewal taken in
+/// ([`reload_process_identity`]) adds one to.
+static PROCESS_IDENTITY: std::sync::RwLock<Option<(rpc::TlsIdentity, String, u64)>> =
+    std::sync::RwLock::new(None);
 
-/// Gives this process its identity on the data path (D25, D373): every
-/// [`Client`] made afterwards starts TLS with it where the peer does,
-/// from its first connection. Set once, at start, by a service that was
-/// given one (`--identity DIR`); a second call changes nothing.
+/// Where [`load_process_identity`] read it: the directory and the names.
+static IDENTITY_SOURCE: std::sync::OnceLock<(std::path::PathBuf, Vec<String>)> =
+    std::sync::OnceLock::new();
+
+/// How often [`follow_process_identity`] looks for a renewed certificate:
+/// renewals come with a third of a certificate's life left (days), so
+/// this only has to be well under that.
+pub const IDENTITY_EVERY: Duration = Duration::from_secs(600);
+
 /// Whether `map` has revoked the certificate a handshake showed (D384;
 /// 30-data-path-tls.md §33.5).
 pub fn cert_revoked(map: &ClusterMap, peer: &rpc::tls::Peer) -> bool {
@@ -481,8 +493,20 @@ fn wall_unix() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Gives this process its identity on the data path (D25, D373): every
+/// [`Client`] made afterwards starts TLS with it where the peer does,
+/// from its first connection. Set once, at start, by a service that was
+/// given one (`--identity DIR`); a second call changes nothing (renewals
+/// come through [`reload_process_identity`]).
 pub fn set_process_identity(identity: rpc::TlsIdentity) {
-    let _ = PROCESS_IDENTITY.set(identity);
+    set_process_identity_from(identity, String::new());
+}
+
+fn set_process_identity_from(identity: rpc::TlsIdentity, chain: String) {
+    let mut held = PROCESS_IDENTITY.write().unwrap_or_else(|e| e.into_inner());
+    if held.is_none() {
+        *held = Some((identity, chain, 1));
+    }
 }
 
 /// Loads this process's identity from `dir` (the first of `names` there,
@@ -493,15 +517,107 @@ pub fn load_process_identity(
     names: &[&str],
 ) -> Result<rpc::Identity, String> {
     let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
-    let identity = rpc::TlsIdentity::load(dir, &names)?;
+    let (chain, key, root) = hyperstor_pki::identity_files(dir, &names)?;
+    let identity = rpc::TlsIdentity::from_pem(&chain, &key, &root)?;
     let who = identity.who.clone();
-    set_process_identity(identity);
+    let _ = IDENTITY_SOURCE.set((dir.to_path_buf(), names));
+    set_process_identity_from(identity, chain);
     Ok(who)
 }
 
-/// The identity [`set_process_identity`] gave this process, if any.
+/// The identity this process has now ([`set_process_identity`],
+/// [`reload_process_identity`]), if any.
 pub fn process_identity() -> Option<rpc::TlsIdentity> {
-    PROCESS_IDENTITY.get().cloned()
+    let held = PROCESS_IDENTITY.read().unwrap_or_else(|e| e.into_inner());
+    held.as_ref().map(|h| h.0.clone())
+}
+
+/// The generation of the process's identity: 0 without one, then one
+/// more for each renewal taken in.
+pub fn process_identity_generation() -> u64 {
+    let held = PROCESS_IDENTITY.read().unwrap_or_else(|e| e.into_inner());
+    held.as_ref().map_or(0, |h| h.2)
+}
+
+/// The generation of the process's identity if `identity` is it as it
+/// is now, and so may follow it (what a storage node started with when
+/// nothing else was given); 0 otherwise.
+pub fn process_generation_of(identity: &rpc::TlsIdentity) -> u64 {
+    let held = PROCESS_IDENTITY.read().unwrap_or_else(|e| e.into_inner());
+    held.as_ref()
+        .filter(|h| std::sync::Arc::ptr_eq(&h.0.caller, &identity.caller))
+        .map_or(0, |h| h.2)
+}
+
+/// The process's identity and its generation, read together.
+pub fn process_identity_now() -> Option<(rpc::TlsIdentity, u64)> {
+    let held = PROCESS_IDENTITY.read().unwrap_or_else(|e| e.into_inner());
+    held.as_ref().map(|h| (h.0.clone(), h.2))
+}
+
+/// Reads the process's identity again from where
+/// [`load_process_identity`] found it, and takes it in if the
+/// certificate there is another: renewed by the installer (D56), which
+/// restarts no storage node or VM host for it. Clients and storage nodes
+/// that follow it use it for each connection they make from then on;
+/// connections open stay as they are. Whether it changed; an error, and
+/// the identity kept, when the files can't be read or used.
+pub fn reload_process_identity() -> Result<bool, String> {
+    let Some((dir, names)) = IDENTITY_SOURCE.get() else {
+        return Ok(false);
+    };
+    let (chain, key, root) = hyperstor_pki::identity_files(dir, names)?;
+    {
+        let held = PROCESS_IDENTITY.read().unwrap_or_else(|e| e.into_inner());
+        if held.as_ref().is_some_and(|h| h.1 == chain) {
+            return Ok(false);
+        }
+    }
+    let identity = rpc::TlsIdentity::from_pem(&chain, &key, &root)?;
+    let mut held = PROCESS_IDENTITY.write().unwrap_or_else(|e| e.into_inner());
+    let generation = held.as_ref().map_or(0, |h| h.2) + 1;
+    *held = Some((identity, chain, generation));
+    Ok(true)
+}
+
+/// Looks for a renewed certificate every `every`, from a thread of its
+/// own, for the life of the process ([`reload_process_identity`]); says
+/// when it takes one in and when reading it starts or stops failing,
+/// prefixed `name`.
+pub fn follow_process_identity(name: &str, every: Duration) {
+    let name = name.to_string();
+    let _ = std::thread::Builder::new()
+        .name("identity".into())
+        .spawn(move || {
+            let mut failing = false;
+            loop {
+                std::thread::sleep(every);
+                match reload_process_identity() {
+                    Ok(changed) => {
+                        if changed {
+                            let until = PROCESS_IDENTITY
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_ref()
+                                .and_then(|h| hyperstor_pki::not_after(&h.1).ok())
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map_or(0, |d| d.as_secs());
+                            eprintln!(
+                                "{name}: took in a renewed certificate, valid until {until} (Unix seconds)"
+                            );
+                        } else if failing {
+                            eprintln!("{name}: its certificate reads again");
+                        }
+                        failing = false;
+                    }
+                    Err(e) if !failing => {
+                        eprintln!("{name}: reading its certificate again: {e}");
+                        failing = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
 }
 
 /// `label` cut to [`hyperstor_proto::LABEL_MAX`] bytes, at a character
@@ -607,7 +723,7 @@ impl Client {
         id: u64,
         instance: u64,
     ) -> Result<Rc<Client>, ClientError> {
-        Self::connect_members_with(members, id, instance, PROCESS_IDENTITY.get().cloned()).await
+        Self::connect_members_with(members, id, instance, process_identity()).await
     }
 
     /// With a payload region in the process (`hyperstor_codec::arena`):
@@ -677,6 +793,7 @@ impl Client {
             lease_label: RefCell::new(String::new()),
             host: RefCell::new(String::new()),
             capabilities: RefCell::new(HashMap::new()),
+            follows: std::cell::Cell::new(identity.as_ref().map_or(0, process_generation_of)),
             identity: RefCell::new(identity),
             networks: RefCell::new(Vec::new()),
             rng: RefCell::new(rand::SeedableRng::seed_from_u64(random_u64())),
@@ -684,7 +801,7 @@ impl Client {
         c.refresh_map().await?;
         // Whoever connects, a client of the process's identity or one
         // with its own: a payload region is registered now, not by the
-        // first session on queue pairs (I564).
+        // first session on queue pairs (I565).
         c.warm();
         Ok(c)
     }
@@ -745,6 +862,27 @@ impl Client {
         *self.host.borrow_mut() = cut_label(host);
     }
 
+    /// Takes the process's identity in, if it follows it and a renewal
+    /// has come since ([`reload_process_identity`]): for the connection
+    /// about to be made.
+    fn follow_identity(&self) {
+        let seen = self.follows.get();
+        if seen == 0 || seen == process_identity_generation() {
+            return;
+        }
+        if let Some((id, generation)) = process_identity_now() {
+            *self.identity.borrow_mut() = Some(id);
+            self.follows.set(generation);
+        }
+    }
+
+    /// The identity its next connection starts TLS with, if any: the
+    /// process's as renewed, while it follows it.
+    pub fn identity(&self) -> Option<rpc::TlsIdentity> {
+        self.follow_identity();
+        self.identity.borrow().clone()
+    }
+
     /// Gives the client its identity on the data path (D25, D373;
     /// 30-data-path-tls.md §33.3): each connection made from now on
     /// starts TLS with it where the peer does. The connections open now,
@@ -752,6 +890,7 @@ impl Client {
     /// so the next request on each makes a new one: call it before any
     /// I/O is under way.
     pub fn set_identity(&self, identity: rpc::TlsIdentity) {
+        self.follows.set(0);
         *self.identity.borrow_mut() = Some(identity);
         for c in self.conns.conns() {
             c.kill();
@@ -1056,6 +1195,7 @@ impl Client {
         // map does.
         let required = self.map.borrow().data_tls == hyperstor_map::DataTls::Require;
         let map = self.map();
+        self.follow_identity();
         let tls = self
             .identity
             .borrow()

@@ -431,7 +431,7 @@ mod tests {
     }
 
     /// A caller whose device gives it no windows lends nothing, so it
-    /// registers no payload region and pins nothing for one (I564); the
+    /// registers no payload region and pins nothing for one (I565); the
     /// answering side registers it. Payloads still arrive whole, in
     /// chunks. With a region only (run with `HS_PAYLOAD_ARENA_MB=64`),
     /// and on a thread of its own: a thread's sides stay as they were

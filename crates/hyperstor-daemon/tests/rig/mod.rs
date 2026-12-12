@@ -1,6 +1,7 @@
 //! A cluster in one process, for the test files that each need a
 //! process of their own: a map service and three nodes, each with one
-//! in-memory device, and a client.
+//! in-memory device, and a client. Each file uses only some of it.
+#![allow(dead_code)]
 
 use hyperstor_client::Client;
 use hyperstor_daemon::*;
@@ -32,6 +33,19 @@ pub struct Rig {
 impl Rig {
     /// The nodes listen on `ip`, which `network` covers if there is one.
     pub fn start(ip: IpAddr, network: Option<NetworkDef>) -> Rig {
+        Self::start_with(ip, network, |_| {}, None, |_| None)
+    }
+
+    /// As [`Rig::start`], with `edit` making the map's last changes, and
+    /// identities on the data path for the map service and for node `n`
+    /// (`node_tls(n)`), where given.
+    pub fn start_with(
+        ip: IpAddr,
+        network: Option<NetworkDef>,
+        edit: impl FnOnce(&mut ClusterMap),
+        meta_tls: Option<hyperstor_client::rpc::TlsIdentity>,
+        node_tls: impl Fn(u32) -> Option<hyperstor_client::rpc::TlsIdentity>,
+    ) -> Rig {
         let meta_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let meta_addr = meta_l.local_addr().unwrap();
         let mut map = ClusterMap::new(1);
@@ -51,11 +65,15 @@ impl Rig {
         pool.autoscale = false;
         map.add_pool(pool);
         map.ensure_meta_pool();
+        edit(&mut map);
         map.recompute();
         let (stop, stop_rx) = std::sync::mpsc::channel::<()>();
         let meta = std::thread::spawn(move || {
             block_on(async move {
                 let meta = hyperstor_meta::Meta::with_lease(map, Duration::from_millis(400));
+                if let Some(tls) = meta_tls {
+                    meta.set_tls(tls);
+                }
                 spawn(hyperstor_meta::serve(
                     hyperstor_reactor::net::TcpListener::from_std(meta_l),
                     meta.clone(),
@@ -87,7 +105,7 @@ impl Rig {
                     pings: None,
                     older: None,
                     sealing: None,
-                    tls: None,
+                    tls: node_tls(n),
                     kv: Default::default(),
                     partitions: None,
                     node_id: n,
