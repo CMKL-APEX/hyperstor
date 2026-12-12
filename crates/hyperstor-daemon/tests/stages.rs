@@ -10,13 +10,13 @@ mod rig;
 
 use hyperstor_client::{Client, chunk_name};
 use hyperstor_daemon::metrics;
-use hyperstor_meta::{NetworkDef, Transports};
+use hyperstor_meta::NetworkDef;
 use hyperstor_placement::pg_of;
 use hyperstor_proto::{Code, Msg, Target, WireKey};
 use hyperstor_reactor::block_on;
 use hyperstor_rpc::stage::{self, LARGE, NAMES, STAGES, Snapshot, Stage};
 use hyperstor_rpc::verbs;
-use rig::{CHUNK, POOL, Rig, client, pattern};
+use rig::{CHUNK, POOL, Rig, client, moving, pattern};
 use std::net::IpAddr;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -411,17 +411,18 @@ fn large_reads_and_writes_count_their_stages_together() {
 
     let (Some(ip), Some(_)) = (verbs::any_address(), verbs::any_device()) else {
         return eprintln!(
-            "queue pairs skipped: no InfiniBand port that is up, with an address, on this host"
+            "queue pairs skipped: no InfiniBand port, and no Ethernet port with RoCE, that is up, with an address, on this host"
         );
     };
+    let (listed, moves) = moving();
     let network = NetworkDef::parse("data", true, &format!("subnet {ip}/32"))
-        .and_then(|d| d.carried_by(Transports::TCP_IB.names(), 0))
+        .and_then(|d| d.carried_by(listed.names(), 0))
         .unwrap();
     let rig = Rig::start(ip, Some(network));
     let (meta_addr, nodes) = (rig.meta_addr, rig.metrics());
     std::thread::spawn(move || {
         block_on(async move {
-            let cl = client(meta_addr, &nodes, ip, Some(0)).await;
+            let cl = client(meta_addr, &nodes, ip, Some(moves)).await;
             on_queue_pairs(cl, nodes).await;
         })
     })

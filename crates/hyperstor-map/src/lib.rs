@@ -105,18 +105,18 @@ impl ClusterMap {
         }
     }
 
-    /// Whether sessions to or from `ip` may move to InfiniBand queue
-    /// pairs (13-protocol.md §13.2), and then the service level they
-    /// carry (D31): `ip` is on a network that carries data and lists
-    /// `ib`, by its subnet or as the address of an endpoint there (a
-    /// network matched by an InfiniBand subnet prefix holds no address
-    /// of its own). The first such network by name. None where they
-    /// stay on TCP.
+    /// Whether sessions to or from `ip` may move to queue pairs
+    /// (13-protocol.md §13.2), and then on which fabric and in which
+    /// traffic class (D31): `ip` is on a network that carries data and
+    /// lists `ib` or `roce`, by its subnet or as the address of an
+    /// endpoint there (a network matched by an InfiniBand subnet prefix
+    /// holds no address of its own). The first such network by name.
+    /// None where they stay on TCP.
     ///
     /// Both ends ask it of the address the caller dialled, so with the
     /// same map they agree; with different ones the session stays on
     /// TCP, since the caller doesn't ask or the answerer refuses.
-    pub fn rdma(&self, ip: std::net::IpAddr) -> Option<u8> {
+    pub fn rdma(&self, ip: std::net::IpAddr) -> Option<Rdma> {
         let ip = match ip {
             std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
             v4 => v4,
@@ -130,11 +130,16 @@ impl ClusterMap {
         self.networks
             .iter()
             .find(|(name, n)| {
-                n.transports.ib()
+                n.transports != Transports::TCP
                     && n.kind != NetKind::Control
                     && (n.contains(ip) || endpoint_on(name))
             })
-            .map(|(_, n)| n.service_level)
+            .map(|(_, n)| match n.transports.roce() {
+                true => Rdma::Roce,
+                false => Rdma::Ib {
+                    service_level: n.service_level,
+                },
+            })
     }
 }
 
@@ -613,11 +618,13 @@ impl Default for Transports {
 }
 
 impl Transports {
-    /// The bits of the map's format: 2 is kept for `roce`.
+    /// The bits of the map's format.
     const TCP_BIT: u8 = 1;
+    const ROCE_BIT: u8 = 2;
     const IB_BIT: u8 = 4;
 
     pub const TCP: Transports = Transports(Self::TCP_BIT);
+    pub const TCP_ROCE: Transports = Transports(Self::TCP_BIT | Self::ROCE_BIT);
     pub const TCP_IB: Transports = Transports(Self::TCP_BIT | Self::IB_BIT);
 
     /// Whether sessions may move to InfiniBand queue pairs.
@@ -625,36 +632,64 @@ impl Transports {
         self.0 & Self::IB_BIT != 0
     }
 
-    /// As the cluster file and `SetNetwork` list them: `tcp`, or
-    /// `tcp,ib`.
-    pub fn names(self) -> &'static str {
-        if self.ib() { "tcp,ib" } else { "tcp" }
+    /// Whether sessions may move to RoCE queue pairs.
+    pub fn roce(self) -> bool {
+        self.0 & Self::ROCE_BIT != 0
     }
 
-    /// From a list as [`Transports::names`] gives it, in any order.
+    /// As the cluster file and `SetNetwork` list them: `tcp`,
+    /// `tcp,roce` or `tcp,ib`.
+    pub fn names(self) -> &'static str {
+        match (self.ib(), self.roce()) {
+            (true, _) => "tcp,ib",
+            (false, true) => "tcp,roce",
+            (false, false) => "tcp",
+        }
+    }
+
+    /// From a list as [`Transports::names`] gives it, in any order. A
+    /// network is on one fabric, so it lists `ib` or `roce`, not both:
+    /// two ends must reach each other the same way.
     pub fn parse(list: &str) -> Result<Transports, String> {
         let mut bits = 0;
         for t in list.split(',') {
             bits |= match t {
                 "tcp" => Self::TCP_BIT,
+                "roce" => Self::ROCE_BIT,
                 "ib" => Self::IB_BIT,
-                "roce" => {
-                    return Err(
-                        "RoCE isn't built yet: a network's transports are tcp and ib".into(),
-                    );
+                _ => {
+                    return Err(format!(
+                        "a network's transports are tcp, roce and ib, not {t:?}"
+                    ));
                 }
-                _ => return Err(format!("a network's transports are tcp and ib, not {t:?}")),
             };
         }
         if bits & Self::TCP_BIT == 0 {
             return Err("every session starts on TCP: a network's transports list tcp".into());
         }
+        if bits & Self::ROCE_BIT != 0 && bits & Self::IB_BIT != 0 {
+            return Err(
+                "a network is on one fabric: its transports list ib or roce, not both".into(),
+            );
+        }
         Ok(Transports(bits))
     }
 
     fn from_code(c: u8) -> Option<Transports> {
-        [Self::TCP, Self::TCP_IB].into_iter().find(|t| t.0 == c)
+        [Self::TCP, Self::TCP_ROCE, Self::TCP_IB]
+            .into_iter()
+            .find(|t| t.0 == c)
     }
+}
+
+/// What a network's sessions move to, and their traffic class there
+/// (D31): [`ClusterMap::rdma`]'s answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rdma {
+    /// InfiniBand queue pairs, sending with this service level.
+    Ib { service_level: u8 },
+    /// RoCE v2 queue pairs.
+    Roce,
 }
 
 /// The highest service level InfiniBand has.
@@ -728,19 +763,23 @@ impl NetworkDef {
         })
     }
 
-    /// The network with its transports (`tcp`, or `tcp,ib`) and the
-    /// service level of its sessions on InfiniBand queue pairs (D31), as
-    /// the cluster file and `SetNetwork` give them. A control network's
-    /// sessions stay on TCP (D206), and a service level is for a
-    /// network that lists `ib`.
+    /// The network with its transports (`tcp`, `tcp,roce` or `tcp,ib`)
+    /// and the service level of its sessions on InfiniBand queue pairs
+    /// (D31), as the cluster file and `SetNetwork` give them. A control
+    /// network's sessions stay on TCP (D206), a service level is for a
+    /// network that lists `ib`, and `roce` is for one matched by a
+    /// subnet: RoCE reaches a port by its IP address.
     pub fn carried_by(
         mut self,
         transports: &str,
         service_level: u32,
     ) -> Result<NetworkDef, String> {
         self.transports = Transports::parse(transports)?;
-        if self.transports.ib() && self.kind == NetKind::Control {
+        if self.transports != Transports::TCP && self.kind == NetKind::Control {
             return Err("a control network's sessions stay on TCP: its transports are tcp".into());
+        }
+        if self.transports.roce() && self.subnet.is_none() {
+            return Err("roce is for a network matched by a subnet".into());
         }
         if service_level > u32::from(MAX_SERVICE_LEVEL) {
             return Err(format!(
@@ -3466,10 +3505,11 @@ pool 1 v replicated size 2 min 1 pgs 8
         // An endpoint's address on the network matched by prefix, an
         // address in the other's subnet (IPv4 as IPv6 too), and none
         // elsewhere: the control network, an address on no network.
-        assert_eq!(m.rdma(ip("192.0.2.10")), Some(3));
-        assert_eq!(m.rdma(ip("192.0.2.12")), Some(3));
-        assert_eq!(m.rdma(ip("198.51.100.7")), Some(0));
-        assert_eq!(m.rdma(ip("::ffff:198.51.100.7")), Some(0));
+        let level = |service_level| Some(Rdma::Ib { service_level });
+        assert_eq!(m.rdma(ip("192.0.2.10")), level(3));
+        assert_eq!(m.rdma(ip("192.0.2.12")), level(3));
+        assert_eq!(m.rdma(ip("198.51.100.7")), level(0));
+        assert_eq!(m.rdma(ip("::ffff:198.51.100.7")), level(0));
         assert_eq!(m.rdma(ip("192.0.2.13")), None);
         assert_eq!(m.rdma(ip("203.0.113.10")), None);
         assert_eq!(m.rdma(ip("127.0.0.1")), None);
@@ -3503,17 +3543,50 @@ pool 1 v replicated size 2 min 1 pgs 8
         let b = back.encode();
         assert!(u32::from_le_bytes(b[..4].try_into().unwrap()) < 28);
         assert_eq!(ClusterMap::decode(&b).unwrap(), back);
-        // A map that says what no build writes is refused: a transport
-        // this one doesn't know, a level InfiniBand doesn't have, a
-        // level on a network without `ib`. Two bytes a network, by name:
-        // `fast`, `ib`, `mgmt`.
+        // A map that says what no build writes is refused: both
+        // fabrics on a network, a transport without TCP, a level
+        // InfiniBand doesn't have, a level on a network without `ib`
+        // (one that lists none, and `ib` become `roce`). Two bytes a
+        // network, by name: `fast`, `ib`, `mgmt`.
         let mut b = m.encode();
         let n = b.len();
-        for (at, value) in [(n - 4, 3), (n - 2, 2), (n - 3, 16), (n - 1, 1)] {
+        for (at, value) in [(n - 4, 7), (n - 2, 2), (n - 3, 16), (n - 1, 1), (n - 4, 3)] {
             let was = std::mem::replace(&mut b[at], value);
             assert!(ClusterMap::decode(&b).is_err(), "byte {at} as {value}");
             b[at] = was;
         }
+    }
+
+    /// A network that lists `roce` (13-protocol.md §13.2): its sessions
+    /// may move to RoCE queue pairs, the addresses in its subnet and
+    /// its endpoints'; it travels in format 28 as one that lists `ib`
+    /// does, and goes back with its transports.
+    #[test]
+    fn a_network_that_lists_roce_moves_its_sessions_there() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let file = format!("{FILE}network eth both transports roce,tcp subnet 198.51.100.0/24\n");
+        let m = parse_cluster(&file).unwrap();
+        let eth = &m.networks["eth"];
+        assert_eq!(eth.transports, Transports::TCP_ROCE);
+        assert!(eth.transports.roce() && !eth.transports.ib());
+        assert_eq!((eth.transports.names(), eth.service_level), ("tcp,roce", 0));
+        assert_eq!(m.rdma(ip("198.51.100.7")), Some(Rdma::Roce));
+        assert_eq!(m.rdma(ip("::ffff:198.51.100.7")), Some(Rdma::Roce));
+        assert_eq!(m.rdma(ip("192.0.2.10")), None);
+        assert_eq!(m.rdma(ip("203.0.113.10")), None);
+        let b = m.encode();
+        assert_eq!(u32::from_le_bytes(b[..4].try_into().unwrap()), 28);
+        assert_eq!(ClusterMap::decode(&b).unwrap(), m);
+        let mut back = m.clone();
+        let tcp = NetworkDef {
+            transports: Transports::TCP,
+            ..eth.clone()
+        };
+        assert!(back.set_network("eth", Some(tcp)).unwrap());
+        assert_eq!(back.rdma(ip("198.51.100.7")), None);
+        let b = back.encode();
+        assert!(u32::from_le_bytes(b[..4].try_into().unwrap()) < 28);
+        assert_eq!(ClusterMap::decode(&b).unwrap(), back);
     }
 
     #[test]
@@ -3523,10 +3596,18 @@ pool 1 v replicated size 2 min 1 pgs 8
         assert!(net("both").carried_by("tcp,ib", 15).is_ok());
         let bad = |kind: &str, t: &str, level| net(kind).carried_by(t, level).unwrap_err();
         assert!(bad("data", "ib", 0).contains("list tcp"));
-        assert!(bad("data", "tcp,roce", 0).contains("RoCE isn't built"));
+        assert!(net("data").carried_by("roce,tcp", 0).is_ok());
+        assert!(bad("data", "tcp,ib,roce", 0).contains("not both"));
+        assert!(bad("data", "roce", 0).contains("list tcp"));
+        assert!(bad("data", "tcp,roce", 1).contains("list ib"));
         assert!(bad("data", "tcp,udp", 0).contains("not \"udp\""));
-        assert!(bad("data", "", 0).contains("tcp and ib"));
+        assert!(bad("data", "", 0).contains("tcp, roce and ib"));
         assert!(bad("control", "tcp,ib", 0).contains("control network"));
+        assert!(bad("control", "tcp,roce", 0).contains("control network"));
+        let by_prefix = NetworkDef::parse("data", false, "ib fe80:0000:0000:0000").unwrap();
+        assert!(by_prefix.clone().carried_by("tcp,ib", 0).is_ok());
+        let e = by_prefix.carried_by("tcp,roce", 0).unwrap_err();
+        assert!(e.contains("matched by a subnet"), "{e}");
         assert!(bad("data", "tcp,ib", 16).contains("0 to 15"));
         assert!(bad("data", "tcp", 1).contains("list ib"));
         let file = |extra: &str| parse_cluster(&format!("{FILE}{extra}\n")).unwrap_err();

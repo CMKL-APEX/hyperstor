@@ -330,15 +330,18 @@ pub fn plaintext_from_before(map: &ClusterMap, addr: std::net::SocketAddr, c: &C
 
 /// The class of a session to or from `ip` where `map` lets it move to
 /// RDMA (13-protocol.md §13.2; [`ClusterMap::rdma`]): its network's
-/// service level on InfiniBand (D31). None where it stays on TCP.
+/// fabric, and on InfiniBand its service level (D31). None where it
+/// stays on TCP.
 pub fn rdma_class(map: &ClusterMap, ip: std::net::IpAddr) -> Option<rpc::verbs::Class> {
-    map.rdma(ip)
-        .map(|service_level| rpc::verbs::Class { service_level })
+    map.rdma(ip).map(|to| match to {
+        hyperstor_map::Rdma::Ib { service_level } => rpc::verbs::Class::Ib { service_level },
+        hyperstor_map::Rdma::Roce => rpc::verbs::Class::Roce,
+    })
 }
 
 /// Whether `c`, a connection to `addr`, was opened under another say of
 /// the map for that address than `map`'s ([`rdma_class`]): its network
-/// began or stopped listing `ib`, or its service level changed. It is
+/// began or stopped listing `ib` or `roce`, or its service level changed. It is
 /// made again, once for each change: a session that can't move (an end
 /// without a port there, an encrypted one) is then on TCP again, opened
 /// under the new say.

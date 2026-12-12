@@ -4867,10 +4867,10 @@ export type Network = Message<"hyperstor.v1.Network"> & {
 
   /**
    * What may carry its data sessions (13-protocol.md §13.2): "tcp", or
-   * "tcp,ib" for InfiniBand queue pairs where both ends have a port on
-   * it. Absent (or empty) in a request: the network's transports as they
-   * are, "tcp" for a new one, so a change of its other fields leaves
-   * them alone.
+   * "tcp,ib" for InfiniBand queue pairs, or "tcp,roce" for RoCE ones,
+   * where both ends have a port on it. Absent (or empty) in a request:
+   * the network's transports as they are, "tcp" for a new one, so a
+   * change of its other fields leaves them alone.
    *
    * @generated from field: optional string transports = 5;
    */
@@ -4919,10 +4919,10 @@ export type NetworkJson = {
 
   /**
    * What may carry its data sessions (13-protocol.md §13.2): "tcp", or
-   * "tcp,ib" for InfiniBand queue pairs where both ends have a port on
-   * it. Absent (or empty) in a request: the network's transports as they
-   * are, "tcp" for a new one, so a change of its other fields leaves
-   * them alone.
+   * "tcp,ib" for InfiniBand queue pairs, or "tcp,roce" for RoCE ones,
+   * where both ends have a port on it. Absent (or empty) in a request:
+   * the network's transports as they are, "tcp" for a new one, so a
+   * change of its other fields leaves them alone.
    *
    * @generated from field: optional string transports = 5;
    */

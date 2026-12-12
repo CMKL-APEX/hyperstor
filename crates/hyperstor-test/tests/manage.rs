@@ -653,7 +653,11 @@ fn a_running_cluster_takes_a_network_and_its_node_serves_endpoints_on_it() {
         );
         for (more, why) in [
             (&["--transports", "ib"][..], "list tcp"),
-            (&["--transports", "tcp,roce"], "RoCE isn't built"),
+            (&["--transports", "tcp,ib,roce"], "not both"),
+            (
+                &["--transports", "tcp,roce", "--service-level", "3"],
+                "list ib",
+            ),
             (&["--transports", "tcp", "--service-level", "3"], "list ib"),
             (
                 &["--transports", "tcp,ib", "--service-level", "16"],

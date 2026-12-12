@@ -316,7 +316,8 @@ pub type Upgraded = (u64, Vec<u32>, Vec<u32>);
 /// of its kind, trust or match leaves its transports alone.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Carriage {
-    /// `tcp` or `tcp,ib`; None: as it is, `tcp` for a new network.
+    /// `tcp`, `tcp,roce` or `tcp,ib`; None: as it is, `tcp` for a new
+    /// network.
     pub transports: Option<String>,
     /// The InfiniBand service level; None: as it is, 0 for a new network
     /// or one whose transports become `tcp`.

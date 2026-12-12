@@ -3011,14 +3011,14 @@ impl ShardState {
             let reply = |m: &Msg, p: &[u8]| {
                 let _ = tx.send(Frame::new(h.req, m, p));
             };
-            // A session whose network began or stopped listing `ib`, or
-            // changed its service level, since it began (13-protocol.md
+            // A session whose network began or stopped listing `ib` or
+            // `roce`, or changed its service level, since it began (13-protocol.md
             // §13.2): dropped at its next request, checked once a map, so
             // its caller calls again under the map's new say, whatever
             // its own map says (a client's is only as new as its last
             // retry). Only where that can move it: a session on a queue
             // pair at any change, and one on its connection when the map
-            // now lists `ib` and its caller asked to move before, or
+            // now lists one of them and its caller asked to move before, or
             // couldn't have known to (the network listed none when it
             // began). A session whose caller never asked while it could
             // (the map service's, a node's pings) stays as it is, as do
@@ -3034,7 +3034,7 @@ impl ShardState {
                         .and_then(|a| hyperstor_client::rdma_class(&map, a.ip()));
                     let began = *rdma_say.get_or_insert(now);
                     let may_move =
-                        link.name() == "ib" || now.is_some() && (rdma_asked || began.is_none());
+                        link.name() != "tcp" || now.is_some() && (rdma_asked || began.is_none());
                     if began != now
                         && may_move
                         && speaks >= hyperstor_proto::RDMA_VERSION

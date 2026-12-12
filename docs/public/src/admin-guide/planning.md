@@ -185,7 +185,33 @@ of TCP over IPoIB:
   one, and without `CAP_IPC_LOCK`, logs each registration that failed
   and copies those payloads as without a region. `hyperstor_rdma_copied_total` on
   a node counts the payloads that still went through a copy.
-- RoCE isn't supported yet.
+- On Ethernet, see [RDMA on Ethernet (RoCE)](#rdma-on-ethernet-roce).
+
+#### RDMA on Ethernet (RoCE)
+
+A data network on Ethernet can carry them by RDMA too, on RoCE v2:
+
+- List `roce` where an InfiniBand network lists `ib`: `transports
+  tcp,roce` on the `network` line, or `--transports tcp,roce` with
+  `hsctl network set`. The network is matched by a subnet, and it lists
+  `ib` or `roce`, not both. Upgrade every storage node, client and map
+  service member first, as for `ib`.
+- Two ends use it when both have an RDMA device on the Ethernet port
+  that has their address on that network, and `libibverbs` installed.
+  The port's GID table must hold a RoCE v2 entry for the address; the
+  kernel adds one when the address is set (`ibv_devinfo -v` lists the
+  entries). An end without one stays on TCP.
+- Sessions that stay encrypted, changes on a running cluster, the
+  counters and the payload region are as on InfiniBand. There is no
+  service level.
+- Storage has no traffic class of its own yet: no DSCP value or PFC
+  priority is set, so its packets leave in the port's default class. On
+  a fabric that keeps RoCE lossless by priority flow control, they are
+  in the lossless priority only if unmarked traffic is.
+- Give both ends' ports the same MTU: each end sends packets as large
+  as its own port takes.
+- So far this has run on the kernel's RoCE in software (`rdma_rxe`)
+  only, not on RoCE NICs.
 
 Nodes ping each other on every endpoint. When a port fails, its
 endpoints are marked down (`hsctl nodes --json` shows `down`),

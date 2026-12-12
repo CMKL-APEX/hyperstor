@@ -75,13 +75,29 @@
 //! completion queue was emptied, so every receive buffer it used is
 //! posted again. The buffers it held go back then, not before: nothing
 //! of the device's can still be reading or writing them, and the windows
-//! bound to it are made anew. One that never connected is looked at
-//! again by the next [`prepare`] on the device.
+//! bound to it are made anew. The old windows go just before it is
+//! destroyed, the new are made after: a device may count a bound window
+//! as a use of its queue pair, and not let the queue pair go while one
+//! is. One that never connected is looked at again by the next
+//! [`prepare`] on the device.
 //!
 //! **Which sessions move** is the map's say (26-networks.md §29.3): those
-//! on a network whose transports list `ib`, as whoever opens or answers
-//! one tells [`prepare`] with the network's [`Class`], whose service
-//! level the queue pair then sends with (D31).
+//! on a network whose transports list `ib` or `roce`, as whoever opens
+//! or answers one tells [`prepare`] with the network's [`Class`]. On
+//! InfiniBand the queue pair then sends with the class's service level
+//! (D31).
+//!
+//! **The two fabrics.** A queue pair is the same on both; how it
+//! reaches its peer differs. On InfiniBand, by the LID the subnet
+//! manager gave the peer's port. On RoCE (v2, which IP routes), by GID:
+//! a port has one for each IP address on its interface, and each end
+//! tells the other the GID of the address its end of the connection
+//! has. The port's GID table in sysfs says which entry that is; an
+//! address has an entry for each kind of RoCE, and only v2's is used.
+//! The kernel finds the peer's Ethernet address from its GID as it
+//! does for the connection, which has just asked for it. A session's
+//! class says which fabric its network is on, and a port of the other
+//! leaves the session on TCP, so both ends reach each other one way.
 //!
 //! **The payload region.** A process may have one region of memory
 //! that payloads are put in ([`arena`]; off unless asked for). Each side
@@ -100,8 +116,8 @@
 //! still lands in the caller's bulk buffers and is copied out.
 //! [`in_place`] and [`copied`] count the pieces each way.
 //!
-//! **Not yet:** RoCE (addresses by GID, DSCP and a PFC priority for its
-//! class), and answers landing where their reader wants them.
+//! **Not yet:** a traffic class on RoCE (DSCP and a PFC priority, D31),
+//! and answers landing where their reader wants them.
 
 pub mod sys;
 
@@ -118,6 +134,7 @@ use std::ffi::{CStr, c_int, c_void};
 use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -372,17 +389,64 @@ impl Prefix {
     }
 }
 
-/// A session's traffic class on its network (D31; 26-networks.md §29.3):
-/// on InfiniBand, the service level its queue pair's packets carry. The
-/// map names it for the networks that list `ib`, and whoever opens or
-/// answers a session there hands it to [`prepare`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Class {
-    pub service_level: u8,
+/// What a queue pair's packets travel on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fabric {
+    Ib,
+    /// RoCE v2, on Ethernet.
+    Roce,
+}
+
+impl Fabric {
+    /// As a network lists it among its transports in the map (§13.2).
+    pub fn name(self) -> &'static str {
+        match self {
+            Fabric::Ib => "ib",
+            Fabric::Roce => "roce",
+        }
+    }
+}
+
+/// A session's traffic class on its network (D31; 26-networks.md §29.3),
+/// and with it the fabric the network is on: on InfiniBand, the service
+/// level its queue pair's packets carry; on RoCE, none yet. The map
+/// names it for the networks that list `ib` or `roce`, and whoever opens
+/// or answers a session there hands it to [`prepare`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    Ib { service_level: u8 },
+    Roce,
+}
+
+impl Default for Class {
+    /// InfiniBand's, with nothing asked.
+    fn default() -> Class {
+        Class::Ib { service_level: 0 }
+    }
+}
+
+impl Class {
+    /// The class on `fabric` with nothing asked.
+    pub fn on(fabric: Fabric) -> Class {
+        match fabric {
+            Fabric::Ib => Class::default(),
+            Fabric::Roce => Class::Roce,
+        }
+    }
+
+    pub fn fabric(self) -> Fabric {
+        match self {
+            Class::Ib { .. } => Fabric::Ib,
+            Class::Roce => Fabric::Roce,
+        }
+    }
 }
 
 /// The highest service level InfiniBand has.
 pub const MAX_SERVICE_LEVEL: u8 = 15;
+
+/// The routers a RoCE packet may cross: what IP sets out with.
+const HOP_LIMIT: u8 = 64;
 
 static DISABLED: AtomicBool = AtomicBool::new(false);
 
@@ -485,7 +549,7 @@ pub fn warm(ip: IpAddr, answers: bool) {
     }
     let found = match FORCED.with(|f| f.borrow().clone()) {
         Some(d) => Some(d),
-        None => device_of(ip),
+        None => device_of(ip).map(|(name, port, _)| (name, port)),
     };
     if let Some((name, port)) = found
         && let Some(dev) = Device::get(&name, port)
@@ -497,37 +561,149 @@ pub fn warm(ip: IpAddr, answers: bool) {
     }
 }
 
-/// An InfiniBand port that is up on this host, if it has one: device
-/// name and port number, from sysfs.
-pub fn any_device() -> Option<(String, u8)> {
-    for dev in std::fs::read_dir("/sys/class/infiniband").ok()?.flatten() {
+/// Where the kernel lists RDMA devices.
+const SYSFS: &str = "/sys/class/infiniband";
+
+/// The sysfs directory of device `name`'s port `port` under `root`.
+fn port_dir(root: &Path, name: &str, port: u8) -> PathBuf {
+    root.join(name).join("ports").join(port.to_string())
+}
+
+/// The fabric of the port whose sysfs directory is `port`, if the port
+/// is up.
+fn fabric_at(port: &Path) -> Option<Fabric> {
+    let read = |f: &str| std::fs::read_to_string(port.join(f)).unwrap_or_default();
+    if !read("state").starts_with("4:") {
+        return None;
+    }
+    match read("link_layer").trim() {
+        "InfiniBand" => Some(Fabric::Ib),
+        "Ethernet" => Some(Fabric::Roce),
+        _ => None,
+    }
+}
+
+/// The fabric of device `name`'s port `port`, if the port is up. From
+/// sysfs.
+pub fn fabric_of(name: &str, port: u8) -> Option<Fabric> {
+    fabric_at(&port_dir(Path::new(SYSFS), name, port))
+}
+
+/// The ports under `root` that are up, by device name and port number,
+/// each with its fabric and its sysfs directory.
+fn ports(root: &Path) -> Vec<(String, u8, Fabric, PathBuf)> {
+    let mut found = Vec::new();
+    for dev in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let Ok(ports) = std::fs::read_dir(dev.path().join("ports")) else {
             continue;
         };
         for port in ports.flatten() {
-            let read = |f: &str| std::fs::read_to_string(port.path().join(f)).unwrap_or_default();
-            if read("state").starts_with("4:")
-                && read("link_layer").trim() == "InfiniBand"
-                && let (Some(name), Some(n)) = (
-                    dev.file_name().to_str(),
-                    port.file_name().to_str().and_then(|p| p.parse().ok()),
-                )
-            {
-                return Some((name.to_string(), n));
+            if let (Some(name), Some(n), Some(fabric)) = (
+                dev.file_name().to_str(),
+                port.file_name().to_str().and_then(|p| p.parse().ok()),
+                fabric_at(&port.path()),
+            ) {
+                found.push((name.to_string(), n, fabric, port.path()));
             }
         }
     }
-    None
+    found.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    found
+}
+
+/// A GID as sysfs writes it: eight groups of four hex digits.
+fn gid_text(gid: u128) -> String {
+    let b = gid.to_be_bytes();
+    let groups: Vec<String> = b
+        .chunks(2)
+        .map(|g| format!("{:02x}{:02x}", g[0], g[1]))
+        .collect();
+    groups.join(":")
+}
+
+/// The GID a RoCE port has for `ip`: an IPv6 address as it is, an IPv4
+/// one as IPv6 writes it (`::ffff:a.b.c.d`).
+fn gid_of(ip: IpAddr) -> u128 {
+    match ip {
+        IpAddr::V4(v4) => u128::from(v4.to_ipv6_mapped()),
+        IpAddr::V6(v6) => u128::from(v6),
+    }
+}
+
+/// How the GID of an IPv4 address starts, as sysfs writes it.
+const V4_GID: &str = "0000:0000:0000:0000:0000:ffff:";
+
+/// An entry of a GID table that holds none.
+const NO_GID: &str = "0000:0000:0000:0000:0000:0000:0000:0000";
+
+/// The index of a RoCE v2 entry in the GID table of the port whose
+/// sysfs directory is `port`: the entry that holds `want` (as
+/// [`gid_text`] writes it); or with none named, the first that holds an
+/// IPv4 address, else the first of any. An address has an entry for
+/// each kind of RoCE the port speaks; v2's is the one used.
+fn roce_gid(port: &Path, want: Option<&str>) -> Option<u8> {
+    let mut first = None;
+    for at in 0..=u8::MAX {
+        // Past the table's end there is no entry to read.
+        let Ok(gid) = std::fs::read_to_string(port.join(format!("gids/{at}"))) else {
+            break;
+        };
+        let gid = gid.trim();
+        if want.map_or(gid == NO_GID, |w| gid != w) {
+            continue;
+        }
+        // An empty entry has no kind, and reading it fails.
+        let kind = std::fs::read_to_string(port.join(format!("gid_attrs/types/{at}")));
+        if kind.unwrap_or_default().trim() != "RoCE v2" {
+            continue;
+        }
+        if want.is_some() || gid.starts_with(V4_GID) {
+            return Some(at);
+        }
+        first = first.or(Some(at));
+    }
+    first
+}
+
+/// A port that is up on this host for sessions to move on, if it has
+/// one: device name and port number, from sysfs. An InfiniBand port
+/// before an Ethernet one, which must have a RoCE v2 GID. Where
+/// `HS_TEST_RDMA_DEVICE` names a device, a port of that one only: a
+/// host may have one that tests should leave alone, or one rdma-core
+/// has no driver for there. For tests.
+pub fn any_device() -> Option<(String, u8)> {
+    let only = std::env::var("HS_TEST_RDMA_DEVICE").ok();
+    let mut ports = ports(Path::new(SYSFS));
+    ports.retain(|(name, _, fabric, dir)| {
+        only.as_ref().is_none_or(|o| o == name)
+            && (*fabric == Fabric::Ib || roce_gid(dir, None).is_some())
+    });
+    // InfiniBand's first, each kind in the order of their names.
+    ports.sort_by_key(|(_, _, fabric, _)| *fabric != Fabric::Ib);
+    ports
+        .into_iter()
+        .next()
+        .map(|(name, port, ..)| (name, port))
+}
+
+/// The class with nothing asked on the fabric of the port
+/// [`any_device`] names (InfiniBand's on a host without one): what a
+/// session there may be prepared in. For tests.
+pub fn any_class() -> Class {
+    any_device()
+        .and_then(|(name, port)| fabric_of(&name, port))
+        .map_or(Class::default(), Class::on)
 }
 
 /// An IPv4 address of this host on the port [`any_device`] names, if it
-/// has one (IPoIB): sessions to it can move. For tests.
+/// has one (IPoIB's, or one the port has a RoCE v2 GID for): sessions
+/// to it can move. For tests.
 pub fn any_address() -> Option<IpAddr> {
     let port = any_device()?;
     addresses()
         .into_iter()
         .map(|(_, ip)| ip)
-        .find(|ip| ip.is_ipv4() && device_of(*ip).as_ref() == Some(&port))
+        .find(|ip| ip.is_ipv4() && device_of(*ip).is_some_and(|(name, n, _)| (name, n) == port))
 }
 
 /// The interface that has address `ip`.
@@ -582,10 +758,24 @@ fn addresses() -> Vec<(String, IpAddr)> {
     found
 }
 
-/// The device and port behind the interface that has `ip`, from sysfs
-/// (an IPoIB interface's `device/infiniband` and `dev_port`).
-fn device_of(ip: IpAddr) -> Option<(String, u8)> {
-    let net = std::path::Path::new("/sys/class/net").join(interface_of(ip)?);
+/// The device and port a session whose end has address `ip` can move
+/// on, from sysfs, and on RoCE the index of `ip`'s GID in the port's
+/// table. An IPoIB interface names its device and port. An Ethernet
+/// one need not (a bond, a VLAN, a device in software), so there it is
+/// the port whose GID table holds `ip` ([`roce_of`]).
+fn device_of(ip: IpAddr) -> Option<(String, u8, Option<u8>)> {
+    let ip = ip.to_canonical();
+    if let Some((name, port)) = ipoib_of(ip) {
+        return Some((name, port, None));
+    }
+    roce_of(Path::new(SYSFS), ip).map(|(name, port, at)| (name, port, Some(at)))
+}
+
+/// The InfiniBand device and port behind the interface that has `ip`
+/// (an IPoIB interface's `device/infiniband` and `dev_port`), if the
+/// port is up.
+fn ipoib_of(ip: IpAddr) -> Option<(String, u8)> {
+    let net = Path::new("/sys/class/net").join(interface_of(ip)?);
     let dev = std::fs::read_dir(net.join("device/infiniband"))
         .ok()?
         .flatten()
@@ -595,7 +785,19 @@ fn device_of(ip: IpAddr) -> Option<(String, u8)> {
         .trim()
         .parse()
         .ok()?;
-    Some((dev.file_name().to_str()?.to_string(), port.checked_add(1)?))
+    let (name, port) = (dev.file_name().to_str()?.to_string(), port.checked_add(1)?);
+    // An Ethernet interface of such a device has these too.
+    (fabric_of(&name, port) == Some(Fabric::Ib)).then_some((name, port))
+}
+
+/// The Ethernet port under `root` that is up and has a RoCE v2 GID for
+/// `ip`: device, port number and the GID's index.
+fn roce_of(root: &Path, ip: IpAddr) -> Option<(String, u8, u8)> {
+    let want = gid_text(gid_of(ip));
+    ports(root)
+        .into_iter()
+        .filter(|(_, _, fabric, _)| *fabric == Fabric::Roce)
+        .find_map(|(name, port, _, dir)| Some((name, port, roce_gid(&dir, Some(&want))?)))
 }
 
 /// Registered memory cut into buffers of one size, handed out and taken
@@ -911,20 +1113,34 @@ impl Side {
         arena::holds(p, len).then_some(r.mr)
     }
 
+    /// Takes away the window of bulk buffer `i`, if it may still be
+    /// bound to a session's queue pair that is about to be destroyed:
+    /// no key handed out for it reaches the buffer from here, and the
+    /// queue pair has no window left on it (the module's note).
+    /// [`Side::reclaim`] makes the window anew.
+    fn unbind(&self, i: u32) {
+        if let Some(w) = self.windows.get(i as usize)
+            && w.bound.get()
+            && !w.mw.get().is_null()
+        {
+            // SAFETY: the window is this side's, released once here.
+            unsafe { sys::dealloc_mw(w.mw.get()) };
+            w.mw.set(null_mut());
+        }
+    }
+
     /// Gives back bulk buffer `i` of a session whose queue pair is gone:
-    /// its window, if it may still be bound there, is made anew first, so
-    /// no key handed out for it reaches the buffer again. One whose
-    /// window can't be made again is kept out of use.
+    /// its window, if it may still have been bound there, is made anew
+    /// first, so no key handed out for it reaches the buffer again. One
+    /// whose window can't be made again is kept out of use.
     fn reclaim(&self, i: u32) {
         if let Some(w) = self.windows.get(i as usize)
             && w.bound.get()
         {
-            // SAFETY: the window is this side's, released once here; a
-            // new one takes its place in the same domain.
-            let mw = unsafe {
-                sys::dealloc_mw(w.mw.get());
-                sys::alloc_mw(self.ctx, self.pd.1)
-            };
+            self.unbind(i);
+            // SAFETY: a new window in the side's domain, in the place of
+            // the one taken away.
+            let mw = unsafe { sys::alloc_mw(self.ctx, self.pd.1) };
             w.mw.set(mw);
             w.bound.set(false);
             if mw.is_null() {
@@ -1015,6 +1231,9 @@ struct Device {
     chan: *mut sys::ibv_comp_channel,
     cq: *mut sys::ibv_cq,
     port: u8,
+    fabric: Fabric,
+    /// The port's LID, and the first GID of its table: an InfiniBand
+    /// port's own.
     lid: u16,
     gid: u128,
     mtu: u32,
@@ -1039,6 +1258,9 @@ impl Drop for Device {
         // the completion queue and its channel, then the context.
         unsafe {
             for r in self.retired.borrow_mut().drain(..) {
+                for &i in &r.bulk {
+                    r.side.unbind(i);
+                }
                 (self.lib.destroy_qp)(r.qp);
             }
             *self.sides.borrow_mut() = [None, None];
@@ -1056,7 +1278,7 @@ impl Drop for Device {
 impl Device {
     /// This thread's use of `name`'s port `port`, opened at first use.
     /// None without the library or the device, or where the port isn't
-    /// an InfiniBand port that is up.
+    /// an InfiniBand or an Ethernet port that is up.
     fn get(name: &str, port: u8) -> Option<Rc<Device>> {
         let key = (name.to_string(), port);
         if let Some(d) = DEVICES.with(|d| d.borrow().get(&key).cloned()) {
@@ -1065,6 +1287,15 @@ impl Device {
         let d = Rc::new(Device::open(name, port)?);
         DEVICES.with(|m| m.borrow_mut().insert(key, d.clone()));
         Some(d)
+    }
+
+    /// The GID at `index` of the port's table, as the device has it.
+    fn gid_at(&self, index: u8) -> Option<u128> {
+        let mut gid = sys::ibv_gid { raw: [0; 16] };
+        // SAFETY: the open context, and a GID of the library's layout
+        // to fill.
+        let r = unsafe { (self.lib.query_gid)(self.ctx, self.port, c_int::from(index), &mut gid) };
+        (r == 0).then(|| u128::from_be_bytes(gid.raw))
     }
 
     fn open(name: &str, port: u8) -> Option<Device> {
@@ -1099,6 +1330,7 @@ impl Device {
             chan: null_mut(),
             cq: null_mut(),
             port,
+            fabric: Fabric::Ib,
             lid: 0,
             gid: 0,
             mtu: 0,
@@ -1119,12 +1351,14 @@ impl Device {
             (lib.query_port)(ctx, port, &mut attr) == 0
                 && (lib.query_gid)(ctx, port, 0, &mut gid) == 0
         };
-        if !ok
-            || attr.state != sys::IBV_PORT_ACTIVE
-            || attr.link_layer != sys::IBV_LINK_LAYER_INFINIBAND
-        {
+        if !ok || attr.state != sys::IBV_PORT_ACTIVE {
             return None;
         }
+        d.fabric = match attr.link_layer {
+            sys::IBV_LINK_LAYER_INFINIBAND => Fabric::Ib,
+            sys::IBV_LINK_LAYER_ETHERNET => Fabric::Roce,
+            _ => return None,
+        };
         d.lid = attr.lid;
         d.gid = u128::from_be_bytes(gid.raw);
         d.mtu = attr.active_mtu;
@@ -1369,6 +1603,10 @@ impl Device {
         self.retired.borrow_mut().retain(|r| {
             if !r.last && r.since.elapsed() < RETIRE_AFTER {
                 return true;
+            }
+            // No window stays bound to it (the module's note).
+            for &i in &r.bulk {
+                r.side.unbind(i);
             }
             // SAFETY: a queue pair of this device, destroyed once.
             unsafe { (self.lib.destroy_qp)(r.qp) };
@@ -1667,6 +1905,8 @@ struct Inner {
     bulk: bool,
     /// The session's class on its network.
     class: Class,
+    /// On RoCE, the index of the GID this end told its peer.
+    sgid: u8,
     qp: *mut sys::ibv_qp,
     qpn: u32,
     psn: u32,
@@ -1981,7 +2221,16 @@ impl Inner {
         w.bound.set(true);
         // SAFETY: the request names no memory of its own; the window and
         // registration are the side's, which outlives the queue pair.
-        unsafe { self.post_wr(&mut wr, Held::Nothing) }.then_some(Desc {
+        let posted = unsafe { self.post_wr(&mut wr, Held::Nothing) };
+        // The library's copy of the key is the caller's to keep for a
+        // window bound by a request (ibv_bind_mw(3) keeps it for the
+        // other kind). The request just posted named the window by the
+        // old key, and the next names it by this one: a device that
+        // checks it refuses a stale one, as the kernel's RoCE in
+        // software does when a window is bound a second time.
+        // SAFETY: the side's live window.
+        unsafe { (*w.mw.get()).rkey = rkey };
+        posted.then_some(Desc {
             addr,
             len: len as u32,
             rkey,
@@ -2340,8 +2589,9 @@ pub struct Verbs(Rc<Inner>);
 ///
 /// None where the session stays on TCP: RDMA isn't [`enabled`], the
 /// class names a service level InfiniBand doesn't have, the address
-/// isn't on an InfiniBand port that is up, the host has no rdma-core,
-/// the device lets a queue pair have fewer reads outstanding than both
+/// isn't on a port of the class's fabric that is up (on RoCE, one with
+/// a RoCE v2 GID for the address), the host has no rdma-core, the
+/// device lets a queue pair have fewer reads outstanding than both
 /// ends set, or the reactor's side there has promised all its receive
 /// buffers or the device has [`MAX_SESSIONS`] queue pairs already.
 pub fn prepare(
@@ -2350,14 +2600,31 @@ pub fn prepare(
     bulk: bool,
     class: Class,
 ) -> Option<(Pending, Params)> {
-    if !enabled() || class.service_level > MAX_SERVICE_LEVEL {
+    let beyond = matches!(class, Class::Ib { service_level } if service_level > MAX_SERVICE_LEVEL);
+    if !enabled() || beyond {
         return None;
     }
-    let (name, port) = match FORCED.with(|f| f.borrow().clone()) {
-        Some(d) => d,
+    let (name, port, found) = match FORCED.with(|f| f.borrow().clone()) {
+        Some((name, port)) => (name, port, None),
         None => device_of(tcp.local_addr().ok()?.ip())?,
     };
     let dev = Device::get(&name, port)?;
+    // The network's fabric is the port's, or the two ends would not
+    // reach each other the same way (the module's note).
+    if dev.fabric != class.fabric() {
+        return None;
+    }
+    // What this end is reached by. On RoCE the GID of its address; on a
+    // device a test named, any RoCE v2 one of the port, which reaches
+    // the port itself.
+    let (sgid, gid) = match dev.fabric {
+        Fabric::Ib => (0, dev.gid),
+        Fabric::Roce => {
+            let dir = port_dir(Path::new(SYSFS), &name, port);
+            let at = found.or_else(|| roce_gid(&dir, None))?;
+            (at, dev.gid_at(at).filter(|g| *g != 0)?)
+        }
+    };
     if dev.reads.get() < RD_ATOMIC {
         return None;
     }
@@ -2413,6 +2680,7 @@ pub fn prepare(
         caller: !answers,
         bulk,
         class,
+        sgid,
         qp,
         qpn,
         psn,
@@ -2466,7 +2734,7 @@ pub fn prepare(
         qpn,
         psn,
         lid: dev.lid,
-        gid: dev.gid,
+        gid,
         window: WINDOW,
         chunk: CHUNK as u32,
     };
@@ -2480,6 +2748,9 @@ pub fn connect(p: Pending, peer: &Params) -> Result<Verbs, RpcError> {
     if (peer.chunk as usize) < MIN_CHUNK || peer.window == 0 {
         return Err(protocol("the peer takes no chunk a frame could start in"));
     }
+    if s.class == Class::Roce && peer.gid == 0 {
+        return Err(protocol("the peer named no GID to reach it by"));
+    }
     s.chunk.set((peer.chunk as usize).min(CHUNK));
     // No more than this end could be promised of a queue like its own.
     s.credits.set(peer.window.min(WINDOW));
@@ -2491,10 +2762,24 @@ pub fn connect(p: Pending, peer: &Params) -> Result<Verbs, RpcError> {
     a.rq_psn = peer.psn & 0xff_ffff;
     a.max_dest_rd_atomic = RD_ATOMIC as u8;
     a.min_rnr_timer = 12;
-    a.ah_attr.dlid = peer.lid;
-    // The network's traffic class (D31): every packet this end sends on
-    // the queue pair carries it, acknowledgements too.
-    a.ah_attr.sl = s.class.service_level;
+    match s.class {
+        Class::Ib { service_level } => {
+            a.ah_attr.dlid = peer.lid;
+            // The network's traffic class (D31): every packet this end
+            // sends on the queue pair carries it, acknowledgements too.
+            a.ah_attr.sl = service_level;
+        }
+        Class::Roce => {
+            // By the GID the peer told, from the one this end told it
+            // (the module's note).
+            a.ah_attr.is_global = 1;
+            a.ah_attr.grh.dgid = sys::ibv_gid {
+                raw: peer.gid.to_be_bytes(),
+            };
+            a.ah_attr.grh.sgid_index = s.sgid;
+            a.ah_attr.grh.hop_limit = HOP_LIMIT;
+        }
+    }
     a.ah_attr.port_num = s.dev.port;
     let mask = sys::IBV_QP_STATE
         | sys::IBV_QP_AV
@@ -2539,6 +2824,11 @@ pub fn connect(p: Pending, peer: &Params) -> Result<Verbs, RpcError> {
 }
 
 impl Verbs {
+    /// The fabric the session's queue pair is on.
+    pub fn fabric(&self) -> Fabric {
+        self.0.dev.fabric
+    }
+
     /// The next frame in the order of arrival, or what broke the
     /// session.
     async fn next(&self) -> Result<(Header, Msg, Got), RpcError> {
@@ -2953,14 +3243,19 @@ pub(crate) mod probe {
 
     /// The device's counters of what must not happen on a session:
     /// receiver-not-ready, packets out of sequence or lost, requests
-    /// sent again, acknowledgements timed out.
-    pub(crate) fn faults(dev: &str) -> [u64; 5] {
+    /// sent again, acknowledgements timed out. By the names mlx5 has,
+    /// then those the kernel's RoCE in software has.
+    pub(crate) fn faults(dev: &str) -> [u64; 9] {
         [
             "rnr_nak_retry_err",
             "out_of_sequence",
             "packet_seq_err",
             "duplicate_request",
             "local_ack_timeout_err",
+            "rcvd_rnr_err",
+            "send_rnr_err",
+            "out_of_seq_request",
+            "rcvd_seq_err",
         ]
         .map(|c| {
             let path = format!("/sys/class/infiniband/{dev}/ports/1/hw_counters/{c}");
@@ -3054,7 +3349,43 @@ pub(crate) mod probe {
             .all(|b| *b == byte)
     }
 
+    /// The GID at `index` of the table of `dev`'s port, as this
+    /// thread's use of the device has it.
+    pub(crate) fn gid_at(dev: (&str, u8), index: u8) -> Option<u128> {
+        Device::get(dev.0, dev.1)?.gid_at(index)
+    }
+
+    /// The kind of the entry at `index` of the GID table of `dev`'s
+    /// port, as sysfs has it.
+    pub(crate) fn gid_kind(dev: (&str, u8), index: u8) -> String {
+        let dir = port_dir(Path::new(SYSFS), dev.0, dev.1);
+        std::fs::read_to_string(dir.join(format!("gid_attrs/types/{index}")))
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    }
+
     impl Verbs {
+        /// How the device says this end's queue pair reaches its peer:
+        /// whether by GID, and then from which entry of its port's
+        /// table and to which GID.
+        pub(crate) fn route(&self) -> (bool, u8, u128) {
+            let s = &self.0;
+            // SAFETY: zeroes are valid attribute structures to fill in.
+            let (mut a, mut init): (sys::ibv_qp_attr, sys::ibv_qp_init_attr) =
+                unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+            // SAFETY: the session's live queue pair and two structures
+            // of the library's layout, which it fills.
+            let r = unsafe { (s.dev.lib.query_qp)(s.qp, &mut a, sys::IBV_QP_AV, &mut init) };
+            assert_eq!(r, 0, "ibv_query_qp");
+            let grh = a.ah_attr.grh;
+            (
+                a.ah_attr.is_global != 0,
+                grh.sgid_index,
+                u128::from_be_bytes(grh.dgid.raw),
+            )
+        }
+
         /// The service level the device says this end's queue pair
         /// sends with.
         pub(crate) fn service_level(&self) -> u8 {
@@ -3146,6 +3477,73 @@ mod tests {
 
     fn plain() -> Prefix {
         Prefix::default()
+    }
+
+    /// Where a RoCE session's end is reached comes from the kernel's GID
+    /// tables (the module's note): the RoCE v2 entry that holds its
+    /// address, IPv4 or IPv6, on an Ethernet port that is up. Not the
+    /// v1 entry for the same address, an entry of an InfiniBand port or
+    /// of a port that is down, and nothing for an address no port has.
+    #[test]
+    fn a_roce_address_is_found_by_its_v2_gid() {
+        let root = std::env::temp_dir().join(format!("hs-gids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // A port as sysfs shows it: its state, its link layer, and its
+        // GID table, where an empty entry has no kind.
+        let port = |dev: &str, n: u8, state: &str, layer: &str, gids: &[(&str, &str)]| {
+            let dir = port_dir(&root, dev, n);
+            std::fs::create_dir_all(dir.join("gids")).unwrap();
+            std::fs::create_dir_all(dir.join("gid_attrs/types")).unwrap();
+            std::fs::write(dir.join("state"), format!("{state}\n")).unwrap();
+            std::fs::write(dir.join("link_layer"), format!("{layer}\n")).unwrap();
+            for (at, (gid, kind)) in gids.iter().enumerate() {
+                std::fs::write(dir.join(format!("gids/{at}")), format!("{gid}\n")).unwrap();
+                if !kind.is_empty() {
+                    let file = dir.join(format!("gid_attrs/types/{at}"));
+                    std::fs::write(file, format!("{kind}\n")).unwrap();
+                }
+            }
+            dir
+        };
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let local = "fe80:0000:0000:0000:0000:5eff:fe00:5301";
+        let v4 = "0000:0000:0000:0000:0000:ffff:c000:020a";
+        let v6 = "2001:0db8:0000:0000:0000:0000:0000:0007";
+        assert_eq!(gid_text(gid_of(ip("192.0.2.10"))), v4);
+        assert_eq!(gid_text(gid_of(ip("2001:db8::7"))), v6);
+        assert_eq!(gid_text(0), NO_GID);
+        let (v1, v2) = ("IB/RoCE v1", "RoCE v2");
+        // Each address twice, v1's entry before v2's, as mlx5 fills a
+        // table; an address taken away leaves a hole.
+        let table = [
+            (local, v1),
+            (local, v2),
+            (NO_GID, ""),
+            (v4, v1),
+            (v4, v2),
+            (v6, v1),
+            (v6, v2),
+            (NO_GID, ""),
+        ];
+        port("mlx5_0", 1, "4: ACTIVE", "InfiniBand", &[(v4, v2)]);
+        port("mlx5_1", 1, "1: DOWN", "Ethernet", &[(v4, v2)]);
+        let eth = port("mlx5_2", 1, "4: ACTIVE", "Ethernet", &table);
+        // In software: one entry an address, all v2.
+        let soft = port("rxe0", 1, "4: ACTIVE", "Ethernet", &[(local, v2)]);
+        assert_eq!(fabric_at(&port_dir(&root, "mlx5_0", 1)), Some(Fabric::Ib));
+        assert_eq!(fabric_at(&port_dir(&root, "mlx5_1", 1)), None);
+        assert_eq!(fabric_at(&eth), Some(Fabric::Roce));
+        let found = |a: &str| roce_of(&root, ip(a));
+        assert_eq!(found("192.0.2.10"), Some(("mlx5_2".to_string(), 1, 4)));
+        assert_eq!(found("::ffff:192.0.2.10"), found("192.0.2.10"));
+        assert_eq!(found("2001:db8::7"), Some(("mlx5_2".to_string(), 1, 6)));
+        assert_eq!(found("192.0.2.11"), None);
+        assert_eq!(found("127.0.0.1"), None);
+        // With no address named: an IPv4 one's entry first, else any.
+        assert_eq!(roce_gid(&eth, None), Some(4));
+        assert_eq!(roce_gid(&soft, None), Some(0));
+        assert_eq!(roce_gid(&port_dir(&root, "mlx5_0", 1), Some(v6)), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A frame cut into chunks of any size comes back whole: its body

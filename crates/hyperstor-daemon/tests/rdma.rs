@@ -1,15 +1,16 @@
 //! Sessions follow their network's transports in the map (13-protocol.md
 //! §13.2, 26-networks.md §29.3): a cluster whose nodes listen on an
-//! InfiniBand port's address moves its data sessions to queue pairs when
-//! the network lists `ib`, makes them again when its service level
-//! changes, and takes them back to TCP when it lists `tcp` alone. On a
-//! host with an InfiniBand port that is up and has an IPv4 address;
-//! skipped elsewhere.
+//! RDMA port's address moves its data sessions to queue pairs when the
+//! network lists the port's fabric (`ib`, or `roce` on an Ethernet
+//! port), makes them again when its service level changes (InfiniBand
+//! has one), and takes them back to TCP when it lists `tcp` alone. On a
+//! host with such a port that is up and has an IPv4 address; skipped
+//! elsewhere.
 
 use hyperstor_client::Client;
 use hyperstor_daemon::*;
 use hyperstor_engine::MemDev;
-use hyperstor_meta::{ClusterMap, NetworkDef, Transports, replicated_pool};
+use hyperstor_meta::{ClusterMap, NetworkDef, Rdma, Transports, replicated_pool};
 use hyperstor_reactor::{block_on, spawn};
 use hyperstor_rpc::verbs;
 use std::net::IpAddr;
@@ -74,7 +75,22 @@ async fn io(cl: &std::rc::Rc<Client>, round: u8) {
 #[test]
 fn sessions_follow_their_networks_transports_in_the_map() {
     let (Some(ip), Some((dev, port))) = (verbs::any_address(), verbs::any_device()) else {
-        return eprintln!("skipped: no InfiniBand port that is up, with an address, on this host");
+        return eprintln!(
+            "skipped: no InfiniBand port, and no Ethernet port with RoCE, that is up, with an address, on this host"
+        );
+    };
+    // What the network lists to move its sessions on that port, and
+    // what the map then says of the address; only InfiniBand has
+    // service levels.
+    let ib = verbs::any_class().fabric() == verbs::Fabric::Ib;
+    let listed = if ib {
+        Transports::TCP_IB
+    } else {
+        Transports::TCP_ROCE
+    };
+    let moves = move |service_level: u8| match ib {
+        true => Rdma::Ib { service_level },
+        false => Rdma::Roce,
     };
     let before = faults(&dev, port);
     let meta_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -168,7 +184,7 @@ fn sessions_follow_their_networks_transports_in_the_map() {
             // is only as new as its last retry.
             let watch = Client::connect(meta_addr, 8).await.unwrap();
             // Until every node holds a map with this say for the address.
-            let said = async |what: &str, say: Option<u8>| {
+            let said = async |what: &str, say: Option<Rdma>| {
                 let t = Instant::now();
                 loop {
                     watch.refresh_map().await.unwrap();
@@ -190,12 +206,13 @@ fn sessions_follow_their_networks_transports_in_the_map() {
             said("nodes up", None).await;
             io(&cl, 1).await;
             assert_eq!((moved(), verbs::sessions()), (0, 0));
-            // It lists `ib`: the nodes drop the sessions that began
-            // before, their callers call again, and the sessions move,
-            // the client's to each node at least, both ends in this
-            // process.
-            set_tx.send(fast(ip, Transports::TCP_IB, 2)).unwrap();
-            said("the network lists ib", Some(2)).await;
+            // It lists the port's fabric: the nodes drop the sessions
+            // that began before, their callers call again, and the
+            // sessions move, the client's to each node at least, both
+            // ends in this process.
+            let level = |l: u8| if ib { l } else { 0 };
+            set_tx.send(fast(ip, listed, level(2))).unwrap();
+            said("the network lists the fabric", Some(moves(2))).await;
             io(&cl, 2).await;
             // Nine sessions: the client's to each node, and each node's
             // to the two others.
@@ -206,7 +223,7 @@ fn sessions_follow_their_networks_transports_in_the_map() {
             assert_eq!(moved(), first);
             // A session whose caller never asks to move it, as the map
             // service's and a node's pings are, begun while the network
-            // lists `ib`: no change of the network's say drops it.
+            // lists the fabric: no change of the network's say drops it.
             let hello = hyperstor_proto::Msg::Hello {
                 min_version: hyperstor_proto::OLDEST_VERSION,
                 max_version: hyperstor_proto::VERSION,
@@ -222,12 +239,17 @@ fn sessions_follow_their_networks_transports_in_the_map() {
             };
             answers("as it began").await;
             // Its service level changes: made again, in the new class.
-            set_tx.send(fast(ip, Transports::TCP_IB, 5)).unwrap();
-            said("the service level changed", Some(5)).await;
-            io(&cl, 4).await;
-            let second = moved();
-            assert_eq!(second, first + 9);
-            answers("the service level changed").await;
+            let second = if ib {
+                set_tx.send(fast(ip, listed, 5)).unwrap();
+                said("the service level changed", Some(moves(5))).await;
+                io(&cl, 4).await;
+                let second = moved();
+                assert_eq!(second, first + 9);
+                answers("the service level changed").await;
+                second
+            } else {
+                first
+            };
             let t = Instant::now();
             while verbs::sessions() != 18 {
                 assert!(t.elapsed().as_secs() < 10, "{} ends", verbs::sessions());

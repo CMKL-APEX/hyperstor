@@ -1238,7 +1238,7 @@ mod rdma_tests {
                         detail: "no".into(),
                     };
                     let theirs = verbs::Params::asked(&msg).unwrap();
-                    let class = agrees.then(verbs::Class::default);
+                    let class = agrees.then(verbs::any_class);
                     let moved = answer_start_rdma(&s, &tx, h.req, theirs, class, true, no).await;
                     if let Some(moved) = moved.unwrap() {
                         let (moved_tx, moved_rx) = channel::<Frame>();
@@ -1274,26 +1274,30 @@ mod rdma_tests {
         block_on(async {
             let _port = verbs::probe::PORT.lock();
             let Some((name, port)) = verbs::any_device() else {
-                return eprintln!("skipped: no InfiniBand port that is up on this host");
+                return eprintln!(
+                    "skipped: no InfiniBand port, and no Ethernet port with RoCE, that is up on this host"
+                );
             };
+            // The transport's name: the fabric's, as the map lists it.
+            let moved = verbs::any_class().fabric().name();
             verbs::set_enabled(true);
             verbs::use_device(Some((&name, port)));
             let l = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
             let addr = l.local_addr().unwrap();
             let (came, mut by) = channel();
             let served = spawn(node(l, true, came));
-            let class = Some(verbs::Class::default());
+            let class = Some(verbs::any_class());
             let (c, answer) = Conn::open_data(addr, CONNECT_TIMEOUT, &hello(), None, class)
                 .await
                 .unwrap();
             assert!(matches!(answer, Msg::HelloOk { .. }));
-            assert_eq!(c.transport(), "ib");
+            assert_eq!(c.transport(), moved);
             let big: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8).collect();
             for payload in [&b"ping"[..], &big[..], &[][..]] {
                 let (msg, back) = c.call(&Msg::Ping, payload).await.unwrap();
                 assert_eq!(msg, Msg::Pong);
                 assert_eq!(back, payload);
-                assert_eq!(by.recv().await, Some("ib"));
+                assert_eq!(by.recv().await, Some(moved));
             }
             // Many at once: more chunks than the window.
             let calls: Vec<_> = (0..500)
@@ -1328,7 +1332,7 @@ mod rdma_tests {
                 let served = spawn(node(l, agrees, came));
                 let (c, _) = match data {
                     true => {
-                        let class = Some(verbs::Class::default());
+                        let class = Some(verbs::any_class());
                         Conn::open_data(addr, CONNECT_TIMEOUT, &hello(), None, class).await
                     }
                     false => Conn::open(addr, CONNECT_TIMEOUT, &hello(), None).await,
