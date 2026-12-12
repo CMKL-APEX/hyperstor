@@ -219,9 +219,16 @@ fn main() {
             if addrs.is_empty() {
                 usage()
             }
+            // Renewed certificates are taken in as they come (D56): the
+            // installer restarts no node for them.
+            hyperstor_client::follow_process_identity(
+                &format!("hyperstord: node {node}"),
+                hyperstor_client::IDENTITY_EVERY,
+            );
             Some(sealing::Source {
                 addrs,
                 tls,
+                from: Some((std::path::PathBuf::from(&dir), node)),
                 every: sealing::EVERY,
                 retry: sealing::RETRY,
             })

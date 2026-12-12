@@ -838,6 +838,10 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
                         *st.partitions.borrow_mut() = partitions.map(|p| (node, p));
                         *st.older.borrow_mut() = older.map(|o| (node, o));
                         *st.sealing.borrow_mut() = sealing;
+                        st.tls_follows.set(
+                            tls.as_ref()
+                                .map_or(0, hyperstor_client::process_generation_of),
+                        );
                         *st.tls.borrow_mut() = tls;
                         *st.commit_delays.borrow_mut() = commit_delays;
                         let no_udp = ping_faults.as_ref().is_some_and(|f| f.no_udp(node));
@@ -1116,6 +1120,11 @@ struct ShardState {
     sealing: RefCell<Option<Arc<sealing::Sealing>>>,
     /// The node's data-path identity (`NodeConfig::tls`).
     tls: RefCell<Option<hyperstor_client::rpc::TlsIdentity>>,
+    /// The generation of the process's identity `tls` is, while it
+    /// follows it (`hyperstor_client::reload_process_identity`): a
+    /// renewed certificate is answered and called with from the next
+    /// tick, without a restart. 0: it doesn't follow it.
+    tls_follows: Cell<u64>,
     /// Objects the last scrub of each PG left unresolved, as reported.
     inconsistent: RefCell<HashMap<(u32, u32), u32>>,
     /// PGs this device has peered as primary (I61): the PG epoch, and
@@ -1938,6 +1947,7 @@ impl ShardState {
             older: RefCell::new(None),
             sealing: RefCell::new(None),
             tls: RefCell::new(None),
+            tls_follows: Cell::new(0),
             watches: RefCell::new(HashMap::new()),
             quiesce: RefCell::new(HashMap::new()),
             peered: RefCell::new(HashMap::new()),
@@ -2670,6 +2680,20 @@ impl ShardState {
         let _ = s.shutdown();
     }
 
+    /// Takes the process's identity in, if this node follows it and a
+    /// renewal has come since: connections made from then on, answered
+    /// or called, show the new certificate; those open stay as they are.
+    fn follow_identity(&self) {
+        let seen = self.tls_follows.get();
+        if seen == 0 || seen == hyperstor_client::process_identity_generation() {
+            return;
+        }
+        if let Some((id, generation)) = hyperstor_client::process_identity_now() {
+            *self.tls.borrow_mut() = Some(id);
+            self.tls_follows.set(generation);
+        }
+    }
+
     /// What this node calls `addr` with (D373): its identity unless the
     /// cluster's mode is `off`, required when it is `require`, and the
     /// session kept encrypted where the map says (D405).
@@ -2841,7 +2865,7 @@ impl ShardState {
 
     /// Copies the engine's counters into the admin port's gauges, once a
     /// second: `stats()` is constant-time (I37). Once a minute, sizes the
-    /// index cache (D454).
+    /// index cache (D454). Each second, takes a renewed identity in.
     async fn gauges(self: Rc<Self>) {
         use std::sync::atomic::Ordering::Relaxed;
         let block = hyperstor_engine::BLOCK as u64;
@@ -2851,6 +2875,7 @@ impl ShardState {
             if tick.is_multiple_of(60) {
                 self.size_index_cache().await;
             }
+            self.follow_identity();
             {
                 let st = self.shard.get().await.stats();
                 let m = &self.metrics;

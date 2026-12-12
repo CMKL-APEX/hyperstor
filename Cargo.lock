@@ -1482,6 +1482,7 @@ dependencies = [
  "hyperstor-codec",
  "hyperstor-fabric",
  "hyperstor-map",
+ "hyperstor-pki",
  "hyperstor-placement",
  "hyperstor-proto",
  "hyperstor-reactor",
