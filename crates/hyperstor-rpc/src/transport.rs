@@ -430,6 +430,64 @@ mod tests {
         });
     }
 
+    /// A caller whose device gives it no windows lends nothing, so it
+    /// registers no payload region and pins nothing for one (I564); the
+    /// answering side registers it. Payloads still arrive whole, in
+    /// chunks. With a region only (run with `HS_PAYLOAD_ARENA_MB=64`),
+    /// and on a thread of its own: a thread's sides stay as they were
+    /// first made.
+    #[test]
+    fn a_caller_with_no_windows_registers_no_region() {
+        use hyperstor_codec::{AlignedBuf, arena};
+        let test = || {
+            block_on(async {
+                let _port = probe::PORT.lock();
+                let Some((name, port)) = verbs::any_device() else {
+                    return eprintln!("{NO_PORT}");
+                };
+                if arena::region().is_none() {
+                    return eprintln!("skipped: no payload region (HS_PAYLOAD_ARENA_MB)");
+                }
+                let dev = (name.as_str(), port);
+                probe::WINDOWLESS.with(|w| w.set(true));
+                let (a, b) = verbs_pair().await.expect("a port");
+                assert!(!probe::lends(dev));
+                assert_eq!(probe::registered(dev, false), Some(false));
+                assert_eq!(probe::registered(dev, true), Some(true));
+                let counted = (verbs::in_place(), verbs::copied());
+                let (tx, rx) = channel::<Frame>();
+                let out = a.clone();
+                spawn(async move { out.write_from(rx).await });
+                let (answers, rx) = channel::<Frame>();
+                let out = b.clone();
+                spawn(async move { out.write_from(rx).await });
+                // A payload in the region, to the answerer and back.
+                let p = bytes(1, BULK + 4096);
+                let mut buf = AlignedBuf::payload(p.len());
+                buf[..p.len()].copy_from_slice(&p);
+                let payload = IoBuf::aligned(buf, p.len());
+                assert!(arena::holds(payload.as_ptr(), p.len()));
+                tx.send(Frame::shared(1, &Msg::Ping, &payload)).unwrap();
+                let (h, _, got) = b.read_request().await.unwrap();
+                assert_eq!(h.req, 1);
+                assert!(got[..] == p[..], "the request arrived changed");
+                answers
+                    .send(Frame::shared(1, &Msg::Pong, &payload))
+                    .unwrap();
+                drop(payload);
+                let (h, msg, got) = a.read_frame().await.unwrap();
+                assert_eq!((h.req, msg), (1, Msg::Pong));
+                assert!(got == p, "the answer arrived changed");
+                // All in chunks: nothing lent, read or written by name.
+                assert_eq!(verbs_of(&b).moved(), (0, 0));
+                assert_eq!((verbs::in_place(), verbs::copied()), counted);
+                drop((a, b, tx, answers));
+                settled(dev).await;
+            })
+        };
+        std::thread::spawn(test).join().expect("the test's thread");
+    }
+
     /// Large payloads go by the answerer's reads and writes, every byte
     /// where it belongs and every frame in the order it was queued, small
     /// ones between them too; payloads of too many pieces, or with no

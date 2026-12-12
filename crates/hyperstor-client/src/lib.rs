@@ -607,17 +607,15 @@ impl Client {
         id: u64,
         instance: u64,
     ) -> Result<Rc<Client>, ClientError> {
-        let c = Self::connect_members_with(members, id, instance, PROCESS_IDENTITY.get().cloned())
-            .await?;
-        c.warm();
-        Ok(c)
+        Self::connect_members_with(members, id, instance, PROCESS_IDENTITY.get().cloned()).await
     }
 
     /// With a payload region in the process (`hyperstor_codec::arena`):
     /// registers it on this reactor's RDMA device now, for each address
     /// of this host that reaches a storage node whose sessions move to
     /// queue pairs, so the first such session doesn't hold the reactor
-    /// for it (`rpc::verbs::warm`). Nothing without a region.
+    /// for it (`rpc::verbs::warm`). Nothing without a region. Every way
+    /// of connecting ends here ([`Self::connect_members_with`]).
     fn warm(&self) {
         if rpc::verbs::region_bytes().is_none() {
             return;
@@ -684,6 +682,10 @@ impl Client {
             rng: RefCell::new(rand::SeedableRng::seed_from_u64(random_u64())),
         });
         c.refresh_map().await?;
+        // Whoever connects, a client of the process's identity or one
+        // with its own: a payload region is registered now, not by the
+        // first session on queue pairs (I564).
+        c.warm();
         Ok(c)
     }
 

@@ -986,17 +986,26 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "The payload region (HS_PAYLOAD_ARENA_MB), off by default: named payload buffers only (a client's read, a received payload) are pieces of one region each side of the RDMA transport registers once; pieces in it are read into, written from and lent where they are; pieces of one size only; in place and copied counted by kind"
-spec = ["13-protocol.md §13.2", "D30", "I553"]
+what = "The payload region (HS_PAYLOAD_ARENA_MB), off by default: named payload buffers only (a client's read, a received payload) are pieces of one region; pieces of one size only; a size that is no region's is refused and said; in place and copied counted by kind"
+spec = ["13-protocol.md §13.2", "D30", "I553", "I564"]
 status = "done"
 tests = [
     "hyperstor_codec::arena::tests::a_piece_comes_from_its_size_and_goes_back_to_it",
     "hyperstor_codec::arena::tests::a_size_with_none_free_gives_none_and_takes_no_other",
     "hyperstor_codec::arena::tests::too_small_a_region_is_none",
+    "hyperstor_codec::arena::tests::a_size_that_is_no_regions_is_refused_with_its_reason",
     "payload::payload_buffers_are_pieces_of_the_region_and_no_other_buffers_are",
     "payload::a_read_for_the_wire_is_planned_into_a_piece_of_the_region",
     "payload::payloads_go_through_the_region_and_every_piece_comes_back",
+]
+
+[[milestone.item]]
+what = "The payload region on queue pairs: each side of the RDMA transport registers it once, a calling side only where it has windows to lend through; pieces in it are read into, written from and lent where they are. Its tests need an InfiniBand port, which CI doesn't have; none yet ends a session with an answer being written from a piece"
+spec = ["13-protocol.md §13.2", "D30", "I553", "I564"]
+status = "partial"
+tests = [
     "hyperstor_rpc::transport::tests::payloads_in_the_arena_move_where_they_are",
+    "hyperstor_rpc::transport::tests::a_caller_with_no_windows_registers_no_region",
 ]
 
 [[milestone.item]]

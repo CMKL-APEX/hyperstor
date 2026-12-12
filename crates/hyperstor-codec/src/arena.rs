@@ -13,8 +13,10 @@
 //! never holds a large piece, and nothing that isn't a payload holds
 //! any.
 //!
-//! Off unless `HS_PAYLOAD_ARENA_MB` says how large, or [`enable`] did
-//! before anything asked.
+//! Off unless `HS_PAYLOAD_ARENA_MB` says how large, in MiB ([`LEAST`] or
+//! more; 0 is off, as unset is), or [`enable`] did before anything
+//! asked. A value that is no such size is said on stderr, once, and
+//! the process runs without a region.
 //!
 //! [`AlignedBuf::payload`]: crate::AlignedBuf::payload
 //! [`AlignedBuf::payload_for_receive`]: crate::AlignedBuf::payload_for_receive
@@ -28,6 +30,8 @@ pub const SIZES: [usize; 4] = [64 << 10, 256 << 10, 1 << 20, 4 << 20];
 /// A buffer shorter than this is the allocator's: a transport sends a
 /// payload that small with its frame.
 pub const MIN: usize = 16 << 10;
+/// The least a region is: a piece of the largest size for each size.
+pub const LEAST: usize = SIZES.len() * SIZES[SIZES.len() - 1];
 
 struct Class {
     size: usize,
@@ -48,10 +52,44 @@ static ARENA: OnceLock<Option<Arena>> = OnceLock::new();
 fn arena() -> Option<&'static Arena> {
     ARENA
         .get_or_init(|| {
-            let mb: usize = std::env::var("HS_PAYLOAD_ARENA_MB").ok()?.parse().ok()?;
-            Arena::new(mb.checked_mul(1 << 20)?)
+            let said = std::env::var_os("HS_PAYLOAD_ARENA_MB")?;
+            let why = match asked(&said.to_string_lossy()) {
+                Ok(None) => return None,
+                Ok(Some(len)) => match Arena::new(len) {
+                    Some(a) => return Some(a),
+                    None => format!("asks for {} MiB, which could not be allocated", len >> 20),
+                },
+                Err(why) => why,
+            };
+            // Not silent: the process runs, its payloads the allocator's
+            // and copied by its transport, where a region was asked for.
+            eprintln!(
+                "hyperstor-codec: no payload region: HS_PAYLOAD_ARENA_MB {why}; \
+                 payloads are copied as without one"
+            );
+            None
         })
         .as_ref()
+}
+
+/// The length of the region `HS_PAYLOAD_ARENA_MB` asks for by saying
+/// `said`: none for 0, which is off as unset is. An error says what is
+/// wrong with it, for the log.
+fn asked(said: &str) -> Result<Option<usize>, String> {
+    let Ok(mb) = said.parse::<usize>() else {
+        return Err(format!("is {said:?}, not a number of MiB"));
+    };
+    if mb == 0 {
+        return Ok(None);
+    }
+    match mb.checked_mul(1 << 20) {
+        None => Err(format!("is {mb}, too large")),
+        Some(len) if len < LEAST => Err(format!(
+            "is {mb}, under the least a region is, {}",
+            LEAST >> 20
+        )),
+        Some(len) => Ok(Some(len)),
+    }
 }
 
 /// Makes the region, of `len` bytes, whatever the environment says: for
@@ -223,5 +261,36 @@ mod tests {
     #[test]
     fn too_small_a_region_is_none() {
         assert!(Arena::new(8 << 20).is_none());
+    }
+
+    /// What `HS_PAYLOAD_ARENA_MB` may say: a number of MiB, of at least
+    /// a piece of each size. 0 is off, as unset is. Anything else is
+    /// refused with what is wrong with it, which the process prints
+    /// when it then goes without a region.
+    #[test]
+    fn a_size_that_is_no_regions_is_refused_with_its_reason() {
+        assert_eq!(LEAST, 16 << 20);
+        assert_eq!(asked("64"), Ok(Some(64 << 20)));
+        assert_eq!(asked("16"), Ok(Some(LEAST)));
+        assert_eq!(asked("0"), Ok(None));
+        for (said, why) in [
+            ("abc", "not a number of MiB"),
+            ("", "not a number of MiB"),
+            ("-1", "not a number of MiB"),
+            ("512M", "not a number of MiB"),
+            (" 64", "not a number of MiB"),
+            ("99999999999999999999999", "not a number of MiB"),
+            ("15", "under the least a region is, 16"),
+            ("1", "under the least a region is, 16"),
+        ] {
+            let e = asked(said).unwrap_err();
+            assert!(e.contains(why), "{said:?}: {e}");
+            assert!(e.contains(said), "{said:?} is named: {e}");
+        }
+        let e = asked(&usize::MAX.to_string()).unwrap_err();
+        assert!(e.contains("too large"), "{e}");
+        // The least is what the region itself takes.
+        assert!(Arena::new(LEAST).is_some());
+        assert!(Arena::new(LEAST - 1).is_none());
     }
 }

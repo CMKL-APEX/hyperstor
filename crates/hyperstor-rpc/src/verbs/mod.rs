@@ -86,7 +86,8 @@
 //! **The payload region.** A process may have one region of memory
 //! that payloads are put in ([`arena`]; off unless asked for). Each side
 //! registers it once, when the side is made: the answering side for its
-//! own reads and writes, the calling side for its windows too. A piece
+//! own reads and writes, the calling side for its windows, which is all
+//! a caller uses it for (one with no windows registers nothing). A piece
 //! of a payload that lies in it then needs no bulk buffer and no copy:
 //! the answerer reads a request's payload straight into the buffer the
 //! frame hands on, and writes an answer's payload from where it is; the
@@ -451,6 +452,17 @@ thread_local! {
     static DEVICES: RefCell<HashMap<(String, u8), Rc<Device>>> = RefCell::new(HashMap::new());
 }
 
+/// Whether this thread's callers go without windows, as on a device
+/// that has none: only a test says so.
+#[cfg(test)]
+fn windowless() -> bool {
+    probe::WINDOWLESS.with(Cell::get)
+}
+#[cfg(not(test))]
+fn windowless() -> bool {
+    false
+}
+
 /// Names the device and port this thread's sessions use, whatever
 /// interface their connection is on (None: the connection's own again).
 /// For tests over loopback.
@@ -462,10 +474,11 @@ pub fn use_device(dev: Option<(&str, u8)>) {
 /// thread's device for the port `ip` is on and makes its calling side
 /// now, and its answering side too if `answers`, so the region is
 /// registered before a session needs it. A registration pins the
-/// region's pages, which takes long enough to hold a reactor (a quarter
-/// of a second for 512 MiB where it was timed): a node does it before
+/// region's pages, which takes long enough to hold a reactor (24 to
+/// 28 ms for 512 MiB where it was timed, I553): a node does it before
 /// it serves, a client before it asks. Nothing without a region, where
-/// the host has no such port, or where a side is made already.
+/// the host has no such port, or where a side is made already. A
+/// calling side with no windows is made and registers nothing.
 pub fn warm(ip: IpAddr, answers: bool) {
     if !enabled() || arena::region().is_none() {
         return;
@@ -774,7 +787,7 @@ impl Side {
         let tx = Slots::new(lib, pd.1, TX_SLOTS, CHUNK, local)?;
         // Nothing is reachable from the other end as registered: what a
         // caller lends is, through a window bound for it.
-        let bulk = match answers {
+        let bulk = match answers || windowless() {
             true => None,
             false => Slots::new(lib, pd.1, BULK_SLOTS, BULK, local | sys::IBV_ACCESS_MW_BIND),
         };
@@ -805,10 +818,13 @@ impl Side {
                 }
             }
         }
-        // A caller's is registered for its windows too: it lends what a
-        // window is bound onto.
-        let region = arena::region().and_then(|(p, len)| {
-            let binds = !answers && !windows.is_empty();
+        // An answerer's is registered to read into and write from. A
+        // caller's is registered for its windows and used for nothing
+        // else: it lends what a window is bound onto. So a caller with
+        // no windows registers nothing, and pins nothing.
+        let binds = !answers && !windows.is_empty();
+        let region = arena::region().filter(|_| answers || binds);
+        let region = region.and_then(|(p, len)| {
             let access = match binds {
                 true => local | sys::IBV_ACCESS_MW_BIND,
                 false => local,
@@ -3007,6 +3023,20 @@ pub(crate) mod probe {
         Device::get(dev.0, dev.1)
             .and_then(|d| d.side(false))
             .is_some_and(|s| s.lends())
+    }
+
+    thread_local! {
+        /// Set by a test before its thread's first session: its callers
+        /// get no windows, as on a device that has none.
+        pub(crate) static WINDOWLESS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Whether a side on this thread's use of `dev` registered the
+    /// payload region. None if the side isn't made.
+    pub(crate) fn registered(dev: (&str, u8), answers: bool) -> Option<bool> {
+        let d = Device::get(dev.0, dev.1)?;
+        let s = d.sides.borrow()[answers as usize].clone()?;
+        Some(s.region.is_some())
     }
 
     /// Fills the buffer `at` names, on this host, with `byte`.
