@@ -906,12 +906,8 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
                         }
                         // A payload region is registered now, before
                         // the reactor serves: not by its first session.
-                        // Both sides, whatever the map held when this
-                        // reactor's client connected: it calls its
-                        // peers from the addresses it answers on.
                         if let Ok(a) = l.local_addr() {
                             hyperstor_client::rpc::verbs::warm(a.ip(), true);
-                            hyperstor_client::rpc::verbs::warm(a.ip(), false);
                         }
                         spawn(st.clone().accept(l));
                         // The same reactor answers on each endpoint (D207),
@@ -924,7 +920,6 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
                             }
                             if let Ok(a) = l.local_addr() {
                                 hyperstor_client::rpc::verbs::warm(a.ip(), true);
-                                hyperstor_client::rpc::verbs::warm(a.ip(), false);
                             }
                             spawn(st.clone().accept(TcpListener::from_std(l)));
                         }

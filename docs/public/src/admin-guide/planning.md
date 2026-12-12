@@ -168,19 +168,22 @@ of TCP over IPoIB:
 - A payload region (off by default) lets sessions on queue pairs move
   large payloads from and into the buffers that hold them, with no copy
   of the transport's own. Set `HS_PAYLOAD_ARENA_MB=512` (the region's
-  size in MiB, 16 or more) in the environment of each storage node and
-  client. A value that is no such size is said in the log and leaves
-  the region off; 0 is off too. Each reactor registers the region with
-  its InfiniBand device when it starts and says so in the log: twice on
-  a storage node (once to answer, once to call its peers), once in a
-  client. Every registration locks the whole region and counts in full
-  against the process's locked-memory limit (`ulimit -l`). So allow
-  2 × reactors × the region on a storage node (2 GiB for two reactors
-  and a region of 512 MiB) and reactors × the region in a client, for
-  each InfiniBand device they use. The installer's units lift the limit
+  size in MiB, 16 or more, rounded down to a multiple of 16) in the
+  environment of each storage node and client. A value that is no such
+  size is said in the log and leaves the region off; 0 is off too. Each
+  reactor registers the region with its InfiniBand device when it starts
+  and says so in the log: twice on a storage node (once to answer, once
+  to call its peers), once in a client. Every registration locks the
+  whole region and counts in full against the process's locked-memory
+  limit (`ulimit -l`). So allow 2 × reactors × the region on a storage
+  node (2 GiB for two reactors and a region of 512 MiB) and reactors ×
+  the region in a client, for each InfiniBand device they use. The
+  transport's own buffers are locked too, with or without a region:
+  about 200 MiB more a reactor on a storage node and about 100 MiB in a
+  client (measured on ConnectX-6). The installer's units lift the limit
   (`LimitMEMLOCK=infinity`). A process started by hand under a smaller
-  one, and not as root, logs each registration that failed and copies
-  those payloads as without a region. `hyperstor_rdma_copied_total` on
+  one, and without `CAP_IPC_LOCK`, logs each registration that failed
+  and copies those payloads as without a region. `hyperstor_rdma_copied_total` on
   a node counts the payloads that still went through a copy.
 - RoCE isn't supported yet.
 

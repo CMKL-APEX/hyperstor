@@ -77,6 +77,9 @@ fn arena() -> Option<&'static Arena> {
 /// wrong with it, for the log.
 fn asked(said: &str) -> Result<Option<usize>, String> {
     let Ok(mb) = said.parse::<usize>() else {
+        if !said.is_empty() && said.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("is {said}, too large"));
+        }
         return Err(format!("is {said:?}, not a number of MiB"));
     };
     if mb == 0 {
@@ -279,7 +282,7 @@ mod tests {
             ("-1", "not a number of MiB"),
             ("512M", "not a number of MiB"),
             (" 64", "not a number of MiB"),
-            ("99999999999999999999999", "not a number of MiB"),
+            ("99999999999999999999999", "too large"),
             ("15", "under the least a region is, 16"),
             ("1", "under the least a region is, 16"),
         ] {
