@@ -13,7 +13,7 @@ holding the keys, and reactors checking capabilities in pools that
 require them; nothing issues a capability yet, and peers aren't told
 from clients until D25. I459: dataset names over volumes and buckets,
 every property kept and inherited, `pool` enforced, and `hsfs`; I461:
-`readonly` for volumes; I468: the name index; D387–D389 and D420–D421 settled 2026-11-27, D424 2026-11-28, points 351–353, 379, 380 and 384). H2's stages and choices, D467–D471, settled 2026-12-08 (points 403–407); H2a, the metadata core, is built (I541, open for review). D472–D475, H2b's, settled 2026-12-09 (points 408–411), D476 (the `fsmeta` role) 2026-12-10 (point 412), and D478–D481 (one token per identity, the `fsmeta` exemption in pools that require capabilities, mounts sharing a capability, index pools chosen at creation) 2026-12-10 (points 413–416); its first parts, filesystems as datasets, sessions with open files in the metadata, the metadata servers with their protocol and place in the map, their sealed capabilities, join tokens and installation, and their metadata in index pools that require capabilities, are built (I545, I546, I547, I548, I549; D477, their port, open for review). The order agreed with the owner (2026-11-25):
+`readonly` for volumes; I468: the name index; D387–D389 and D420–D421 settled 2026-11-27, D424 2026-11-28, points 351–353, 379, 380 and 384). H2's stages and choices, D467–D471, settled 2026-12-08 (points 403–407); H2a, the metadata core, is built (I541, open for review). D472–D475, H2b's, settled 2026-12-09 (points 408–411), D476 (the `fsmeta` role) 2026-12-10 (point 412), and D478–D481 (one token per identity, the `fsmeta` exemption in pools that require capabilities, mounts sharing a capability, index pools chosen at creation) 2026-12-10 (points 413–416); its first parts, filesystems as datasets, sessions with open files in the metadata, the metadata servers with their protocol and place in the map, their sealed capabilities, join tokens and installation, and their metadata in index pools that require capabilities, are built (I545, I546, I547, I548, I549; D477, their port, open for review). H2c's file chunk names and truncate fences, D482 and D483, settled 2026-12-11 (points 417 and 418); its first part, file data in stripe groups and the client's striped reads and writes, is built (I550). The order agreed with the owner (2026-11-25):
 H0, then the data path's mutual TLS (D25), then H1 and H2. D360–D371 are settled with the owner
 (05-decision-log.md points 323–334, 2026-11-24 and 2026-11-25), D361 (the name `hsfs`)
 and D367 (no striping across clusters) among them. Host checks G62–G66
@@ -165,6 +165,17 @@ both commit. Close, `fsync` and the time limit commit what a client wrote
 the data version it wrote under, so writes made before a truncate don't
 grow the file again. Servers run with certificates of their own role,
 `fsmeta` (D476).
+
+**File data (D482, I550).** A file's chunks are objects of the engine's
+`fs` namespace, named by the filesystem's lineage, the inode, the chunk,
+the file's stripe width and its chunk size's log2 (then the branch, for
+branches but the first). Storage nodes place each from its name alone:
+each 64 GiB segment's chunks go round-robin over `W` consecutive PGs
+from a base hashed from the lineage, inode and segment (D130), and
+splits move them as they move every key. Clients read and write them
+directly (F5) in whole 4 KiB blocks, reading and merging a partial block
+first, so a block is never torn (§32.5); a chunk never written reads as
+zeros. A mount's capability for its lineage covers its files' chunks.
 
 **Capabilities and installation (I548).** A metadata server fetches
 the sealing keys from the cluster API with its `fsmeta` certificate,

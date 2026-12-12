@@ -58,16 +58,104 @@ pub fn object_pg(name: &[u8], pg_count: u32) -> u32 {
 /// The namespace of volume chunks (`hyperstor_engine::Namespace::Vol`).
 pub const NS_VOL: u8 = 1;
 
+/// The namespace of file chunks (`hyperstor_engine::Namespace::Fs`).
+pub const NS_FS: u8 = 6;
+
+/// A file chunk's name without its branch: lineage, inode, chunk, stripe
+/// width, chunk size's log2 (D482).
+pub const FS_CHUNK_NAME: usize = 35;
+
+/// Bytes of a file a segment holds: each segment's chunks go round-robin
+/// over its stripe group (D130).
+pub const SEGMENT_SHIFT: u32 = 36;
+
+/// A file chunk, as its name says (D482): chunk `chunk` of inode `inode`
+/// in lineage `lineage`, the file's chunks `1 << shift` bytes, placed over
+/// `stripe` PGs per segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileChunk {
+    pub lineage: u128,
+    pub inode: u64,
+    pub chunk: u64,
+    /// W: 1 to 256.
+    pub stripe: u16,
+    /// 12 (4 KiB) to 26 (64 MiB).
+    pub shift: u8,
+}
+
+impl FileChunk {
+    /// Its name in branch `branch` (0 adds nothing, as for volumes).
+    pub fn name(&self, branch: u32) -> Vec<u8> {
+        let mut n = Vec::with_capacity(FS_CHUNK_NAME + 4);
+        n.extend_from_slice(&self.lineage.to_be_bytes());
+        n.extend_from_slice(&self.inode.to_be_bytes());
+        n.extend_from_slice(&self.chunk.to_be_bytes());
+        n.extend_from_slice(&self.stripe.to_be_bytes());
+        n.push(self.shift);
+        if branch != 0 {
+            n.extend_from_slice(&branch.to_be_bytes());
+        }
+        n
+    }
+
+    /// The chunk a name says and its branch, if it is a file chunk's
+    /// name with a layout in range.
+    pub fn parse(name: &[u8]) -> Option<(FileChunk, u32)> {
+        let branch = match name.len() {
+            FS_CHUNK_NAME => 0,
+            39 => u32::from_be_bytes(name[35..39].try_into().ok()?),
+            _ => return None,
+        };
+        let c = FileChunk {
+            lineage: u128::from_be_bytes(name[..16].try_into().ok()?),
+            inode: u64::from_be_bytes(name[16..24].try_into().ok()?),
+            chunk: u64::from_be_bytes(name[24..32].try_into().ok()?),
+            stripe: u16::from_be_bytes(name[32..34].try_into().ok()?),
+            shift: name[34],
+        };
+        ((1..=256).contains(&c.stripe) && (12..=26).contains(&c.shift)).then_some((c, branch))
+    }
+
+    /// Its segment: which 64 GiB of the file it is in.
+    pub fn segment(&self) -> u64 {
+        self.chunk >> (SEGMENT_SHIFT - u32::from(self.shift))
+    }
+
+    /// Its PG (D130, D482): its segment's base, by a hash of the lineage,
+    /// inode and segment, then the chunk's place in the stripe group.
+    /// Masking by a doubled count, then by the old one, gives the old
+    /// PG, so splits move file chunks as they move others.
+    pub fn pg(&self, pg_count: u32) -> u32 {
+        assert!(
+            pg_count.is_power_of_two(),
+            "pg_count must be a power of two"
+        );
+        let base = hash_words(&[
+            self.lineage as u64,
+            (self.lineage >> 64) as u64,
+            self.inode,
+            self.segment(),
+        ]);
+        let slot = self.chunk % u64::from(self.stripe);
+        (base.wrapping_add(slot) & (pg_count as u64 - 1)) as u32
+    }
+}
+
 /// The PG of a stored key (24-pools-and-devices.md §27.5): a volume
 /// chunk's, named by its 16-byte lineage and 8-byte chunk (big-endian,
-/// then maybe a branch), by the lineage and chunk; any other by its name.
-/// Clients route by it, and a device splitting a PG moves each object to
-/// the PG it gives under the new count, so the two never disagree.
+/// then maybe a branch), by the lineage and chunk; a file chunk's by its
+/// stripe group ([`FileChunk::pg`]); any other by its name. Clients
+/// route by it, and a device splitting a PG moves each object to the PG
+/// it gives under the new count, so the two never disagree.
 pub fn key_pg(ns: u8, name: &[u8], pg_count: u32) -> u32 {
     if ns == NS_VOL && name.len() >= 24 {
         let lineage = u128::from_be_bytes(name[..16].try_into().expect("16 bytes"));
         let chunk = u64::from_be_bytes(name[16..24].try_into().expect("8 bytes"));
         pg_of(lineage, chunk, pg_count)
+    } else if ns == NS_FS
+        && let Some((c, _)) = FileChunk::parse(name)
+    {
+        c.pg(pg_count)
     } else {
         object_pg(name, pg_count)
     }
@@ -311,6 +399,60 @@ pub fn assign_positions(prev: &[Option<u32>], members: &[u32]) -> Vec<Option<u32
 
 #[cfg(test)]
 mod tests {
+    /// D130, D482: a segment's chunks go round-robin over W consecutive
+    /// PGs from its base, the next segment from another base; a file
+    /// chunk's name gives back what it was made from and routes it with
+    /// any branch; a doubled count splits each PG in two.
+    #[test]
+    fn file_chunks_go_round_robin_over_their_stripe_group_and_split_in_two() {
+        use super::{FileChunk, NS_FS, key_pg, object_pg};
+        let c = |chunk: u64| FileChunk {
+            lineage: 0x1234_5678_9abc_def0_1122_3344_5566_7788,
+            inode: 42,
+            chunk,
+            stripe: 16,
+            shift: 22,
+        };
+        // 4 MiB chunks: 16384 to a 64 GiB segment.
+        assert_eq!((c(16383).segment(), c(16384).segment()), (0, 1));
+        let n = 1024;
+        let base = c(0).pg(n);
+        for i in 0..64u64 {
+            assert_eq!(c(i).pg(n), (base + (i % 16) as u32) % n, "{i}");
+        }
+        assert_ne!(c(16384).pg(n), base, "another segment, another base");
+        let mut seen = std::collections::BTreeSet::new();
+        for i in 0..16 {
+            seen.insert(c(i).pg(n));
+        }
+        assert_eq!(seen.len(), 16);
+        for i in [0, 5, 16384, 1 << 40] {
+            let f = c(i);
+            for branch in [0, 9] {
+                let name = f.name(branch);
+                assert_eq!(FileChunk::parse(&name), Some((f, branch)));
+                assert_eq!(key_pg(NS_FS, &name, n), f.pg(n));
+            }
+            for count in [1u32, 2, 64, 4096] {
+                let q = f.pg(count * 2);
+                assert!(q == f.pg(count) || q == f.pg(count) + count);
+            }
+        }
+        // A layout out of range, or another length, is no file chunk's
+        // name: placed by its hash, as any name is.
+        let mut bad = c(0).name(0);
+        bad[34] = 27;
+        assert_eq!(FileChunk::parse(&bad), None);
+        assert_eq!(key_pg(NS_FS, &bad, n), object_pg(&bad, n));
+        let mut wide = c(0).name(0);
+        wide[32..34].copy_from_slice(&257u16.to_be_bytes());
+        assert_eq!(FileChunk::parse(&wide), None);
+        assert_eq!(FileChunk::parse(&c(0).name(0)[..34]), None);
+        // Only in its namespace.
+        let name = c(3).name(0);
+        assert_eq!(key_pg(3, &name, n), object_pg(&name, n));
+    }
+
     /// §27.5: a volume chunk's key is routed by its lineage and chunk
     /// (whatever branch follows), any other by its name; doubling the
     /// count sends each key to its PG or that PG plus the old count.

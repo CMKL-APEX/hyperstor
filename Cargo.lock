@@ -1582,6 +1582,7 @@ dependencies = [
  "hyperstor-kv",
  "hyperstor-map",
  "hyperstor-pki",
+ "hyperstor-placement",
  "hyperstor-proto",
  "hyperstor-reactor",
  "libc",

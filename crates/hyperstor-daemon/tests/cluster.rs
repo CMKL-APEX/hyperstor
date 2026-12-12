@@ -14582,6 +14582,79 @@ fn hsfs_metadata_servers_serve_mounts_and_move_on() {
     .unwrap();
 }
 
+/// H2c (D130, D365, D482): a file's data in chunks named by its lineage,
+/// inode and layout, each segment's chunks over its stripe group. Writes
+/// at any offset and length, against a model: partial blocks are merged,
+/// what was never written reads as zeros, and the file reads the same
+/// after its pool's PGs split in two.
+#[test]
+fn hsfs_file_data_is_striped_and_read_back() {
+    use hyperstor_fsmeta::Layout;
+    use hyperstor_fsmeta::data::FileData;
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    // Small chunks, so a few hundred KiB cross many of them.
+    let layout = Layout {
+        pool: POOL,
+        chunk: 16 << 10,
+        stripe: 4,
+    };
+    const SPAN: usize = 600 << 10;
+    let f = FileData::new(0xf11e, 7, &layout).unwrap();
+    let other = FileData::new(0xf11e, 8, &layout).unwrap();
+    let model = with_client(meta, 5, move |cl| async move {
+        // Each segment's chunks on W PGs in turn, from its base.
+        let m = cl.map();
+        let pgs = m.pools[&POOL].pg_count;
+        let pg = |i: u64| m.pools[&POOL].pg_of_key(hyperstor_placement::NS_FS, &f.chunk_name(i));
+        for i in 0..8 {
+            assert_eq!(pg(i), (pg(0) + (i % 4) as u32) % pgs, "chunk {i}");
+        }
+        let mut rng = SmallRng::seed_from_u64(0xda7a);
+        let mut model = vec![0u8; SPAN];
+        for round in 0..60u64 {
+            let off = rng.random_range(0..SPAN - 1);
+            let len = rng.random_range(1..=(SPAN - off).min(70_000));
+            let data = pattern(round, len);
+            f.write(&cl, off as u64, &data).await.unwrap();
+            model[off..off + len].copy_from_slice(&data);
+            if round % 10 == 9 {
+                let off = rng.random_range(0..SPAN - 1);
+                let len = rng.random_range(1..=SPAN - off);
+                let got = f.read(&cl, off as u64, len as u64).await.unwrap();
+                assert!(got == model[off..off + len], "round {round}: {off}+{len}");
+            }
+        }
+        assert!(f.read(&cl, 0, SPAN as u64).await.unwrap() == model);
+        // Past what was written, and another file of the same lineage:
+        // zeros.
+        assert_eq!(
+            f.read(&cl, (SPAN + 100_000) as u64, 5000).await.unwrap(),
+            vec![0; 5000]
+        );
+        assert_eq!(other.read(&cl, 0, 5000).await.unwrap(), vec![0; 5000]);
+        model
+    });
+    c.split(POOL, 128);
+    with_client(meta, 6, move |cl| async move {
+        let t = std::time::Instant::now();
+        loop {
+            cl.refresh_map().await.unwrap();
+            let m = cl.map();
+            let p = &m.pools[&POOL];
+            if p.pg_count == 128
+                && p.placement == p.pg_count
+                && m.pgs.values().all(|i| i.acting == i.up)
+            {
+                break;
+            }
+            assert!(t.elapsed().as_secs() < 120, "pool {POOL} still moving");
+            hyperstor_reactor::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(f.read(&cl, 0, SPAN as u64).await.unwrap() == model);
+    });
+}
+
 /// H2b (D363, D476): a metadata server with sealing keys seals each mount
 /// a capability for its filesystem's data, bound to the client instance
 /// and host, read-write or read-only as the mount, until the session's
@@ -14674,6 +14747,17 @@ fn hsfs_mounts_carry_sealed_capabilities() {
             one.write(POOL, FS, 0, data.clone()).await.unwrap();
             assert!(one.read(POOL, FS, 0, 8192).await.unwrap() == data);
             assert!(one.write(POOL, FS + 1, 0, data.clone()).await.is_err());
+            // Its files' chunks too (D482), and not another lineage's.
+            let layout = hyperstor_fsmeta::Layout {
+                pool: POOL,
+                chunk: 1 << 20,
+                stripe: 4,
+            };
+            let file = hyperstor_fsmeta::data::FileData::new(FS, 9, &layout).unwrap();
+            file.write(&one, 100, b"striped").await.unwrap();
+            assert_eq!(file.read(&one, 100, 7).await.unwrap(), b"striped");
+            let theirs = hyperstor_fsmeta::data::FileData::new(FS + 1, 9, &layout).unwrap();
+            assert!(theirs.write(&one, 0, b"no").await.is_err());
 
             // A read-only mount: reads, no writes.
             let two = host("h2").await;

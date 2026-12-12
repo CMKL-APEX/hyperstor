@@ -1233,6 +1233,17 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// The lineage and branch of a dataset's chunk: a volume's
+/// (`heat::volume_of`) or a file's, in the `fs` namespace (D482).
+fn dataset_chunk(key: &WireKey) -> Option<(u128, u32)> {
+    if key.ns == hyperstor_placement::NS_FS
+        && let Some((c, branch)) = hyperstor_placement::FileChunk::parse(&key.name)
+    {
+        return Some((c.lineage, branch));
+    }
+    heat::volume_of(&key.name)
+}
+
 /// Whether a connection holding `caps`, with a certificate of `role` if
 /// it showed one, may read, or with `write` change, the object `key` in a
 /// pool that requires capabilities (D371): a chunk of a lineage's branch
@@ -1249,7 +1260,7 @@ fn allowed(
     now_unix: u64,
 ) -> Result<(), String> {
     use hyperstor_pki::Role;
-    let Some((lineage, branch)) = heat::volume_of(&key.name) else {
+    let Some((lineage, branch)) = dataset_chunk(key) else {
         if matches!(role, Some(Role::Node | Role::Meta | Role::Fsmeta)) {
             return Ok(());
         }
@@ -8820,7 +8831,33 @@ mod tests {
             // A chunk is no service's by its role.
             assert!(allowed(&[], Some(role), &chunk, false, 50).is_err());
         }
+        // A file's chunk is its lineage's (D482).
+        let file = WireKey {
+            ns: hyperstor_placement::NS_FS,
+            name: hyperstor_placement::FileChunk {
+                lineage: 7,
+                inode: 3,
+                chunk: 9,
+                stripe: 16,
+                shift: 22,
+            }
+            .name(0),
+            version: 0,
+        };
+        let other = WireKey {
+            name: hyperstor_placement::FileChunk {
+                lineage: 8,
+                inode: 3,
+                chunk: 9,
+                stripe: 16,
+                shift: 22,
+            }
+            .name(0),
+            ..file.clone()
+        };
         for role in [None, Some(Role::Host), Some(Role::S3), Some(Role::Admin)] {
+            assert_eq!(allowed(held, role, &file, true, 50), Ok(()));
+            assert!(allowed(held, role, &other, false, 50).is_err());
             assert!(allowed(&[], role, &table, false, 50).is_err());
             assert!(allowed(held, role, &table, false, 50).is_err());
             assert_eq!(allowed(held, role, &chunk, true, 50), Ok(()));
