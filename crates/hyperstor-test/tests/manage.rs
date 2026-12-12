@@ -105,12 +105,31 @@ fn a_pgs_objects_are_listed_copy_by_copy() {
     let mut found = Vec::new();
     for pg in 0..64 {
         let pg = pg.to_string();
-        let r = c
-            .ctl(&["pg", "objects", "--pool", "1", "--pg", &pg, "--json"])
-            .ok();
-        let v: serde_json::Value = serde_json::from_str(&r.out).unwrap();
-        assert_eq!(v["devices"].as_array().unwrap().len(), 3, "{}", r.out);
-        assert_eq!(v["differing"].as_u64().unwrap_or(0), 0, "{}", r.out);
+        // On a loaded host a node can leave a PG's acting set after
+        // `status --wait` (marked down, then up and backfilled), and the
+        // listing is then right but degraded (#624): a PG is listed
+        // again until all 3 copies are there and agree, for up to 60 s. A
+        // member that stops answering meanwhile fails the listing; that
+        // too is asked again.
+        let started = std::time::Instant::now();
+        let v = loop {
+            let r = c.ctl(&["pg", "objects", "--pool", "1", "--pg", &pg, "--json"]);
+            if r.code == 0 {
+                let v: serde_json::Value = serde_json::from_str(&r.out).unwrap();
+                if v["devices"].as_array().unwrap().len() == 3
+                    && v["differing"].as_u64().unwrap_or(0) == 0
+                {
+                    break v;
+                }
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(60),
+                "PG 1.{pg} without 3 agreeing copies for 60 s (exit {}): {}",
+                r.code,
+                r.out
+            );
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        };
         let ours = v["rows"].as_array().into_iter().flatten().any(|row| {
             row["chunk"]["volumes"]
                 .as_array()
