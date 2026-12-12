@@ -195,6 +195,13 @@ pub const PROPERTIES: &[Property] = &[
         check: Check::Number(1, 256),
     },
     Property {
+        name: "index_pool",
+        applies: Applies::Filesystem,
+        default: "-",
+        enforced: &[Kind::Filesystem],
+        check: Check::Pool,
+    },
+    Property {
         name: "compression",
         applies: Applies::All,
         default: "-",
@@ -846,10 +853,10 @@ mod tests {
         assert_eq!(of("readonly").source, Source::Local);
         assert_eq!(of("reads").value, "primary");
         assert_eq!(of("reads").source, Source::Default);
-        // A volume has no snapdir, nfs or s3.
+        // A volume has no snapdir, nfs, index_pool or s3.
         assert!(
             vals.iter()
-                .all(|x| !["snapdir", "nfs", "s3"].contains(&x.property.name))
+                .all(|x| !["snapdir", "nfs", "index_pool", "s3"].contains(&x.property.name))
         );
         // Cleared, it inherits again.
         assert!(inherit(&db, Level::Project(ml), "class").unwrap());
@@ -875,6 +882,8 @@ mod tests {
         assert_eq!(p("stripe").canonical("16").unwrap(), "16");
         assert!(p("reads").canonical("all").is_err());
         assert!(p("pool").canonical("0").is_err());
+        assert!(p("index_pool").canonical("0").is_err());
+        assert_eq!(p("index_pool").canonical("3").unwrap(), "3");
         assert!(p("nfs").canonical("rw\nroot").is_err());
         assert!(p("nfs").canonical(&"x".repeat(201)).is_err());
     }

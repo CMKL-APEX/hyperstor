@@ -14588,7 +14588,9 @@ fn hsfs_metadata_servers_serve_mounts_and_move_on() {
 /// expiry; the client shows it to storage nodes, so a pool that requires
 /// capabilities serves the mount its filesystem's lineage and nothing
 /// else; a renewal seals a later one. A client's mounts of one filesystem
-/// share what it shows, the strongest (D480).
+/// share what it shows, the strongest (D480). The filesystem's table is in
+/// the same pool: the map service and the metadata server reach it by
+/// their certificates' roles, clients not at all (D479, D481).
 #[test]
 fn hsfs_mounts_carry_sealed_capabilities() {
     use hyperstor_fsmeta::client::Mount;
@@ -14600,24 +14602,50 @@ fn hsfs_mounts_carry_sealed_capabilities() {
     use std::time::{Duration, Instant};
     const STORE: u64 = 21;
     const FS: u128 = 6;
+    use hyperstor_pki::Role;
     let c = Cluster::start(4, 1);
     let keys = || SealingKeys::new(vec![SealingKey::new(1, [3; 32])]);
     c.sealing.set(keys());
+    c.data_tls(hyperstor_meta::DataTls::Allow).unwrap();
     c.require_capabilities(POOL, true);
     let meta = c.meta_addr;
     let sealing = c.sealing.clone();
+    let member = c.pki.identity(Role::Meta, "1");
+    let fsmeta = c.pki.identity(Role::Fsmeta, "fs-c");
+    let other = c.pki.identity(Role::Host, "h3");
     std::thread::spawn(move || {
         block_on(async move {
-            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
-            // Its table in the `.meta` pool: one that requires capabilities
-            // serves only datasets' chunks (D371; I548).
-            Fs::make(&s, &hsfs_info(FS, "sealed"), 0, &Creds::root(), 0o777)
+            // Made as the map service makes it, by a member's certificate.
+            let made = Client::connect(meta, 5).await.unwrap();
+            made.set_identity(member);
+            let s = Store::open(made, STORE);
+            // Not until the nodes have the requirement, which a member's
+            // certificate passes.
+            let probe = Client::connect(meta, 7).await.unwrap();
+            let until = Instant::now() + Duration::from_secs(20);
+            while probe.write(POOL, FS, 0, vec![1; 4096]).await.is_ok() {
+                assert!(Instant::now() < until, "capabilities never required");
+                sleep(Duration::from_millis(50)).await;
+            }
+            Fs::make(&s, &hsfs_info(FS, "sealed"), POOL, &Creds::root(), 0o777)
                 .await
                 .unwrap();
+            // A client, with or without a certificate, reaches none of it:
+            // only chunks are served for capabilities.
+            for who in [None, Some(other)] {
+                let cl = Client::connect(meta, 8).await.unwrap();
+                if let Some(i) = who {
+                    cl.set_identity(i);
+                }
+                let st = Store::open(cl, STORE);
+                let fs = Fs::open(&st, FS).await.unwrap().unwrap();
+                assert!(fs.getattr(hyperstor_fsmeta::ROOT).await.is_err());
+            }
             let mut o = Options::new("fs-c", "127.0.0.1:0".parse().unwrap(), vec![meta]);
             o.store = STORE;
             o.heartbeat = Duration::from_millis(200);
             o.sealing = Some(sealing);
+            o.identity = Some(fsmeta);
             let server = Server::start(o).unwrap();
             let host = async |name: &str| {
                 let cl = Client::connect(meta, 6).await.unwrap();
@@ -14626,12 +14654,7 @@ fn hsfs_mounts_carry_sealed_capabilities() {
             };
             let one = host("h1").await;
             let data = vec![0x5a; 8192];
-            // The nodes learn of the requirement with the map.
-            let until = Instant::now() + Duration::from_secs(20);
-            while one.write(POOL, FS, 0, data.clone()).await.is_ok() {
-                assert!(Instant::now() < until, "capabilities never required");
-                sleep(Duration::from_millis(50)).await;
-            }
+            assert!(one.write(POOL, FS, 0, data.clone()).await.is_err());
 
             let m = Mount::mount(one.clone(), FS, false).await.unwrap();
             let opened = |sealed: &[u8], instance: u64, host: &str| {

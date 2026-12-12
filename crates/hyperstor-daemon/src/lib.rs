@@ -1233,13 +1233,26 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Whether a connection holding `caps` may read, or with `write` change,
-/// the object `key` in a pool that requires capabilities (D371): the
-/// object must be a chunk of a lineage's branch (`heat::volume_of`) that
-/// one of them grants, for writing if it writes, and not expired. Else
+/// Whether a connection holding `caps`, with a certificate of `role` if
+/// it showed one, may read, or with `write` change, the object `key` in a
+/// pool that requires capabilities (D371): a chunk of a lineage's branch
+/// (`heat::volume_of`) that one of them grants, for writing if it
+/// writes, and not expired; or, for the cluster's own services (storage
+/// nodes' key-value jobs, map service members, metadata servers), any
+/// object that is no dataset's chunk, such as their tables (D479). Else
 /// why not.
-fn allowed(caps: &[Capability], key: &WireKey, write: bool, now_unix: u64) -> Result<(), String> {
+fn allowed(
+    caps: &[Capability],
+    role: Option<hyperstor_pki::Role>,
+    key: &WireKey,
+    write: bool,
+    now_unix: u64,
+) -> Result<(), String> {
+    use hyperstor_pki::Role;
     let Some((lineage, branch)) = heat::volume_of(&key.name) else {
+        if matches!(role, Some(Role::Node | Role::Meta | Role::Fsmeta)) {
+            return Ok(());
+        }
         return Err("this pool requires capabilities, and the object is no dataset's chunk".into());
     };
     let Some(c) = caps
@@ -3034,7 +3047,13 @@ impl ShardState {
                     .pools
                     .get(&to.pool)
                     .is_some_and(|p| p.capabilities)
-                && let Err(why) = allowed(&caps, key, write, unix_now())
+                && let Err(why) = allowed(
+                    &caps,
+                    peer.as_ref().map(|p| p.who.role),
+                    key,
+                    write,
+                    unix_now(),
+                )
             {
                 reply(&err(Code::Denied, &self.map(), why), &[]);
                 continue;
@@ -8770,6 +8789,44 @@ async fn push_all(conn: &Conn, parts: Vec<(Msg, Vec<u8>)>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Verdict, verdict};
+
+    /// In a pool that requires capabilities, the cluster's own services
+    /// reach objects that are no dataset's chunk, as their tables, and
+    /// nothing gets a chunk without its capability (D371, D479).
+    #[test]
+    fn services_reach_their_tables_and_chunks_need_capabilities() {
+        use super::{Access, Capability, allowed};
+        use hyperstor_pki::Role;
+        use hyperstor_proto::WireKey;
+        let key = |name: Vec<u8>| WireKey {
+            ns: 0,
+            name,
+            version: 0,
+        };
+        let chunk = key([7u128.to_be_bytes().as_slice(), &[0; 8]].concat());
+        let table = key(b"kv/3/range/1".to_vec());
+        let cap = Capability {
+            tenant: 0,
+            lineage: 7,
+            branch: 0,
+            access: Access::ReadWrite,
+            instance: 1,
+            host: "h1".into(),
+            expires_unix: 100,
+        };
+        let held = std::slice::from_ref(&cap);
+        for role in [Role::Node, Role::Meta, Role::Fsmeta] {
+            assert_eq!(allowed(&[], Some(role), &table, true, 50), Ok(()));
+            // A chunk is no service's by its role.
+            assert!(allowed(&[], Some(role), &chunk, false, 50).is_err());
+        }
+        for role in [None, Some(Role::Host), Some(Role::S3), Some(Role::Admin)] {
+            assert!(allowed(&[], role, &table, false, 50).is_err());
+            assert!(allowed(held, role, &table, false, 50).is_err());
+            assert_eq!(allowed(held, role, &chunk, true, 50), Ok(()));
+            assert!(allowed(held, role, &chunk, false, 100).is_err());
+        }
+    }
 
     /// A failed backfill waits longer each time, up to half a minute, and
     /// a device answers a few index questions at once (I531).
