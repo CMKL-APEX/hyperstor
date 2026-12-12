@@ -1083,6 +1083,55 @@ mod tests {
         });
     }
 
+    /// A RoCE session's queue pairs send in its network's traffic class
+    /// (D31): the device says so of both ends, the DSCP value in the
+    /// upper six bits of the traffic class, and frames small and of
+    /// many chunks, and a payload moved by RDMA reads, get through in
+    /// it. A DSCP value or a priority a packet can't carry leaves the
+    /// session on TCP.
+    #[test]
+    fn a_roce_sessions_queue_pairs_carry_its_networks_dscp_and_priority() {
+        block_on(async {
+            let _port = probe::PORT.lock();
+            let Some((name, _)) = verbs::any_device() else {
+                return eprintln!("{NO_PORT}");
+            };
+            if verbs::any_class().fabric() != verbs::Fabric::Roce {
+                return eprintln!("skipped: the port that is up on this host is not RoCE's");
+            }
+            // The kernel's RoCE in software keeps no priority of a
+            // queue pair: it has no queues by priority to send in.
+            let keeps_priority = !name.starts_with("rxe");
+            for (dscp, priority) in [(0, 0), (26, 3), (verbs::MAX_DSCP, verbs::MAX_PRIORITY)] {
+                let before = probe::faults(&name);
+                let class = verbs::Class::Roce { dscp, priority };
+                let (a, b) = verbs_pair_in(class).await.expect("a queue pair");
+                for end in [&a, &b] {
+                    assert_eq!(verbs_of(end).traffic_class(), dscp << 2, "DSCP {dscp}");
+                    if keeps_priority {
+                        assert_eq!(verbs_of(end).service_level(), priority);
+                    }
+                }
+                let (tx, rx) = channel::<Frame>();
+                let w = a.clone();
+                spawn(async move { w.write_from(rx).await });
+                let sizes = [0, 100, 40_000, 3 * BULK + 5];
+                for (i, n) in sizes.into_iter().enumerate() {
+                    let payload = bytes(dscp as u64 * 16 + i as u64, n);
+                    tx.send(Frame::new(i as u64, &Msg::Ping, &payload)).unwrap();
+                    let (h, msg, got) = b.read_frame().await.unwrap();
+                    assert_eq!((h.req, msg), (i as u64, Msg::Ping));
+                    assert!(got == payload, "DSCP {dscp}, {n} bytes");
+                }
+                assert_eq!(probe::faults(&name), before, "DSCP {dscp}");
+            }
+            for (dscp, priority) in [(verbs::MAX_DSCP + 1, 0), (0, verbs::MAX_PRIORITY + 1)] {
+                let none = verbs::Class::Roce { dscp, priority };
+                assert!(verbs_pair_in(none).await.is_none());
+            }
+        });
+    }
+
     /// A queue pair reaches its peer as its fabric has it (the verbs
     /// module's note): on RoCE by the GID the peer told, from the RoCE
     /// v2 entry of its own port's table that it told the peer; on
@@ -1100,7 +1149,7 @@ mod tests {
             verbs::set_enabled(true);
             verbs::use_device(Some(dev));
             let class = verbs::any_class();
-            let roce = class == verbs::Class::Roce;
+            let roce = class.fabric() == verbs::Fabric::Roce;
             let l = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
             let addr = l.local_addr().unwrap();
             let far = spawn(async move { l.accept().await.unwrap().0 });
@@ -1108,7 +1157,7 @@ mod tests {
             let far = Rc::new(far.await);
             let other = match roce {
                 true => verbs::Class::default(),
-                false => verbs::Class::Roce,
+                false => verbs::Class::on(verbs::Fabric::Roce),
             };
             let before = probe::pending(dev);
             assert!(verbs::prepare(&near, false, true, other).is_none());

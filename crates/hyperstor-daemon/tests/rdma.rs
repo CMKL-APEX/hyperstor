@@ -2,8 +2,9 @@
 //! §13.2, 26-networks.md §29.3): a cluster whose nodes listen on an
 //! RDMA port's address moves its data sessions to queue pairs when the
 //! network lists the port's fabric (`ib`, or `roce` on an Ethernet
-//! port), makes them again when its service level changes (InfiniBand
-//! has one), and takes them back to TCP when it lists `tcp` alone. On a
+//! port), makes them again when its traffic class changes (a service
+//! level on InfiniBand, a DSCP value and a priority on RoCE), and takes
+//! them back to TCP when it lists `tcp` alone. On a
 //! host with such a port that is up and has an IPv4 address; skipped
 //! elsewhere.
 
@@ -21,11 +22,25 @@ use std::time::{Duration, Instant};
 const POOL: u32 = 1;
 const CHUNK: u32 = 1 << 20;
 
-/// Network `fast`: the one address the nodes listen on.
-fn fast(ip: IpAddr, transports: Transports, service_level: u8) -> NetworkDef {
+/// Network `fast`: the one address the nodes listen on, in traffic
+/// class `n` of its fabric: service level `n` on InfiniBand; on RoCE
+/// priority `n`, and the DSCP value [`dscp_of`] it.
+fn fast(ip: IpAddr, transports: Transports, n: u8) -> NetworkDef {
+    let (level, dscp, priority) = match transports.roce() {
+        true => (0, dscp_of(n), n),
+        false => (n, 0, 0),
+    };
     NetworkDef::parse("data", true, &format!("subnet {ip}/32"))
-        .and_then(|d| d.carried_by(transports.names(), u32::from(service_level)))
+        .and_then(|d| d.carried_by(transports.names(), u32::from(level)))
+        .and_then(|d| d.in_class(u32::from(dscp), u32::from(priority)))
         .unwrap()
+}
+
+/// A DSCP value that falls in priority `n` as a NIC maps them unless
+/// told otherwise (its upper three bits), and is none of the class
+/// selectors.
+fn dscp_of(n: u8) -> u8 {
+    n * 8 + 2
 }
 
 /// The port's counters of what must not happen on a session:
@@ -80,17 +95,19 @@ fn sessions_follow_their_networks_transports_in_the_map() {
         );
     };
     // What the network lists to move its sessions on that port, and
-    // what the map then says of the address; only InfiniBand has
-    // service levels.
+    // what the map then says of the address in traffic class `n`.
     let ib = verbs::any_class().fabric() == verbs::Fabric::Ib;
     let listed = if ib {
         Transports::TCP_IB
     } else {
         Transports::TCP_ROCE
     };
-    let moves = move |service_level: u8| match ib {
-        true => Rdma::Ib { service_level },
-        false => Rdma::Roce,
+    let moves = move |n: u8| match ib {
+        true => Rdma::Ib { service_level: n },
+        false => Rdma::Roce {
+            dscp: dscp_of(n),
+            priority: n,
+        },
     };
     let before = faults(&dev, port);
     let meta_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -210,8 +227,7 @@ fn sessions_follow_their_networks_transports_in_the_map() {
             // that began before, their callers call again, and the
             // sessions move, the client's to each node at least, both
             // ends in this process.
-            let level = |l: u8| if ib { l } else { 0 };
-            set_tx.send(fast(ip, listed, level(2))).unwrap();
+            set_tx.send(fast(ip, listed, 2)).unwrap();
             said("the network lists the fabric", Some(moves(2))).await;
             io(&cl, 2).await;
             // Nine sessions: the client's to each node, and each node's
@@ -238,18 +254,13 @@ fn sessions_follow_their_networks_transports_in_the_map() {
                 assert!(pong.is_ok(), "{when}: a session that never asked {pong:?}");
             };
             answers("as it began").await;
-            // Its service level changes: made again, in the new class.
-            let second = if ib {
-                set_tx.send(fast(ip, listed, 5)).unwrap();
-                said("the service level changed", Some(moves(5))).await;
-                io(&cl, 4).await;
-                let second = moved();
-                assert_eq!(second, first + 9);
-                answers("the service level changed").await;
-                second
-            } else {
-                first
-            };
+            // Its traffic class changes: made again, in the new class.
+            set_tx.send(fast(ip, listed, 5)).unwrap();
+            said("the traffic class changed", Some(moves(5))).await;
+            io(&cl, 4).await;
+            let second = moved();
+            assert_eq!(second, first + 9);
+            answers("the traffic class changed").await;
             let t = Instant::now();
             while verbs::sessions() != 18 {
                 assert!(t.elapsed().as_secs() < 10, "{} ends", verbs::sessions());

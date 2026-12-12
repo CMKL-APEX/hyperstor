@@ -135,7 +135,10 @@ impl ClusterMap {
                     && (n.contains(ip) || endpoint_on(name))
             })
             .map(|(_, n)| match n.transports.roce() {
-                true => Rdma::Roce,
+                true => Rdma::Roce {
+                    dscp: n.dscp,
+                    priority: n.priority,
+                },
                 false => Rdma::Ib {
                     service_level: n.service_level,
                 },
@@ -688,12 +691,19 @@ impl Transports {
 pub enum Rdma {
     /// InfiniBand queue pairs, sending with this service level.
     Ib { service_level: u8 },
-    /// RoCE v2 queue pairs.
-    Roce,
+    /// RoCE v2 queue pairs, sending with this DSCP value in this PFC
+    /// priority.
+    Roce { dscp: u8, priority: u8 },
 }
 
 /// The highest service level InfiniBand has.
 pub const MAX_SERVICE_LEVEL: u8 = 15;
+
+/// The highest DSCP value an IP packet carries.
+pub const MAX_DSCP: u8 = 63;
+
+/// The highest priority Ethernet has (802.1p), and with it PFC.
+pub const MAX_PRIORITY: u8 = 7;
 
 /// A network of the cluster file (26-networks.md §29.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -709,6 +719,12 @@ pub struct NetworkDef {
     /// Its traffic class on InfiniBand (D31): the service level its
     /// sessions' queue pairs send with.
     pub service_level: u8,
+    /// Its traffic class on RoCE (D31): the DSCP value its sessions'
+    /// queue pairs send with, in their packets' IP headers.
+    pub dscp: u8,
+    /// And the priority they send in: the one the fabric keeps
+    /// lossless for it with PFC.
+    pub priority: u8,
     /// `matches`' subnet, read once: a client asks [`NetworkDef::contains`]
     /// on every request (whether its session is encrypted, or moves).
     subnet: Option<(std::net::IpAddr, u8)>,
@@ -760,6 +776,8 @@ impl NetworkDef {
             matches,
             transports: Transports::TCP,
             service_level: 0,
+            dscp: 0,
+            priority: 0,
         })
     }
 
@@ -768,7 +786,8 @@ impl NetworkDef {
     /// (D31), as the cluster file and `SetNetwork` give them. A control
     /// network's sessions stay on TCP (D206), a service level is for a
     /// network that lists `ib`, and `roce` is for one matched by a
-    /// subnet: RoCE reaches a port by its IP address.
+    /// subnet: RoCE reaches a port by its IP address. Its class on RoCE
+    /// is given after ([`NetworkDef::in_class`]), and is none until then.
     pub fn carried_by(
         mut self,
         transports: &str,
@@ -790,6 +809,30 @@ impl NetworkDef {
             return Err("a service level is for a network whose transports list ib".into());
         }
         self.service_level = service_level as u8;
+        (self.dscp, self.priority) = (0, 0);
+        Ok(self)
+    }
+
+    /// The network with its traffic class on RoCE (D31), as the cluster
+    /// file and `SetNetwork` give it: the DSCP value and the PFC
+    /// priority of its sessions on queue pairs. Both are for a network
+    /// that lists `roce`.
+    pub fn in_class(mut self, dscp: u32, priority: u32) -> Result<NetworkDef, String> {
+        if dscp > u32::from(MAX_DSCP) {
+            return Err(format!("a DSCP value is 0 to {MAX_DSCP}, not {dscp}"));
+        }
+        if priority > u32::from(MAX_PRIORITY) {
+            return Err(format!(
+                "a PFC priority is 0 to {MAX_PRIORITY}, not {priority}"
+            ));
+        }
+        if (dscp != 0 || priority != 0) && !self.transports.roce() {
+            return Err(
+                "a DSCP value and a PFC priority are for a network whose transports list roce"
+                    .into(),
+            );
+        }
+        (self.dscp, self.priority) = (dscp as u8, priority as u8);
         Ok(self)
     }
 }
@@ -2371,8 +2414,8 @@ impl ClusterMap {
         // that is on.
         // 26: read-only volumes and buckets (D420), only while there are
         // any.
-        // 28: networks' transports other than TCP and their service
-        // levels (13-protocol.md §13.2, D31), only while a network lists
+        // 28: networks' transports other than TCP and their traffic
+        // classes (13-protocol.md §13.2, D31), only while a network lists
         // another.
         let format = if self
             .networks
@@ -2729,9 +2772,16 @@ impl ClusterMap {
             });
         }
         if format >= 28 {
-            // In the order of format 14's networks.
+            // In the order of format 14's networks: its transports and
+            // its service level, or on RoCE its priority and then its
+            // DSCP value. No build wrote `roce` in two bytes.
             for n in self.networks.values() {
-                e.u8(n.transports.0).u8(n.service_level);
+                e.u8(n.transports.0);
+                if n.transports.roce() {
+                    e.u8(n.priority).u8(n.dscp);
+                } else {
+                    e.u8(n.service_level);
+                }
             }
         }
         e.into_vec()
@@ -2950,6 +3000,8 @@ impl ClusterMap {
                         matches,
                         transports: Transports::TCP,
                         service_level: 0,
+                        dscp: 0,
+                        priority: 0,
                     },
                 );
             }
@@ -3106,6 +3158,23 @@ impl ClusterMap {
                     value: c as u64,
                 })?;
                 let level = d.u8()?;
+                if n.transports.roce() {
+                    let dscp = d.u8()?;
+                    if level > MAX_PRIORITY {
+                        return Err(DecodeError::Invalid {
+                            field: "network PFC priority",
+                            value: level as u64,
+                        });
+                    }
+                    if dscp > MAX_DSCP {
+                        return Err(DecodeError::Invalid {
+                            field: "network DSCP",
+                            value: dscp as u64,
+                        });
+                    }
+                    (n.priority, n.dscp) = (level, dscp);
+                    continue;
+                }
                 if level > MAX_SERVICE_LEVEL || (level != 0 && !n.transports.ib()) {
                     return Err(DecodeError::Invalid {
                         field: "network service level",
@@ -3229,18 +3298,27 @@ pub fn parse_cluster(text: &str) -> Result<ClusterMap, String> {
                 let devices: Vec<(u32, SocketAddr)> = ids.into_iter().zip(addrs).collect();
                 map.add_node_ids(node, &devices, num(w[3])? as u32);
             }
-            // network NAME control|data|both [trusted] [transports tcp[,ib]]
-            //   [service-level N] subnet CIDR | ib PREFIX
+            // network NAME control|data|both [trusted]
+            //   [transports tcp[,ib|,roce]] [service-level N] [dscp N]
+            //   [pfc-priority N] subnet CIDR | ib PREFIX
             "network" if w.len() >= 5 => {
                 let trusted = w[3] == "trusted";
                 let mut at = 3 + usize::from(trusted);
                 let (mut transports, mut level) = ("tcp", 0);
+                let (mut dscp, mut priority) = (0, 0);
                 while at + 1 < w.len() {
                     match w[at] {
                         "transports" => transports = w[at + 1],
                         "service-level" => {
                             level = u32::try_from(num(w[at + 1])?)
                                 .map_err(|_| bad("bad service level"))?;
+                        }
+                        "dscp" => {
+                            dscp = u32::try_from(num(w[at + 1])?).map_err(|_| bad("bad DSCP"))?;
+                        }
+                        "pfc-priority" => {
+                            priority = u32::try_from(num(w[at + 1])?)
+                                .map_err(|_| bad("bad PFC priority"))?;
                         }
                         _ => break,
                     }
@@ -3249,6 +3327,7 @@ pub fn parse_cluster(text: &str) -> Result<ClusterMap, String> {
                 let rest = w[at..].join(" ");
                 let def = NetworkDef::parse(w[2], trusted, &rest)
                     .and_then(|d| d.carried_by(transports, level))
+                    .and_then(|d| d.in_class(dscp, priority))
                     .map_err(|e| bad(&e))?;
                 if map.networks.contains_key(w[1]) {
                     return Err(bad("network given twice"));
@@ -3545,9 +3624,9 @@ pool 1 v replicated size 2 min 1 pgs 8
         assert_eq!(ClusterMap::decode(&b).unwrap(), back);
         // A map that says what no build writes is refused: both
         // fabrics on a network, a transport without TCP, a level
-        // InfiniBand doesn't have, a level on a network without `ib`
-        // (one that lists none, and `ib` become `roce`). Two bytes a
-        // network, by name: `fast`, `ib`, `mgmt`.
+        // InfiniBand doesn't have, a level on a network that lists
+        // `tcp` alone, and `ib` become `roce`, whose record is a byte
+        // longer. Two bytes a network, by name: `fast`, `ib`, `mgmt`.
         let mut b = m.encode();
         let n = b.len();
         for (at, value) in [(n - 4, 7), (n - 2, 2), (n - 3, 16), (n - 1, 1), (n - 4, 3)] {
@@ -3570,8 +3649,12 @@ pool 1 v replicated size 2 min 1 pgs 8
         assert_eq!(eth.transports, Transports::TCP_ROCE);
         assert!(eth.transports.roce() && !eth.transports.ib());
         assert_eq!((eth.transports.names(), eth.service_level), ("tcp,roce", 0));
-        assert_eq!(m.rdma(ip("198.51.100.7")), Some(Rdma::Roce));
-        assert_eq!(m.rdma(ip("::ffff:198.51.100.7")), Some(Rdma::Roce));
+        let roce = Some(Rdma::Roce {
+            dscp: 0,
+            priority: 0,
+        });
+        assert_eq!(m.rdma(ip("198.51.100.7")), roce);
+        assert_eq!(m.rdma(ip("::ffff:198.51.100.7")), roce);
         assert_eq!(m.rdma(ip("192.0.2.10")), None);
         assert_eq!(m.rdma(ip("203.0.113.10")), None);
         let b = m.encode();
@@ -3587,6 +3670,78 @@ pool 1 v replicated size 2 min 1 pgs 8
         let b = back.encode();
         assert!(u32::from_le_bytes(b[..4].try_into().unwrap()) < 28);
         assert_eq!(ClusterMap::decode(&b).unwrap(), back);
+    }
+
+    /// A RoCE network's traffic class (D31): the DSCP value and the PFC
+    /// priority its sessions' queue pairs send with come from the
+    /// cluster file and `SetNetwork`, are what the map says of its
+    /// addresses, travel in format 28 after its transports, and go when
+    /// it stops listing `roce`. Values a packet can't carry, and either
+    /// on a network that doesn't list `roce`, are refused.
+    #[test]
+    fn a_roce_networks_dscp_and_pfc_priority_are_its_sessions_class() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let file = format!(
+            "{FILE}network eth both transports tcp,roce dscp 26 pfc-priority 3 subnet 198.51.100.0/24\n"
+        );
+        let m = parse_cluster(&file).unwrap();
+        let eth = &m.networks["eth"];
+        assert_eq!((eth.dscp, eth.priority, eth.service_level), (26, 3, 0));
+        let class = |dscp, priority| Some(Rdma::Roce { dscp, priority });
+        assert_eq!(m.rdma(ip("198.51.100.7")), class(26, 3));
+        assert_eq!(m.rdma(ip("192.0.2.10")), None);
+        // Format 28: `eth` is the first network by name, before `ib`
+        // and `mgmt` of two bytes each: its transports, its priority,
+        // its DSCP value.
+        let mut b = m.encode();
+        let n = b.len();
+        assert_eq!(u32::from_le_bytes(b[..4].try_into().unwrap()), 28);
+        assert_eq!(b[n - 7..n - 4], [Transports::TCP_ROCE.0, 3, 26]);
+        assert_eq!(ClusterMap::decode(&b).unwrap(), m);
+        for (at, value) in [(n - 6, 8), (n - 5, 64)] {
+            let was = std::mem::replace(&mut b[at], value);
+            assert!(ClusterMap::decode(&b).is_err(), "byte {at} as {value}");
+            b[at] = was;
+        }
+        // Another class is another say; `tcp` alone again has none.
+        let mut other = m.clone();
+        let cs1 = eth.clone().in_class(8, 1).unwrap();
+        assert!(other.set_network("eth", Some(cs1)).unwrap());
+        assert_eq!(other.rdma(ip("198.51.100.7")), class(8, 1));
+        assert_eq!(ClusterMap::decode(&other.encode()).unwrap(), other);
+        let tcp = eth.clone().carried_by("tcp", 0).unwrap();
+        assert_eq!((tcp.dscp, tcp.priority), (0, 0));
+        assert!(other.set_network("eth", Some(tcp)).unwrap());
+        assert!(u32::from_le_bytes(other.encode()[..4].try_into().unwrap()) < 28);
+        // What is refused.
+        let net = |t: &str| {
+            NetworkDef::parse("data", false, "subnet 192.0.2.0/24")
+                .unwrap()
+                .carried_by(t, 0)
+                .unwrap()
+        };
+        assert!(net("tcp,roce").in_class(63, 7).is_ok());
+        assert!(net("tcp,roce").in_class(0, 5).is_ok());
+        assert_eq!(net("tcp").in_class(0, 0).unwrap(), net("tcp"));
+        let bad = |t: &str, dscp, priority| net(t).in_class(dscp, priority).unwrap_err();
+        assert!(bad("tcp,roce", 64, 0).contains("0 to 63"));
+        assert!(bad("tcp,roce", 0, 8).contains("0 to 7"));
+        assert!(bad("tcp,ib", 26, 0).contains("list roce"));
+        assert!(bad("tcp", 0, 3).contains("list roce"));
+        let file = |extra: &str| parse_cluster(&format!("{FILE}{extra}\n")).unwrap_err();
+        assert!(file("network x data dscp 26 subnet 192.0.2.0/24").contains("list roce"));
+        assert!(
+            file("network x data transports tcp,ib pfc-priority 3 subnet 192.0.2.0/24")
+                .contains("list roce")
+        );
+        assert!(
+            file("network x data transports tcp,roce dscp 99999999999 subnet 192.0.2.0/24")
+                .contains("bad DSCP")
+        );
+        assert!(
+            file("network x data transports tcp,roce pfc-priority 99999999999 subnet 192.0.2.0/24")
+                .contains("bad PFC priority")
+        );
     }
 
     #[test]

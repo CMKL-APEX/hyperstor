@@ -155,7 +155,9 @@ impl Rig {
 /// address there: `ib` on an InfiniBand port, `roce` on an Ethernet one.
 pub fn moving() -> (Transports, Rdma) {
     match hyperstor_rpc::verbs::any_class() {
-        hyperstor_rpc::verbs::Class::Roce => (Transports::TCP_ROCE, Rdma::Roce),
+        hyperstor_rpc::verbs::Class::Roce { dscp, priority } => {
+            (Transports::TCP_ROCE, Rdma::Roce { dscp, priority })
+        }
         _ => (Transports::TCP_IB, Rdma::Ib { service_level: 0 }),
     }
 }

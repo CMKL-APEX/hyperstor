@@ -330,12 +330,13 @@ pub fn plaintext_from_before(map: &ClusterMap, addr: std::net::SocketAddr, c: &C
 
 /// The class of a session to or from `ip` where `map` lets it move to
 /// RDMA (13-protocol.md §13.2; [`ClusterMap::rdma`]): its network's
-/// fabric, and on InfiniBand its service level (D31). None where it
+/// fabric, and its traffic class there (D31): on InfiniBand its
+/// service level, on RoCE its DSCP value and priority. None where it
 /// stays on TCP.
 pub fn rdma_class(map: &ClusterMap, ip: std::net::IpAddr) -> Option<rpc::verbs::Class> {
     map.rdma(ip).map(|to| match to {
         hyperstor_map::Rdma::Ib { service_level } => rpc::verbs::Class::Ib { service_level },
-        hyperstor_map::Rdma::Roce => rpc::verbs::Class::Roce,
+        hyperstor_map::Rdma::Roce { dscp, priority } => rpc::verbs::Class::Roce { dscp, priority },
     })
 }
 

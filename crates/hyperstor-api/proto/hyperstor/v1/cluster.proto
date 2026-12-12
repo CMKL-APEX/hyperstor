@@ -1076,6 +1076,13 @@ message Network {
   // in a request: the network's level as it is, 0 for a new one or one
   // whose transports become "tcp".
   optional uint32 service_level = 6 [json_name = "service_level"];
+  // Its traffic class on RoCE (D31): the DSCP value, 0 to 63, its
+  // sessions' queue pairs send with, and the PFC priority, 0 to 7, they
+  // send in. Only with "roce" in transports. Absent in a request: as
+  // the network has them, 0 for a new one or one whose transports stop
+  // listing "roce".
+  optional uint32 dscp = 7;
+  optional uint32 pfc_priority = 8 [json_name = "pfc_priority"];
 }
 
 message SetEndpointsRequest {

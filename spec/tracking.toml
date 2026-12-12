@@ -1123,10 +1123,12 @@ tests = [
 
 [[milestone.item]]
 what = "A traffic class per network set on every queue pair: DSCP and PFC priority on RoCE, a service level on InfiniBand"
-spec = ["13-protocol.md §13.2", "D31", "I526"]
+spec = ["13-protocol.md §13.2", "D31", "I526", "I567"]
 status = "partial"
 tests = [
     "hyperstor_rpc::transport::tests::a_sessions_queue_pairs_carry_its_networks_service_level",
+    "hyperstor_rpc::transport::tests::a_roce_sessions_queue_pairs_carry_its_networks_dscp_and_priority",
+    "hyperstor_map::network_tests::a_roce_networks_dscp_and_pfc_priority_are_its_sessions_class",
 ]
 
 [[milestone.item]]

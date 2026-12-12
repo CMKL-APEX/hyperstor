@@ -204,10 +204,13 @@ A data network on Ethernet can carry them by RDMA too, on RoCE v2:
 - Sessions that stay encrypted, changes on a running cluster, the
   counters and the payload region are as on InfiniBand. There is no
   service level.
-- Storage has no traffic class of its own yet: no DSCP value or PFC
-  priority is set, so its packets leave in the port's default class. On
-  a fabric that keeps RoCE lossless by priority flow control, they are
-  in the lossless priority only if unmarked traffic is.
+- `--dscp N` (0 to 63) and `--pfc-priority N` (0 to 7) put storage in a
+  traffic class of its own: every packet of its queue pairs carries the
+  DSCP value and is sent in that priority (`dscp N pfc-priority N` on
+  the `network` line). Use the ones the fabric keeps lossless for
+  storage, by priority flow control or ECN, and set both: a port takes
+  a packet's priority from one or the other, by its trust setting.
+  Both are 0 unless set, which is the port's default class.
 - Give both ends' ports the same MTU: each end sends packets as large
   as its own port takes.
 - So far this has run on the kernel's RoCE in software (`rdma_rxe`)

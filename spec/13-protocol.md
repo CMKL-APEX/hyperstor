@@ -69,8 +69,9 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   control traffic stays on TCP (D206). A caller asks, and a storage
   node agrees, only where the map lists `ib` or `roce` for the network
   of the address the caller dialled (§13.2; 26-networks.md §29.3, I525,
-  I566); on InfiniBand the queue pairs then send at that network's
-  service level (D31, I526).
+  I566); the queue pairs then send in that network's traffic class
+  (D31): its service level on InfiniBand (I526), its DSCP value and
+  PFC priority on RoCE (I567).
 - **Large payloads on a moved session** (version 15, D13, I524). Between
   peers of version 15 a chunk's first eight bytes also say how many of
   the peer's named buffers this end has read, and, in a frame's first

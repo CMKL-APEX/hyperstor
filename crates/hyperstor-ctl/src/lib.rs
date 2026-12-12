@@ -824,17 +824,23 @@ pub fn ports_text(r: &pb::ListPortsResponse) -> String {
 /// §29.3, D284).
 pub fn networks_text(nets: &[pb::Network]) -> String {
     let mut o = format!(
-        "{:<16} {:<8} {:<8} {:<11} {:<3} {}\n",
-        "NETWORK", "KIND", "TRUSTED", "TRANSPORTS", "SL", "MATCH"
+        "{:<16} {:<8} {:<8} {:<11} {:<3} {:<4} {:<3} {}\n",
+        "NETWORK", "KIND", "TRUSTED", "TRANSPORTS", "SL", "DSCP", "PFC", "MATCH"
     );
     for n in nets {
-        // A service level is a network's on InfiniBand (D31).
+        // A network's traffic class (D31): a service level on
+        // InfiniBand, a DSCP value and a PFC priority on RoCE.
         let transports = n.transports.as_deref().filter(|t| !t.is_empty());
         let transports = transports.unwrap_or("tcp");
         let ib = transports.split(',').any(|t| t == "ib");
+        let roce = transports.split(',').any(|t| t == "roce");
+        let on_roce = |v: Option<u32>| match roce {
+            true => v.unwrap_or(0).to_string(),
+            false => "-".into(),
+        };
         let _ = writeln!(
             o,
-            "{:<16} {:<8} {:<8} {:<11} {:<3} {}",
+            "{:<16} {:<8} {:<8} {:<11} {:<3} {:<4} {:<3} {}",
             n.name,
             n.kind,
             if n.trusted { "yes" } else { "no" },
@@ -844,6 +850,8 @@ pub fn networks_text(nets: &[pb::Network]) -> String {
             } else {
                 "-".into()
             },
+            on_roce(n.dscp),
+            on_roce(n.pfc_priority),
             n.matches
         );
     }

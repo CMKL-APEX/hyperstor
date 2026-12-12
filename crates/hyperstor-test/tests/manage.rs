@@ -647,7 +647,7 @@ fn a_running_cluster_takes_a_network_and_its_node_serves_endpoints_on_it() {
         assert!(r.has("network fast set"), "{}", r.out);
         let list = c.ctl(&["network", "list"]).ok();
         assert!(
-            list.has("TRANSPORTS") && list.has(" tcp,ib      3   subnet 127.0.0.2/32"),
+            list.has("TRANSPORTS") && list.has(" tcp,ib      3   -    -   subnet 127.0.0.2/32"),
             "{}",
             list.out
         );
@@ -659,6 +659,12 @@ fn a_running_cluster_takes_a_network_and_its_node_serves_endpoints_on_it() {
                 "list ib",
             ),
             (&["--transports", "tcp", "--service-level", "3"], "list ib"),
+            (&["--transports", "tcp,ib", "--dscp", "26"], "list roce"),
+            (&["--transports", "tcp,roce", "--dscp", "64"], "0 to 63"),
+            (
+                &["--transports", "tcp,roce", "--pfc-priority", "8"],
+                "0 to 7",
+            ),
             (
                 &["--transports", "tcp,ib", "--service-level", "16"],
                 "0 to 15",
@@ -672,14 +678,32 @@ fn a_running_cluster_takes_a_network_and_its_node_serves_endpoints_on_it() {
         set(&["--trusted"]).ok();
         let list = c.ctl(&["network", "list"]).ok();
         assert!(
-            list.has(" yes      tcp,ib      3   subnet 127.0.0.2/32"),
+            list.has(" yes      tcp,ib      3   -    -   subnet 127.0.0.2/32"),
+            "{}",
+            list.out
+        );
+        // On RoCE its DSCP value and its PFC priority are set, shown
+        // and kept the same way.
+        set(&[
+            "--transports",
+            "tcp,roce",
+            "--dscp",
+            "26",
+            "--pfc-priority",
+            "3",
+        ])
+        .ok();
+        set(&["--trusted"]).ok();
+        let list = c.ctl(&["network", "list"]).ok();
+        assert!(
+            list.has(" yes      tcp,roce    -   26   3   subnet 127.0.0.2/32"),
             "{}",
             list.out
         );
         set(&["--transports", "tcp"]).ok();
         let list = c.ctl(&["network", "list"]).ok();
         assert!(
-            list.has(" no       tcp         -   subnet 127.0.0.2/32"),
+            list.has(" no       tcp         -   -    -   subnet 127.0.0.2/32"),
             "{}",
             list.out
         );

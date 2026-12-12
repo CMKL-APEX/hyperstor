@@ -83,9 +83,11 @@
 //!
 //! **Which sessions move** is the map's say (26-networks.md §29.3): those
 //! on a network whose transports list `ib` or `roce`, as whoever opens
-//! or answers one tells [`prepare`] with the network's [`Class`]. On
-//! InfiniBand the queue pair then sends with the class's service level
-//! (D31).
+//! or answers one tells [`prepare`] with the network's [`Class`]. The
+//! queue pair then sends in that class (D31): on InfiniBand with its
+//! service level; on RoCE with its DSCP value in every packet's IP
+//! header, in its priority (the address vector's traffic class and
+//! service level, which is where a ConnectX takes both from).
 //!
 //! **The two fabrics.** A queue pair is the same on both; how it
 //! reaches its peer differs. On InfiniBand, by the LID the subnet
@@ -116,8 +118,7 @@
 //! still lands in the caller's bulk buffers and is copied out.
 //! [`in_place`] and [`copied`] count the pieces each way.
 //!
-//! **Not yet:** a traffic class on RoCE (DSCP and a PFC priority, D31),
-//! and answers landing where their reader wants them.
+//! **Not yet:** answers landing where their reader wants them.
 
 pub mod sys;
 
@@ -409,13 +410,14 @@ impl Fabric {
 
 /// A session's traffic class on its network (D31; 26-networks.md §29.3),
 /// and with it the fabric the network is on: on InfiniBand, the service
-/// level its queue pair's packets carry; on RoCE, none yet. The map
-/// names it for the networks that list `ib` or `roce`, and whoever opens
-/// or answers a session there hands it to [`prepare`].
+/// level its queue pair's packets carry; on RoCE, their DSCP value and
+/// the priority they are sent in. The map names it for the networks
+/// that list `ib` or `roce`, and whoever opens or answers a session
+/// there hands it to [`prepare`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
     Ib { service_level: u8 },
-    Roce,
+    Roce { dscp: u8, priority: u8 },
 }
 
 impl Default for Class {
@@ -430,20 +432,37 @@ impl Class {
     pub fn on(fabric: Fabric) -> Class {
         match fabric {
             Fabric::Ib => Class::default(),
-            Fabric::Roce => Class::Roce,
+            Fabric::Roce => Class::Roce {
+                dscp: 0,
+                priority: 0,
+            },
         }
     }
 
     pub fn fabric(self) -> Fabric {
         match self {
             Class::Ib { .. } => Fabric::Ib,
-            Class::Roce => Fabric::Roce,
+            Class::Roce { .. } => Fabric::Roce,
+        }
+    }
+
+    /// Whether a packet can carry it.
+    fn fits(self) -> bool {
+        match self {
+            Class::Ib { service_level } => service_level <= MAX_SERVICE_LEVEL,
+            Class::Roce { dscp, priority } => dscp <= MAX_DSCP && priority <= MAX_PRIORITY,
         }
     }
 }
 
 /// The highest service level InfiniBand has.
 pub const MAX_SERVICE_LEVEL: u8 = 15;
+
+/// The highest DSCP value an IP packet carries.
+pub const MAX_DSCP: u8 = 63;
+
+/// The highest priority Ethernet has.
+pub const MAX_PRIORITY: u8 = 7;
 
 /// The routers a RoCE packet may cross: what IP sets out with.
 const HOP_LIMIT: u8 = 64;
@@ -2588,7 +2607,8 @@ pub struct Verbs(Rc<Inner>);
 /// are of [`BULK_VERSION`]. `class`: the session's on its network.
 ///
 /// None where the session stays on TCP: RDMA isn't [`enabled`], the
-/// class names a service level InfiniBand doesn't have, the address
+/// class names a service level InfiniBand doesn't have (or a DSCP
+/// value or a priority a packet can't carry), the address
 /// isn't on a port of the class's fabric that is up (on RoCE, one with
 /// a RoCE v2 GID for the address), the host has no rdma-core, the
 /// device lets a queue pair have fewer reads outstanding than both
@@ -2600,8 +2620,7 @@ pub fn prepare(
     bulk: bool,
     class: Class,
 ) -> Option<(Pending, Params)> {
-    let beyond = matches!(class, Class::Ib { service_level } if service_level > MAX_SERVICE_LEVEL);
-    if !enabled() || beyond {
+    if !enabled() || !class.fits() {
         return None;
     }
     let (name, port, found) = match FORCED.with(|f| f.borrow().clone()) {
@@ -2748,7 +2767,7 @@ pub fn connect(p: Pending, peer: &Params) -> Result<Verbs, RpcError> {
     if (peer.chunk as usize) < MIN_CHUNK || peer.window == 0 {
         return Err(protocol("the peer takes no chunk a frame could start in"));
     }
-    if s.class == Class::Roce && peer.gid == 0 {
+    if s.class.fabric() == Fabric::Roce && peer.gid == 0 {
         return Err(protocol("the peer named no GID to reach it by"));
     }
     s.chunk.set((peer.chunk as usize).min(CHUNK));
@@ -2769,7 +2788,7 @@ pub fn connect(p: Pending, peer: &Params) -> Result<Verbs, RpcError> {
             // sends on the queue pair carries it, acknowledgements too.
             a.ah_attr.sl = service_level;
         }
-        Class::Roce => {
+        Class::Roce { dscp, priority } => {
             // By the GID the peer told, from the one this end told it
             // (the module's note).
             a.ah_attr.is_global = 1;
@@ -2778,6 +2797,13 @@ pub fn connect(p: Pending, peer: &Params) -> Result<Verbs, RpcError> {
             };
             a.ah_attr.grh.sgid_index = s.sgid;
             a.ah_attr.grh.hop_limit = HOP_LIMIT;
+            // The network's traffic class (D31), on every packet this
+            // end sends: the DSCP value is the upper six bits of the IP
+            // header's traffic class (the lower two are the fabric's,
+            // for congestion), and the priority goes where InfiniBand
+            // has its service level.
+            a.ah_attr.grh.traffic_class = dscp << 2;
+            a.ah_attr.sl = priority;
         }
     }
     a.ah_attr.port_num = s.dev.port;
@@ -3386,8 +3412,22 @@ pub(crate) mod probe {
             )
         }
 
+        /// The IP traffic class (the DSCP value and two bits below it)
+        /// the device says this end's queue pair sends with.
+        pub(crate) fn traffic_class(&self) -> u8 {
+            let s = &self.0;
+            // SAFETY: zeroes are valid attribute structures to fill in.
+            let (mut a, mut init): (sys::ibv_qp_attr, sys::ibv_qp_init_attr) =
+                unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+            // SAFETY: the session's live queue pair and two structures
+            // of the library's layout, which it fills.
+            let r = unsafe { (s.dev.lib.query_qp)(s.qp, &mut a, sys::IBV_QP_AV, &mut init) };
+            assert_eq!(r, 0, "ibv_query_qp");
+            a.ah_attr.grh.traffic_class
+        }
+
         /// The service level the device says this end's queue pair
-        /// sends with.
+        /// sends with: on RoCE, its priority.
         pub(crate) fn service_level(&self) -> u8 {
             let s = &self.0;
             // SAFETY: zeroes are valid attribute structures to fill in.

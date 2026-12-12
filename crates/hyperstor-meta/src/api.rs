@@ -1175,6 +1175,8 @@ pub fn status(
                 matches: n.matches.clone(),
                 transports: Some(n.transports.names().into()),
                 service_level: Some(u32::from(n.service_level)),
+                dscp: Some(u32::from(n.dscp)),
+                pfc_priority: Some(u32::from(n.priority)),
                 ..Default::default()
             })
             .collect(),
@@ -2172,7 +2174,7 @@ impl ClusterService for Api {
         let name = net.map(|n| n.name.to_string()).unwrap_or_default();
         let target = match net {
             Some(n) if !req.remove => format!(
-                "network {name} {}{}{}{} {}",
+                "network {name} {}{}{}{}{}{} {}",
                 n.kind,
                 if n.trusted { " trusted" } else { "" },
                 n.transports
@@ -2181,6 +2183,10 @@ impl ClusterService for Api {
                     .unwrap_or_default(),
                 n.service_level
                     .map(|l| format!(" service-level {l}"))
+                    .unwrap_or_default(),
+                n.dscp.map(|d| format!(" dscp {d}")).unwrap_or_default(),
+                n.pfc_priority
+                    .map(|p| format!(" pfc-priority {p}"))
                     .unwrap_or_default(),
                 n.matches
             ),
@@ -2207,6 +2213,8 @@ impl ClusterService for Api {
                 crate::Carriage {
                     transports: n.transports.filter(|t| !t.is_empty()).map(str::to_string),
                     service_level: n.service_level,
+                    dscp: n.dscp,
+                    priority: n.pfc_priority,
                 },
             ),
             _ => (None, crate::Carriage::default()),

@@ -115,7 +115,7 @@ data and keeps its match:
 | `trusted` | D25: plaintext after the handshake, or TLS throughout |
 | `transports` | `tcp`, `roce`, `ib` (13-protocol.md §13.2). `tcp` always: every session starts on it. `ib` or `roce`, not both: a network is on one fabric. `roce` only on a network matched by a subnet (I525, I566) |
 | `match` | how a port is recognised as on it: a subnet, or an InfiniBand subnet prefix |
-| `traffic_class` | DSCP and PFC priority on RoCE, service level on InfiniBand (D31). So far the service level, 0 to 15, of a network that lists `ib` (I526); nothing on RoCE yet (I566) |
+| `traffic_class` | DSCP and PFC priority on RoCE, service level on InfiniBand (D31). So far one class a network: the service level, 0 to 15, of one that lists `ib` (I526); the DSCP value, 0 to 63, and the PFC priority, 0 to 7, of one that lists `roce` (I567) |
 
 A **fabric** is what two ports must share to reach each other directly:
 the same InfiniBand subnet prefix and subnet manager, or the same IP
