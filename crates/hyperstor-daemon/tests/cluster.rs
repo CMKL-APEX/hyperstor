@@ -14666,6 +14666,201 @@ fn hsfs_file_data_is_striped_and_read_back() {
     });
 }
 
+/// H2c part 3: files opened through two mounts on two hosts, read and
+/// written straight to storage nodes, sizes committed by `fsync`, and
+/// truncates through either, at random against a model. A writer behind
+/// another's truncate learns the new data version and writes again; a
+/// write past the mark raises it. Then a file unlinked while open goes at
+/// its last close, its data with it, and its inode.
+#[test]
+fn hsfs_mounts_read_and_write_files_through_their_sessions() {
+    use hyperstor_fsmeta::client::Mount;
+    use hyperstor_fsmeta::data::FileData;
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::wire::{Answer, Op};
+    use hyperstor_fsmeta::{Creds, Errno, Fs, ROOT, SetAttr};
+    use hyperstor_kv::Store;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+    const STORE: u64 = 24;
+    const FS: u128 = 0xf4;
+    const FAR: u64 = 1 << 36;
+    const SPAN: u64 = 12 << 20;
+    let c = Cluster::start(4, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    let mut o = Options::new("fs-io", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+    o.store = STORE;
+    o.ttl = Duration::from_secs(30);
+    o.heartbeat = Duration::from_millis(200);
+    o.sweep = Duration::from_millis(300);
+    std::thread::spawn(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            let fs = Fs::make(&s, &hsfs_info(FS, "io"), POOL, &Creds::root(), 0o777)
+                .await
+                .unwrap();
+            let _server = Server::start(o).unwrap();
+            let host = async |name: &str| {
+                let cl = Client::connect(meta, 6).await.unwrap();
+                cl.set_host(name);
+                let until = Instant::now() + Duration::from_secs(20);
+                while cl.map().fsmeta.is_empty() {
+                    assert!(Instant::now() < until);
+                    hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+                    cl.refresh_map().await.unwrap();
+                }
+                Rc::new(Mount::mount(cl, FS, false).await.unwrap())
+            };
+            let mounts = [host("host-1").await, host("host-2").await];
+            let user = Creds::user(1000, 1000);
+            let Ok(Answer::Entry(ino, _)) = mounts[0]
+                .call(
+                    &user,
+                    Op::Create {
+                        parent: ROOT,
+                        name: b"f".to_vec(),
+                        perm: 0o644,
+                    },
+                )
+                .await
+            else {
+                panic!("create");
+            };
+            let files = [
+                mounts[0].open(&user, ino, true, true).await.unwrap(),
+                mounts[1].open(&user, ino, true, true).await.unwrap(),
+            ];
+            let mut rng = SmallRng::seed_from_u64(0x10);
+            // The file: its bytes from 0 and from FAR (zeros past each),
+            // and its committed size.
+            let (mut near, mut far, mut size) = (Vec::<u8>::new(), Vec::<u8>::new(), 0u64);
+            let put = |v: &mut Vec<u8>, off: u64, data: &[u8]| {
+                let end = off as usize + data.len();
+                if v.len() < end {
+                    v.resize(end, 0);
+                }
+                v[off as usize..end].copy_from_slice(data);
+            };
+            let expect = |v: &[u8], base: u64, size: u64, off: u64, len: u64| {
+                let end = (off + len).min(size).max(off);
+                (off..end)
+                    .map(|i| v.get((i - base) as usize).copied().unwrap_or(0))
+                    .collect::<Vec<u8>>()
+            };
+            let (mut truncates, mut far_writes, mut reads) = (0, 0, 0);
+            for step in 0..150u64 {
+                let f = &files[rng.random_range(0..2)];
+                match rng.random_range(0..10) {
+                    0..4 => {
+                        let off = rng.random_range(0..SPAN);
+                        let len = rng.random_range(1..=200_000u64);
+                        let data = pattern(step, len as usize);
+                        f.write(off, &data).await.unwrap();
+                        put(&mut near, off, &data);
+                        size = size.max(off + len);
+                        f.sync().await.unwrap();
+                    }
+                    4 => {
+                        // In the second segment: past the mark at first.
+                        let off = rng.random_range(0..100_000u64);
+                        let data = pattern(step, 5000);
+                        f.write(FAR + off, &data).await.unwrap();
+                        put(&mut far, off, &data);
+                        size = size.max(FAR + off + 5000);
+                        f.sync().await.unwrap();
+                        far_writes += 1;
+                    }
+                    5 => {
+                        let to = rng.random_range(0..SPAN);
+                        let set = SetAttr {
+                            size: Some(to),
+                            ..Default::default()
+                        };
+                        let m = &mounts[rng.random_range(0..2)];
+                        let Ok(Answer::Attr(a)) = m.call(&user, Op::Setattr { ino, set }).await
+                        else {
+                            panic!("truncate");
+                        };
+                        assert_eq!(a.size, to);
+                        near.truncate(to.min(near.len() as u64) as usize);
+                        far.clear();
+                        size = to;
+                        truncates += 1;
+                    }
+                    _ => {
+                        // Each open learns the committed size, then reads.
+                        f.sync().await.unwrap();
+                        assert_eq!(f.size(), size, "step {step}");
+                        let (base, v) = if rng.random_range(0..4) == 0 {
+                            (FAR, &far)
+                        } else {
+                            (0, &near)
+                        };
+                        let off = base + rng.random_range(0..SPAN);
+                        let len = rng.random_range(1..=300_000u64);
+                        let got = f.read(off, len).await.unwrap();
+                        assert!(
+                            got == expect(v, base, size, off, len),
+                            "step {step}: {off}+{len} of {size}"
+                        );
+                        reads += 1;
+                    }
+                }
+            }
+            assert!(
+                truncates > 3 && far_writes > 3 && reads > 30,
+                "{truncates} {far_writes} {reads}"
+            );
+
+            // Unlinked while open: kept until the last close, then its
+            // data and inode go.
+            let Ok(Answer::Done) = mounts[0]
+                .call(
+                    &user,
+                    Op::Unlink {
+                        parent: ROOT,
+                        name: b"f".to_vec(),
+                    },
+                )
+                .await
+            else {
+                panic!("unlink");
+            };
+            files[0].close().await.unwrap();
+            assert!(fs.getattr(ino).await.is_ok(), "still open on host-2");
+            let a = files[1].close().await.unwrap();
+            assert_eq!(a.nlink, 0);
+            assert_eq!(
+                fs.getattr(ino).await,
+                Err(hyperstor_fsmeta::FsError::Errno(Errno::NoEnt))
+            );
+            assert!(fs.cuts(10).await.unwrap().is_empty());
+            assert!(fs.orphans(10).await.unwrap().is_empty());
+            let left = FileData::new(FS, ino, &a.layout.unwrap()).unwrap();
+            let cl = mounts[0].client();
+            assert!(
+                left.read(cl, 0, SPAN)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+            assert!(
+                left.read(cl, FAR, 200_000)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+        });
+    })
+    .join()
+    .unwrap();
+}
+
 /// D483 through a metadata server: a writer raises the file's mark
 /// before writing in a later segment; a truncate answers once writes
 /// under the older data version are refused and the chunks past the new

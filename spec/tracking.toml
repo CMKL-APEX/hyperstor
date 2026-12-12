@@ -1443,7 +1443,8 @@ tests = [
 what = "hsfs H2c, part 2: data versions at primaries: a high-water mark in the inode, fences per PG of each segment a truncate, deallocate or reclaim cuts, writes carrying their data version (G65)"
 spec = ["29-hsfs.md §32.5", "D365", "D483", "I551"]
 status = "partial"
-# Reclaim's fences (from 0) come with deleted files' chunks, in part 3.
+# Deallocating a range (punching a hole) waits for fallocate, not yet an operation; reclaim's
+# fences are part 3's.
 # Also shown by hyperstor_placement::tests::file_chunks_go_round_robin_over_their_stripe_group_and_split_in_two,
 # hyperstor_proto::tests::frames_round_trip, hyperstor_fsmeta::attr::tests::records_round_trip
 # and hyperstor_fsmeta::wire::tests::requests_round_trip (fences' names, the messages, the inode's
@@ -1455,8 +1456,11 @@ tests = [
 
 [[milestone.item]]
 what = "hsfs H2c, part 3: mounts reading and writing files through their sessions, sizes committed at close, deleted files' chunks reclaimed"
-spec = ["29-hsfs.md §32.4", "00-filesystem.md F5", "00-filesystem.md F11"]
-status = "planned"
+spec = ["29-hsfs.md §32.4", "00-filesystem.md F5", "00-filesystem.md F11", "D483", "I552"]
+status = "done"
+tests = [
+    "cluster::hsfs_mounts_read_and_write_files_through_their_sessions",
+]
 
 [[milestone]]
 id = "HS15"

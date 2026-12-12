@@ -229,6 +229,11 @@ impl Mount {
         &self.info
     }
 
+    /// The cluster client its calls and its files' data go through.
+    pub fn client(&self) -> &Rc<Client> {
+        &self.client
+    }
+
     /// The root's attributes at mount.
     pub fn root(&self) -> &Attr {
         &self.root

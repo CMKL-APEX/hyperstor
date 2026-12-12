@@ -196,6 +196,18 @@ file: a truncate, an open, a getattr or a mark behind a pending cut
 finishes it first, and a sweep finishes those whose fences failed. A
 write never lands in a cut range, and a later extend reads zeros.
 
+**Files through a mount (I552).** A mount opens a file as a row of its
+session and reads and writes its data straight to storage nodes
+(`hyperstor_fsmeta::file::OpenFile`). A read stops at the size the open
+knows: the last committed, or the end of its own writes since. A write
+past the high-water mark raises it first; one refused `Truncated` learns
+the new data version with a getattr and goes again, so it lands as a
+write after the truncate. `fsync` and close commit what was written as
+a size that only grows under the same data version (F5). A file without
+links goes at its last close, or at the sweep: its data cut from byte 0
+under a new data version, fenced to the mark, then its inode removed
+(F11).
+
 **Capabilities and installation (I548).** A metadata server fetches
 the sealing keys from the cluster API with its `fsmeta` certificate,
 as storage nodes do (D370), and seals each mount a capability for its
@@ -399,8 +411,8 @@ Part of HS14, in stages. N0 (22-nfs.md §26.10) needs H0–H2.
 - **G65. Stale data versions** (§32.5). A writer racing a truncate from
   another client: no write lands in a truncated range, under a
   randomized test against a model. Checked in-process (I551,
-  `cluster::hsfs_truncates_fence_writes_made_before_them`); on the pilot
-  with real mounts in H2c part 3.
+  `cluster::hsfs_truncates_fence_writes_made_before_them`), and through
+  mounts (I552); on the pilot once a mount serves FUSE (H2d).
 - **G77. Creates in one directory** (D471). On the pilot, 1, 4, 16 and
   64 clients creating files in one directory, then each in its own:
   creates a second, conflicts retried per create, and latency at the

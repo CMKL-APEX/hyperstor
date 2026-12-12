@@ -21,6 +21,7 @@ pub mod attr;
 pub mod client;
 pub mod data;
 pub mod errno;
+pub mod file;
 pub mod info;
 pub mod keys;
 pub mod perm;
@@ -1123,6 +1124,40 @@ impl<'s> Fs<'s> {
                 w.flush(self, x).await?;
             }
             Ok(())
+        })
+        .await
+    }
+
+    /// Readies orphan `ino`'s data to be reclaimed, unless a live session
+    /// has it open (F11, D483): a cut from byte 0 under a new data
+    /// version, or a cut already pending, which its caller fences before
+    /// it calls [`Fs::reclaim`] (and again, if that cut was a truncate's
+    /// from further on). None when there is nothing to cut: not an
+    /// orphan, open, or no file's data.
+    pub async fn reclaim_cut(&self, ino: u64) -> Result<Option<Attr>> {
+        self.run(async |x| {
+            let t = &self.table;
+            if x.get(t, &orphan(ino), ORPHAN).await?.is_none() || self.is_open(x, ino).await? {
+                return Ok(None);
+            }
+            let mut w = Work::default();
+            let mut a = match w.get(self, x, ino).await {
+                Ok(a) => a,
+                Err(e) if e == Errno::NoEnt.into() => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            if a.kind != Kind::File || a.layout.is_none() {
+                return Ok(None);
+            }
+            if a.cut.is_none() {
+                a.data_version += 1;
+                a.size = 0;
+                a.cut = Some((a.data_version, 0));
+                x.put(t, &cut(ino), CUT, &[])?;
+                w.set(ino, a.clone());
+                w.flush(self, x).await?;
+            }
+            Ok(Some(a))
         })
         .await
     }
