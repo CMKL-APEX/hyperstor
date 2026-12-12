@@ -146,9 +146,10 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
     smallest size that holds it, and the allocator's memory when none of
     that size is free. The region is no more reachable than the
     transport's own buffers: it is registered for local use, and lent
-    only through a window bound for one session onto one piece. A read's
-    answer still lands in a buffer of the client's transport and is
-    copied out of it.
+    only through a window bound for one session onto one piece. A
+    calling side registers it for its windows alone, so one whose device
+    binds none registers nothing (I565). A read's answer still lands in
+    a buffer of the client's transport and is copied out of it.
 - **Flow control** is by credits. Each side grants the other a number of
   receive buffers at setup and returns credits in every reply. A sender
   without credits queues, so receivers never see receiver-not-ready
