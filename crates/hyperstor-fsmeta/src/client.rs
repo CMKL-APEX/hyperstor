@@ -11,7 +11,7 @@
 //! A call whose answer was lost with its server is sent again to the
 //! next one. Most operations give the same answer twice; one that
 //! changes the namespace (a create, an unlink, a rename) may answer
-//! `EEXIST` or `ENOENT` for its own first try (I547).
+//! `EEXIST` or `ENOENT` for its own first try (I566).
 //!
 //! A storage node keeps one capability per lineage on a connection, so a
 //! client's mounts of one filesystem share it (D480): each mount keeps

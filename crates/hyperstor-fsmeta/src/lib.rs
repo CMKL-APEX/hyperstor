@@ -13,7 +13,7 @@
 //! so two renames can't make a cycle between them.
 //!
 //! Clients' sessions and the files they have open are rows of the same
-//! table ([`session`]); the metadata server (`hyperstor-fsmeta`, H2b)
+//! table ([`session`](mod@session)); the metadata server (`hyperstor-fsmeta`, H2b)
 //! renews and ends them, blocklists the clients of those that end, and
 //! issues capabilities.
 

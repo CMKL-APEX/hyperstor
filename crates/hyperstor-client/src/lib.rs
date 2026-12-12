@@ -17,6 +17,7 @@ use hyperstor_map::ClusterMap;
 use hyperstor_proto::{Code, Msg, Target, VERSION, WireKey, block_crcs, verify_crcs};
 use hyperstor_reactor::spawn;
 use hyperstor_reactor::time::sleep;
+use rpc::stage::{self, Stage};
 use rpc::{Conn, RpcError};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -271,6 +272,10 @@ pub struct Client {
     /// Its identity on the data path (D25, D373); None: it never asks
     /// for TLS.
     identity: RefCell<Option<rpc::TlsIdentity>>,
+    /// The generation of the process's identity ([`process_identity`])
+    /// `identity` is, while it follows it: renewed certificates reach new
+    /// connections without a restart. 0: it doesn't follow it.
+    follows: std::cell::Cell<u64>,
     /// The sealed capabilities it shows each storage node it connects to
     /// (D363), by lineage and branch.
     capabilities: RefCell<HashMap<(u128, u32), Vec<u8>>>,
@@ -283,13 +288,21 @@ pub struct Client {
 }
 
 /// The identity every client made in this process starts with
-/// ([`set_process_identity`]).
-static PROCESS_IDENTITY: std::sync::OnceLock<rpc::TlsIdentity> = std::sync::OnceLock::new();
+/// ([`set_process_identity`]), the certificate it came from (PEM, empty
+/// when given directly) and its generation, which each renewal taken in
+/// ([`reload_process_identity`]) adds one to.
+static PROCESS_IDENTITY: std::sync::RwLock<Option<(rpc::TlsIdentity, String, u64)>> =
+    std::sync::RwLock::new(None);
 
-/// Gives this process its identity on the data path (D25, D373): every
-/// [`Client`] made afterwards starts TLS with it where the peer does,
-/// from its first connection. Set once, at start, by a service that was
-/// given one (`--identity DIR`); a second call changes nothing.
+/// Where [`load_process_identity`] read it: the directory and the names.
+static IDENTITY_SOURCE: std::sync::OnceLock<(std::path::PathBuf, Vec<String>)> =
+    std::sync::OnceLock::new();
+
+/// How often [`follow_process_identity`] looks for a renewed certificate:
+/// renewals come with a third of a certificate's life left (days), so
+/// this only has to be well under that.
+pub const IDENTITY_EVERY: Duration = Duration::from_secs(600);
+
 /// Whether `map` has revoked the certificate a handshake showed (D384;
 /// 30-data-path-tls.md §33.5).
 pub fn cert_revoked(map: &ClusterMap, peer: &rpc::tls::Peer) -> bool {
@@ -505,8 +518,20 @@ fn wall_unix() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Gives this process its identity on the data path (D25, D373): every
+/// [`Client`] made afterwards starts TLS with it where the peer does,
+/// from its first connection. Set once, at start, by a service that was
+/// given one (`--identity DIR`); a second call changes nothing (renewals
+/// come through [`reload_process_identity`]).
 pub fn set_process_identity(identity: rpc::TlsIdentity) {
-    let _ = PROCESS_IDENTITY.set(identity);
+    set_process_identity_from(identity, String::new());
+}
+
+fn set_process_identity_from(identity: rpc::TlsIdentity, chain: String) {
+    let mut held = PROCESS_IDENTITY.write().unwrap_or_else(|e| e.into_inner());
+    if held.is_none() {
+        *held = Some((identity, chain, 1));
+    }
 }
 
 /// Loads this process's identity from `dir` (the first of `names` there,
@@ -517,15 +542,107 @@ pub fn load_process_identity(
     names: &[&str],
 ) -> Result<rpc::Identity, String> {
     let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
-    let identity = rpc::TlsIdentity::load(dir, &names)?;
+    let (chain, key, root) = hyperstor_pki::identity_files(dir, &names)?;
+    let identity = rpc::TlsIdentity::from_pem(&chain, &key, &root)?;
     let who = identity.who.clone();
-    set_process_identity(identity);
+    let _ = IDENTITY_SOURCE.set((dir.to_path_buf(), names));
+    set_process_identity_from(identity, chain);
     Ok(who)
 }
 
-/// The identity [`set_process_identity`] gave this process, if any.
+/// The identity this process has now ([`set_process_identity`],
+/// [`reload_process_identity`]), if any.
 pub fn process_identity() -> Option<rpc::TlsIdentity> {
-    PROCESS_IDENTITY.get().cloned()
+    let held = PROCESS_IDENTITY.read().unwrap_or_else(|e| e.into_inner());
+    held.as_ref().map(|h| h.0.clone())
+}
+
+/// The generation of the process's identity: 0 without one, then one
+/// more for each renewal taken in.
+pub fn process_identity_generation() -> u64 {
+    let held = PROCESS_IDENTITY.read().unwrap_or_else(|e| e.into_inner());
+    held.as_ref().map_or(0, |h| h.2)
+}
+
+/// The generation of the process's identity if `identity` is it as it
+/// is now, and so may follow it (what a storage node started with when
+/// nothing else was given); 0 otherwise.
+pub fn process_generation_of(identity: &rpc::TlsIdentity) -> u64 {
+    let held = PROCESS_IDENTITY.read().unwrap_or_else(|e| e.into_inner());
+    held.as_ref()
+        .filter(|h| std::sync::Arc::ptr_eq(&h.0.caller, &identity.caller))
+        .map_or(0, |h| h.2)
+}
+
+/// The process's identity and its generation, read together.
+pub fn process_identity_now() -> Option<(rpc::TlsIdentity, u64)> {
+    let held = PROCESS_IDENTITY.read().unwrap_or_else(|e| e.into_inner());
+    held.as_ref().map(|h| (h.0.clone(), h.2))
+}
+
+/// Reads the process's identity again from where
+/// [`load_process_identity`] found it, and takes it in if the
+/// certificate there is another: renewed by the installer (D56), which
+/// restarts no storage node or VM host for it. Clients and storage nodes
+/// that follow it use it for each connection they make from then on;
+/// connections open stay as they are. Whether it changed; an error, and
+/// the identity kept, when the files can't be read or used.
+pub fn reload_process_identity() -> Result<bool, String> {
+    let Some((dir, names)) = IDENTITY_SOURCE.get() else {
+        return Ok(false);
+    };
+    let (chain, key, root) = hyperstor_pki::identity_files(dir, names)?;
+    {
+        let held = PROCESS_IDENTITY.read().unwrap_or_else(|e| e.into_inner());
+        if held.as_ref().is_some_and(|h| h.1 == chain) {
+            return Ok(false);
+        }
+    }
+    let identity = rpc::TlsIdentity::from_pem(&chain, &key, &root)?;
+    let mut held = PROCESS_IDENTITY.write().unwrap_or_else(|e| e.into_inner());
+    let generation = held.as_ref().map_or(0, |h| h.2) + 1;
+    *held = Some((identity, chain, generation));
+    Ok(true)
+}
+
+/// Looks for a renewed certificate every `every`, from a thread of its
+/// own, for the life of the process ([`reload_process_identity`]); says
+/// when it takes one in and when reading it starts or stops failing,
+/// prefixed `name`.
+pub fn follow_process_identity(name: &str, every: Duration) {
+    let name = name.to_string();
+    let _ = std::thread::Builder::new()
+        .name("identity".into())
+        .spawn(move || {
+            let mut failing = false;
+            loop {
+                std::thread::sleep(every);
+                match reload_process_identity() {
+                    Ok(changed) => {
+                        if changed {
+                            let until = PROCESS_IDENTITY
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_ref()
+                                .and_then(|h| hyperstor_pki::not_after(&h.1).ok())
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map_or(0, |d| d.as_secs());
+                            eprintln!(
+                                "{name}: took in a renewed certificate, valid until {until} (Unix seconds)"
+                            );
+                        } else if failing {
+                            eprintln!("{name}: its certificate reads again");
+                        }
+                        failing = false;
+                    }
+                    Err(e) if !failing => {
+                        eprintln!("{name}: reading its certificate again: {e}");
+                        failing = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
 }
 
 /// `label` cut to [`hyperstor_proto::LABEL_MAX`] bytes, at a character
@@ -631,7 +748,44 @@ impl Client {
         id: u64,
         instance: u64,
     ) -> Result<Rc<Client>, ClientError> {
-        Self::connect_members_with(members, id, instance, PROCESS_IDENTITY.get().cloned()).await
+        Self::connect_members_with(members, id, instance, process_identity()).await
+    }
+
+    /// With a payload region in the process (`hyperstor_codec::arena`):
+    /// registers it on this reactor's RDMA device now, for each address
+    /// of this host that reaches a storage node whose sessions move to
+    /// queue pairs, so the first such session doesn't hold the reactor
+    /// for it (`rpc::verbs::warm`). Nothing without a region. Every way
+    /// of connecting ends here ([`Self::connect_members_with`]).
+    fn warm(&self) {
+        if rpc::verbs::region_bytes().is_none() {
+            return;
+        }
+        let map = self.map();
+        let nodes = map
+            .devices
+            .values()
+            .map(|d| d.addr)
+            .chain(map.endpoints.values().flatten().map(|(_, a)| *a));
+        let mut warmed = Vec::new();
+        for node in nodes.filter(|a| map.rdma(a.ip()).is_some()) {
+            // This host's address on the way there: a UDP socket
+            // connected to the node has it, and sends nothing.
+            let any: std::net::SocketAddr = match node {
+                std::net::SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
+                std::net::SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+            };
+            let local = std::net::UdpSocket::bind(any).and_then(|u| {
+                u.connect(node)?;
+                u.local_addr()
+            });
+            if let Ok(local) = local
+                && !warmed.contains(&local.ip())
+            {
+                warmed.push(local.ip());
+                rpc::verbs::warm(local.ip(), false);
+            }
+        }
     }
 
     /// [`Self::connect_members_as`] with `identity` from its first
@@ -664,11 +818,16 @@ impl Client {
             lease_label: RefCell::new(String::new()),
             host: RefCell::new(String::new()),
             capabilities: RefCell::new(HashMap::new()),
+            follows: std::cell::Cell::new(identity.as_ref().map_or(0, process_generation_of)),
             identity: RefCell::new(identity),
             networks: RefCell::new(Vec::new()),
             rng: RefCell::new(rand::SeedableRng::seed_from_u64(random_u64())),
         });
         c.refresh_map().await?;
+        // Whoever connects, a client of the process's identity or one
+        // with its own: a payload region is registered now, not by the
+        // first session on queue pairs (I565).
+        c.warm();
         Ok(c)
     }
 
@@ -728,6 +887,27 @@ impl Client {
         *self.host.borrow_mut() = cut_label(host);
     }
 
+    /// Takes the process's identity in, if it follows it and a renewal
+    /// has come since ([`reload_process_identity`]): for the connection
+    /// about to be made.
+    fn follow_identity(&self) {
+        let seen = self.follows.get();
+        if seen == 0 || seen == process_identity_generation() {
+            return;
+        }
+        if let Some((id, generation)) = process_identity_now() {
+            *self.identity.borrow_mut() = Some(id);
+            self.follows.set(generation);
+        }
+    }
+
+    /// The identity its next connection starts TLS with, if any: the
+    /// process's as renewed, while it follows it.
+    pub fn identity(&self) -> Option<rpc::TlsIdentity> {
+        self.follow_identity();
+        self.identity.borrow().clone()
+    }
+
     /// Gives the client its identity on the data path (D25, D373;
     /// 30-data-path-tls.md §33.3): each connection made from now on
     /// starts TLS with it where the peer does. The connections open now,
@@ -735,6 +915,7 @@ impl Client {
     /// so the next request on each makes a new one: call it before any
     /// I/O is under way.
     pub fn set_identity(&self, identity: rpc::TlsIdentity) {
+        self.follows.set(0);
         *self.identity.borrow_mut() = Some(identity);
         for c in self.conns.conns() {
             c.kill();
@@ -1039,6 +1220,7 @@ impl Client {
         // map does.
         let required = self.map.borrow().data_tls == hyperstor_map::DataTls::Require;
         let map = self.map();
+        self.follow_identity();
         let tls = self
             .identity
             .borrow()
@@ -1336,6 +1518,9 @@ impl Client {
         off: u64,
         data: Vec<u8>,
     ) -> Result<(), ClientError> {
+        // A large write is timed stage by stage, where stages are
+        // ([`stage`]).
+        let whole = stage::start(data.len());
         let pieces = self.pieces(pool, off, data.len() as u64)?;
         // Each piece is sent from `data` as it is when large (HS5b, I324).
         let data = hyperstor_codec::IoBuf::from(data);
@@ -1346,13 +1531,16 @@ impl Client {
                 let data = data.clone();
                 spawn(async move {
                     let range = roff as usize..(roff + n) as usize;
+                    let summing = stage::start(range.len());
                     let crcs = block_crcs(&data[range.clone()]);
+                    stage::add(Stage::ClientCrcs, summing);
                     let route = Route::Chunk {
                         lineage,
                         chunk,
                         branch,
                         epoch,
                     };
+                    let asked = stage::start(range.len());
                     let (msg, _) = me
                         .send_primary(
                             pool,
@@ -1369,7 +1557,10 @@ impl Client {
                         )
                         .await?;
                     match msg {
-                        Msg::WriteOk { .. } => Ok(()),
+                        Msg::WriteOk { .. } => {
+                            stage::add(Stage::ClientWriteAnswer, asked);
+                            Ok(())
+                        }
                         m => Err(ClientError::Rpc(RpcError::Protocol(format!(
                             "unexpected {m:?}"
                         )))),
@@ -1380,6 +1571,7 @@ impl Client {
         for h in handles {
             h.await?;
         }
+        stage::add(Stage::ClientWrite, whole);
         Ok(())
     }
 
@@ -1467,6 +1659,9 @@ impl Client {
         off: u64,
         len: u64,
     ) -> Result<Vec<u8>, ClientError> {
+        // A large read is timed stage by stage, where stages are
+        // ([`stage`]).
+        let whole = stage::start(len as usize);
         let pieces = self.pieces(pool, off, len)?;
         let handles: Vec<_> = pieces
             .into_iter()
@@ -1479,6 +1674,7 @@ impl Client {
                         branch: 0,
                         epoch: 0,
                     };
+                    let asked = stage::start(n as usize);
                     let (msg, payload) = me
                         .to_primary(pool, route, 0, &[], &|to, key| Msg::Read {
                             to,
@@ -1489,7 +1685,10 @@ impl Client {
                         .await?;
                     match msg {
                         Msg::ReadOk { crcs } => {
+                            stage::add(Stage::ClientAnswer, asked);
+                            let checking = stage::start(payload.len());
                             verify_crcs(&payload, &crcs).map_err(|_| ClientError::Checksum)?;
+                            stage::add(Stage::ClientVerify, checking);
                             Ok((roff, payload))
                         }
                         m => Err(ClientError::Rpc(RpcError::Protocol(format!(
@@ -1499,11 +1698,24 @@ impl Client {
                 })
             })
             .collect();
-        let mut out = vec![0u8; len as usize];
+        let mut parts = Vec::with_capacity(handles.len());
         for h in handles {
-            let (roff, p) = h.await?;
+            parts.push(h.await?);
+        }
+        // A read that came whole in one piece is returned as it came.
+        if let [(0, p)] = &mut parts[..]
+            && p.len() == len as usize
+        {
+            stage::add(Stage::ClientRead, whole);
+            return Ok(std::mem::take(p));
+        }
+        let copying = stage::start(len as usize);
+        let mut out = vec![0u8; len as usize];
+        for (roff, p) in parts {
             out[roff as usize..roff as usize + p.len()].copy_from_slice(&p);
         }
+        stage::add(Stage::ClientCopy, copying);
+        stage::add(Stage::ClientRead, whole);
         Ok(out)
     }
 
@@ -1564,6 +1776,9 @@ impl Client {
         len: u64,
         data: bool,
     ) -> Result<(Vec<u8>, Vec<(u32, u64)>), ClientError> {
+        // Timed as a plain read is ([`Self::read`]), when it reads data.
+        let large = move |n: u64| if data { n as usize } else { 0 };
+        let whole = stage::start(large(len));
         let pieces = self.pieces(pool, off, len)?;
         let layers: Rc<Vec<(u32, u64, u64)>> = Rc::new(layers.to_vec());
         let handles: Vec<_> = pieces
@@ -1577,6 +1792,7 @@ impl Client {
                         branch: 0,
                         epoch: 0,
                     };
+                    let asked = stage::start(large(n));
                     let (msg, payload) = me
                         .to_primary(pool, route, lease, &[], &|to, key| {
                             let layers = layers.to_vec();
@@ -1601,7 +1817,10 @@ impl Client {
                         .await?;
                     match msg {
                         Msg::ReadAtOk { crcs, sources } if sources.len() as u64 == n / BLOCK => {
+                            stage::add(Stage::ClientAnswer, asked);
+                            let checking = stage::start(payload.len());
                             verify_crcs(&payload, &crcs).map_err(|_| ClientError::Checksum)?;
+                            stage::add(Stage::ClientVerify, checking);
                             Ok((roff, payload, sources))
                         }
                         m => Err(ClientError::Rpc(RpcError::Protocol(format!(
@@ -1611,15 +1830,30 @@ impl Client {
                 })
             })
             .collect();
+        let mut parts = Vec::with_capacity(handles.len());
+        for h in handles {
+            parts.push(h.await?);
+        }
+        // As a plain read: one that came whole in one piece is returned
+        // as it came.
+        if data
+            && let [(0, p, sources)] = &mut parts[..]
+            && p.len() == len as usize
+        {
+            stage::add(Stage::ClientRead, whole);
+            return Ok((std::mem::take(p), std::mem::take(sources)));
+        }
+        let copying = stage::start(large(len));
         let mut out = vec![0u8; if data { len as usize } else { 0 }];
         let mut all = Vec::with_capacity((len / BLOCK) as usize);
-        for h in handles {
-            let (roff, p, sources) = h.await?;
+        for (roff, p, sources) in parts {
             if data {
                 out[roff as usize..roff as usize + p.len()].copy_from_slice(&p);
             }
             all.extend(sources);
         }
+        stage::add(Stage::ClientCopy, copying);
+        stage::add(Stage::ClientRead, whole);
         Ok((out, all))
     }
 

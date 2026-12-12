@@ -81,7 +81,7 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   and the payload of an answer to a `Read` or a `ReadAt` is written
   into the buffers that request named. A frame that names none goes in
   chunks as before, as do all frames to a peer of version 14.
-- **hsfs metadata servers** (version 16, D468, D475, I547). A server's
+- **hsfs metadata servers** (version 16, D468, D475, I566). A server's
   `FsHeartbeat { id, addr }` to the map service's leader every 3 s,
   answered `Noted`, or `Error` with `Unavailable` while a storage node
   that is up speaks an older version: the map lists servers (format 29)
@@ -91,7 +91,7 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   `FsReply` with the answer in its payload, or `Error` (`Blocklisted`
   for a blocklisted client). A server answers nothing else but `Ping`,
   and storage nodes answer `FsCall` as unknown.
-- **Files' data versions** (version 17, D483, I551; 29-hsfs.md §32.5).
+- **Files' data versions** (version 17, D483, I570; 29-hsfs.md §32.5).
   `FsWrite { to, key, off, crcs, version }` writes a file chunk under
   the file's data version; its primary refuses it with `Truncated`
   (code 16) once the fence of the chunk's segment and stripe slot is
@@ -153,6 +153,23 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
     read, the server writes into the client's buffer; for a write, the
     server reads from it. The client names its buffer by address,
     length and rkey. No server rkey ever leaves the server (D13).
+  - **the payload region** (I553; off unless a process asks for one,
+    `HS_PAYLOAD_ARENA_MB`): a process may put the payloads it sends and
+    receives in one region of memory that each side of its transport
+    registers once. Data then moves from and into the buffers that
+    already hold it, with no copy through the transport's own: a node
+    plans a client's read into a piece of the region and writes the
+    answer from there; a server reads a write's payload into a piece,
+    which the engine writes from and a primary lends on to its replicas
+    as it is. Only buffers asked for by name are pieces (a client's
+    read, a payload being received). A payload takes a piece of the
+    smallest size that holds it, and the allocator's memory when none of
+    that size is free. The region is no more reachable than the
+    transport's own buffers: it is registered for local use, and lent
+    only through a window bound for one session onto one piece. A
+    calling side registers it for its windows alone, so one whose device
+    binds none registers nothing (I565). A read's answer still lands in
+    a buffer of the client's transport and is copied out of it.
 - **Flow control** is by credits. Each side grants the other a number of
   receive buffers at setup and returns credits in every reply. A sender
   without credits queues, so receivers never see receiver-not-ready

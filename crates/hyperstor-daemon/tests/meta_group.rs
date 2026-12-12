@@ -697,13 +697,20 @@ fn redirects_name_the_leaders_address_on_the_callers_network() {
         .join()
         .unwrap()
     };
-    // The follower may not have heard from the new leader yet.
+    // A follower names no leader until it has heard from one (an empty
+    // redirect), which on a loaded runner can come after the leader
+    // answers (#583); then it names the leader's own address.
     let t = Instant::now();
-    while redirect(maps[f]).is_empty() {
-        assert!(t.elapsed() < Duration::from_secs(10), "no leader known");
+    let mut named = redirect(maps[f]);
+    while named.is_empty() {
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "the follower named no leader"
+        );
         std::thread::sleep(Duration::from_millis(50));
+        named = redirect(maps[f]);
     }
-    assert_eq!(redirect(maps[f]), maps[l].to_string());
+    assert_eq!(named, maps[l].to_string());
     // The leader's row reaches the follower through the group.
     let t = Instant::now();
     while redirect(more[f]) != more[l].to_string() {

@@ -1369,38 +1369,154 @@ fn reads_longer_than_a_frame_are_refused_and_reads_go_on() {
                     assert!(payload.is_empty());
                 }
             }
-            // The longest read one answer holds is still served.
-            let (reply, payload) = conn
-                .call(
-                    &Msg::Read {
-                        to,
+            // A read straight to the PG's primary, as the client would send
+            // it, on this connection while the primary stays the same. Under
+            // load the PG can move on between the map and the read (a new
+            // epoch, a new primary, peering); the client refreshes its map and
+            // retries, so this does too (#563).
+            let first = map.device_addr(info.primary().unwrap()).unwrap();
+            let direct = async |len: u64| -> (Msg, Vec<u8>) {
+                let t = std::time::Instant::now();
+                loop {
+                    let map = cl.map();
+                    let info = map.pg(POOL, pg).unwrap();
+                    let addr = map.device_addr(info.primary().unwrap()).unwrap();
+                    let ask = Msg::Read {
+                        to: Target {
+                            pool: POOL,
+                            pg,
+                            map_epoch: map.epoch,
+                            pg_epoch: info.epoch,
+                            lease: 0,
+                        },
                         key: key.clone(),
                         off: 0,
-                        len: MAX_PAYLOAD as u64,
-                    },
-                    &[],
-                )
-                .await
-                .unwrap();
+                        len,
+                    };
+                    let (reply, payload) = if addr == first {
+                        conn.call(&ask, &[]).await.unwrap()
+                    } else {
+                        let other = hyperstor_rpc::Conn::connect(addr).await.unwrap();
+                        other.call(&ask, &[]).await.unwrap()
+                    };
+                    match reply {
+                        Msg::Error {
+                            code: Code::StaleMap | Code::NotPrimary | Code::Unavailable,
+                            ..
+                        } if t.elapsed().as_secs() < 30 => {
+                            hyperstor_reactor::time::sleep(std::time::Duration::from_millis(50))
+                                .await;
+                            cl.refresh_map().await.unwrap();
+                        }
+                        reply => return (reply, payload),
+                    }
+                }
+            };
+            // The longest read one answer holds is still served.
+            let (reply, payload) = direct(MAX_PAYLOAD as u64).await;
             assert!(matches!(reply, Msg::ReadOk { .. }), "{reply:?}");
             assert_eq!(payload.len(), MAX_PAYLOAD);
             assert!(payload[..data.len()] == data[..]);
             // And reads go on, on this connection and through the client.
-            let (reply, payload) = conn
-                .call(
-                    &Msg::Read {
-                        to,
-                        key,
-                        off: 0,
-                        len: data.len() as u64,
-                    },
-                    &[],
-                )
-                .await
-                .unwrap();
+            let (reply, payload) = direct(data.len() as u64).await;
             assert!(matches!(reply, Msg::ReadOk { .. }), "{reply:?}");
             assert!(payload[..] == data[..]);
             assert!(cl.read(POOL, v, 0, data.len() as u64).await.unwrap() == data);
+        })
+    })
+    .join()
+    .unwrap();
+}
+
+/// A read's answer carries the CRC of each block of the bytes it sends,
+/// whichever kind of read it is (plain or through layers, to the primary
+/// or to a member for it) and wherever the block comes from: the device,
+/// a small overwrite a node may still hold in memory, a hole, a chunk
+/// never written.
+#[test]
+fn every_kind_of_read_answers_with_the_crcs_of_its_bytes() {
+    use hyperstor_proto::{Msg, Target, WireKey, block_crcs};
+    let c = Cluster::start(3, 1);
+    let meta = c.meta_addr;
+    std::thread::spawn(move || {
+        block_on(async move {
+            let cl = Client::connect(meta, 99).await.unwrap();
+            let v = 6u128;
+            // Blocks 0 to 3, 6 and 7 are written, 4 and 5 are a hole; then
+            // block 1 is overwritten alone, which a node defers.
+            let mut want = pattern(6, 8 * 4096);
+            cl.write(POOL, v, 0, want[..4 * 4096].to_vec())
+                .await
+                .unwrap();
+            cl.write(POOL, v, 6 * 4096, want[6 * 4096..].to_vec())
+                .await
+                .unwrap();
+            want[4 * 4096..6 * 4096].fill(0);
+            let small = pattern(7, 4096);
+            cl.write(POOL, v, 4096, small.clone()).await.unwrap();
+            want[4096..2 * 4096].copy_from_slice(&small);
+            let map = cl.map();
+            let layers = vec![(0u32, 0u64, u64::MAX)];
+            // Chunk 0 holds the data; chunk 1 was never written.
+            for (chunk, want) in [(0, want.clone()), (1, vec![0u8; 8 * 4096])] {
+                let pg = pg_of(v, chunk, map.pools[&POOL].pg_count);
+                let info = map.pg(POOL, pg).unwrap();
+                let conn =
+                    hyperstor_rpc::Conn::connect(map.device_addr(info.primary().unwrap()).unwrap())
+                        .await
+                        .unwrap();
+                let to = Target {
+                    pool: POOL,
+                    pg,
+                    map_epoch: map.epoch,
+                    pg_epoch: info.epoch,
+                    lease: 0,
+                };
+                let key = WireKey {
+                    ns: hyperstor_client::NS_VOL,
+                    name: chunk_name(v, chunk),
+                    version: 0,
+                };
+                let len = want.len() as u64;
+                let asks = [
+                    Msg::Read {
+                        to,
+                        key: key.clone(),
+                        off: 0,
+                        len,
+                    },
+                    Msg::ReadAt {
+                        to,
+                        key: key.clone(),
+                        layers: layers.clone(),
+                        off: 0,
+                        len,
+                    },
+                    Msg::ReadCopy {
+                        to,
+                        key: key.clone(),
+                        layers: None,
+                        off: 0,
+                        len,
+                    },
+                    Msg::ReadCopy {
+                        to,
+                        key: key.clone(),
+                        layers: Some(layers.clone()),
+                        off: 0,
+                        len,
+                    },
+                ];
+                for ask in asks {
+                    let (reply, payload) = conn.call(&ask, &[]).await.unwrap();
+                    let crcs = match reply {
+                        Msg::ReadOk { crcs } | Msg::ReadAtOk { crcs, .. } => crcs,
+                        m => panic!("chunk {chunk}: {ask:?} was answered with {m:?}"),
+                    };
+                    assert!(payload[..] == want[..], "chunk {chunk}: {ask:?}");
+                    assert_eq!(crcs, block_crcs(&payload), "chunk {chunk}: {ask:?}");
+                }
+            }
         })
     })
     .join()
@@ -12006,11 +12122,20 @@ fn encryption_is_refused_until_every_node_keeps_an_encrypted_session() {
     assert!(e.contains("set the mode to allow first"), "{e}");
     c.data_tls(DataTls::Allow).unwrap();
     c.older.set_no_ktls(1, true);
-    // Right after, the map in `allow` may not be published yet.
+    // Right after, the map in `allow` may not be published yet, or not
+    // reached every node; on a loaded host a node may answer slowly. Each
+    // is "try again", not a node blamed (#515).
     let t0 = std::time::Instant::now();
     let e = loop {
         let e = c.data_tls_encrypt(DataTls::Allow, Some(true)).unwrap_err();
-        if !e.contains("isn't published yet") {
+        if ![
+            "isn't published yet",
+            "haven't this map yet",
+            "didn't answer",
+        ]
+        .iter()
+        .any(|w| e.contains(w))
+        {
             break e;
         }
         assert!(t0.elapsed() < std::time::Duration::from_secs(20), "{e}");

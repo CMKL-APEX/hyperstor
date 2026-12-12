@@ -4003,3 +4003,52 @@ time, as a cache miss on a reactor does today, the other 32 at a time.
    before any of it moves off the reactor. The pilot's own drives
    are still to measure (hyperstor#571).
 
+
+## 2026-12-09: A read's verified CRCs in the engine's buffer, plain and layered, on bare metal (#598, I551)
+
+#598 (merged as 0ff40442) answers a read with the CRCs the engine checked
+its blocks against and with the engine's buffer as the frame's payload;
+the client returns a read answered whole by one piece as it came.
+Measured before the merge: main at f18725eb against #598 with that main
+merged in.
+
+- **Hosts, storage, pool:** as in the 2026-12-07 bare-metal section
+  above (prism2 node 0 with the map service and the client, prism1 node
+  1; an 8 GiB file in `/dev/shm` on each; two copies, 64 PGs, 4 MiB
+  chunks); `network ibnet both trusted transports tcp,ib`.
+- **Command:** `HS_BENCH_ONLY="<test>" HS_BENCH_CPUS=54 HS_BENCH_SECS=10
+  hyperstor-bench remote MAP`, one test per process, a fresh cluster per
+  round. Both builds carry the layered-read test of this section's pull
+  request: lineages written whole at epoch 1 and every other 64 KiB again
+  at epoch 2, read through layers `(0, 0, 2)`, so each 1 MiB read takes
+  half its blocks from each layer.
+- **Method:** three rounds, base and #598 in turn, the order changed in
+  the second; medians. CPU is the bench process's (the client's) per
+  operation.
+
+| Test | main ops/s | #598 ops/s | Δ | p50 µs | p99 µs | client CPU µs/op |
+|---|---|---|---|---|---|---|
+| 1 MiB reads, QD1 | 1,407 | 1,745 | +24% | 663 → 512 | 1,077 → 931 | 188 → 138 |
+| 1 MiB reads, QD4 | 2,479 | 3,127 | +26% | 1,422 → 1,194 | 3,492 → 2,687 | 244 → 159 |
+| 1 MiB layered reads, QD1 | 1,198 | 1,460 | +22% | 726 → 560 | 1,145 → 963 | 191 → 140 |
+| 1 MiB layered reads, QD4 | 2,195 | 2,784 | +27% | 1,719 → 1,377 | 3,658 → 2,839 | 253 → 160 |
+| 1 MiB writes, QD4 | 1,165 | 1,152 | −1% | 3,433 → 3,467 | 5,417 → 5,475 | 288 → 289 |
+
+Rounds (ops/s), main then #598: reads QD1 1,395/1,407/1,415 and
+1,745/1,673/1,766; QD4 2,479/2,443/2,484 and 3,071/3,131/3,127; layered
+QD1 1,194/1,204/1,198 and 1,451/1,460/1,469; layered QD4
+2,169/2,197/2,195 and 2,784/2,768/2,803; writes 1,162/1,165/1,165 and
+1,157/1,152/1,152.
+
+**Findings**
+
+1. Plain 1 MiB reads gain as #592's first commit did on 522df1e1 (+25%,
+   +27%): the gain holds on the newer main.
+2. Layered reads gain as much (+22%, +27%) and still cost about 15% more
+   than plain ones in both builds.
+3. The client spends about 50 µs less CPU per 1 MiB read at QD1 and
+   85–95 µs less at QD4: the copy into the result that #598 removes.
+4. Writes are 1% slower in every round. #598 doesn't change the write
+   path; we read it as a difference between builds.
+5. Not measured: NVMe devices, three copies, reads answered by another
+   copy after a timeout, memory.
