@@ -97,14 +97,20 @@ fn main() {
             let stop = stop_on_signal();
             // The host's identity on the data path (D373, D375): its own
             // `host` certificate, else its storage node's or member's.
-            if let Some(dir) = get("--identity")
-                && let Err(e) = hyperstor_client::load_process_identity(
+            if let Some(dir) = get("--identity") {
+                if let Err(e) = hyperstor_client::load_process_identity(
                     std::path::Path::new(&dir),
                     &["host", "node", "api"],
-                )
-            {
-                eprintln!("hyperstor-vhost: --identity: {e}");
-                std::process::exit(2)
+                ) {
+                    eprintln!("hyperstor-vhost: --identity: {e}");
+                    std::process::exit(2)
+                }
+                // Renewed certificates are taken in as they come (D56):
+                // the installer restarts nothing for them.
+                hyperstor_client::follow_process_identity(
+                    "hyperstor-vhost",
+                    hyperstor_client::IDENTITY_EVERY,
+                );
             }
             let r = serve(
                 Options {

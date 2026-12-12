@@ -150,7 +150,12 @@ Once a connection is authenticated, and for every connection in
 | S3 gateway | `s3` | has it (D233) |
 | `hsctl`'s data commands | the administrator's | has it |
 
-- Renewed by the daily timer, as node certificates are (D56).
+- Renewed by the daily timer, as node certificates are (D56). The
+  installer restarts no storage node or VM host for it:
+  `hyperstord`, `hyperstor-vhost` and `hyperstor-ublk` read their
+  `--identity` files again every 10 minutes and use a renewed
+  certificate for each connection they make or answer from then on;
+  connections open keep theirs (I564).
 - `hyperstord`, `hyperstor-vhost`, `hyperstor-ublk` and `hyperstor-s3`
   take `--identity DIR` (`hyperstord` has it since D370).
 - **glidex's driver** installs VM hosts: its flow gains the token step

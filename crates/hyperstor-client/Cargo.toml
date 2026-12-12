@@ -15,6 +15,7 @@ hyperstor-map = { path = "../hyperstor-map" }
 hyperstor-placement = { path = "../hyperstor-placement" }
 hyperstor-proto = { path = "../hyperstor-proto" }
 hyperstor-reactor = { path = "../hyperstor-reactor" }
+hyperstor-pki = { path = "../hyperstor-pki" }
 hyperstor-rpc = { path = "../hyperstor-rpc" }
 libc.workspace = true
 thiserror.workspace = true
