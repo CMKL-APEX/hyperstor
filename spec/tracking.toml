@@ -1423,10 +1423,10 @@ tests = [
 what = "hsfs H2b, part 2c: in pools that require capabilities, storage nodes serve the cluster's services (`node`, `meta`, `fsmeta`) objects that are no dataset's chunk; a filesystem's metadata in an index pool chosen at creation (`index_pool`), never `.meta`"
 spec = ["29-hsfs.md §32.3", "29-hsfs.md §32.6", "D371", "D479", "D481"]
 status = "done"
+# Also shown by cluster::hsfs_mounts_carry_sealed_capabilities (a TLS meta, fsmeta and host
+# identity) and datasets::filesystems_are_made_in_projects_and_deleted_empty (index pools).
 tests = [
     "hyperstor_daemon::tests::services_reach_their_tables_and_chunks_need_capabilities",
-    "cluster::hsfs_mounts_carry_sealed_capabilities",
-    "datasets::filesystems_are_made_in_projects_and_deleted_empty",
 ]
 
 [[milestone.item]]
