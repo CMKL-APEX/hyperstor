@@ -227,7 +227,7 @@ covered by tests that run on every change.
 | hsfs H2b, part 2b2: sealed capabilities issued at mount and renewal, `fsmeta` join tokens, and the server installed, with its mutual TLS end to end | Done |
 | hsfs H2b, part 2c: in pools that require capabilities, storage nodes serve the cluster's services (`node`, `meta`, `fsmeta`) objects that are no dataset's chunk; a filesystem's metadata in an index pool chosen at creation (`index_pool`), never `.meta` | Done |
 | hsfs H2c, part 1: file chunks named by lineage, inode, chunk and layout in the `fs` namespace, placed in stripe groups from the name and split with it; capabilities over a mount's files' chunks; the client's striped reads and writes of any byte range, partial blocks merged | Done |
-| hsfs H2c, part 2: data versions at primaries: a high-water mark in the inode, fences per PG of each segment a truncate, deallocate or reclaim cuts, writes carrying their data version (G65) | Planned |
+| hsfs H2c, part 2: data versions at primaries: a high-water mark in the inode, fences per PG of each segment a truncate, deallocate or reclaim cuts, writes carrying their data version (G65) | In progress |
 | hsfs H2c, part 3: mounts reading and writing files through their sessions, sizes committed at close, deleted files' chunks reclaimed | Planned |
 
 ## HS15: Tenancy: quotas and fair share between tenants

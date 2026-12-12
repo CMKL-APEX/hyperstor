@@ -91,6 +91,16 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   `FsReply` with the answer in its payload, or `Error` (`Blocklisted`
   for a blocklisted client). A server answers nothing else but `Ping`,
   and storage nodes answer `FsCall` as unknown.
+- **Files' data versions** (version 17, D483, I551; 29-hsfs.md §32.5).
+  `FsWrite { to, key, off, crcs, version }` writes a file chunk under
+  the file's data version; its primary refuses it with `Truncated`
+  (code 16) once the fence of the chunk's segment and stripe slot is
+  newer, and with `Unavailable` while a fence at that version is
+  cutting. `FsFence { to, key, version, from }`, from a metadata server
+  (`fsmeta` role), to the primary of one slot's PG: it takes the
+  version, drops the file's chunks of that segment in the PG past byte
+  `from`, and is answered `ExecOk` once done. Sent only to a peer of
+  version 17.
 - **Capabilities** (version 7, D363, D371, I442). `Capability { sealed }`,
   after `Hello` and `Host`: a sealed capability the connection keeps,
   answered `Noted`, or `Error` with `Denied` (code 14) and why it doesn't

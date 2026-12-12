@@ -65,6 +65,10 @@ pub const NS_FS: u8 = 6;
 /// width, chunk size's log2 (D482).
 pub const FS_CHUNK_NAME: usize = 35;
 
+/// The byte after a fence's layout, where a chunk name would end or
+/// carry its branch (D483).
+pub const FENCE_MARK: u8 = 0xfe;
+
 /// Bytes of a file a segment holds: each segment's chunks go round-robin
 /// over its stripe group (D130).
 pub const SEGMENT_SHIFT: u32 = 36;
@@ -116,6 +120,38 @@ impl FileChunk {
         ((1..=256).contains(&c.stripe) && (12..=26).contains(&c.shift)).then_some((c, branch))
     }
 
+    /// The fence of its segment and stripe slot (D483): one object per PG
+    /// a file's segment uses, named as its slot's first chunk with a mark
+    /// after the layout, so it is placed with every chunk it guards, in
+    /// any PG count.
+    pub fn fence(&self) -> FileChunk {
+        let first = self.segment() << (SEGMENT_SHIFT - u32::from(self.shift));
+        FileChunk {
+            chunk: first + (self.chunk - first) % u64::from(self.stripe),
+            ..*self
+        }
+    }
+
+    /// Its fence's name in branch `branch`; [`FileChunk::fence`] first.
+    pub fn fence_name(&self, branch: u32) -> Vec<u8> {
+        let mut n = self.fence().name(0);
+        n.push(FENCE_MARK);
+        if branch != 0 {
+            n.extend_from_slice(&branch.to_be_bytes());
+        }
+        n
+    }
+
+    /// The fence a name says (its slot's first chunk) and its branch.
+    pub fn parse_fence(name: &[u8]) -> Option<(FileChunk, u32)> {
+        if !matches!(name.len(), 36 | 40) || name[FS_CHUNK_NAME] != FENCE_MARK {
+            return None;
+        }
+        let mut chunk = name[..FS_CHUNK_NAME].to_vec();
+        chunk.extend_from_slice(&name[FS_CHUNK_NAME + 1..]);
+        FileChunk::parse(&chunk)
+    }
+
     /// Its segment: which 64 GiB of the file it is in.
     pub fn segment(&self) -> u64 {
         self.chunk >> (SEGMENT_SHIFT - u32::from(self.shift))
@@ -153,7 +189,7 @@ pub fn key_pg(ns: u8, name: &[u8], pg_count: u32) -> u32 {
         let chunk = u64::from_be_bytes(name[16..24].try_into().expect("8 bytes"));
         pg_of(lineage, chunk, pg_count)
     } else if ns == NS_FS
-        && let Some((c, _)) = FileChunk::parse(name)
+        && let Some((c, _)) = FileChunk::parse(name).or_else(|| FileChunk::parse_fence(name))
     {
         c.pg(pg_count)
     } else {
@@ -448,6 +484,24 @@ mod tests {
         wide[32..34].copy_from_slice(&257u16.to_be_bytes());
         assert_eq!(FileChunk::parse(&wide), None);
         assert_eq!(FileChunk::parse(&c(0).name(0)[..34]), None);
+        // A chunk's fence: placed with it, for every chunk of its segment
+        // and slot, and only those; named apart from chunks.
+        for i in [0u64, 3, 16, 16387, 1 << 30] {
+            let f = c(i).fence();
+            assert_eq!((f.segment(), f.chunk % 16), (c(i).segment(), i % 16));
+            for branch in [0, 9] {
+                let name = c(i).fence_name(branch);
+                assert_eq!(FileChunk::parse_fence(&name), Some((f, branch)));
+                assert_eq!(FileChunk::parse(&name), None);
+                for count in [1u32, 64, 4096] {
+                    assert_eq!(key_pg(NS_FS, &name, count), c(i).pg(count));
+                }
+            }
+        }
+        assert_eq!(c(5).fence_name(0), c(21).fence_name(0));
+        assert_ne!(c(5).fence_name(0), c(6).fence_name(0));
+        assert_ne!(c(5).fence_name(0), c(16384 + 5).fence_name(0));
+        assert_eq!(FileChunk::parse_fence(&c(5).name(0)), None);
         // Only in its namespace.
         let name = c(3).name(0);
         assert_eq!(key_pg(3, &name, n), object_pg(&name, n));

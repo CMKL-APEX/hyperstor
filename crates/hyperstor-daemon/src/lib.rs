@@ -49,6 +49,7 @@ use hyperstor_engine::{
 };
 use hyperstor_meta::{ClusterMap, NO_DEVICE, PgInfo, ScrubSettings};
 use hyperstor_pki::seal::{Access, Capability};
+use hyperstor_placement::FileChunk;
 use hyperstor_proto::{
     Code, DAMAGED, HeldBlocks, LEASE_EXPIRES, LEASE_LOST, LEASE_RENEWED, LEASE_RETRY, LEASE_RW,
     Looked, Msg, ScrubDetail, Target, VERSION, WATCH_CHANGED, WATCH_QUIESCE, WireKey, WireObject,
@@ -1010,6 +1011,12 @@ struct ShardState {
     splitting: RefCell<HashMap<(u32, u32), u64>>,
     /// Writes accepted as primary and not yet answered, per PG.
     pg_inflight: RefCell<HashMap<(u32, u32), u32>>,
+    /// Files' fences as this primary knows them (D483), by the fence's
+    /// key: the PG epoch they were read at, the version, and whether the
+    /// cut is done. Read from the engine at a write's first look, set by
+    /// fences as they take a version, and read again at another epoch:
+    /// what a write checks with no wait before it is queued.
+    fences: RefCell<HashMap<ObjKey, (u64, u64, bool)>>,
     /// The test hook of `NodeConfig::meta_blocked`.
     blocked: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// The test hook of `NodeConfig::no_digests`.
@@ -1889,6 +1896,7 @@ impl ShardState {
             unpeered: RefCell::new(HashMap::new()),
             splitting: RefCell::new(HashMap::new()),
             pg_inflight: RefCell::new(HashMap::new()),
+            fences: RefCell::new(HashMap::new()),
             no_digests: Cell::new(false),
             scrubbing: RefCell::new(HashSet::new()),
             scrub_asked: RefCell::new(BTreeMap::new()),
@@ -3284,8 +3292,68 @@ impl ShardState {
                         true,
                         payload.len() as u64,
                     );
-                    self.write(h.req, instance, to, key, off, crcs, payload, tx.clone())
-                        .await;
+                    self.write(
+                        h.req,
+                        instance,
+                        to,
+                        key,
+                        off,
+                        crcs,
+                        payload,
+                        None,
+                        tx.clone(),
+                    )
+                    .await;
+                }
+                Msg::FsWrite {
+                    to,
+                    key,
+                    off,
+                    crcs,
+                    version,
+                } => {
+                    metrics::ShardMetrics::add(&self.metrics.writes, 1);
+                    metrics::ShardMetrics::add(&self.metrics.write_bytes, payload.len() as u64);
+                    let file = match (key.ns, FileChunk::parse(&key.name)) {
+                        (hyperstor_placement::NS_FS, Some((c, branch))) => FileWrite {
+                            fence: ObjKey::new(
+                                to.pool,
+                                to.pg,
+                                Namespace::Fs,
+                                c.fence_name(branch),
+                                0,
+                            ),
+                            version,
+                        },
+                        _ => {
+                            reply(&err(Code::Invalid, &self.map(), "not a file chunk"), &[]);
+                            continue;
+                        }
+                    };
+                    self.write(
+                        h.req,
+                        instance,
+                        to,
+                        key,
+                        off,
+                        crcs,
+                        payload,
+                        Some(file),
+                        tx.clone(),
+                    )
+                    .await;
+                }
+                Msg::FsFence {
+                    to,
+                    key,
+                    version,
+                    from,
+                } => {
+                    let (me, tx, req) = (self.clone(), tx.clone(), h.req);
+                    spawn(async move {
+                        let m = me.fs_fence(instance, to, key, version, from).await;
+                        let _ = tx.send(Frame::new(req, &m, &[]));
+                    });
                 }
                 Msg::Repl {
                     to,
@@ -3643,6 +3711,7 @@ impl ShardState {
         off: u64,
         crcs: Vec<u32>,
         data: IoBuf,
+        file: Option<FileWrite>,
         tx: Sender<Frame>,
     ) {
         let arrived = std::time::Instant::now();
@@ -3659,6 +3728,9 @@ impl ShardState {
             Ok(p) => p,
             Err(m) => return send(m),
         };
+        if let Some(f) = &file {
+            self.know_fence(&f.fence, to.pg_epoch).await;
+        }
         if verify_crcs(&data, &crcs).is_err() {
             return send(err(Code::Checksum, &self.map(), "payload checksum"));
         }
@@ -3683,6 +3755,43 @@ impl ShardState {
         // write could be overwritten by the copy fetched. Rare; retried.
         if !self.exec_locks.borrow().is_empty() && self.exec_locks.borrow().contains(&okey) {
             return send(err(Code::Unavailable, &self.map(), "object being repaired"));
+        }
+        // A file's write against its fence, with no wait from here to its
+        // queueing: a fence sets its newer version once every queued
+        // commit is done, so a write that passed the older one is in the
+        // engine before the fence cuts, and every later one is refused
+        // (D483).
+        if let Some(f) = file {
+            let known = self
+                .fences
+                .borrow()
+                .get(&f.fence)
+                .filter(|e| e.0 == to.pg_epoch)
+                .map(|e| (e.1, e.2));
+            let Some((fenced_at, done)) = known else {
+                return send(err(
+                    Code::Unavailable,
+                    &self.map(),
+                    "the file's fence is being read",
+                ));
+            };
+            if fenced_at > f.version {
+                return send(err(
+                    Code::Truncated,
+                    &self.map(),
+                    format!(
+                        "data version {} is older than the file's fence, {fenced_at}",
+                        f.version
+                    ),
+                ));
+            }
+            if fenced_at == f.version && !done {
+                return send(err(
+                    Code::Unavailable,
+                    &self.map(),
+                    "the file's fence is cutting",
+                ));
+            }
         }
         // Counted until answered, so a fence waits for it.
         *self
@@ -4022,6 +4131,168 @@ impl ShardState {
                 Err(m) => m,
             })
         });
+    }
+
+    /// A file's fence as its PG's primary (D483): takes `version` unless
+    /// the fence has a newer one (or has cut at this one), then drops the
+    /// file's chunks in the PG past byte `from` (cuts the one holding it),
+    /// and marks the cut done.
+    /// The answer: `ExecOk`, or why not; any step may be retried.
+    async fn fs_fence(
+        self: &Rc<Self>,
+        instance: u64,
+        to: Target,
+        key: WireKey,
+        version: u64,
+        from: u64,
+    ) -> Msg {
+        let Some((fence, branch)) = (key.ns == hyperstor_placement::NS_FS)
+            .then(|| FileChunk::parse_fence(&key.name))
+            .flatten()
+        else {
+            return err(Code::Invalid, &self.map(), "not a file's fence");
+        };
+        let answered = Cell::new(false);
+        let took = self
+            .decide_and_apply(instance, to, key.clone(), |me, okey| {
+                let (at, done) = fence_state(&me.shard.borrow(), okey);
+                if at > version || (at == version && done) {
+                    me.set_fence(okey, to.pg_epoch, at, done);
+                    answered.set(true);
+                    return Ok(Vec::new());
+                }
+                // Writes refused from now: those that passed are queued.
+                me.set_fence(okey, to.pg_epoch, version, false);
+                Ok(vec![
+                    WireOp::Touch,
+                    WireOp::SetAttr(FENCE_VERSION.to_vec(), version.to_be_bytes().to_vec()),
+                    WireOp::SetAttr(FENCE_DONE.to_vec(), vec![0]),
+                ])
+            })
+            .await
+            .await;
+        if let Err(m) = took {
+            return m;
+        }
+        if answered.get() {
+            return Msg::ExecOk;
+        }
+        // Every write that passed the older version was committed before
+        // the version was taken (`decide_and_apply` decides once the queue
+        // is empty, with no wait before the version is set): the chunks
+        // they made are listed, and every copy applies the cut after them.
+        let mut prefix = fence.lineage.to_be_bytes().to_vec();
+        prefix.extend_from_slice(&fence.inode.to_be_bytes());
+        let mut past = prefix.clone();
+        past.extend_from_slice(&[0xff; 32]);
+        let keys = self.shard.get().await.list(
+            &ObjKey::new(to.pool, to.pg, Namespace::Fs, prefix, 0),
+            &ObjKey::new(to.pool, to.pg, Namespace::Fs, past, 0),
+        );
+        let size = 1u64 << fence.shift;
+        for k in keys {
+            let Some((c, b)) = FileChunk::parse(&k.name) else {
+                continue;
+            };
+            let start = c.chunk.saturating_mul(size);
+            if b != branch || start.saturating_add(size) <= from {
+                continue;
+            }
+            let wk = WireKey {
+                ns: hyperstor_placement::NS_FS,
+                name: k.name.clone(),
+                version: k.version,
+            };
+            // The chunk holding the cut keeps what is before it: its
+            // blocks past it unmapped, and the block holding it, which a
+            // truncate keeps whole, written again with zeros from the cut.
+            let at = from.saturating_sub(start);
+            let decide = async |me: &Self, okey: &ObjKey| -> Result<Vec<WireOp>, Msg> {
+                let Some(size) = me.shard.borrow().stat(okey).map(|s| s.size) else {
+                    return Ok(Vec::new());
+                };
+                if start >= from {
+                    return Ok(vec![WireOp::Delete]);
+                }
+                if size <= at {
+                    return Ok(Vec::new());
+                }
+                let mut effects = vec![WireOp::Truncate(at)];
+                let block = at / FS_BLOCK * FS_BLOCK;
+                if at != block {
+                    let mut kept = match me
+                        .device_read(ReadKind::Background, |sh| {
+                            sh.read_begin(okey, block, FS_BLOCK)
+                        })
+                        .await
+                    {
+                        Ok(b) => b.to_vec(),
+                        Err(EngineError::NotFound) => vec![0; FS_BLOCK as usize],
+                        Err(e) => return Err(err(Code::Io, &me.map(), e.to_string())),
+                    };
+                    kept[(at - block) as usize..].fill(0);
+                    effects.push(WireOp::Write {
+                        off: block,
+                        data: kept,
+                    });
+                }
+                Ok(effects)
+            };
+            let cut = self
+                .decide_and_apply_with(instance, to, wk, decide)
+                .await
+                .await;
+            if let Err(m) = cut {
+                return m;
+            }
+        }
+        let done = self
+            .decide_and_apply(instance, to, key.clone(), |me, okey| {
+                Ok(if fence_state(&me.shard.borrow(), okey).0 == version {
+                    vec![WireOp::SetAttr(FENCE_DONE.to_vec(), vec![1])]
+                } else {
+                    Vec::new()
+                })
+            })
+            .await
+            .await;
+        match done {
+            Ok(()) => {
+                if let Ok(okey) = engine_key(&to, &key) {
+                    let now = self
+                        .fences
+                        .borrow()
+                        .get(&okey)
+                        .is_some_and(|e| e.0 == to.pg_epoch && e.1 == version);
+                    if now {
+                        self.set_fence(&okey, to.pg_epoch, version, true);
+                    }
+                }
+                Msg::ExecOk
+            }
+            Err(m) => m,
+        }
+    }
+
+    /// Reads fence `key` from the engine into `fences` unless it is known
+    /// at PG epoch `epoch` (D483).
+    async fn know_fence(&self, key: &ObjKey, epoch: u64) {
+        if self.fences.borrow().get(key).is_some_and(|e| e.0 == epoch) {
+            return;
+        }
+        let (version, done) = fence_state(&*self.shard.get().await, key);
+        // A fence that took a version meanwhile knows better.
+        if !self.fences.borrow().get(key).is_some_and(|e| e.0 == epoch) {
+            self.set_fence(key, epoch, version, done);
+        }
+    }
+
+    fn set_fence(&self, key: &ObjKey, epoch: u64, version: u64, done: bool) {
+        let mut f = self.fences.borrow_mut();
+        if f.len() >= FENCES_KEPT && !f.contains_key(key) {
+            f.clear();
+        }
+        f.insert(key.clone(), (epoch, version, done));
     }
 
     /// Changes one object as its primary (06-metadata.md §4.2): holding the
@@ -8619,6 +8890,39 @@ fn timed_out(e: &EngineError) -> bool {
 
 /// Decrements a PG's count of unanswered writes when dropped.
 struct InflightGuard(Rc<ShardState>, (u32, u32));
+
+/// A file fence's data version and whether its cut is done (D483): an
+/// absent fence is version 0, done.
+fn fence_state(sh: &hyperstor_engine::Shard, key: &ObjKey) -> (u64, bool) {
+    let Some(a) = sh.attrs(key) else {
+        return (0, true);
+    };
+    let version = a
+        .get(FENCE_VERSION)
+        .and_then(|v| v.as_slice().try_into().ok())
+        .map_or(0, u64::from_be_bytes);
+    let done = a.get(FENCE_DONE).is_none_or(|d| d.first() == Some(&1));
+    (version, done)
+}
+
+/// A fence's attributes: its data version (8 bytes, big-endian), and 1
+/// once its cut is done, 0 while it cuts.
+const FENCE_VERSION: &[u8] = b"v";
+
+/// The most fences a primary keeps in memory: past it, it forgets them
+/// all and reads each again at its next write.
+const FENCES_KEPT: usize = 1 << 16;
+
+/// A block, as file chunks are written and cut (D365).
+const FS_BLOCK: u64 = hyperstor_engine::BLOCK as u64;
+const FENCE_DONE: &[u8] = b"done";
+
+/// The data version a file chunk's write is made under, checked against
+/// its fence (D483): the fence's key and the version.
+struct FileWrite {
+    fence: ObjKey,
+    version: u64,
+}
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {

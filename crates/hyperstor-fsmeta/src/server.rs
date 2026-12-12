@@ -22,6 +22,9 @@
 //! reclaimed, and orphans no session holds are reclaimed. Servers sweep
 //! side by side; the transactions keep them from doing anything twice.
 
+use crate::attr::Attr;
+use crate::data::FileData;
+use crate::errno;
 use crate::wire::{Answer, Op, READDIR_MAX, Request, encode_answer};
 use crate::{Errno, Fs, FsError, ROOT, Result, now_ms};
 use hyperstor_api::sealing::Sealing;
@@ -54,6 +57,11 @@ pub const HEARTBEAT: Duration = Duration::from_secs(3);
 pub const SWEEP: Duration = Duration::from_secs(10);
 /// Orphans reclaimed per filesystem per sweep.
 const ORPHANS_PER_SWEEP: usize = 256;
+/// Times a truncate finishes an earlier one's cut before it gives up
+/// (D483): another truncate may start one meanwhile.
+const CUT_TRIES: u32 = 4;
+/// Truncates fenced again per filesystem per sweep (D483).
+const CUTS_PER_SWEEP: usize = 64;
 
 /// How a server runs.
 #[derive(Clone)]
@@ -410,7 +418,9 @@ impl Local {
                 }
                 Answer::Done
             }
-            Op::Getattr { ino } => Answer::Attr(fs.getattr(ino).await?),
+            Op::Getattr { ino } => {
+                Answer::Attr(self.settled(&fs, ino, fs.getattr(ino).await?).await?)
+            }
             Op::Access { ino, mask } => {
                 fs.access(c, ino, mask).await?;
                 Answer::Done
@@ -471,7 +481,29 @@ impl Local {
                 Answer::Entries(entries, more)
             }
             Op::Readlink { ino } => Answer::Bytes(fs.readlink(ino).await?),
-            Op::Setattr { ino, set } => Answer::Attr(fs.setattr(c, ino, &set).await?),
+            Op::Setattr { ino, set } => {
+                let mut tries = 0;
+                let a = loop {
+                    match fs.setattr(c, ino, &set).await {
+                        // An earlier truncate's cut first.
+                        Err(e) if e == Errno::Again.into() && tries < CUT_TRIES => {
+                            tries += 1;
+                            let pending = fs.getattr(ino).await?;
+                            self.fence_cut(&fs, ino, &pending).await?;
+                        }
+                        Err(e) if e == Errno::Again.into() => return Err(Errno::Io.into()),
+                        r => break r?,
+                    }
+                };
+                // A truncate answers once writes under the older data
+                // version are fenced and the chunks past it cut (D483);
+                // a sweep fences again any this doesn't finish.
+                Answer::Attr(self.settled(&fs, ino, a).await?)
+            }
+            Op::Mark { ino, end } => {
+                let a = fs.raise_mark(sid, ino, end).await?;
+                Answer::Attr(self.settled(&fs, ino, a).await?)
+            }
             Op::Getxattr { ino, name } => Answer::Bytes(fs.getxattr(c, ino, &name).await?),
             Op::Listxattr { ino } => Answer::Names(fs.listxattr(c, ino).await?),
             Op::Setxattr {
@@ -488,7 +520,8 @@ impl Local {
                 Answer::Done
             }
             Op::Open { ino, read, write } => {
-                Answer::Attr(fs.open_file(c, sid, ino, read, write).await?)
+                let a = fs.open_file(c, sid, ino, read, write).await?;
+                Answer::Attr(self.settled(&fs, ino, a).await?)
             }
             Op::Commit { ino, written } => {
                 Answer::Attr(fs.commit_written(sid, ino, &written).await?)
@@ -507,6 +540,39 @@ impl Local {
                 Answer::Attr(a)
             }
         })
+    }
+
+    /// Sends the fences of `ino`'s pending cut, as `a` has it, and ends
+    /// the cut once every one is answered (D483).
+    async fn fence_cut(&self, fs: &Fs<'static>, ino: u64, a: &Attr) -> Result<()> {
+        let (Some((version, from)), Some(layout)) = (a.cut, a.layout) else {
+            return Ok(());
+        };
+        let Some(data) = FileData::new(fs.info().lineage, ino, &layout) else {
+            return Err(errno::corrupt("a file with a layout no node places"));
+        };
+        data.fence(self.client(), version, from, a.mark)
+            .await
+            .map_err(|e| {
+                eprintln!(
+                    "hyperstor-fsmeta: {}: fencing inode {ino} at data version {version}: {e}",
+                    self.o.id
+                );
+                Errno::Io
+            })?;
+        fs.cut_done(ino, version).await
+    }
+
+    /// `a`, `ino`'s attributes, once a pending cut is done (D483): a
+    /// writer takes its data version from an open, a getattr or a mark,
+    /// and a write under it must not land before that version's fences,
+    /// which would cut it.
+    async fn settled(&self, fs: &Fs<'static>, ino: u64, a: Attr) -> Result<Attr> {
+        if a.cut.is_none() {
+            return Ok(a);
+        }
+        self.fence_cut(fs, ino, &a).await?;
+        fs.getattr(ino).await
     }
 
     /// What a connection to `local` answers `StartTls` with.
@@ -788,6 +854,15 @@ async fn sweep(l: &Local) -> std::result::Result<(), String> {
             for ino in fs.drop_session(s.id).await.map_err(e)? {
                 fs.reclaim(ino).await.map_err(e)?;
             }
+        }
+        // Truncates whose fences didn't all answer: fenced again.
+        for ino in fs.cuts(CUTS_PER_SWEEP).await.map_err(e)? {
+            let a = match fs.getattr(ino).await {
+                Ok(a) => a,
+                Err(err) if err == Errno::NoEnt.into() => continue,
+                Err(err) => return Err(e(err)),
+            };
+            l.fence_cut(&fs, ino, &a).await.map_err(e)?;
         }
         for ino in fs.orphans(ORPHANS_PER_SWEEP).await.map_err(e)? {
             fs.reclaim(ino).await.map_err(e)?;

@@ -177,6 +177,25 @@ directly (F5) in whole 4 KiB blocks, reading and merging a partial block
 first, so a block is never torn (§32.5); a chunk never written reads as
 zeros. A mount's capability for its lineage covers its files' chunks.
 
+**Truncates and data versions (D483, I551).** A write carries the
+file's data version, as the writer's open or getattr gave it. Each PG
+that holds a stripe slot of a segment keeps a fence for it, an object
+named after the slot's first chunk: the newest version a truncate
+fenced and whether its cut is done. A primary refuses a write under
+an older version (`Truncated`; the writer opens again) and holds one
+under the fence's own version until the cut is done. A truncate
+commits the new size and data version with a pending cut, then the
+metadata server sends a fence to every slot of every segment from the
+cut to the inode's high-water mark, which a writer raises (`Mark`)
+before it first writes past it; once all answer, the cut is cleared
+and the truncate answered. A primary takes a fence's version before
+anything else, so every write that passed the older one is in the
+engine, then deletes the chunks wholly past the cut and cuts the one
+holding it, zeroing the rest of its last block. One cut at a time per
+file: a truncate, an open, a getattr or a mark behind a pending cut
+finishes it first, and a sweep finishes those whose fences failed. A
+write never lands in a cut range, and a later extend reads zeros.
+
 **Capabilities and installation (I548).** A metadata server fetches
 the sealing keys from the cluster API with its `fsmeta` certificate,
 as storage nodes do (D370), and seals each mount a capability for its
@@ -379,7 +398,9 @@ Part of HS14, in stages. N0 (22-nfs.md §26.10) needs H0–H2.
   loader's throughput with and without it (with FG2's numbers).
 - **G65. Stale data versions** (§32.5). A writer racing a truncate from
   another client: no write lands in a truncated range, under a
-  randomized test against a model.
+  randomized test against a model. Checked in-process (I551,
+  `cluster::hsfs_truncates_fence_writes_made_before_them`); on the pilot
+  with real mounts in H2c part 3.
 - **G77. Creates in one directory** (D471). On the pilot, 1, 4, 16 and
   64 clients creating files in one directory, then each in its own:
   creates a second, conflicts retried per create, and latency at the
