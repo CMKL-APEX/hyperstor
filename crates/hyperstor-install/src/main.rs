@@ -141,6 +141,10 @@ struct Settings {
     /// A promoted host's member isn't in the group yet: each run adds it
     /// once its map service answers, until it is a voter (D288).
     member_pending: bool,
+    /// This host joined with a storage token (`node.crt`), whether or not
+    /// it was promoted since (D288): recorded, so a promoted host
+    /// no longer needs `node.crt` to be known as one.
+    storage_joined: bool,
     /// The Raft port a promoted host's member listens on (D288).
     raft_port: u16,
     /// The cluster API this host joined through (§23.4.2); empty when it
@@ -240,6 +244,7 @@ impl Settings {
             members: String::new(),
             member_id: None,
             member_pending: false,
+            storage_joined: false,
             raft_port: DEFAULT_RAFT_PORT,
             join: String::new(),
             address: String::new(),
@@ -330,6 +335,7 @@ impl Settings {
                 "members" => self.members = v.to_string(),
                 "member_id" => self.member_id = v.parse().ok(),
                 "member_pending" => self.member_pending = v == "true",
+                "storage_joined" => self.storage_joined = v == "true",
                 "raft_port" => self.raft_port = v.parse().unwrap_or(self.raft_port),
                 "join" => self.join = v.to_string(),
                 "address" => self.address = v.to_string(),
@@ -399,6 +405,12 @@ impl Settings {
             self.vhost_users
         ) + &if self.member_pending {
             "member_pending = true\n".to_string()
+        } else {
+            String::new()
+        } + &if self.storage_joined {
+            // Written only once true, so other installs' files stay as
+            // they were.
+            "storage_joined = true\n".to_string()
         } else {
             String::new()
         } + &if self.raft_port == DEFAULT_RAFT_PORT {
@@ -772,6 +784,7 @@ fn main() {
     if s.all_in_one && !s3_said {
         s.s3 = true;
     }
+    note_storage_joined(&root, &mut s);
     // A joined storage host's addresses, as the operator gives them (D456).
     let storage_joined = s.role == "storage" && root.join("etc/hyperstor/pki/node.crt").exists();
     if given.contains_key("api") || given.contains_key("map") && storage_joined {
@@ -846,6 +859,7 @@ fn main() {
                 if let Some(f) = join(&root, real, &mut s, token.as_deref()) {
                     cluster_file = Some(f);
                 }
+                note_storage_joined(&root, &mut s);
                 // A storage host that serves VM disks is a client host
                 // too, with a certificate of its own for that (D386).
                 if s.role == "storage" && s.runs_vhost() {
@@ -2325,7 +2339,7 @@ fn role_plan(root: &Path, s: &Settings, cluster_file: Option<String>) -> Plan {
     // its node isn't in the cluster file the group started from.
     let promoted = s.role == "both"
         && !s.join.is_empty()
-        && under(root, "/etc/hyperstor/pki/node.crt").exists()
+        && s.storage_joined
         && s.node
             .is_some_and(|n| !map.devices.values().any(|d| d.node == n));
     if promoted {
@@ -2694,12 +2708,23 @@ fn on_leader<T>(
 /// itself once its map service answers (`ensure_member`). Refused without
 /// a token, for a member id the group has, and for an even count of
 /// voters unless `force`.
+/// Records that this host joined with a storage token, once its
+/// `node.crt` shows it. A promoted host's node runs as `node-N`
+/// and nothing renews `node.crt` for it, so the file can't stay the
+/// sign: kept in install.conf, the host is known as one without it.
+/// Only a storage join writes `node.crt`: members' nodes have `node-N.crt`.
+fn note_storage_joined(root: &Path, s: &mut Settings) {
+    if !s.storage_joined && !s.join.is_empty() && root.join("etc/hyperstor/pki/node.crt").exists() {
+        s.storage_joined = true;
+    }
+}
+
 fn promote_host(root: &Path, s: &mut Settings, has_token: bool, force: bool) {
     let pki = under(root, "/etc/hyperstor/pki");
     if pki.join("api.crt").exists() {
         return;
     }
-    if s.join.is_empty() || s.node.is_none() || !pki.join("node.crt").exists() {
+    if s.join.is_empty() || s.node.is_none() || !s.storage_joined {
         fail(
             "--role both makes a storage host a member too: one that joined with --join --role storage (D288)",
         );
@@ -7117,6 +7142,34 @@ mod tests {
             !e.contains("--endpoint") && !e.contains("--networks"),
             "{e}"
         );
+    }
+
+    /// A host that joined as a storage host stays known as one once
+    /// recorded, without `node.crt` (D288; a promoted host's isn't renewed).
+    #[test]
+    fn a_storage_join_is_recorded_and_outlives_node_crt() {
+        let root = tempfile::tempdir().unwrap();
+        let pki = root.path().join("etc/hyperstor/pki");
+        fs::create_dir_all(&pki).unwrap();
+        let mut s = Settings::defaults();
+        s.role = "both".into();
+        s.node = Some(3);
+        // A member's own node: no storage join, whatever its files.
+        note_storage_joined(root.path(), &mut s);
+        assert!(!s.storage_joined);
+        assert!(!s.save().contains("storage_joined"), "unset isn't written");
+        s.join = "192.0.2.9:8850".into();
+        note_storage_joined(root.path(), &mut s);
+        assert!(!s.storage_joined, "joined, but not as a storage host");
+        fs::write(pki.join("node.crt"), "").unwrap();
+        note_storage_joined(root.path(), &mut s);
+        assert!(s.storage_joined);
+        // Saved, it stays once the file has gone.
+        fs::remove_file(pki.join("node.crt")).unwrap();
+        let mut again = Settings::defaults();
+        again.apply(&s.save());
+        note_storage_joined(root.path(), &mut again);
+        assert!(again.storage_joined);
     }
 
     /// #620: a joined host whose map can't be read, for want of a good
