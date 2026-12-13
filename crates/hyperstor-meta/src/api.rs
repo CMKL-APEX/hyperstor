@@ -88,8 +88,9 @@ enum Need {
     S3,
     /// Map service members (`meta`) only: the cluster key (D162).
     Member,
-    /// Storage nodes (`node`) only: the sealing keys they check sealed
-    /// statements with (D133, D363).
+    /// Storage nodes (`node`), and metadata servers (`fsmeta`, D476),
+    /// only: the sealing keys nodes check sealed statements with and
+    /// metadata servers seal capabilities with (D133, D363).
     Node,
 }
 
@@ -590,9 +591,12 @@ impl Api {
                     Need::Member => who.role == hyperstor_pki::Role::Meta,
                     // A member already holds the cluster key that seals them, and
                     // its storage node has no certificate of its own (D370).
+                    // A metadata server seals capabilities with them (D476).
                     Need::Node => matches!(
                         who.role,
-                        hyperstor_pki::Role::Node | hyperstor_pki::Role::Meta
+                        hyperstor_pki::Role::Node
+                            | hyperstor_pki::Role::Meta
+                            | hyperstor_pki::Role::Fsmeta
                     ),
                     Need::Identity | Need::Anyone => true,
                 };

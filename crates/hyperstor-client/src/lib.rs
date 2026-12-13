@@ -363,10 +363,11 @@ pub fn refuse_revoked(c: &Conn, addr: std::net::SocketAddr) -> RpcError {
 ///
 /// - Before the handshake: `Hello`, `Ping` and `StartTls`, and in mode
 ///   `allow` everything, as before authentication (a migration state).
-/// - `host`, `s3`, `admin` and `mgmt` certificates send clients'
-///   messages only. `mgmt` because a management client moves volume
-///   data with its own certificate today (`hsctl write-volume`,
-///   glidex's image import); see I451.
+/// - `host`, `s3`, `fsmeta`, `admin` and `mgmt` certificates send
+///   clients' messages only: a metadata server is a client of the
+///   key–value store and blocklists clients (D476). `mgmt` because a
+///   management client moves volume data with its own certificate today
+///   (`hsctl write-volume`, glidex's image import); see I451.
 /// - A `node` certificate sends those and nodes' messages, its reports
 ///   only as its own node: a report's node, or its device's node by
 ///   `map`, must be the certificate's.
@@ -399,10 +400,17 @@ pub fn may_send(
         Sender::Any => true,
         Sender::Client => matches!(
             who.role,
-            Role::Host | Role::S3 | Role::Admin | Role::Mgmt | Role::Node | Role::Meta
+            Role::Host
+                | Role::S3
+                | Role::Fsmeta
+                | Role::Admin
+                | Role::Mgmt
+                | Role::Node
+                | Role::Meta
         ),
         Sender::Node | Sender::NodeOrMeta => matches!(who.role, Role::Node | Role::Meta),
         Sender::Meta => who.role == Role::Meta,
+        Sender::Fsmeta => who.role == Role::Fsmeta,
     };
     if !allowed {
         return Err(format!(
@@ -430,6 +438,15 @@ pub fn may_send(
                 node.map_or("?".into(), |n| n.to_string())
             ));
         }
+    }
+    // A metadata server heartbeats as its certificate's id (D475).
+    if let Msg::FsHeartbeat { id, .. } = msg
+        && *id != who.id
+    {
+        return Err(format!(
+            "{} may not heartbeat as metadata server {id:?}",
+            who.uri()
+        ));
     }
     if who.role == Role::Host
         && let Msg::Host { name } = msg
@@ -471,11 +488,18 @@ pub fn expected_peer(
                     .flatten()
             })
         });
-    let ok = match device {
-        Some(node) => {
+    // A metadata server the map lists there (D475): its own certificate.
+    let fsmeta = map
+        .fsmeta
+        .iter()
+        .find(|(_, a)| **a == addr)
+        .map(|(id, _)| id);
+    let ok = match (device, fsmeta) {
+        (Some(node), _) => {
             who.role == Role::Meta || (who.role == Role::Node && who.id == node.to_string())
         }
-        None => who.role == Role::Meta,
+        (None, Some(id)) => who.role == Role::Fsmeta && who.id == *id,
+        (None, None) => who.role == Role::Meta,
     };
     if ok {
         return Ok(());
@@ -484,9 +508,10 @@ pub fn expected_peer(
     Err(RpcError::Protocol(format!(
         "{addr} is {}, not {}",
         who.uri(),
-        match device {
-            Some(node) => format!("storage node {node}"),
-            None => "the map service".into(),
+        match (device, fsmeta) {
+            (Some(node), _) => format!("storage node {node}"),
+            (None, Some(id)) => format!("metadata server {id}"),
+            (None, None) => "the map service".into(),
         }
     )))
 }
@@ -2054,6 +2079,93 @@ impl Client {
         }
     }
 
+    /// Writes `data` (whole blocks) at `off` (a block's start) of the
+    /// object `name` of namespace `ns` in `pool`, creating it if absent:
+    /// a file's chunk (D482), routed by its name as nodes place it. With
+    /// `version`, a file chunk's write under that data version (D483),
+    /// refused `Server { code: Truncated, .. }` once a truncate's fence
+    /// is newer; only to a primary that checks it.
+    pub async fn write_object(
+        &self,
+        pool: u32,
+        ns: u8,
+        name: &[u8],
+        off: u64,
+        data: &[u8],
+        version: Option<u64>,
+    ) -> Result<(), ClientError> {
+        if !off.is_multiple_of(BLOCK) || !(data.len() as u64).is_multiple_of(BLOCK) {
+            return Err(ClientError::Unaligned);
+        }
+        let crcs = block_crcs(data);
+        let (msg, _) = self
+            .send_primary(
+                pool,
+                Route::Object { ns, name },
+                0,
+                version.map_or(0, |_| hyperstor_proto::FS_DATA_VERSION),
+                Payload::Copy(data),
+                &|to, key| match version {
+                    None => Msg::Write {
+                        to,
+                        key,
+                        off,
+                        crcs: crcs.clone(),
+                    },
+                    Some(version) => Msg::FsWrite {
+                        to,
+                        key,
+                        off,
+                        crcs: crcs.clone(),
+                        version,
+                    },
+                },
+            )
+            .await?;
+        match msg {
+            Msg::WriteOk { .. } => Ok(()),
+            m => Err(ClientError::Rpc(RpcError::Protocol(format!(
+                "unexpected {m:?}"
+            )))),
+        }
+    }
+
+    /// Sends a file's fence `name` (D483) to its PG's primary in `pool`:
+    /// data version `version`, the file's chunks in the PG past byte
+    /// `from` dropped. Done when it returns; safe to send again.
+    pub async fn fence_file(
+        &self,
+        pool: u32,
+        name: &[u8],
+        version: u64,
+        from: u64,
+    ) -> Result<(), ClientError> {
+        let (msg, _) = self
+            .send_primary(
+                pool,
+                Route::Object {
+                    ns: hyperstor_placement::NS_FS,
+                    name,
+                },
+                0,
+                hyperstor_proto::FS_DATA_VERSION,
+                Payload::Copy(&[]),
+                &|to, key| Msg::FsFence {
+                    to,
+                    key,
+                    version,
+                    from,
+                },
+            )
+            .await?;
+        match msg {
+            Msg::ExecOk => Ok(()),
+            m => Err(ClientError::Rpc(RpcError::Protocol(format!(
+                "unexpected {m:?}"
+            )))),
+        }
+    }
+
     /// Reads `len` bytes at `off` of object `name` of namespace `ns`, both
     /// multiples of 4096; past its end, zeros. A missing object is
     /// `Server { code: NotFound, .. }`.
@@ -2151,5 +2263,54 @@ mod tests {
     fn a_member_s_backoff_doubles_to_its_cap() {
         let waits: Vec<u64> = (1..=8).map(|f| member_backoff(f).as_secs()).collect();
         assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30, 30]);
+    }
+
+    /// A metadata server's certificate (D476) sends clients' messages,
+    /// such as a blocklist or a key–value read, and nothing of a node's.
+    #[test]
+    fn a_metadata_server_sends_clients_messages_only() {
+        let who = rpc::Identity {
+            cluster: "c".into(),
+            role: rpc::Role::Fsmeta,
+            id: "fs-1".into(),
+        };
+        let map = ClusterMap::new(1);
+        let ok = |m: &Msg| may_send(true, Some(&who), m, &map);
+        assert!(ok(&Msg::Blocklist { ids: vec![7] }).is_ok());
+        assert!(ok(&Msg::Timestamps { count: 1 }).is_ok());
+        assert!(ok(&Msg::Heartbeat { node: 1 }).is_err());
+    }
+
+    /// D475, D476: only a metadata server's certificate heartbeats as one,
+    /// and only as its own id.
+    #[test]
+    fn a_metadata_server_heartbeats_as_itself_only() {
+        let as_role = |role, id: &str| rpc::Identity {
+            cluster: "c".into(),
+            role,
+            id: id.into(),
+        };
+        let map = ClusterMap::new(1);
+        let beat = |id: &str| Msg::FsHeartbeat {
+            id: id.into(),
+            addr: "127.0.0.1:7450".into(),
+        };
+        let fsmeta = as_role(rpc::Role::Fsmeta, "fs-1");
+        assert!(may_send(true, Some(&fsmeta), &beat("fs-1"), &map).is_ok());
+        let e = may_send(true, Some(&fsmeta), &beat("fs-2"), &map).unwrap_err();
+        assert!(e.contains("may not heartbeat as metadata server"), "{e}");
+        for role in [rpc::Role::Host, rpc::Role::Node, rpc::Role::S3] {
+            assert!(may_send(true, Some(&as_role(role, "fs-1")), &beat("fs-1"), &map).is_err());
+        }
+        // A client's call to a metadata server is a client's.
+        assert!(
+            may_send(
+                true,
+                Some(&as_role(rpc::Role::Host, "h")),
+                &Msg::FsCall,
+                &map
+            )
+            .is_ok()
+        );
     }
 }

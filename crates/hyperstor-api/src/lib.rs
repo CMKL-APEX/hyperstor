@@ -12,6 +12,9 @@ pub mod proto {
 
 pub use proto::hyperstor::v1::*;
 
+#[cfg(feature = "sealing")]
+pub mod sealing;
+
 /// The header in which `hyperstor-mgmt` names the person a call is for
 /// (`user:NAME`). The map service believes it only from mgmt's
 /// certificate, and then audits and rate-limits the call as

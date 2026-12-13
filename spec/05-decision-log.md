@@ -2249,3 +2249,24 @@ directory.
 | 405 | Its own binary (recommended); inside `hyperstord`; inside the map service's members | Its own binary | D469 |
 | 406 | Our own FUSE code, `/dev/fuse` and io_uring chosen at mount (recommended); io_uring only; the `fuser` crate | io_uring only | D470 |
 | 407 | Strict: every entry change rewrites the parent's inode (recommended); a `hyperstor-kv` assertion that a key or range is unchanged, first; coarse times, no guard | Strict | D471 |
+
+## hsfs H2b, the metadata servers (2026-12-09)
+
+After H2a, from its open points (01-implementation-notes.md I541): where
+filesystems' tables live and how a dataset names its table, and what a
+server does with a commit whose outcome it lost. Then, before building
+H2b: how a filesystem is made, and how clients find the servers.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 408 | A store of their own (store 3), each table `fs/<id>` by a random 128-bit id the name index records (recommended); beside S3's buckets in store 1; one store per filesystem; tables by name | Store 3, by id | D472 |
+| 409 | The server settles it with `Store::outcome` before answering (recommended); answer `EIO`; retry the operation | Settle it | D473 |
+| 410 | The map service, through the cluster API (recommended); a metadata server, the API forwarding; tests only until the mount | The map service | D474 |
+| 411 | Servers heartbeat to the map service, which lists the live ones in the cluster map (recommended); a registry in `hyperstor-kv`; addresses at mount | The cluster map | D475 |
+| 412 | (2026-12-10) What certificate the server runs with: a new `fsmeta` role, its own join tokens, allowed the sealing keys, blocklisting, heartbeats and the key–value store (recommended); a storage node's certificate on storage hosts | A role of its own | D476 |
+| 413 | (2026-12-10) A storage host given `--s3 --fsmeta` with one join token: keep one token per identity and a second run (recommended); a second token option; tokens for several identities | One token per identity | D478 |
+| 414 | (2026-12-10) The metadata table in a pool that requires capabilities, where nodes serve no role an exemption: nodes serve `fsmeta` certificates the store's objects and index pools require capabilities (recommended); the server seals itself capabilities for its store; refuse such index pools | The `fsmeta` exemption | D479 |
+| 415 | (2026-12-10) Two mounts of one filesystem on one client share a capability: the client counts its mounts and shows the strongest (recommended); nodes keep several per lineage; one mount per client | Count in the client | D480 |
+| 416 | (2026-12-10) Where a filesystem's metadata goes, now that `.meta` can't require capabilities: an index pool chosen at creation, named or inherited (recommended); the data pool; the exemption only, tables kept in `.meta` | Chosen at creation | D481 |
+| 417 | (2026-12-11) File chunks' on-disk names, so nodes can place them in stripe groups from the name: the layout (W, chunk size) in the name (recommended); the client's segment and slot in the name; no stripe groups | Layout in the name | D482 |
+| 418 | (2026-12-11) How primaries learn of truncates (G65): a fence per PG of each cut segment, bounded by a high-water mark in the inode (recommended); a tombstone per chunk; versions checked at read time | Fences per PG | D483 |

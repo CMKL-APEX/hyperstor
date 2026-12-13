@@ -472,6 +472,12 @@ pub enum Admin {
         op: NameOp,
         reply: VolumeReply<NameDone>,
     },
+    /// Filesystems, made, read and deleted as a client of the key-value
+    /// store (D472, D474).
+    Filesystems {
+        op: FsOp,
+        reply: VolumeReply<FsDone>,
+    },
     /// The trash: what's in it, restore, purge (19-administration.md §23.9.3).
     Trash {
         op: TrashOp,
@@ -1007,6 +1013,86 @@ async fn run_name_op(
     })
 }
 
+/// What the API does with filesystems ([`Admin::Filesystems`], D474).
+#[derive(Debug)]
+pub enum FsOp {
+    /// Makes it, its table's ranges in `index_pool`, its root directory
+    /// owned by `uid` and `gid` with permissions `mode`.
+    Create {
+        info: hyperstor_fsmeta::FsInfo,
+        index_pool: u32,
+        uid: u32,
+        gid: u32,
+        mode: u16,
+    },
+    List,
+    Get(u128),
+    /// Deletes it if it holds nothing but its root.
+    Delete(u128),
+}
+
+#[derive(Debug)]
+pub enum FsDone {
+    Made(hyperstor_fsmeta::FsInfo),
+    List(Vec<hyperstor_fsmeta::FsInfo>),
+    Got(Option<hyperstor_fsmeta::FsInfo>),
+    Deleted,
+}
+
+/// Runs a filesystem operation as a client of the cluster (D474).
+async fn run_fs_op(
+    c: std::rc::Rc<hyperstor_client::Client>,
+    op: FsOp,
+) -> Result<FsDone, (VolumeFault, String)> {
+    use hyperstor_fsmeta::{Creds, Errno, Fs, FsError};
+    use hyperstor_kv::KvError;
+    let store = hyperstor_kv::Store::open(c, hyperstor_kv::FS_STORE);
+    let fault = |e: FsError| {
+        let kind = match &e {
+            FsError::Errno(Errno::NotEmpty) => VolumeFault::InUse,
+            FsError::Kv(KvError::TableExists(_)) => VolumeFault::Exists,
+            FsError::Kv(KvError::NoTable(_)) => VolumeFault::NotFound,
+            _ => VolumeFault::Unavailable,
+        };
+        (kind, format!("filesystems: {e}"))
+    };
+    Ok(match op {
+        FsOp::Create {
+            info,
+            index_pool,
+            uid,
+            gid,
+            mode,
+        } => {
+            let owner = Creds {
+                uid,
+                gid,
+                groups: Vec::new(),
+            };
+            let fs = Fs::make(&store, &info, index_pool, &owner, mode)
+                .await
+                .map_err(fault)?;
+            FsDone::Made(fs.info().clone())
+        }
+        FsOp::List => FsDone::List(Fs::list(&store).await.map_err(fault)?),
+        FsOp::Get(id) => FsDone::Got(
+            Fs::open(&store, id)
+                .await
+                .map_err(fault)?
+                .map(|f| f.info().clone()),
+        ),
+        FsOp::Delete(id) => match Fs::open(&store, id).await.map_err(fault)? {
+            Some(fs) => {
+                fs.destroy().await.map_err(fault)?;
+                FsDone::Deleted
+            }
+            None => {
+                return Err((VolumeFault::NotFound, format!("no filesystem {id:032x}")));
+            }
+        },
+    })
+}
+
 /// A trash operation of the cluster API ([`Admin::Trash`]); `epoch`
 /// names a snapshot, none the volume itself.
 #[derive(Debug, Clone)]
@@ -1240,6 +1326,14 @@ pub struct Meta {
     /// Whether the store holds a map yet.
     persisted: Cell<bool>,
     beats: RefCell<HashMap<u32, Instant>>,
+    /// hsfs metadata servers' last heartbeats (D475), by id: the leader's,
+    /// in memory, as `beats`.
+    fs_beats: RefCell<HashMap<String, Instant>>,
+    /// How long a metadata server may be silent before the map drops it.
+    fsmeta_silent: Cell<Duration>,
+    /// Devices' protocol versions, as a `Hello` of its own found them when
+    /// their push connection said none (mode `off`), and when.
+    probed: Rc<RefCell<HashMap<SocketAddr, (u16, Instant)>>>,
     space: RefCell<DeviceSpace>,
     /// Each device's fullness as last reported (D27, D182): a change is
     /// audited.
@@ -1531,6 +1625,16 @@ const COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Default down-out interval (07-placement.md §5.3).
 pub const DOWN_OUT: Duration = Duration::from_secs(600);
+/// How long an hsfs metadata server may go without a heartbeat before the
+/// map stops listing it (D475): five of its 3 s heartbeats.
+pub const FSMETA_SILENT: Duration = Duration::from_secs(15);
+/// A metadata server's id: its certificate's, as a token names it.
+fn valid_fsmeta_id(id: &str) -> bool {
+    (1..=32).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
 
 /// What a member that doesn't lead says while it knows no leader: nothing
 /// can change the map until one is elected.
@@ -1644,6 +1748,9 @@ impl Meta {
             seed: None,
             persisted: Cell::new(true),
             beats: RefCell::new(HashMap::new()),
+            fs_beats: RefCell::new(HashMap::new()),
+            fsmeta_silent: Cell::new(FSMETA_SILENT),
+            probed: Rc::default(),
             space: RefCell::new(BTreeMap::new()),
             fullness: RefCell::new(BTreeMap::new()),
             kind_reports: RefCell::new(BTreeMap::new()),
@@ -2498,6 +2605,7 @@ impl Meta {
                     // timeout's grace from now.
                     self.started.set(now);
                     self.beats.borrow_mut().clear();
+                    self.fs_beats.borrow_mut().clear();
                     self.space.borrow_mut().clear();
                     self.kind_reports.borrow_mut().clear();
                     self.formats.borrow_mut().clear();
@@ -4473,6 +4581,17 @@ impl Meta {
                         let _ = reply.send(r.await);
                     });
                 }
+                Admin::Filesystems { op, reply } => {
+                    let c = connect(client.clone());
+                    hyperstor_reactor::spawn(async move {
+                        let r = async {
+                            let c = c.await?;
+                            c.refresh_map().await.map_err(volume_fault)?;
+                            run_fs_op(c, op).await
+                        };
+                        let _ = reply.send(r.await);
+                    });
+                }
                 Admin::Names { op, reply } => {
                     let c = connect(client.clone());
                     hyperstor_reactor::spawn(async move {
@@ -4542,6 +4661,7 @@ impl Meta {
             }
             if self.may_change_roles() {
                 self.fabric_tick(Instant::now());
+                self.fsmeta_tick(Instant::now());
             }
             if self.may_change_roles() {
                 self.advance_splits();
@@ -5400,6 +5520,163 @@ impl Meta {
         RevokedOn::Nodes
     }
 
+    /// A metadata server's heartbeat (D475): noted, and the server listed
+    /// at `addr`, once every storage node that is up reads a map that
+    /// lists one.
+    fn fs_heartbeat(&self, id: String, addr: &str) -> hyperstor_proto::Msg {
+        use hyperstor_proto::{Code, Msg};
+        let epoch = self.published.borrow().epoch;
+        let invalid = |detail: String| Msg::Error {
+            code: Code::Invalid,
+            map_epoch: epoch,
+            detail,
+        };
+        if !valid_fsmeta_id(&id) {
+            return invalid(format!("metadata server {id:?}: 1-32 of a-z, 0-9 and -"));
+        }
+        let Ok(at) = addr.parse::<SocketAddr>() else {
+            return invalid(format!("{addr:?}: not an address and port"));
+        };
+        if at.ip().is_unspecified() || at.port() == 0 {
+            return invalid(format!("{at}: not an address clients can reach"));
+        }
+        self.fs_beats
+            .borrow_mut()
+            .insert(id.clone(), Instant::now());
+        if self.map.borrow().fsmeta.get(&id) == Some(&at) {
+            return Msg::Noted { map_epoch: epoch };
+        }
+        if let Err(why) = self.nodes_read(hyperstor_proto::FSMETA_VERSION) {
+            return Msg::Error {
+                code: Code::Unavailable,
+                map_epoch: epoch,
+                detail: format!("metadata servers aren't listed yet: {why}"),
+            };
+        }
+        let mut map = self.map.borrow_mut();
+        eprintln!(
+            "hyperstor-meta: metadata server {id} serves at {at}{}",
+            match map.fsmeta.get(&id) {
+                Some(was) => format!(" (was {was})"),
+                None => String::new(),
+            }
+        );
+        map.fsmeta.insert(id, at);
+        map.epoch += 1;
+        Msg::Noted { map_epoch: epoch }
+    }
+
+    /// Drops metadata servers silent for longer than they may be (D475),
+    /// counting from when this member began leading for one not heard
+    /// since.
+    fn fsmeta_tick(&self, now: Instant) {
+        let silent = self.fsmeta_silent.get();
+        let beats = self.fs_beats.borrow();
+        let mut map = self.map.borrow_mut();
+        let gone: Vec<String> = map
+            .fsmeta
+            .keys()
+            .filter(|id| {
+                let last = beats.get(*id).copied().unwrap_or(self.started.get());
+                now.duration_since(last) >= silent
+            })
+            .cloned()
+            .collect();
+        for id in &gone {
+            eprintln!(
+                "hyperstor-meta: metadata server {id} silent for {} s: no longer listed",
+                silent.as_secs()
+            );
+            map.fsmeta.remove(id);
+        }
+        if !gone.is_empty() {
+            map.epoch += 1;
+        }
+    }
+
+    /// Sets how long a metadata server may be silent (tests).
+    pub fn set_fsmeta_silent(&self, d: Duration) {
+        self.fsmeta_silent.set(d);
+    }
+
+    /// Whether every storage node that is up speaks `version` or later, by
+    /// the `Hello` its push connection began with, or one of its own in
+    /// mode `off`, where push connections say none; or why not. A device
+    /// not heard from yet is asked, for the next try.
+    fn nodes_read(&self, version: u16) -> Result<(), String> {
+        const PROBED_FOR: Duration = Duration::from_secs(60);
+        let map = self.map.borrow();
+        let conns = self.conns.borrow();
+        let probed = self.probed.borrow();
+        let mut unknown = Vec::new();
+        for d in map.devices.values() {
+            if !map.nodes.get(&d.node).is_some_and(|n| n.up) {
+                continue;
+            }
+            let speaks = conns
+                .get(&d.addr)
+                .filter(|c| !c.is_dead())
+                .map(|c| c.version())
+                .filter(|v| *v > 0)
+                .or_else(|| {
+                    probed
+                        .get(&d.addr)
+                        .filter(|(_, at)| at.elapsed() < PROBED_FOR)
+                        .map(|(v, _)| *v)
+                });
+            match speaks {
+                Some(v) if v >= version => {}
+                Some(v) => {
+                    return Err(format!(
+                        "node {} speaks protocol {v}, before {version}: upgrade it first",
+                        d.node
+                    ));
+                }
+                None => unknown.push(d.addr),
+            }
+        }
+        drop((map, conns, probed));
+        if unknown.is_empty() {
+            return Ok(());
+        }
+        let n = unknown.len();
+        let tls = {
+            let mode = self.map.borrow().data_tls;
+            self.tls
+                .borrow()
+                .as_ref()
+                .filter(|_| mode != DataTls::Off)
+                .map(|t| t.calling(mode == DataTls::Require))
+        };
+        for addr in unknown {
+            let (probed, tls) = (self.probed.clone(), tls.clone());
+            hyperstor_reactor::spawn(async move {
+                let hello = hyperstor_proto::Msg::Hello {
+                    min_version: hyperstor_proto::OLDEST_VERSION,
+                    max_version: hyperstor_proto::VERSION,
+                    id: 0,
+                    instance: 0,
+                };
+                if let Ok((c, _)) = hyperstor_rpc::Conn::open(
+                    addr,
+                    hyperstor_rpc::CONNECT_TIMEOUT,
+                    &hello,
+                    tls.as_ref(),
+                )
+                .await
+                {
+                    probed
+                        .borrow_mut()
+                        .insert(addr, (c.version(), Instant::now()));
+                    c.kill();
+                }
+            });
+        }
+        Err(format!(
+            "asking {n} storage device(s) which protocol they speak"
+        ))
+    }
+
     /// Drops a served connection whose caller showed a revoked
     /// certificate (D384), saying so in the log.
     fn refuse_revoked(&self, s: &hyperstor_reactor::net::TcpStream, p: &hyperstor_rpc::tls::Peer) {
@@ -5805,6 +6082,7 @@ impl Meta {
                     | Msg::PerfReport { .. }
                     | Msg::PortReport { .. }
                     | Msg::Unauthenticated { .. }
+                    | Msg::FsHeartbeat { .. }
                     | Msg::NodeHost { .. })
             )
         {
@@ -5957,6 +6235,7 @@ impl Meta {
                     map_epoch: self.published.borrow().epoch,
                 }
             }
+            Ok(Msg::FsHeartbeat { id, addr }) => self.fs_heartbeat(id, &addr),
             Ok(Msg::PerfReport { report }) => {
                 self.perf.borrow_mut().note(report);
                 Msg::Noted {

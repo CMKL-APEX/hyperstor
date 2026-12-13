@@ -301,13 +301,13 @@ service OperationService {
 message CreateTokenRequest {
   // "node" (a storage host), "meta" (a map service member), "mgmt" (a
   // management client such as glidex's control plane, 04-decisions.md
-  // D122), "s3" (an S3 gateway, D233) or "metrics" (a scraper such as
-  // Prometheus, which may read the map service's /metrics and nothing
-  // else, D234).
+  // D122), "s3" (an S3 gateway, D233), "fsmeta" (an hsfs metadata
+  // server, D476) or "metrics" (a scraper such as Prometheus, which may
+  // read the map service's /metrics and nothing else, D234).
   string role = 1;
   // How long the token is valid; 0 means an hour. At most a week.
   uint32 ttl_seconds = 2 [json_name = "ttl_seconds"];
-  // "mgmt", "s3" and "metrics": the identity's name, which its
+  // "mgmt", "s3", "fsmeta" and "metrics": the identity's name, which its
   // certificate carries (hyperstor://<cluster>/<role>/<name>): 1-32 of
   // a-z, 0-9 and -.
   string name = 3;
@@ -365,7 +365,8 @@ message JoinRequest {
   uint32 member_id = 5 [json_name = "member_id"];
   repeated string member_ips = 6 [json_name = "member_ips"];
   // An S3 gateway: the addresses its certificate names, so it can serve
-  // HTTPS with it where the site brings none.
+  // HTTPS with it where the site brings none. A metadata server's too,
+  // where it answers TLS on the data path.
   repeated string gateway_ips = 7 [json_name = "gateway_ips"];
 }
 
@@ -1122,6 +1123,14 @@ service DatasetService {
   // Clears a property set on a tenant, a project or a dataset, which then
   // inherits it. Write.
   rpc InheritDatasetProperty(InheritDatasetPropertyRequest) returns (InheritDatasetPropertyResponse);
+
+  // Makes a filesystem (29-hsfs.md §32.2, D474): claims its name in its
+  // project, then makes its table and root directory. Write.
+  rpc CreateFilesystem(CreateFilesystemRequest) returns (CreateFilesystemResponse);
+
+  // Deletes a filesystem that holds nothing but its root directory, and
+  // frees its name (D474). Write.
+  rpc DeleteFilesystem(DeleteFilesystemRequest) returns (DeleteFilesystemResponse);
 }
 
 message Dataset {
@@ -1130,13 +1139,14 @@ message Dataset {
   string name = 1;
   // "volume", "filesystem" or "bucket".
   string kind = 2;
-  // A volume's id (32 hexadecimal digits) or a bucket's table id.
+  // A volume's or filesystem's id (32 hexadecimal digits), or a
+  // bucket's table id.
   string id = 3;
   uint32 tenant = 4;
   uint32 project = 5;
   // Its tenant's realm.
   string realm = 6;
-  // A volume's pool, or a bucket's data pool.
+  // A volume's pool, or a bucket's or filesystem's data pool.
   uint32 pool = 7;
   string pool_name = 8 [json_name = "pool_name"];
 }
@@ -1610,3 +1620,43 @@ message ResolvePersonResponse {
   bool token_good = 10 [json_name = "token_good"];
   bool service_account = 11 [json_name = "service_account"];
 }
+
+message CreateFilesystemRequest {
+  // `tenant/project/name`: a tenant by its name or number, a project by
+  // its name, `#` and its number, or `-` for the tenant's default; the
+  // name is unique in its project among datasets (D424).
+  string dataset = 1;
+  // Where its files' data goes, a pool by its name or number; empty: its
+  // project's or tenant's `pool` property. Refused in a pool the tenant's
+  // realm may not use (D249).
+  string pool = 2;
+  // Bytes per chunk of its files, a power of two from 4 KiB to 64 MiB;
+  // 0: the `chunk` property, else 4 MiB.
+  uint32 chunk = 3;
+  // Placement groups per stripe group (D130), 1 to 256; 0: the `stripe`
+  // property, else 16.
+  uint32 stripe = 4;
+  // Its root directory's owner, group and permission bits (at most
+  // 07777); 0 mode: 0755.
+  uint32 uid = 5;
+  uint32 gid = 6;
+  uint32 mode = 7;
+  // Where its metadata table goes (D481), a pool by its name or number;
+  // empty: its project's or tenant's `index_pool` property, else its
+  // data pool. Never the `.meta` pool nor a cache pool; refused in a pool
+  // the tenant's realm may not use. A pool that requires capabilities
+  // (D371) keeps clients off it, and serves metadata servers (D479).
+  string index_pool = 8 [json_name = "index_pool"];
+}
+
+message CreateFilesystemResponse {
+  Dataset filesystem = 1;
+}
+
+message DeleteFilesystemRequest {
+  // `tenant/project/name` (with `@<id>` where its project has another
+  // dataset of its name), or its id: 32 hexadecimal digits.
+  string dataset = 1;
+}
+
+message DeleteFilesystemResponse {}

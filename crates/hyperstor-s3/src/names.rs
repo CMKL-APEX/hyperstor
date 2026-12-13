@@ -35,6 +35,8 @@ pub enum Owner {
     /// A bucket; its table id isn't known until the gateway makes it, and
     /// a project's bucket names are unique, so the kind is enough.
     Bucket,
+    /// A filesystem, by its id (D472).
+    Filesystem(u128),
 }
 
 /// A name's row: its holder and when it was claimed (Unix ms; 0: indexed
@@ -57,6 +59,10 @@ impl Holder {
                 b.push(b'b');
                 b.extend_from_slice(&[0; 16]);
             }
+            Owner::Filesystem(id) => {
+                b.push(b'f');
+                b.extend_from_slice(&id.to_be_bytes());
+            }
         }
         b.extend_from_slice(&self.claimed_ms.to_be_bytes());
         b
@@ -71,6 +77,7 @@ impl Holder {
         let owner = match b[0] {
             b'v' => Owner::Volume(id),
             b'b' => Owner::Bucket,
+            b'f' => Owner::Filesystem(id),
             _ => return Err(bad()),
         };
         Ok(Holder {
@@ -206,7 +213,11 @@ mod tests {
 
     #[test]
     fn holders_decode_as_encoded_and_age() {
-        for owner in [Owner::Volume(0xabcd << 64 | 7), Owner::Bucket] {
+        for owner in [
+            Owner::Volume(0xabcd << 64 | 7),
+            Owner::Bucket,
+            Owner::Filesystem(5 << 100 | 9),
+        ] {
             let h = Holder {
                 owner,
                 claimed_ms: 1_700_000_000_000,

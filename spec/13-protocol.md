@@ -69,9 +69,9 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   control traffic stays on TCP (D206). A caller asks, and a storage
   node agrees, only where the map lists `ib` or `roce` for the network
   of the address the caller dialled (§13.2; 26-networks.md §29.3, I525,
-  I566); the queue pairs then send in that network's traffic class
+  I571); the queue pairs then send in that network's traffic class
   (D31): its service level on InfiniBand (I526), its DSCP value and
-  PFC priority on RoCE (I567).
+  PFC priority on RoCE (I572).
 - **Large payloads on a moved session** (version 15, D13, I524). Between
   peers of version 15 a chunk's first eight bytes also say how many of
   the peer's named buffers this end has read, and, in a frame's first
@@ -83,6 +83,26 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   and the payload of an answer to a `Read` or a `ReadAt` is written
   into the buffers that request named. A frame that names none goes in
   chunks as before, as do all frames to a peer of version 14.
+- **hsfs metadata servers** (version 16, D468, D475, I566). A server's
+  `FsHeartbeat { id, addr }` to the map service's leader every 3 s,
+  answered `Noted`, or `Error` with `Unavailable` while a storage node
+  that is up speaks an older version: the map lists servers (format 29)
+  only once every node reads it. A client's `FsCall`, after `Hello`, TLS
+  and `Host` as to a storage node, carries one metadata request in its
+  payload, `hyperstor-fsmeta`'s encoding (`wire`), and is answered
+  `FsReply` with the answer in its payload, or `Error` (`Blocklisted`
+  for a blocklisted client). A server answers nothing else but `Ping`,
+  and storage nodes answer `FsCall` as unknown.
+- **Files' data versions** (version 17, D483, I570; 29-hsfs.md §32.5).
+  `FsWrite { to, key, off, crcs, version }` writes a file chunk under
+  the file's data version; its primary refuses it with `Truncated`
+  (code 16) once the fence of the chunk's segment and stripe slot is
+  newer, and with `Unavailable` while a fence at that version is
+  cutting. `FsFence { to, key, version, from }`, from a metadata server
+  (`fsmeta` role), to the primary of one slot's PG: it takes the
+  version, drops the file's chunks of that segment in the PG past byte
+  `from`, and is answered `ExecOk` once done. Sent only to a peer of
+  version 17.
 - **Capabilities** (version 7, D363, D371, I442). `Capability { sealed }`,
   after `Hello` and `Host`: a sealed capability the connection keeps,
   answered `Noted`, or `Error` with `Denied` (code 14) and why it doesn't
@@ -112,7 +132,7 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   storage nodes with Ethernet-only compute nodes. A network is on one
   fabric: it lists `ib` or `roce`, not both. On RoCE each end uses the
   RoCE v2 entry of its port's GID table that holds its address on the
-  network, and reaches its peer by the GID the peer sent (I566).
+  network, and reaches its peer by the GID the peer sent (I571).
 - **Connection setup.** Every connection starts with the authenticated
   TCP session of D25 (over IPoIB on an InfiniBand-only fabric). The two
   sides exchange queue pair numbers, GIDs and receive-buffer credits over
