@@ -18,13 +18,17 @@
 //!   node's or member's), for the data path's mutual TLS (D373).
 //! - `host=NAME`: the host's name in sessions; its hostname by default.
 //! - `ro`, `rw`; `depth=N`: entries per CPU's queue (2).
+//! - `retry=SECONDS` (60): how long to keep trying while the map service
+//!   or a metadata server can't be reached, as at boot on a host that
+//!   runs them (D486, G64); `0` tries once. A refusal fails at once.
 //! - Ignored: `defaults`, `auto`, `noauto`, `_netdev`, `nofail`, `x-*`,
 //!   `comment=`, and the access-time, `suid`, `dev` and `exec` options
 //!   (every mount is `nosuid`, `nodev`).
 
-use hyperstor_client::Client;
-use hyperstor_fsmeta::client::Mount;
+use hyperstor_client::{Client, ClientError, rpc::RpcError};
+use hyperstor_fsmeta::client::{Mount, MountError};
 use hyperstor_fuse::{FuseFs, session, sys};
+use hyperstor_proto::Code;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
@@ -43,8 +47,25 @@ struct Opts {
     host: String,
     readonly: bool,
     depth: usize,
+    /// How long to keep trying while the cluster can't be reached (D486).
+    retry: Duration,
     foreground: bool,
 }
+
+/// What `retry=` waits out: the map service unreachable or without a
+/// leader yet. Anything else (a bad certificate, a refusal) is final.
+fn passing(e: &ClientError) -> bool {
+    match e {
+        ClientError::Rpc(RpcError::Io(_) | RpcError::Closed | RpcError::Timeout) => true,
+        ClientError::Server { code, .. } => {
+            matches!(code, Code::Unavailable | Code::NotLeader | Code::Busy)
+        }
+        _ => false,
+    }
+}
+
+/// Between tries while the cluster can't be reached.
+const RETRY_EVERY: Duration = Duration::from_secs(1);
 
 fn fail(why: impl std::fmt::Display) -> ! {
     eprintln!("mount.fuse.hsfs: {why}");
@@ -90,6 +111,14 @@ fn apply(o: &mut Opts, opt: &str) -> Result<(), String> {
                 .ok()
                 .filter(|d| (1..=64).contains(d))
                 .ok_or(format!("depth={v}: 1 to 64"))?
+        }
+        "retry" => {
+            o.retry = v
+                .parse()
+                .ok()
+                .filter(|s| *s <= 3600)
+                .map(Duration::from_secs)
+                .ok_or(format!("retry={v}: seconds, 0 to 3600"))?
         }
         "defaults" | "auto" | "noauto" | "_netdev" | "nofail" | "comment" => {}
         "atime" | "noatime" | "relatime" | "norelatime" | "strictatime" | "diratime"
@@ -145,6 +174,7 @@ fn parse() -> Opts {
         host: Client::this_host(),
         readonly: false,
         depth: session::Config::default().depth,
+        retry: Duration::from_secs(60),
         foreground,
     };
     if let Ok(conf) = std::fs::read_to_string(CONF) {
@@ -176,22 +206,42 @@ fn run(o: &Opts, ready: impl FnOnce() + 'static) -> Result<(), String> {
     }
     let (meta, fs, ro, host) = (o.meta.clone(), o.fs, o.readonly, o.host.clone());
     let (source, target, depth) = (o.source.clone(), o.target.clone(), o.depth);
+    let retry = o.retry;
     hyperstor_reactor::block_on(async move {
-        let client = Client::connect_members(meta, std::process::id() as u64)
-            .await
-            .map_err(|e| format!("map service: {e}"))?;
-        client.set_host(&host);
-        let until = Instant::now() + Duration::from_secs(30);
-        while client.map().fsmeta.is_empty() {
-            if Instant::now() > until {
-                return Err("no metadata server is listed in the cluster map".to_string());
+        // Until the deadline, what can pass is tried again: at boot, the
+        // map service and the metadata server may be starting (D486).
+        let until = Instant::now() + retry;
+        let client = loop {
+            match Client::connect_members(meta.clone(), std::process::id() as u64).await {
+                Ok(c) => break c,
+                Err(e) if passing(&e) && Instant::now() < until => {
+                    hyperstor_reactor::time::sleep(RETRY_EVERY).await
+                }
+                Err(e) => return Err(format!("map service: {e}")),
             }
-            hyperstor_reactor::time::sleep(Duration::from_millis(500)).await;
-            let _ = client.refresh_map().await;
-        }
-        let mount = Mount::mount(client, fs, ro)
-            .await
-            .map_err(|e| format!("filesystem {fs:032x}: {e}"))?;
+        };
+        client.set_host(&host);
+        // A metadata server just started is listed within seconds: wait
+        // for it at least that long, whatever retry= says.
+        let listed_by = until.max(Instant::now() + Duration::from_secs(30));
+        let mount = loop {
+            if client.map().fsmeta.is_empty() {
+                if Instant::now() > listed_by {
+                    return Err("no metadata server is listed in the cluster map".to_string());
+                }
+                hyperstor_reactor::time::sleep(Duration::from_millis(500)).await;
+                let _ = client.refresh_map().await;
+                continue;
+            }
+            match Mount::mount(client.clone(), fs, ro).await {
+                Ok(m) => break m,
+                Err(MountError::Unreachable(_)) if Instant::now() < until => {
+                    hyperstor_reactor::time::sleep(RETRY_EVERY).await;
+                    let _ = client.refresh_map().await;
+                }
+                Err(e) => return Err(format!("filesystem {fs:032x}: {e}")),
+            }
+        };
         let mount = Rc::new(mount);
         hyperstor_reactor::spawn(mount.clone().keep_alive());
         let dev = sys::open_dev().map_err(|e| format!("/dev/fuse: {e}"))?;
@@ -253,10 +303,10 @@ fn main() {
                 let _ = sys::null_stdio(&[2]);
             });
             if let Err(e) = res {
+                // The parent says it, once; after serving, no one listens.
                 if let Some(mut f) = w.borrow_mut().take() {
-                    let _ = writeln!(f, "{e}");
+                    let _ = writeln!(f, "{}: {e}", o.target.display());
                 }
-                eprintln!("mount.fuse.hsfs: {}: {e}", o.target.display());
                 std::process::exit(1)
             }
         }
@@ -269,6 +319,67 @@ fn main() {
                 Some(e) => fail(e),
                 None => fail("the mount's process ended before it served"),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts() -> Opts {
+        Opts {
+            source: String::new(),
+            fs: 0,
+            target: PathBuf::new(),
+            meta: Vec::new(),
+            identity: None,
+            host: String::new(),
+            readonly: false,
+            depth: 2,
+            retry: Duration::from_secs(60),
+            foreground: false,
+        }
+    }
+
+    /// D486: `retry=` in seconds, up to an hour; `0` tries once.
+    #[test]
+    fn retry_is_seconds_up_to_an_hour() {
+        let mut o = opts();
+        apply(&mut o, "retry=0").unwrap();
+        assert_eq!(o.retry, Duration::ZERO);
+        apply(&mut o, "retry=3600").unwrap();
+        assert_eq!(o.retry, Duration::from_secs(3600));
+        for bad in ["retry=3601", "retry=-1", "retry=1m", "retry="] {
+            assert!(apply(&mut o, bad).is_err(), "{bad}");
+        }
+        assert_eq!(o.retry, Duration::from_secs(3600));
+    }
+
+    /// What can pass is retried; refusals and bad answers are not.
+    #[test]
+    fn only_what_can_pass_is_retried() {
+        let server = |code| ClientError::Server {
+            code,
+            detail: String::new(),
+        };
+        for e in [
+            ClientError::Rpc(RpcError::Io("refused".into())),
+            ClientError::Rpc(RpcError::Closed),
+            ClientError::Rpc(RpcError::Timeout),
+            server(Code::Unavailable),
+            server(Code::NotLeader),
+            server(Code::Busy),
+        ] {
+            assert!(passing(&e), "{e}");
+        }
+        for e in [
+            ClientError::Rpc(RpcError::Protocol("bad frame".into())),
+            server(Code::Denied),
+            server(Code::NotFound),
+            server(Code::Invalid),
+        ] {
+            assert!(!passing(&e), "{e}");
         }
     }
 }

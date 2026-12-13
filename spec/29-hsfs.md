@@ -443,11 +443,18 @@ Part of HS14, in stages. N0 (22-nfs.md §26.10) needs H0–H2.
   Ubuntu 24.04, 26.04 and 27.04 (I466, 2026-11-28). On Ubuntu 24.04,
   `mount -t fuse.hsfs` and fstab lines reach `mount.fuse.hsfs` as
   `SOURCE TARGET -o OPTIONS`, `_netdev` and `nofail` included; a name
-  starting with `-` needs `--source` or fstab (I466). Still to check: an
-  actual mount through the helper (H2) and `mount` on Debian and Fedora.
-  The helper mounts and serves on Ubuntu 26.04's 7.0 kernel, run
-  directly and through `hsfs mount` (I572); `mount -t fuse.hsfs`
-  reaching it is still to check on a host where it is installed.
+  starting with `-` needs `--source` or fstab (I466). The helper mounts
+  and serves on Ubuntu 26.04's 7.0 kernel, run directly and through
+  `hsfs mount` (I572). **Checked in VMs of each distribution's cloud
+  image with Hyperstor installed (2026-12-13, I574):** on Ubuntu 26.04
+  (7.0, util-linux 2.41.3) and Fedora 45 (7.2, util-linux 2.42.4),
+  `mount -t fuse.hsfs`, an fstab line mounted by its mount point, with
+  `mount -a` and through systemd's unit (`_netdev` makes it wanted by
+  `remote-fs.target`), and the line at boot, once the helper waits for
+  the cluster's services starting beside it (D486). On Debian 13
+  (6.12, util-linux 2.41.5) `mount` runs the helper, which refuses: the
+  kernel has no FUSE over io_uring. Debian's backports kernels are
+  unchecked. The test is `vm_mount`, with `HS_VM=1`.
 - **G66. What interception catches** (D369). With `libhsfs-preload.so`:
   Python (CPython's `open`, NumPy, PyTorch's `DataLoader` workers after
   `fork`), `dd`, `cp`, `tar`, a Go binary and a statically linked one.

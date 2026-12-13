@@ -39,6 +39,7 @@ service's addresses and the host's certificates:
 | `host=NAME` | the hostname | The host's name, as realms bind hosts |
 | `ro`, `rw` | `rw` | Read-only: writes are refused (`EROFS`) |
 | `depth=N` | 2 | Requests each CPU's queue holds at once (1–64) |
+| `retry=SECONDS` | 60 | How long to keep trying while the map service or a metadata server can't be reached, as at boot, while they start (0–3600; `0` tries once). A refusal, such as no such filesystem, fails at once |
 
 `defaults`, `auto`, `noauto`, `_netdev`, `nofail`, `x-*`, `comment=`,
 the access-time options, `suid`, `dev`, `exec`, `async` and `sync` are
@@ -48,8 +49,17 @@ accepted and ignored. Every mount is `nosuid` and `nodev`.
 hsfs mount acme/ml/home /home/shared
 mount -t fuse.hsfs fs-0f3c… /mnt/scratch -o ro
 # /etc/fstab
-fs-0f3c…  /home/shared  fuse.hsfs  _netdev  0  0
+fs-0f3c…  /home/shared  fuse.hsfs  _netdev,nofail  0  0
 ```
+
+**At boot.** `_netdev` has systemd mount the line after the network is
+up (it is wanted by `remote-fs.target`), but not after Hyperstor's own
+services: on a host that runs the map service or the metadata server,
+the helper may start before they serve. It keeps trying for `retry=`
+seconds, so the line still mounts. `nofail` lets the host boot when the
+cluster can't be reached for longer. Checked on Ubuntu 26.04 and
+Fedora 45; Debian 13's kernel, 6.12, has no FUSE over io_uring, so its
+mounts are refused.
 
 **What other hosts see.** Writes go to the storage nodes as they are
 made. The file's size and modification time are committed at `close`,
