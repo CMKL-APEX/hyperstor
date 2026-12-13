@@ -1274,6 +1274,14 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     ("DatasetService.SetDatasetProperty", "dataset set, hsfs set"),
     (
+        "DatasetService.CreateFilesystem",
+        "dataset create, hsfs create",
+    ),
+    (
+        "DatasetService.DeleteFilesystem",
+        "dataset destroy, hsfs destroy",
+    ),
+    (
         "DatasetService.InheritDatasetProperty",
         "dataset inherit, hsfs inherit",
     ),
@@ -1926,7 +1934,7 @@ pub fn dataset_properties_text(r: &pb::GetDatasetPropertiesResponse) -> String {
 }
 
 /// `hsfs`'s usage line (29-hsfs.md §32.4, D361).
-pub const HSFS_USAGE: &str = "usage: hsfs [--api ADDR] [--tls DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] list [-t volume|filesystem|bucket] [TENANT[/PROJECT]] | get all|PROPERTY[,PROPERTY...] DATASET | set PROPERTY=VALUE... DATASET | inherit PROPERTY... DATASET";
+pub const HSFS_USAGE: &str = "usage: hsfs [--api ADDR] [--tls DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] list [-t volume|filesystem|bucket] [TENANT[/PROJECT]] | get all|PROPERTY[,PROPERTY...] DATASET | set PROPERTY=VALUE... DATASET | inherit PROPERTY... DATASET | create [-o pool=P] [-o chunk=B] [-o stripe=N] TENANT/PROJECT/NAME | destroy DATASET";
 
 /// Options of `hsfs` that take a value, passed to `hsctl` as they
 /// are.
@@ -1949,9 +1957,15 @@ pub fn hsfs_args(argv: &[String]) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut words = Vec::new();
     let mut kind = None;
+    // `create`'s `-o NAME=VALUE`: as `zfs create -o`; `-o json` stays
+    // the output's format.
+    let mut made = Vec::new();
     let mut it = argv.iter();
     while let Some(a) = it.next() {
-        if HSFS_VALUED.contains(&a.as_str()) {
+        if a == "-o" && it.as_slice().first().is_some_and(|v| v.contains('=')) {
+            let v = it.next().expect("looked at");
+            made.extend(["--property".to_string(), v.clone()]);
+        } else if HSFS_VALUED.contains(&a.as_str()) {
             let v = it.next().ok_or_else(|| format!("{a}: missing value"))?;
             out.extend([a.clone(), v.clone()]);
         } else if a == "--json" {
@@ -1973,6 +1987,9 @@ pub fn hsfs_args(argv: &[String]) -> Result<Vec<String>, String> {
     };
     if kind.is_some() && verb != "list" {
         return Err("-t is for list".into());
+    }
+    if !made.is_empty() && verb != "create" {
+        return Err("-o NAME=VALUE is for create".into());
     }
     out.extend(["dataset".to_string(), verb.to_string()]);
     let props = |p: &[&str], out: &mut Vec<String>| {
@@ -1999,7 +2016,14 @@ pub fn hsfs_args(argv: &[String]) -> Result<Vec<String>, String> {
             out.extend(["--dataset".to_string(), dataset.to_string()]);
             props(ps, &mut out);
         }
-        ("list" | "get" | "set" | "inherit", _) => {
+        // Without -V or -b, a filesystem (§32.4): the only kind made
+        // here yet (D474).
+        ("create", [dataset]) => {
+            out.extend(["--dataset".to_string(), dataset.to_string()]);
+            out.extend(made);
+        }
+        ("destroy", [dataset]) => out.extend(["--dataset".to_string(), dataset.to_string()]),
+        ("list" | "get" | "set" | "inherit" | "create" | "destroy", _) => {
             return Err(format!("wrong arguments for `hsfs {verb}`"));
         }
         _ => return Err(format!("no such command: {verb}")),
@@ -2926,9 +2950,20 @@ mod tests {
             ok("-o yaml inherit quota acme/ml"),
             "-o yaml dataset inherit --dataset acme/ml --property quota"
         );
+        assert_eq!(
+            ok("create -o pool=fast -o json -o stripe=4 acme/ml/home"),
+            "-o json dataset create --dataset acme/ml/home --property pool=fast --property stripe=4"
+        );
+        assert_eq!(
+            ok("destroy acme/ml/home"),
+            "dataset destroy --dataset acme/ml/home"
+        );
         for bad in [
             "",
-            "destroy acme",
+            "destroy",
+            "destroy a b",
+            "list -o pool=1",
+            "create -t filesystem acme/ml/home",
             "get acme",
             "set acme/ml",
             "set quota acme/ml",

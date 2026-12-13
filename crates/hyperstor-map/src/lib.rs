@@ -528,6 +528,11 @@ pub struct ClusterMap {
     /// the next time it opens them, and the map service drops a device
     /// once it reports the index's format (4).
     pub tree_upgrades: BTreeSet<u32>,
+    /// hsfs metadata servers that heartbeat (D475; 29-hsfs.md §32.4), by
+    /// their certificates' ids, with the address each serves at: a client
+    /// picks one and moves to another when it fails. The map service lists
+    /// one only once every storage node that is up reads the format.
+    pub fsmeta: BTreeMap<String, SocketAddr>,
     /// Each node's host name, as it reports it (D348): for people, to find
     /// the machine. Not in the encoding, which clients read: the map
     /// service keeps them as rows of its own beside the map.
@@ -2335,7 +2340,10 @@ impl ClusterMap {
         // 28: networks' transports other than TCP and their service
         // levels (13-protocol.md §13.2, D31), only while a network lists
         // another.
-        let format = if self
+        // 29: hsfs metadata servers (D475), only while one heartbeats.
+        let format = if !self.fsmeta.is_empty() {
+            29
+        } else if self
             .networks
             .values()
             .any(|n| n.transports != Transports::TCP || n.service_level != 0)
@@ -2695,13 +2703,19 @@ impl ClusterMap {
                 e.u8(n.transports.0).u8(n.service_level);
             }
         }
+        if format >= 29 {
+            e.u32(self.fsmeta.len() as u32);
+            for (id, addr) in &self.fsmeta {
+                e.str(id).str(&addr.to_string());
+            }
+        }
         e.into_vec()
     }
 
     pub fn decode(b: &[u8]) -> Result<Self, DecodeError> {
         let mut d = Dec::new(b);
         let v = d.u32()?;
-        if !(1..=28).contains(&v) {
+        if !(1..=29).contains(&v) {
             return Err(DecodeError::Invalid {
                 field: "map version",
                 value: v as u64,
@@ -3074,6 +3088,17 @@ impl ClusterMap {
                     });
                 }
                 n.service_level = level;
+            }
+        }
+        if v >= 29 {
+            for _ in 0..d.u32()? {
+                let id = d.str()?.to_string();
+                let addr = d.str()?;
+                let addr = addr.parse().map_err(|_| DecodeError::Invalid {
+                    field: "metadata server address",
+                    value: addr.len() as u64,
+                })?;
+                m.fsmeta.insert(id, addr);
             }
         }
         d.finish()?;
@@ -5064,5 +5089,23 @@ pool 1 v replicated size 2 min 1 pgs 8
         m.remove_device(1000);
         assert!(m.tree_upgrades.is_empty());
         assert_ne!(u32::from_le_bytes(m.encode()[..4].try_into().unwrap()), 27);
+    }
+
+    /// D475: metadata servers travel in format 29, only while one is
+    /// listed.
+    #[test]
+    fn metadata_servers_travel_only_while_listed() {
+        let mut m = ClusterMap::new(7);
+        m.add_node(1, &["127.0.0.1:7001".parse().unwrap()], 0);
+        assert_ne!(u32::from_le_bytes(m.encode()[..4].try_into().unwrap()), 29);
+        m.fsmeta
+            .insert("fs-a".into(), "127.0.0.1:7450".parse().unwrap());
+        m.fsmeta
+            .insert("fs-b".into(), "[::1]:7451".parse().unwrap());
+        let b = m.encode();
+        assert_eq!(u32::from_le_bytes(b[..4].try_into().unwrap()), 29);
+        assert_eq!(ClusterMap::decode(&b).unwrap(), m);
+        m.fsmeta.clear();
+        assert_ne!(u32::from_le_bytes(m.encode()[..4].try_into().unwrap()), 29);
     }
 }

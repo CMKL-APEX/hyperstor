@@ -13,16 +13,28 @@ pub enum Errno {
     /// Not the owner, or not allowed on this kind of file.
     Perm = 1,
     NoEnt = 2,
+    /// The store or the metadata server failed (an answer over the wire).
+    Io = 5,
     /// An extended attribute's value is too large.
     TooBig = 7,
+    /// Not open for writing.
+    BadF = 9,
+    /// An earlier truncate's cut isn't done: its fences first (D483).
+    Again = 11,
     /// The mode bits deny it.
     Acces = 13,
     Exist = 17,
+    /// Past the largest offset a file may have.
+    FBig = 27,
     /// A rename or link across filesystems.
     XDev = 18,
     NotDir = 20,
     IsDir = 21,
     Inval = 22,
+    /// Too many opens of one file by one session.
+    MFile = 24,
+    /// A write through a read-only session.
+    RoFs = 30,
     /// An extended attribute's name is too long.
     Range = 34,
     NameTooLong = 36,
@@ -32,12 +44,47 @@ pub enum Errno {
     /// No such extended attribute.
     NoData = 61,
     NotSup = 95,
+    /// The session ended, or the file isn't open in it: mount again.
+    Stale = 116,
 }
 
 impl Errno {
     /// Its number, as `errno` has it.
     pub fn code(self) -> i32 {
         self as i32
+    }
+
+    /// The error numbered `code`, as [`Self::code`] gives it; `EIO` for a
+    /// number this build doesn't answer with.
+    pub fn from_code(code: i32) -> Errno {
+        use Errno::*;
+        [
+            Perm,
+            NoEnt,
+            Io,
+            TooBig,
+            BadF,
+            Again,
+            Acces,
+            Exist,
+            FBig,
+            XDev,
+            NotDir,
+            IsDir,
+            Inval,
+            MFile,
+            RoFs,
+            Range,
+            NameTooLong,
+            NotEmpty,
+            Loop,
+            NoData,
+            NotSup,
+            Stale,
+        ]
+        .into_iter()
+        .find(|e| e.code() == code)
+        .unwrap_or(Io)
     }
 }
 

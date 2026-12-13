@@ -228,7 +228,10 @@ fn main() {
             Some(sealing::Source {
                 addrs,
                 tls,
-                from: Some((std::path::PathBuf::from(&dir), node)),
+                reload: Some({
+                    let dir = std::path::PathBuf::from(&dir);
+                    Box::new(move || sealing::identity(&dir, node))
+                }),
                 every: sealing::EVERY,
                 retry: sealing::RETRY,
             })
@@ -275,7 +278,7 @@ fn main() {
     // a thread of their own (D370).
     let held = sealing.map(|src| {
         let held = sealing::Sealing::new();
-        sealing::start(node, held.clone(), src);
+        sealing::start(format!("hyperstord: node {node}"), held.clone(), src);
         held
     });
     let h = start(NodeConfig {

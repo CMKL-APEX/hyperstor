@@ -133,6 +133,9 @@ pub const ACTIONS: &[(&str, Group, bool)] = &[
     // Datasets' properties (D360): a tenant's plan, a project's layout.
     ("DatasetService.SetDatasetProperty", Group::Store, false),
     ("DatasetService.InheritDatasetProperty", Group::Store, false),
+    // Filesystems (D474): only an empty one is deleted.
+    ("DatasetService.CreateFilesystem", Group::Store, false),
+    ("DatasetService.DeleteFilesystem", Group::Store, false),
     // Weakening scrub is a deliberate choice (D226): a fresh login.
     ("ClusterService.SetScrubSettings", Group::Store, false),
     ("ClusterService.WeakenScrubSettings", Group::Store, true),
@@ -256,6 +259,8 @@ pub const IN_REALM: &[&str] = &[
     "DatasetService.GetDatasetProperties",
     "DatasetService.SetDatasetProperty",
     "DatasetService.InheritDatasetProperty",
+    "DatasetService.CreateFilesystem",
+    "DatasetService.DeleteFilesystem",
     // Those on its tenants' volumes and one's own (D283).
     "OperationService.GetOperation",
     "OperationService.ListOperations",

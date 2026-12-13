@@ -456,21 +456,24 @@ impl TokenService for Api {
         let (_, root) = self.signing()?;
         if !matches!(
             req.role,
-            "node" | "meta" | "mgmt" | "s3" | "metrics" | "orchestrator" | "host"
+            "node" | "meta" | "mgmt" | "s3" | "fsmeta" | "metrics" | "orchestrator" | "host"
         ) {
             return Err(invalid(
                 format!(
-                    "{}: a token is for role node, meta, mgmt, s3, metrics, orchestrator or host",
+                    "{}: a token is for role node, meta, mgmt, s3, fsmeta, metrics, orchestrator or host",
                     req.role
                 ),
                 "invalid_argument",
             ));
         }
         // A management client's, gateway's or scraper's token names the
-        // identity it enrolls (D122, D233, D234), as does an
-        // orchestrator's (D205).
+        // identity it enrolls (D122, D233, D234), as do an orchestrator's
+        // (D205) and a metadata server's (D476).
         let name = req.name.to_string();
-        if matches!(req.role, "mgmt" | "s3" | "metrics" | "orchestrator") {
+        if matches!(
+            req.role,
+            "mgmt" | "s3" | "fsmeta" | "metrics" | "orchestrator"
+        ) {
             let ok = (1..=32).contains(&name.len())
                 && name
                     .bytes()
@@ -512,7 +515,7 @@ impl TokenService for Api {
             }
         } else if !name.is_empty() {
             return Err(invalid(
-                "only a mgmt, s3, metrics, orchestrator or host token takes a name",
+                "only a mgmt, s3, fsmeta, metrics, orchestrator or host token takes a name",
                 "invalid_argument",
             ));
         }
@@ -760,10 +763,12 @@ impl TokenService for Api {
                         },
                     ))
                 }
-                "s3" => {
+                role @ ("s3" | "fsmeta") => {
                     // An S3 gateway (D233): its certificate names the
                     // gateway's addresses, so it may serve HTTPS with it
-                    // where the site brings no certificate of its own.
+                    // where the site brings no certificate of its own. A
+                    // metadata server (D476) likewise, which answers TLS
+                    // on the data path.
                     let mut ips: Vec<IpAddr> = req
                         .gateway_ips
                         .iter()
@@ -778,7 +783,7 @@ impl TokenService for Api {
                     ips.dedup();
                     let who = Identity {
                         cluster: cluster.clone(),
-                        role: Role::S3,
+                        role: if role == "s3" { Role::S3 } else { Role::Fsmeta },
                         id: token.name.clone(),
                     };
                     let certificate = hyperstor_pki::sign_request(
@@ -791,7 +796,7 @@ impl TokenService for Api {
                     )
                     .map_err(|e| invalid(e, "bad_request"))?;
                     Ok((
-                        format!("{who_token}: s3 {}", token.name),
+                        format!("{who_token}: {role} {}", token.name),
                         pb::JoinResponse {
                             cluster_id: cluster.clone(),
                             certificate,
