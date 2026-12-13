@@ -12,6 +12,9 @@ pub const BLOCK: usize = 4096;
 pub struct AlignedBuf {
     ptr: NonNull<u8>,
     len: usize,
+    /// A piece of the payload region ([`crate::arena`]), not the
+    /// allocator's: given back to the region when dropped.
+    arena: bool,
 }
 
 // SAFETY: AlignedBuf owns its allocation exclusively, like a Vec<u8>.
@@ -59,6 +62,58 @@ impl AlignedBuf {
         b
     }
 
+    /// [`AlignedBuf::zeroed`], for a payload on its way to the wire: a
+    /// piece of the payload region when the process has one and a piece
+    /// of its size is free ([`crate::arena`]), which a transport that
+    /// registered the region sends from where it is. Only buffers made
+    /// here and by [`AlignedBuf::payload_for_receive`] are the region's.
+    pub fn payload(len: usize) -> Self {
+        match Self::piece(len) {
+            Some(b) => {
+                // SAFETY: the piece is at least `b.len` bytes, and this
+                // buffer's alone.
+                unsafe { std::ptr::write_bytes(b.ptr.as_ptr(), 0, b.len) };
+                b
+            }
+            None => Self::zeroed(len),
+        }
+    }
+
+    /// [`AlignedBuf::for_receive`], for a payload a transport receives:
+    /// a piece of the payload region when there is one
+    /// ([`AlignedBuf::payload`]), which a transport that registered the
+    /// region receives into where it is.
+    ///
+    /// # Safety
+    ///
+    /// As for [`AlignedBuf::for_receive`]; a piece's first `n` bytes are
+    /// whatever an earlier payload left there.
+    pub unsafe fn payload_for_receive(n: usize) -> Self {
+        match Self::piece(n) {
+            Some(b) => {
+                // SAFETY: `ptr` is valid for `b.len >= n` bytes.
+                unsafe { std::ptr::write_bytes(b.ptr.as_ptr().add(n), 0, b.len - n) };
+                b
+            }
+            // SAFETY: the caller's promise is this function's.
+            None => unsafe { Self::for_receive(n) },
+        }
+    }
+
+    /// A piece of the payload region for `len` bytes, rounded up to
+    /// whole blocks, its bytes whatever they were. None without a
+    /// region, for a length it has no pieces for, or with none of its
+    /// size free.
+    fn piece(len: usize) -> Option<Self> {
+        let len = checked_round_up(len.max(BLOCK))?;
+        let ptr = crate::arena::take(len)?;
+        Some(Self {
+            ptr,
+            len,
+            arena: true,
+        })
+    }
+
     /// The start of the buffer, for the kernel to write into.
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
         self.ptr.as_ptr()
@@ -75,7 +130,11 @@ impl AlignedBuf {
             .unwrap_or_else(|_| panic!("a buffer of {len} bytes can't be laid out"));
         let p = get(layout);
         let ptr = NonNull::new(p).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
-        Self { ptr, len }
+        Self {
+            ptr,
+            len,
+            arena: false,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -112,6 +171,9 @@ impl DerefMut for AlignedBuf {
 
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
+        if self.arena {
+            return crate::arena::give(self.ptr);
+        }
         let layout = Layout::from_size_align(self.len, BLOCK).expect("valid layout");
         // SAFETY: ptr was allocated with this exact layout in `with`.
         unsafe { dealloc(self.ptr.as_ptr(), layout) }

@@ -1369,38 +1369,154 @@ fn reads_longer_than_a_frame_are_refused_and_reads_go_on() {
                     assert!(payload.is_empty());
                 }
             }
-            // The longest read one answer holds is still served.
-            let (reply, payload) = conn
-                .call(
-                    &Msg::Read {
-                        to,
+            // A read straight to the PG's primary, as the client would send
+            // it, on this connection while the primary stays the same. Under
+            // load the PG can move on between the map and the read (a new
+            // epoch, a new primary, peering); the client refreshes its map and
+            // retries, so this does too (#563).
+            let first = map.device_addr(info.primary().unwrap()).unwrap();
+            let direct = async |len: u64| -> (Msg, Vec<u8>) {
+                let t = std::time::Instant::now();
+                loop {
+                    let map = cl.map();
+                    let info = map.pg(POOL, pg).unwrap();
+                    let addr = map.device_addr(info.primary().unwrap()).unwrap();
+                    let ask = Msg::Read {
+                        to: Target {
+                            pool: POOL,
+                            pg,
+                            map_epoch: map.epoch,
+                            pg_epoch: info.epoch,
+                            lease: 0,
+                        },
                         key: key.clone(),
                         off: 0,
-                        len: MAX_PAYLOAD as u64,
-                    },
-                    &[],
-                )
-                .await
-                .unwrap();
+                        len,
+                    };
+                    let (reply, payload) = if addr == first {
+                        conn.call(&ask, &[]).await.unwrap()
+                    } else {
+                        let other = hyperstor_rpc::Conn::connect(addr).await.unwrap();
+                        other.call(&ask, &[]).await.unwrap()
+                    };
+                    match reply {
+                        Msg::Error {
+                            code: Code::StaleMap | Code::NotPrimary | Code::Unavailable,
+                            ..
+                        } if t.elapsed().as_secs() < 30 => {
+                            hyperstor_reactor::time::sleep(std::time::Duration::from_millis(50))
+                                .await;
+                            cl.refresh_map().await.unwrap();
+                        }
+                        reply => return (reply, payload),
+                    }
+                }
+            };
+            // The longest read one answer holds is still served.
+            let (reply, payload) = direct(MAX_PAYLOAD as u64).await;
             assert!(matches!(reply, Msg::ReadOk { .. }), "{reply:?}");
             assert_eq!(payload.len(), MAX_PAYLOAD);
             assert!(payload[..data.len()] == data[..]);
             // And reads go on, on this connection and through the client.
-            let (reply, payload) = conn
-                .call(
-                    &Msg::Read {
-                        to,
-                        key,
-                        off: 0,
-                        len: data.len() as u64,
-                    },
-                    &[],
-                )
-                .await
-                .unwrap();
+            let (reply, payload) = direct(data.len() as u64).await;
             assert!(matches!(reply, Msg::ReadOk { .. }), "{reply:?}");
             assert!(payload[..] == data[..]);
             assert!(cl.read(POOL, v, 0, data.len() as u64).await.unwrap() == data);
+        })
+    })
+    .join()
+    .unwrap();
+}
+
+/// A read's answer carries the CRC of each block of the bytes it sends,
+/// whichever kind of read it is (plain or through layers, to the primary
+/// or to a member for it) and wherever the block comes from: the device,
+/// a small overwrite a node may still hold in memory, a hole, a chunk
+/// never written.
+#[test]
+fn every_kind_of_read_answers_with_the_crcs_of_its_bytes() {
+    use hyperstor_proto::{Msg, Target, WireKey, block_crcs};
+    let c = Cluster::start(3, 1);
+    let meta = c.meta_addr;
+    std::thread::spawn(move || {
+        block_on(async move {
+            let cl = Client::connect(meta, 99).await.unwrap();
+            let v = 6u128;
+            // Blocks 0 to 3, 6 and 7 are written, 4 and 5 are a hole; then
+            // block 1 is overwritten alone, which a node defers.
+            let mut want = pattern(6, 8 * 4096);
+            cl.write(POOL, v, 0, want[..4 * 4096].to_vec())
+                .await
+                .unwrap();
+            cl.write(POOL, v, 6 * 4096, want[6 * 4096..].to_vec())
+                .await
+                .unwrap();
+            want[4 * 4096..6 * 4096].fill(0);
+            let small = pattern(7, 4096);
+            cl.write(POOL, v, 4096, small.clone()).await.unwrap();
+            want[4096..2 * 4096].copy_from_slice(&small);
+            let map = cl.map();
+            let layers = vec![(0u32, 0u64, u64::MAX)];
+            // Chunk 0 holds the data; chunk 1 was never written.
+            for (chunk, want) in [(0, want.clone()), (1, vec![0u8; 8 * 4096])] {
+                let pg = pg_of(v, chunk, map.pools[&POOL].pg_count);
+                let info = map.pg(POOL, pg).unwrap();
+                let conn =
+                    hyperstor_rpc::Conn::connect(map.device_addr(info.primary().unwrap()).unwrap())
+                        .await
+                        .unwrap();
+                let to = Target {
+                    pool: POOL,
+                    pg,
+                    map_epoch: map.epoch,
+                    pg_epoch: info.epoch,
+                    lease: 0,
+                };
+                let key = WireKey {
+                    ns: hyperstor_client::NS_VOL,
+                    name: chunk_name(v, chunk),
+                    version: 0,
+                };
+                let len = want.len() as u64;
+                let asks = [
+                    Msg::Read {
+                        to,
+                        key: key.clone(),
+                        off: 0,
+                        len,
+                    },
+                    Msg::ReadAt {
+                        to,
+                        key: key.clone(),
+                        layers: layers.clone(),
+                        off: 0,
+                        len,
+                    },
+                    Msg::ReadCopy {
+                        to,
+                        key: key.clone(),
+                        layers: None,
+                        off: 0,
+                        len,
+                    },
+                    Msg::ReadCopy {
+                        to,
+                        key: key.clone(),
+                        layers: Some(layers.clone()),
+                        off: 0,
+                        len,
+                    },
+                ];
+                for ask in asks {
+                    let (reply, payload) = conn.call(&ask, &[]).await.unwrap();
+                    let crcs = match reply {
+                        Msg::ReadOk { crcs } | Msg::ReadAtOk { crcs, .. } => crcs,
+                        m => panic!("chunk {chunk}: {ask:?} was answered with {m:?}"),
+                    };
+                    assert!(payload[..] == want[..], "chunk {chunk}: {ask:?}");
+                    assert_eq!(crcs, block_crcs(&payload), "chunk {chunk}: {ask:?}");
+                }
+            }
         })
     })
     .join()
@@ -12006,11 +12122,20 @@ fn encryption_is_refused_until_every_node_keeps_an_encrypted_session() {
     assert!(e.contains("set the mode to allow first"), "{e}");
     c.data_tls(DataTls::Allow).unwrap();
     c.older.set_no_ktls(1, true);
-    // Right after, the map in `allow` may not be published yet.
+    // Right after, the map in `allow` may not be published yet, or not
+    // reached every node; on a loaded host a node may answer slowly. Each
+    // is "try again", not a node blamed (#515).
     let t0 = std::time::Instant::now();
     let e = loop {
         let e = c.data_tls_encrypt(DataTls::Allow, Some(true)).unwrap_err();
-        if !e.contains("isn't published yet") {
+        if ![
+            "isn't published yet",
+            "haven't this map yet",
+            "didn't answer",
+        ]
+        .iter()
+        .any(|w| e.contains(w))
+        {
             break e;
         }
         assert!(t0.elapsed() < std::time::Duration::from_secs(20), "{e}");
@@ -14664,6 +14789,201 @@ fn hsfs_file_data_is_striped_and_read_back() {
         }
         assert!(f.read(&cl, 0, SPAN as u64).await.unwrap() == model);
     });
+}
+
+/// H2c part 3: files opened through two mounts on two hosts, read and
+/// written straight to storage nodes, sizes committed by `fsync`, and
+/// truncates through either, at random against a model. A writer behind
+/// another's truncate learns the new data version and writes again; a
+/// write past the mark raises it. Then a file unlinked while open goes at
+/// its last close, its data with it, and its inode.
+#[test]
+fn hsfs_mounts_read_and_write_files_through_their_sessions() {
+    use hyperstor_fsmeta::client::Mount;
+    use hyperstor_fsmeta::data::FileData;
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::wire::{Answer, Op};
+    use hyperstor_fsmeta::{Creds, Errno, Fs, ROOT, SetAttr};
+    use hyperstor_kv::Store;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+    const STORE: u64 = 24;
+    const FS: u128 = 0xf4;
+    const FAR: u64 = 1 << 36;
+    const SPAN: u64 = 12 << 20;
+    let c = Cluster::start(4, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    let mut o = Options::new("fs-io", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+    o.store = STORE;
+    o.ttl = Duration::from_secs(30);
+    o.heartbeat = Duration::from_millis(200);
+    o.sweep = Duration::from_millis(300);
+    std::thread::spawn(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            let fs = Fs::make(&s, &hsfs_info(FS, "io"), POOL, &Creds::root(), 0o777)
+                .await
+                .unwrap();
+            let _server = Server::start(o).unwrap();
+            let host = async |name: &str| {
+                let cl = Client::connect(meta, 6).await.unwrap();
+                cl.set_host(name);
+                let until = Instant::now() + Duration::from_secs(20);
+                while cl.map().fsmeta.is_empty() {
+                    assert!(Instant::now() < until);
+                    hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+                    cl.refresh_map().await.unwrap();
+                }
+                Rc::new(Mount::mount(cl, FS, false).await.unwrap())
+            };
+            let mounts = [host("host-1").await, host("host-2").await];
+            let user = Creds::user(1000, 1000);
+            let Ok(Answer::Entry(ino, _)) = mounts[0]
+                .call(
+                    &user,
+                    Op::Create {
+                        parent: ROOT,
+                        name: b"f".to_vec(),
+                        perm: 0o644,
+                    },
+                )
+                .await
+            else {
+                panic!("create");
+            };
+            let files = [
+                mounts[0].open(&user, ino, true, true).await.unwrap(),
+                mounts[1].open(&user, ino, true, true).await.unwrap(),
+            ];
+            let mut rng = SmallRng::seed_from_u64(0x10);
+            // The file: its bytes from 0 and from FAR (zeros past each),
+            // and its committed size.
+            let (mut near, mut far, mut size) = (Vec::<u8>::new(), Vec::<u8>::new(), 0u64);
+            let put = |v: &mut Vec<u8>, off: u64, data: &[u8]| {
+                let end = off as usize + data.len();
+                if v.len() < end {
+                    v.resize(end, 0);
+                }
+                v[off as usize..end].copy_from_slice(data);
+            };
+            let expect = |v: &[u8], base: u64, size: u64, off: u64, len: u64| {
+                let end = (off + len).min(size).max(off);
+                (off..end)
+                    .map(|i| v.get((i - base) as usize).copied().unwrap_or(0))
+                    .collect::<Vec<u8>>()
+            };
+            let (mut truncates, mut far_writes, mut reads) = (0, 0, 0);
+            for step in 0..150u64 {
+                let f = &files[rng.random_range(0..2)];
+                match rng.random_range(0..10) {
+                    0..4 => {
+                        let off = rng.random_range(0..SPAN);
+                        let len = rng.random_range(1..=200_000u64);
+                        let data = pattern(step, len as usize);
+                        f.write(off, &data).await.unwrap();
+                        put(&mut near, off, &data);
+                        size = size.max(off + len);
+                        f.sync().await.unwrap();
+                    }
+                    4 => {
+                        // In the second segment: past the mark at first.
+                        let off = rng.random_range(0..100_000u64);
+                        let data = pattern(step, 5000);
+                        f.write(FAR + off, &data).await.unwrap();
+                        put(&mut far, off, &data);
+                        size = size.max(FAR + off + 5000);
+                        f.sync().await.unwrap();
+                        far_writes += 1;
+                    }
+                    5 => {
+                        let to = rng.random_range(0..SPAN);
+                        let set = SetAttr {
+                            size: Some(to),
+                            ..Default::default()
+                        };
+                        let m = &mounts[rng.random_range(0..2)];
+                        let Ok(Answer::Attr(a)) = m.call(&user, Op::Setattr { ino, set }).await
+                        else {
+                            panic!("truncate");
+                        };
+                        assert_eq!(a.size, to);
+                        near.truncate(to.min(near.len() as u64) as usize);
+                        far.clear();
+                        size = to;
+                        truncates += 1;
+                    }
+                    _ => {
+                        // Each open learns the committed size, then reads.
+                        f.sync().await.unwrap();
+                        assert_eq!(f.size(), size, "step {step}");
+                        let (base, v) = if rng.random_range(0..4) == 0 {
+                            (FAR, &far)
+                        } else {
+                            (0, &near)
+                        };
+                        let off = base + rng.random_range(0..SPAN);
+                        let len = rng.random_range(1..=300_000u64);
+                        let got = f.read(off, len).await.unwrap();
+                        assert!(
+                            got == expect(v, base, size, off, len),
+                            "step {step}: {off}+{len} of {size}"
+                        );
+                        reads += 1;
+                    }
+                }
+            }
+            assert!(
+                truncates > 3 && far_writes > 3 && reads > 30,
+                "{truncates} {far_writes} {reads}"
+            );
+
+            // Unlinked while open: kept until the last close, then its
+            // data and inode go.
+            let Ok(Answer::Done) = mounts[0]
+                .call(
+                    &user,
+                    Op::Unlink {
+                        parent: ROOT,
+                        name: b"f".to_vec(),
+                    },
+                )
+                .await
+            else {
+                panic!("unlink");
+            };
+            files[0].close().await.unwrap();
+            assert!(fs.getattr(ino).await.is_ok(), "still open on host-2");
+            let a = files[1].close().await.unwrap();
+            assert_eq!(a.nlink, 0);
+            assert_eq!(
+                fs.getattr(ino).await,
+                Err(hyperstor_fsmeta::FsError::Errno(Errno::NoEnt))
+            );
+            assert!(fs.cuts(10).await.unwrap().is_empty());
+            assert!(fs.orphans(10).await.unwrap().is_empty());
+            let left = FileData::new(FS, ino, &a.layout.unwrap()).unwrap();
+            let cl = mounts[0].client();
+            assert!(
+                left.read(cl, 0, SPAN)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+            assert!(
+                left.read(cl, FAR, 200_000)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+        });
+    })
+    .join()
+    .unwrap();
 }
 
 /// D483 through a metadata server: a writer raises the file's mark

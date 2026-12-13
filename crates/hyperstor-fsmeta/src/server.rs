@@ -414,7 +414,7 @@ impl Local {
                 self.sessions.borrow_mut().remove(&(r.fs, sid));
                 fs.end_session(sid, None).await?;
                 for ino in fs.drop_session(sid).await? {
-                    fs.reclaim(ino).await?;
+                    self.reclaim(&fs, ino).await?;
                 }
                 Answer::Done
             }
@@ -535,7 +535,7 @@ impl Local {
                 // The last open of a file without links: it goes now
                 // (F11), unless another session still holds it.
                 if a.nlink == 0 {
-                    fs.reclaim(ino).await?;
+                    self.reclaim(&fs, ino).await?;
                 }
                 Answer::Attr(a)
             }
@@ -561,6 +561,23 @@ impl Local {
                 Errno::Io
             })?;
         fs.cut_done(ino, version).await
+    }
+
+    /// Reclaims orphan `ino` (F11), its data first (D483): fenced from
+    /// byte 0 under a new data version, so no write lands after, then the
+    /// inode removed. Whether it went; a failed fence leaves it for the
+    /// sweep.
+    async fn reclaim(&self, fs: &Fs<'static>, ino: u64) -> Result<bool> {
+        for _ in 0..CUT_TRIES {
+            let Some(a) = fs.reclaim_cut(ino).await? else {
+                break;
+            };
+            self.fence_cut(fs, ino, &a).await?;
+            if a.cut.is_some_and(|(_, from)| from == 0) {
+                break;
+            }
+        }
+        fs.reclaim(ino).await
     }
 
     /// `a`, `ino`'s attributes, once a pending cut is done (D483): a
@@ -852,7 +869,7 @@ async fn sweep(l: &Local) -> std::result::Result<(), String> {
                 );
             }
             for ino in fs.drop_session(s.id).await.map_err(e)? {
-                fs.reclaim(ino).await.map_err(e)?;
+                l.reclaim(&fs, ino).await.map_err(e)?;
             }
         }
         // Truncates whose fences didn't all answer: fenced again.
@@ -865,7 +882,7 @@ async fn sweep(l: &Local) -> std::result::Result<(), String> {
             l.fence_cut(&fs, ino, &a).await.map_err(e)?;
         }
         for ino in fs.orphans(ORPHANS_PER_SWEEP).await.map_err(e)? {
-            fs.reclaim(ino).await.map_err(e)?;
+            l.reclaim(&fs, ino).await.map_err(e)?;
         }
     }
     Ok(())
