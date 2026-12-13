@@ -9,7 +9,7 @@ Run with no command, it prints the usage line, on standard error, with
 status 2.
 
 ```text
-usage: hsfs [--api ADDR] [--tls DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] list [-t volume|filesystem|bucket] [TENANT[/PROJECT]] | get all|PROPERTY[,PROPERTY...] DATASET | set PROPERTY=VALUE... DATASET | inherit PROPERTY... DATASET | create [-o pool=P] [-o chunk=B] [-o stripe=N] TENANT/PROJECT/NAME | destroy DATASET
+usage: hsfs [--api ADDR] [--tls DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] list [-t volume|filesystem|bucket] [TENANT[/PROJECT]] | get all|PROPERTY[,PROPERTY...] DATASET | set PROPERTY=VALUE... DATASET | inherit PROPERTY... DATASET | create [-o pool=P] [-o chunk=B] [-o stripe=N] TENANT/PROJECT/NAME | destroy DATASET | mount [-o OPTION[,OPTION...]] FILESYSTEM MOUNTPOINT
 ```
 
 | Command | Does |
@@ -20,12 +20,14 @@ usage: hsfs [--api ADDR] [--tls DIR] [--socket PATH] [--mgmt URL [--token-file F
 | `inherit P... DATASET` | `hsctl dataset inherit`: clears each, which is then inherited |
 | `create [-o P=V]... TENANT/PROJECT/NAME` | `hsctl dataset create`: makes a filesystem, its files' layout from `-o pool=`, `-o chunk=` and `-o stripe=`, or else inherited; other properties are set after, with `set` |
 | `destroy DATASET` | `hsctl dataset destroy`: deletes an empty filesystem |
+| `mount [-o O,...] FILESYSTEM MOUNTPOINT` | `hsctl dataset mount`: mounts a filesystem, by its name or id, with [mount.fuse.hsfs](mount.fuse.hsfs.md) and its options; as root |
 
 `DATASET` is a tenant (by name or number), `tenant/project`, or
 `tenant/project/name`, with `@<volume id>`, `@<filesystem id>` or
 `@bucket` where two datasets of the project share the name. `-o` with
-`NAME=VALUE` is `create`'s property; `-o json` or `-o yaml` the
-output's format.
+`NAME=VALUE` is `create`'s property, and any `-o` but `json` and
+`yaml` is `mount`'s option; `-o json` or `-o yaml` the output's
+format.
 
 | Option | Default | Meaning |
 |---|---|---|

@@ -1596,7 +1596,11 @@ dependencies = [
 name = "hyperstor-fuse"
 version = "0.1.0"
 dependencies = [
+ "hyperstor-client",
  "hyperstor-fsmeta",
+ "hyperstor-reactor",
+ "io-uring",
+ "libc",
 ]
 
 [[package]]

@@ -102,6 +102,8 @@ in, so run it from `target/release` after `cargo build --release`.
 | `/etc/hyperstor/meta.env`, `mgmt.env`, `node-N.env` | Each service's options |
 | `/etc/hyperstor/prometheus-targets.json` | Every storage node's metrics address, for Prometheus (`deploy/prometheus/hyperstor.yml`) |
 | `/etc/hyperstor/hsctl.conf` | The API address for `hsctl` |
+| `/sbin/mount.fuse.hsfs`; `/etc/hyperstor/hsfs.conf` | [mount.fuse.hsfs](mount.fuse.hsfs.md), a link to `/usr/local/bin/hyperstor-fuse`, and its defaults: the map service's addresses, and the host's certificates where it has them |
+| `/etc/modprobe.d/hyperstor-fuse.conf` | FUSE over io_uring at every boot, for hsfs mounts; turned on at once too (Linux 6.14 and later; an older kernel gets a warning) |
 | `/etc/systemd/system/` | `hyperstor-meta.service`, `hyperstor-mgmt.service` and `hyperstord@.service` (one instance per node); `hyperstor-renew.timer`, which runs `hyperstor-install install` daily |
 | `/etc/hyperstor/pki/` | The cluster's certificates: `root` and `intermediate` CAs (keys readable by root only), `api` for the map service (key readable by the `hyperstor` group), `admin` for `hsctl` (key readable by the `hyperstor-admin` group), `mgmt` for the dashboard (key readable by the `hyperstor` group) |
 | `/etc/hyperstor/pki/web.crt`, `web.key` | mgmt's web certificate from the cluster CA, for this host's names and addresses (unless `--web-tls`) |

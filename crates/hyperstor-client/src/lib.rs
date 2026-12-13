@@ -1355,7 +1355,15 @@ impl Client {
             attempt += 1;
             busy = false;
             let map = self.map();
-            let p = map.pools.get(&pool).ok_or(ClientError::NoPool(pool))?;
+            let Some(p) = map.pools.get(&pool) else {
+                // A pool made since this map: the next try fetches the
+                // map first. Gone for good only after that.
+                if attempt == 1 {
+                    last = format!("unknown pool {pool}");
+                    continue;
+                }
+                return Err(ClientError::NoPool(pool));
+            };
             let key = match route {
                 Route::Chunk {
                     lineage,
