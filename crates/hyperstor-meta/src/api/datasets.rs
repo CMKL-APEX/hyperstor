@@ -961,6 +961,48 @@ impl DatasetService for Api {
                 "pool_not_in_realm",
             ));
         }
+        // Its metadata table's pool (D481): named, inherited, else the
+        // data pool. Never `.meta`, which serves every client and so can't
+        // require capabilities (D479), nor a cache pool, which may evict.
+        let index_pool = match req.index_pool {
+            "" => match self.inherited(tenant, project, "index_pool").await? {
+                Some(v) => v.parse().unwrap_or(pool),
+                None => pool,
+            },
+            p => match map
+                .pools
+                .iter()
+                .find(|(id, q)| q.name == p || id.to_string() == p)
+            {
+                Some((&id, _)) => id,
+                None => return refuse(not_found(&format!("pool {p}"))),
+            },
+        };
+        match map.pools.get(&index_pool) {
+            None => return refuse(not_found(&format!("pool {index_pool}"))),
+            Some(_) if index_pool == hyperstor_map::META_POOL => {
+                return refuse(invalid(
+                    "index pool .meta: it serves every client, so a filesystem's metadata \
+                     goes in a pool of its own",
+                ));
+            }
+            Some(q) if q.kind == crate::PoolKind::Cache => {
+                return refuse(invalid(format!(
+                    "index pool {}: a cache pool may evict the metadata",
+                    q.name
+                )));
+            }
+            Some(_) if !realms.may_use(realms.realm_of(tenant), index_pool) => {
+                return refuse(with_reason(
+                    ConnectError::failed_precondition(format!(
+                        "realm {} of tenant {tenant} may not use pool {index_pool}",
+                        realms.name(realms.realm_of(tenant)),
+                    )),
+                    "pool_not_in_realm",
+                ));
+            }
+            Some(_) => {}
+        }
         let chunk = match req.chunk {
             0 => match self.inherited(tenant, project, "chunk").await? {
                 Some(v) => datasets::parse_size(&v).unwrap_or(4 << 20) as u32,
@@ -1003,7 +1045,7 @@ impl DatasetService for Api {
         let r = self
             .fs_op(FsOp::Create {
                 info: info.clone(),
-                index_pool: hyperstor_map::META_POOL,
+                index_pool,
                 uid: req.uid,
                 gid: req.gid,
                 mode: if req.mode == 0 {

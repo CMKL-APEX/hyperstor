@@ -673,7 +673,13 @@ hsfs destroy acme/ml/home           # only while it holds nothing
   in a tenant's project (`acme/-/name` for the tenant's default one).
   Their files' layout is fixed when made: `-o pool=`, `-o chunk=` and
   `-o stripe=`, or else the project's or tenant's `pool`, `chunk` and
-  `stripe`, else 4 MiB chunks over 16 placement groups. `hsfs destroy`
+  `stripe`, else 4 MiB chunks over 16 placement groups. Its metadata
+  goes in its index pool: `-o index_pool=`, else the project's or
+  tenant's `index_pool`, else its data pool; never `.meta`, nor a cache
+  pool. Make that pool require capabilities (`hsctl pool set
+  --capabilities on`) and only the cluster's own services reach the
+  metadata on storage nodes, while mounts reach their files' data with
+  the capabilities their metadata server gives them. `hsfs destroy`
   deletes one only while it holds nothing (`filesystem_not_empty`).
   Mounting them comes with the metadata servers and the mount.
 
@@ -700,7 +706,8 @@ hsfs destroy acme/ml/home           # only while it holds nothing
   snapshots can still be taken and deleted. On a bucket, its gateways
   refuse writes and deletes of objects (`AccessDenied`) and serve
   reads; the bucket itself can still be deleted.
-- **`chunk` and `stripe`** act on filesystems made after they are set.
+- **`chunk`, `stripe` and `index_pool`** act on filesystems made after
+  they are set.
 - **The others** (`quota`, `refquota`, `reservation`, `compression`, `encryption`, `reads`, `weight`,
   `class`, `snapdir`, `nfs`, `s3`, `sync`) are kept and shown, marked
   *not enforced yet*: set a tenant's plan now, and each is applied as
@@ -866,6 +873,8 @@ hyperstor_requests_total{node="0",device="0",kind="push"} 0
 | `hyperstor_sealing_keys` | Sealing keys the node holds (one per node, without a `device` label): 1, or 2 after a rotation. 0 means the cluster API hasn't answered the node since it started; absent on a node started without `--api` |
 | `hyperstor_encrypted_connections_total` | Connections the device's reactor served whose session stayed encrypted after the handshake, in kernel TLS: those on networks not marked trusted, once the cluster encrypts there (`hsctl data-tls status`) |
 | `hyperstor_rdma_connections_total` | Connections the device's reactor served whose session moved to RDMA on InfiniBand queue pairs: those on networks whose transports list `ib` (`hsctl network list`), where both ends have a port. 0 on a network that lists it means a missing port, address or `libibverbs` at one end, or sessions that stay encrypted |
+| `hyperstor_stage_microseconds_total{stage}`, `hyperstor_stage_events_total{stage}` | Only on a node started with `HS_STAGE_TIMES=1` in its environment, for studying where time goes (off otherwise, and nothing is timed): the time spent in each stage of reads and writes of 256 KiB or more and how often it was counted, one series a node (without a `device` label); time over count is a stage's mean. A client's read, `node_read`, is made of `node_plan` (checks, the wait for a read slot, planning), `node_device` (the device's reads) and `node_finish` (checksums); a client's write, `node_write`, of `node_write_verify`, `node_write_commit` (this node's commit) and `node_write_replicas` (the wait for the replicas after it); a replicated write, `node_repl`, of `node_repl_verify` and `node_repl_commit`. An operation's stages are counted together when it succeeds, so the parts have their whole's count and their means add up to at most its mean; a read that a member answers after this node's timed out counts nothing here (the member counts its own). `node_repl` also counts backfill's copies, which no client waits for. The counters are the process's: where several nodes share a process, as in tests, each node reports the same totals. On RDMA sessions also `node_pull` (a write's payload read from its sender's memory), `node_queue`, `node_send` and `node_wire` (a read's answer waiting, being sent, and each RDMA WRITE), `lend_queue` and `lend_send` (the node's own replicated writes waiting and being sent). The `client_` stages are a client's: `hyperstor-bench` prints them |
+| `hyperstor_rdma_in_place_total{kind}`, `hyperstor_rdma_copied_total{kind}` | Only on a node started with a payload region (`HS_PAYLOAD_ARENA_MB`), one series a node (without a `device` label): pieces of large payloads (up to 1 MiB each) its sessions on queue pairs moved with no copy of their own, and through a bulk buffer. `read`: a write's payload read from its sender; `write`: a read's answer written to the client; `lend`: the node's own replicated writes. On a node with a region `copied` stays near 0; a steady rise means the region is too small for the payloads in flight, or could not be registered (the node's log says so when it starts) |
 | `hyperstor_revoked_connections_total` | Connections the device's reactor dropped because the caller showed a revoked certificate, at the handshake or once it was revoked. A rise after a revocation is the revoked holder still trying |
 | `hyperstor_refused_connections_total` | Connections the device's reactor refused a request: their certificate's role may not send it, or they showed none while the mode is `require` |
 | `hyperstor_unauthenticated_connections_total` | Connections the device's reactor served a request on without a TLS handshake. While the cluster's mode is `allow` (`hsctl data-tls status`), a rise names a client or node without a certificate: who would be cut off if connections had to authenticate |

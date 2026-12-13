@@ -160,6 +160,10 @@ covered by tests that run on every change.
 | CRC32C at hardware speed (`crc32c` 0.6.9): 41 µs per MiB, from 184 | Done |
 | CRC32C by the faster library for the CPU: `crc-fast` with AVX-512 VPCLMULQDQ or on Arm (about 2× on a 4 KiB block), `crc32c` elsewhere | Done |
 | The engine takes the CRCs that came with write data, checked on arrival, instead of computing them again | Done |
+| A read's answer carries the CRCs its blocks were checked against, plain and layered, in the buffer the device read into; a hole, a block still in memory and an object never written have theirs computed from the bytes sent | Done |
+| Stage timers for large reads and writes (HS_STAGE_TIMES), off by default: a node's read, write and replicated write count the whole and every part once an operation, so the parts' means add up; the client's and the RDMA transport's stages beside them; in a node's metrics and hyperstor-bench's output | Done |
+| The payload region (HS_PAYLOAD_ARENA_MB), off by default: named payload buffers only (a client's read, a received payload) are pieces of one region; pieces of one size only; a size that is no region's is refused and said; in place and copied counted by kind | Done |
+| The payload region on queue pairs: each side of the RDMA transport registers it once, a calling side only where it has windows to lend through; pieces in it are read into, written from and lent where they are. Its tests need an InfiniBand port, which CI doesn't have; none yet ends a session with an answer being written from a piece | In progress |
 | Writes in operation lists (S3 object data) carry the writer's CRCs to every copy's media, checked on arrival; plain writes to peers of the protocol before | Done |
 | Buffers not zeroed before they are overwritten: frames' receive buffers and the engine's aligned copies of write data | Done |
 | Write data received into a block-aligned buffer, shared with the frames to replicas, and written by the engine from it: no copy on the primary or its replicas | Done |
@@ -225,7 +229,10 @@ covered by tests that run on every change.
 | hsfs H2b, part 2a: sessions and open files in the metadata (sessions begun, renewed, ended past their time and dropped; opens counted per session and kept both ways; a file without links kept while a live session has it open; writes committed at close as a size that only grows under its data version), and the `fsmeta` certificate role | Done |
 | hsfs H2b, part 2b1: `hyperstor-fsmeta` servers over hyperstor-rpc (protocol 16: `FsCall`, `FsReply`): mounts checked against the host's realms, every call bound to its session's client and host, read-only sessions, heartbeats listed in the cluster map (format 29, once every node reads it) and dropped when silent, sessions renewed and swept (ended, client blocklisted, opens dropped, orphans reclaimed), and the client's side moving to another server when one fails | Done |
 | hsfs H2b, part 2b2: sealed capabilities issued at mount and renewal, `fsmeta` join tokens, and the server installed, with its mutual TLS end to end | Done |
-| hsfs H2b, part 2c: storage nodes serve `fsmeta` certificates the metadata store in pools that require capabilities, and filesystems' index pools require them | Planned |
+| hsfs H2b, part 2c: in pools that require capabilities, storage nodes serve the cluster's services (`node`, `meta`, `fsmeta`) objects that are no dataset's chunk; a filesystem's metadata in an index pool chosen at creation (`index_pool`), never `.meta` | Done |
+| hsfs H2c, part 1: file chunks named by lineage, inode, chunk and layout in the `fs` namespace, placed in stripe groups from the name and split with it; capabilities over a mount's files' chunks; the client's striped reads and writes of any byte range, partial blocks merged | Done |
+| hsfs H2c, part 2: data versions at primaries: a high-water mark in the inode, fences per PG of each segment a truncate, deallocate or reclaim cuts, writes carrying their data version (G65) | In progress |
+| hsfs H2c, part 3: mounts reading and writing files through their sessions, sizes committed at close, deleted files' chunks reclaimed | Done |
 
 ## HS15: Tenancy: quotas and fair share between tenants
 
@@ -271,6 +278,9 @@ covered by tests that run on every change.
 |---|---|
 | Networks in the cluster file, endpoints per reactor ranked by closeness, control apart from data, on glidex's topology crate (stage 1; built: networks and endpoints in the cluster file and the map, nodes and clients using them; the installer proposing endpoints from the host's topology and keeping them in the map) | In progress |
 | Path choice per I/O with warm paths, health per network, fencing independent of the path (stage 2; built: a device's endpoints chosen per request by outstanding requests; health per network, with endpoints marked down on peer reports and damped; fencing shown on two networks; warm paths wait for RDMA) | In progress |
+| #620: a host's identity passes over an expired certificate for a later good one, the installer reads the map as the node's own certificate first, and keeps each node's endpoints and networks when it can't read the map | Done |
+| A host that joined as a storage host is recorded in install.conf, so a promoted host runs without node.crt | Done |
+| Storage nodes, VM hosts and ublk hosts take a renewed certificate in without a restart | Done |
 | The fabric reconciler in the map service's leader: port roles as leases, weights from counters, dwell and revocation (stage 3; built: nodes' port reports with hyperstor's own bytes, the reconciler every 10 s in the leader, leases and weights in the map, senders weighting endpoints by their ports, roles set by the operator; G52 to tune it) | Done |
 | Claims by orchestrators and the orchestrator role; lending policies; glidex's scheduler as the first client (stage 4; built: claims on ports, the orchestrator role, lending per cluster and per port; VFs with stage 5, glidex's scheduler in glidex) | Done |
 | RDMA endpoints and GPU-direct pairing on bare metal and in VMs (stage 5) | Planned |
@@ -313,6 +323,7 @@ covered by tests that run on every change.
 | X4: a memory budget with eviction, the head map for long version chains, and the pilot's devices converted | In progress |
 | Format 6: every link to an index page carries the page's checksum (a Merkle tree): block-map and metadata trees, the bitmap's radix pages and overflow chains; the device flag and superblock; deep scrub of the index; the conversion from formats 3 to 5 | Done |
 | A device that fails for want of index pages logs what the round drew from the trees' page reserve: at its start, after its checkpoint step, and per list (op kinds, bytes, estimate) | Done |
+| #587: on a tree device with no free block, lists that only free space draw the trees' page reserve below its low mark, down to a floor kept for them, so deletes still go through | Done |
 | T3: the installer loads the kernel's `tls` module and checks it (`ktls`); `--encrypt on` refused until every node that is up keeps an encrypted session (D414, I463); G69's cost is measured (I462) | Done |
 | Leaf sizing (D408's gauges) stops a slice once it has held the reactor 5 ms, so a device with a cold on-device index isn't held past its peers' ping deadline | Done |
 | Backfill backs off after a failure (200 ms doubling to 30 s) and runs at most 8 at once to a target; a device answers at most 4 light Digests and Holds at once, and one that waited past the caller's deadline is answered Busy | Done |
