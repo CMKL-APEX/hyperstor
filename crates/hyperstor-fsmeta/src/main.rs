@@ -90,6 +90,15 @@ fn main() {
                 sealing::Source {
                     addrs: api.split(',').map(str::to_string).collect(),
                     tls: std::sync::Arc::new(api_tls),
+                    reload: Some({
+                        let dir = dir.clone();
+                        Box::new(move || {
+                            let (chain, key, root) =
+                                hyperstor_pki::identity_files(&dir, &["fsmeta".into()])?;
+                            hyperstor_pki::client_config(&chain, &key, &root)
+                                .map(std::sync::Arc::new)
+                        })
+                    }),
                     every: sealing::EVERY,
                     retry: sealing::RETRY,
                 },

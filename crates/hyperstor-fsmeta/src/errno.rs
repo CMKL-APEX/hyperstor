@@ -17,9 +17,15 @@ pub enum Errno {
     Io = 5,
     /// An extended attribute's value is too large.
     TooBig = 7,
+    /// Not open for writing.
+    BadF = 9,
+    /// An earlier truncate's cut isn't done: its fences first (D483).
+    Again = 11,
     /// The mode bits deny it.
     Acces = 13,
     Exist = 17,
+    /// Past the largest offset a file may have.
+    FBig = 27,
     /// A rename or link across filesystems.
     XDev = 18,
     NotDir = 20,
@@ -57,8 +63,11 @@ impl Errno {
             NoEnt,
             Io,
             TooBig,
+            BadF,
+            Again,
             Acces,
             Exist,
+            FBig,
             XDev,
             NotDir,
             IsDir,

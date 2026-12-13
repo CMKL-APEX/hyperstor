@@ -59,6 +59,9 @@ impl Sealing {
 pub struct Source {
     pub addrs: Vec<String>,
     pub tls: Arc<hyperstor_pki::ClientConfig>,
+    /// Reads `tls` again before each fetch, so a renewed certificate is
+    /// used without a restart (I564). None: `tls` as given.
+    pub reload: Option<Reload>,
     pub every: Duration,
     pub retry: Duration,
 }
@@ -150,6 +153,9 @@ async fn fetch(src: &Source) -> Result<SealingKeys, String> {
     Err(why.join("; "))
 }
 
+/// Reads a process's identity again from its files.
+pub type Reload = Box<dyn Fn() -> Result<Arc<hyperstor_pki::ClientConfig>, String> + Send>;
+
 /// Fetches into `held` from a new thread until the process ends; logs,
 /// as `who` (`hyperstord: node 3`), when the keys change and when
 /// fetching starts or stops failing (ids only, never a key).
@@ -167,9 +173,14 @@ pub fn start(who: String, held: Arc<Sealing>, src: Source) -> std::thread::JoinH
                     return;
                 }
             };
+            let mut src = src;
             rt.block_on(async {
                 let mut failing = false;
                 loop {
+                    // An identity that can't be read now keeps the last.
+                    if let Some(Ok(tls)) = src.reload.as_ref().map(|r| r()) {
+                        src.tls = tls;
+                    }
                     match fetch(&src).await {
                         Ok(keys) => {
                             let (old, new) = held.set(keys);

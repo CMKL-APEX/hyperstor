@@ -396,6 +396,36 @@ impl<'s> Fs<'s> {
         .await
     }
 
+    /// Raises `ino`'s high-water mark to cover byte `end` (D483), for a
+    /// session that has it open for writing: a client calls this before
+    /// it first writes past the mark. The file's attributes.
+    pub async fn raise_mark(&self, sid: u64, ino: u64, end: u64) -> Result<Attr> {
+        let want = end
+            .checked_add((1 << hyperstor_placement::SEGMENT_SHIFT) - 1)
+            .ok_or(Errno::FBig)?
+            >> hyperstor_placement::SEGMENT_SHIFT
+            << hyperstor_placement::SEGMENT_SHIFT;
+        self.run(async |x| {
+            self.live_session(x, sid, now_ms()).await?;
+            let o = match x.get(&self.table, &open(ino, sid), OPEN).await? {
+                Some(v) => Opens::decode(&v)?,
+                None => return Err(Errno::Stale.into()),
+            };
+            if o.writing == 0 {
+                return Err(Errno::BadF.into());
+            }
+            let mut w = Work::default();
+            let mut a = w.get(self, x, ino).await?;
+            if a.mark < want {
+                a.mark = want;
+                w.set(ino, a.clone());
+                w.flush(self, x).await?;
+            }
+            Ok(a)
+        })
+        .await
+    }
+
     /// Closes one open of `ino` in session `sid` (`writing` if it was for
     /// writing), committing `written` first as [`Fs::commit_written`]
     /// does, in the same transaction. The file's attributes: if its links

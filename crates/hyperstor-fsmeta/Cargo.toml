@@ -11,6 +11,7 @@ repository.workspace = true
 # (D370, D476): tokio never runs on a reactor (D3).
 hyperstor-api = { path = "../hyperstor-api", features = ["sealing"] }
 hyperstor-client = { path = "../hyperstor-client" }
+hyperstor-placement = { path = "../hyperstor-placement" }
 hyperstor-pki = { path = "../hyperstor-pki" }
 hyperstor-codec = { path = "../hyperstor-codec" }
 hyperstor-kv = { path = "../hyperstor-kv" }

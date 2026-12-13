@@ -13,7 +13,7 @@ holding the keys, and reactors checking capabilities in pools that
 require them; nothing issues a capability yet, and peers aren't told
 from clients until D25. I459: dataset names over volumes and buckets,
 every property kept and inherited, `pool` enforced, and `hsfs`; I461:
-`readonly` for volumes; I468: the name index; D387–D389 and D420–D421 settled 2026-11-27, D424 2026-11-28, points 351–353, 379, 380 and 384). H2's stages and choices, D467–D471, settled 2026-12-08 (points 403–407); H2a, the metadata core, is built (I541, open for review). D472–D475, H2b's, settled 2026-12-09 (points 408–411), D476 (the `fsmeta` role) 2026-12-10 (point 412), and D478–D481 (one token per identity, the `fsmeta` exemption in pools that require capabilities, mounts sharing a capability, index pools chosen at creation) 2026-12-10 (points 413–416); its first parts, filesystems as datasets, sessions with open files in the metadata, the metadata servers with their protocol and place in the map, their sealed capabilities, join tokens and installation, and their metadata in index pools that require capabilities, are built (I545, I546, I547, I548, I549; D477, their port, open for review). The order agreed with the owner (2026-11-25):
+`readonly` for volumes; I468: the name index; D387–D389 and D420–D421 settled 2026-11-27, D424 2026-11-28, points 351–353, 379, 380 and 384). H2's stages and choices, D467–D471, settled 2026-12-08 (points 403–407); H2a, the metadata core, is built (I541, open for review). D472–D475, H2b's, settled 2026-12-09 (points 408–411), D476 (the `fsmeta` role) 2026-12-10 (point 412), and D478–D481 (one token per identity, the `fsmeta` exemption in pools that require capabilities, mounts sharing a capability, index pools chosen at creation) 2026-12-10 (points 413–416); its first parts, filesystems as datasets, sessions with open files in the metadata, the metadata servers with their protocol and place in the map, their sealed capabilities, join tokens and installation, and their metadata in index pools that require capabilities, are built (I545, I546, I566, I567, I568; D477, their port, open for review). H2c's file chunk names and truncate fences, D482 and D483, settled 2026-12-11 (points 417 and 418); its first part, file data in stripe groups and the client's striped reads and writes, is built (I550). The order agreed with the owner (2026-11-25):
 H0, then the data path's mutual TLS (D25), then H1 and H2. D360–D371 are settled with the owner
 (05-decision-log.md points 323–334, 2026-11-24 and 2026-11-25), D361 (the name `hsfs`)
 and D367 (no striping across clusters) among them. Host checks G62–G66
@@ -166,7 +166,49 @@ the data version it wrote under, so writes made before a truncate don't
 grow the file again. Servers run with certificates of their own role,
 `fsmeta` (D476).
 
-**Capabilities and installation (I548).** A metadata server fetches
+**File data (D482, I550).** A file's chunks are objects of the engine's
+`fs` namespace, named by the filesystem's lineage, the inode, the chunk,
+the file's stripe width and its chunk size's log2 (then the branch, for
+branches but the first). Storage nodes place each from its name alone:
+each 64 GiB segment's chunks go round-robin over `W` consecutive PGs
+from a base hashed from the lineage, inode and segment (D130), and
+splits move them as they move every key. Clients read and write them
+directly (F5) in whole 4 KiB blocks, reading and merging a partial block
+first, so a block is never torn (§32.5); a chunk never written reads as
+zeros. A mount's capability for its lineage covers its files' chunks.
+
+**Truncates and data versions (D483, I570).** A write carries the
+file's data version, as the writer's open or getattr gave it. Each PG
+that holds a stripe slot of a segment keeps a fence for it, an object
+named after the slot's first chunk: the newest version a truncate
+fenced and whether its cut is done. A primary refuses a write under
+an older version (`Truncated`; the writer opens again) and holds one
+under the fence's own version until the cut is done. A truncate
+commits the new size and data version with a pending cut, then the
+metadata server sends a fence to every slot of every segment from the
+cut to the inode's high-water mark, which a writer raises (`Mark`)
+before it first writes past it; once all answer, the cut is cleared
+and the truncate answered. A primary takes a fence's version before
+anything else, so every write that passed the older one is in the
+engine, then deletes the chunks wholly past the cut and cuts the one
+holding it, zeroing the rest of its last block. One cut at a time per
+file: a truncate, an open, a getattr or a mark behind a pending cut
+finishes it first, and a sweep finishes those whose fences failed. A
+write never lands in a cut range, and a later extend reads zeros.
+
+**Files through a mount (I569).** A mount opens a file as a row of its
+session and reads and writes its data straight to storage nodes
+(`hyperstor_fsmeta::file::OpenFile`). A read stops at the size the open
+knows: the last committed, or the end of its own writes since. A write
+past the high-water mark raises it first; one refused `Truncated` learns
+the new data version with a getattr and goes again, so it lands as a
+write after the truncate. `fsync` and close commit what was written as
+a size that only grows under the same data version (F5). A file without
+links goes at its last close, or at the sweep: its data cut from byte 0
+under a new data version, fenced to the mark, then its inode removed
+(F11).
+
+**Capabilities and installation (I567).** A metadata server fetches
 the sealing keys from the cluster API with its `fsmeta` certificate,
 as storage nodes do (D370), and seals each mount a capability for its
 filesystem's lineage (§32.6, D363): read-write or read-only as the
@@ -177,7 +219,7 @@ filesystem's data and nothing else; of its mounts of one filesystem,
 it shows the strongest capability still valid (D480). In such a pool,
 storage nodes serve the cluster's own services (certificates of role
 `node`, `meta` and `fsmeta`) every object that is no dataset's chunk,
-and clients nothing but their chunks (D479, I549). A filesystem's
+and clients nothing but their chunks (D479, I568). A filesystem's
 metadata goes in its index pool, named at creation or by the
 `index_pool` property, else its data pool, and never `.meta` (D481):
 made to require capabilities, it keeps clients off the metadata. `hyperstor-install --fsmeta`
@@ -185,7 +227,7 @@ installs the server: on a map service host with a certificate signed
 there (`meta-N`), elsewhere from an `fsmeta` join token
 (`--role fsmeta`, or `--fsmeta` on a joined storage host).
 
-**Metadata servers (I547).** `hyperstor-fsmeta` serves `FsCall`s on the
+**Metadata servers (I566).** `hyperstor-fsmeta` serves `FsCall`s on the
 data path's framing (protocol 16, D468; port 8847 by default, D477) and
 heartbeats to the map service every 3 s; the map lists each by its
 certificate's id and address (format 29) until it is silent for 15 s,
@@ -368,7 +410,9 @@ Part of HS14, in stages. N0 (22-nfs.md §26.10) needs H0–H2.
   loader's throughput with and without it (with FG2's numbers).
 - **G65. Stale data versions** (§32.5). A writer racing a truncate from
   another client: no write lands in a truncated range, under a
-  randomized test against a model.
+  randomized test against a model. Checked in-process (I570,
+  `cluster::hsfs_truncates_fence_writes_made_before_them`), and through
+  mounts (I569); on the pilot once a mount serves FUSE (H2d).
 - **G77. Creates in one directory** (D471). On the pilot, 1, 4, 16 and
   64 clients creating files in one directory, then each in its own:
   creates a second, conflicts retried per create, and latency at the

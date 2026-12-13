@@ -966,6 +966,49 @@ tests = [
 ]
 
 [[milestone.item]]
+what = "A read's answer carries the CRCs its blocks were checked against, plain and layered, in the buffer the device read into; a hole, a block still in memory and an object never written have theirs computed from the bytes sent"
+spec = ["D41", "I551", "09-replication.md §8.2"]
+status = "done"
+tests = [
+    "hyperstor_engine::shard::tests::a_reads_crcs_are_those_of_its_data",
+    "hyperstor_engine::shard::tests::a_reads_crcs_cover_blocks_still_in_memory",
+    "hyperstor_engine::shard::tests::a_layered_reads_crcs_are_those_of_its_data",
+    "cluster::every_kind_of_read_answers_with_the_crcs_of_its_bytes",
+]
+
+[[milestone.item]]
+what = "Stage timers for large reads and writes (HS_STAGE_TIMES), off by default: a node's read, write and replicated write count the whole and every part once an operation, so the parts' means add up; the client's and the RDMA transport's stages beside them; in a node's metrics and hyperstor-bench's output"
+spec = ["D41", "I552"]
+status = "done"
+tests = [
+    "hyperstor_rpc::stage::tests::stages_are_counted_when_on_and_an_operations_together",
+    "stages::large_reads_and_writes_count_their_stages_together",
+]
+
+[[milestone.item]]
+what = "The payload region (HS_PAYLOAD_ARENA_MB), off by default: named payload buffers only (a client's read, a received payload) are pieces of one region; pieces of one size only; a size that is no region's is refused and said; in place and copied counted by kind"
+spec = ["13-protocol.md §13.2", "D30", "I553", "I565"]
+status = "done"
+tests = [
+    "hyperstor_codec::arena::tests::a_piece_comes_from_its_size_and_goes_back_to_it",
+    "hyperstor_codec::arena::tests::a_size_with_none_free_gives_none_and_takes_no_other",
+    "hyperstor_codec::arena::tests::too_small_a_region_is_none",
+    "hyperstor_codec::arena::tests::a_size_that_is_no_regions_is_refused_with_its_reason",
+    "payload::payload_buffers_are_pieces_of_the_region_and_no_other_buffers_are",
+    "payload::a_read_for_the_wire_is_planned_into_a_piece_of_the_region",
+    "payload::payloads_go_through_the_region_and_every_piece_comes_back",
+]
+
+[[milestone.item]]
+what = "The payload region on queue pairs: each side of the RDMA transport registers it once, a calling side only where it has windows to lend through; pieces in it are read into, written from and lent where they are. Its tests need an InfiniBand port, which CI doesn't have; none yet ends a session with an answer being written from a piece"
+spec = ["13-protocol.md §13.2", "D30", "I553", "I565"]
+status = "partial"
+tests = [
+    "hyperstor_rpc::transport::tests::payloads_in_the_arena_move_where_they_are",
+    "hyperstor_rpc::transport::tests::a_caller_with_no_windows_registers_no_region",
+]
+
+[[milestone.item]]
 what = "Writes in operation lists (S3 object data) carry the writer's CRCs to every copy's media, checked on arrival; plain writes to peers of the protocol before"
 spec = ["13-protocol.md §13.1", "D279", "I323"]
 status = "done"
@@ -1399,7 +1442,7 @@ tests = [
 
 [[milestone.item]]
 what = "hsfs H2b, part 2b1: `hyperstor-fsmeta` servers over hyperstor-rpc (protocol 16: `FsCall`, `FsReply`): mounts checked against the host's realms, every call bound to its session's client and host, read-only sessions, heartbeats listed in the cluster map (format 29, once every node reads it) and dropped when silent, sessions renewed and swept (ended, client blocklisted, opens dropped, orphans reclaimed), and the client's side moving to another server when one fails"
-spec = ["29-hsfs.md §32.4", "00-filesystem.md F7", "00-filesystem.md F11", "00-filesystem.md F12", "D468", "D469", "D475", "D476", "I547"]
+spec = ["29-hsfs.md §32.4", "00-filesystem.md F7", "00-filesystem.md F11", "00-filesystem.md F12", "D468", "D469", "D475", "D476", "I566"]
 status = "done"
 tests = [
     "cluster::hsfs_metadata_servers_serve_mounts_and_move_on",
@@ -1427,6 +1470,39 @@ status = "done"
 # identity) and datasets::filesystems_are_made_in_projects_and_deleted_empty (index pools).
 tests = [
     "hyperstor_daemon::tests::services_reach_their_tables_and_chunks_need_capabilities",
+]
+
+[[milestone.item]]
+what = "hsfs H2c, part 1: file chunks named by lineage, inode, chunk and layout in the `fs` namespace, placed in stripe groups from the name and split with it; capabilities over a mount's files' chunks; the client's striped reads and writes of any byte range, partial blocks merged"
+spec = ["29-hsfs.md §32.4", "29-hsfs.md §32.5", "D130", "D482"]
+status = "done"
+tests = [
+    "hyperstor_placement::tests::file_chunks_go_round_robin_over_their_stripe_group_and_split_in_two",
+    "hyperstor_fsmeta::data::tests::requests_are_cut_at_chunk_edges",
+    "cluster::hsfs_file_data_is_striped_and_read_back",
+]
+
+[[milestone.item]]
+what = "hsfs H2c, part 2: data versions at primaries: a high-water mark in the inode, fences per PG of each segment a truncate, deallocate or reclaim cuts, writes carrying their data version (G65)"
+spec = ["29-hsfs.md §32.5", "D365", "D483", "I570"]
+status = "partial"
+# Deallocating a range (punching a hole) waits for fallocate, not yet an operation; reclaim's
+# fences are part 3's.
+# Also shown by hyperstor_placement::tests::file_chunks_go_round_robin_over_their_stripe_group_and_split_in_two,
+# hyperstor_proto::tests::frames_round_trip, hyperstor_fsmeta::attr::tests::records_round_trip
+# and hyperstor_fsmeta::wire::tests::requests_round_trip (fences' names, the messages, the inode's
+# mark and cut, and Mark).
+tests = [
+    "cluster::hsfs_truncates_fence_writes_made_before_them",
+    "cluster::hsfs_truncates_through_the_metadata_server_fence_writers",
+]
+
+[[milestone.item]]
+what = "hsfs H2c, part 3: mounts reading and writing files through their sessions, sizes committed at close, deleted files' chunks reclaimed"
+spec = ["29-hsfs.md §32.4", "00-filesystem.md F5", "00-filesystem.md F11", "D483", "I569"]
+status = "done"
+tests = [
+    "cluster::hsfs_mounts_read_and_write_files_through_their_sessions",
 ]
 
 [[milestone]]
@@ -1787,6 +1863,24 @@ tests = [
 ]
 
 [[milestone.item]]
+what = "#620: a host's identity passes over an expired certificate for a later good one, the installer reads the map as the node's own certificate first, and keeps each node's endpoints and networks when it can't read the map"
+spec = ["I561"]
+status = "done"
+tests = ["hyperstor_pki::tests::identity_files_pass_over_an_expired_certificate", "hyperstor_install::tests::endpoints_are_kept_when_the_map_cant_be_read"]
+
+[[milestone.item]]
+what = "A host that joined as a storage host is recorded in install.conf, so a promoted host runs without node.crt"
+spec = ["I563"]
+status = "done"
+tests = ["hyperstor_install::tests::a_storage_join_is_recorded_and_outlives_node_crt"]
+
+[[milestone.item]]
+what = "Storage nodes, VM hosts and ublk hosts take a renewed certificate in without a restart"
+spec = ["I564"]
+status = "done"
+tests = ["renewal::nodes_and_clients_take_a_renewed_certificate_without_a_restart"]
+
+[[milestone.item]]
 what = "The fabric reconciler in the map service's leader: port roles as leases, weights from counters, dwell and revocation (stage 3; built: nodes' port reports with hyperstor's own bytes, the reconciler every 10 s in the leader, leases and weights in the map, senders weighting endpoints by their ports, roles set by the operator; G52 to tune it)"
 spec = ["26-networks.md §29.8", "D203", "D208", "D209", "D237", "D238", "G52", "I277"]
 status = "done"
@@ -2066,6 +2160,12 @@ what = "A device that fails for want of index pages logs what the round drew fro
 spec = ["I529", "I513"]
 status = "done"
 tests = ["hyperstor_engine::shard::tests::a_round_records_its_draws_on_the_trees_pages"]
+
+[[milestone.item]]
+what = "#587: on a tree device with no free block, lists that only free space draw the trees' page reserve below its low mark, down to a floor kept for them, so deletes still go through"
+spec = ["I560", "I513"]
+status = "done"
+tests = ["hyperstor_engine::shard::tests::a_device_without_room_still_frees_space"]
 
 [[milestone.item]]
 what = "T3: the installer loads the kernel's `tls` module and checks it (`ktls`); `--encrypt on` refused until every node that is up keeps an encrypted session (D414, I463); G69's cost is measured (I462)"

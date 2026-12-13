@@ -150,7 +150,12 @@ Once a connection is authenticated, and for every connection in
 | S3 gateway | `s3` | has it (D233) |
 | `hsctl`'s data commands | the administrator's | has it |
 
-- Renewed by the daily timer, as node certificates are (D56).
+- Renewed by the daily timer, as node certificates are (D56). The
+  installer restarts no storage node or VM host for it:
+  `hyperstord`, `hyperstor-vhost` and `hyperstor-ublk` read their
+  `--identity` files again every 10 minutes and use a renewed
+  certificate for each connection they make or answer from then on;
+  connections open keep theirs (I564).
 - `hyperstord`, `hyperstor-vhost`, `hyperstor-ublk` and `hyperstor-s3`
   take `--identity DIR` (`hyperstord` has it since D370).
 - **glidex's driver** installs VM hosts: its flow gains the token step
@@ -254,7 +259,10 @@ TLS unless its address is on a network marked trusted (26-networks.md
   the map's format 25. It is also refused (D414, I463) in mode `off`,
   while the map service member's kernel lacks TLS, and while a node
   that is up doesn't keep an encrypted session the member asks for and
-  answer a ping through it; such nodes are named.
+  answer a ping through it; such nodes are named. A node that doesn't
+  answer in time, or drops the session while its map is older than the
+  member's (it may not be in `allow` yet), is named as one to try again
+  for, not as one lacking TLS (I557).
 
 **Who decides** (D406; protocol version 12):
 
