@@ -142,6 +142,12 @@ pub enum Op {
         writing: bool,
         written: Option<Written>,
     },
+    /// Raises a file's high-water mark to cover byte `end`, through a
+    /// writing open, before the first write past it (D483).
+    Mark {
+        ino: u64,
+        end: u64,
+    },
 }
 
 impl Op {
@@ -192,6 +198,7 @@ impl Op {
             Op::Open { .. } => "open",
             Op::Commit { .. } => "commit",
             Op::Close { .. } => "close",
+            Op::Mark { .. } => "mark",
         }
     }
 }
@@ -405,6 +412,7 @@ impl Request {
                 written(&mut e, w);
                 &mut e
             }
+            Op::Mark { ino, end } => e.u16(25).u64(*ino).u64(*end),
             Op::Close {
                 ino,
                 writing,
@@ -576,6 +584,10 @@ impl Request {
                 } else {
                     None
                 },
+            },
+            25 => Op::Mark {
+                ino: d.u64()?,
+                end: d.u64()?,
             },
             v => {
                 return Err(DecodeError::Invalid {
@@ -836,6 +848,10 @@ mod tests {
                 ino: 4,
                 writing: false,
                 written: None,
+            },
+            Op::Mark {
+                ino: 4,
+                end: 1 << 40,
             },
         ]
     }

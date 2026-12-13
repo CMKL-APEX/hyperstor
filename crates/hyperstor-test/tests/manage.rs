@@ -105,12 +105,31 @@ fn a_pgs_objects_are_listed_copy_by_copy() {
     let mut found = Vec::new();
     for pg in 0..64 {
         let pg = pg.to_string();
-        let r = c
-            .ctl(&["pg", "objects", "--pool", "1", "--pg", &pg, "--json"])
-            .ok();
-        let v: serde_json::Value = serde_json::from_str(&r.out).unwrap();
-        assert_eq!(v["devices"].as_array().unwrap().len(), 3, "{}", r.out);
-        assert_eq!(v["differing"].as_u64().unwrap_or(0), 0, "{}", r.out);
+        // On a loaded host a node can leave a PG's acting set after
+        // `status --wait` (marked down, then up and backfilled), and the
+        // listing is then right but degraded (#624): a PG is listed
+        // again until all 3 copies are there and agree, for up to 60 s. A
+        // member that stops answering meanwhile fails the listing; that
+        // too is asked again.
+        let started = std::time::Instant::now();
+        let v = loop {
+            let r = c.ctl(&["pg", "objects", "--pool", "1", "--pg", &pg, "--json"]);
+            if r.code == 0 {
+                let v: serde_json::Value = serde_json::from_str(&r.out).unwrap();
+                if v["devices"].as_array().unwrap().len() == 3
+                    && v["differing"].as_u64().unwrap_or(0) == 0
+                {
+                    break v;
+                }
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(60),
+                "PG 1.{pg} without 3 agreeing copies for 60 s (exit {}): {}",
+                r.code,
+                r.out
+            );
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        };
         let ours = v["rows"].as_array().into_iter().flatten().any(|row| {
             row["chunk"]["volumes"]
                 .as_array()
@@ -958,7 +977,11 @@ fn installed_devices_report_the_new_format() {
         let n = c.ctl(&["nodes"]).ok();
         (n.has("2>6") && n.has(">6 converts to the on-device index")).then_some(())
     });
-    let s = c.ctl(&["status", "--json"]).ok();
+    // Status exits 1 while health warns, as it may here on a loaded host
+    // (PGs still backfilling after a node was slow to start, #611): only
+    // the devices' state is checked.
+    let s = c.ctl(&["status", "--json"]);
+    assert!(s.code == 0 || s.code == 1, "{}", s.out);
     assert!(s.has("\"tree_asked\":true"), "{}", s.out);
     c.ctl(&["device", "upgrade", "--all", "--index", "btree"])
         .expect(2);
@@ -976,7 +999,7 @@ fn installed_devices_report_the_new_format() {
 fn a_ports_role_is_set_and_returned_to_its_default() {
     let c = Cluster::all_in_one("portrole", 1);
     let set = c
-        .ctl(&[
+        .ctl_again(&[
             "port", "role", "--node", "0", "--name", "ib9", "--role", "compute",
         ])
         .ok();
@@ -1000,7 +1023,7 @@ fn a_ports_role_is_set_and_returned_to_its_default() {
     c.ctl(&["port", "role", "--node", "0", "--role", "host"])
         .expect(2);
     let d = c
-        .ctl(&[
+        .ctl_again(&[
             "port", "role", "--node", "0", "--name", "ib9", "--role", "default",
         ])
         .ok();
@@ -2527,7 +2550,7 @@ fn scrub_settings_are_set_and_weakening_needs_a_reason() {
     // for a moment at the start (I284, I307): health ok first.
     c.ctl(&["status", "--wait", "60"]).ok();
     let r = c
-        .ctl(&[
+        .ctl_again(&[
             "scrub",
             "set",
             "--pool",
@@ -2559,7 +2582,7 @@ fn scrub_settings_are_set_and_weakening_needs_a_reason() {
     );
     assert!(c.ctl(&["status"]).ok().has("health  ok"));
     let r = c
-        .ctl(&[
+        .ctl_again(&[
             "scrub",
             "set",
             "--pool",
@@ -2587,7 +2610,7 @@ fn scrub_settings_are_set_and_weakening_needs_a_reason() {
         (a.has("hole_repair=report") && a.has("dry run before a fix")).then_some(())
     });
     // Back to the defaults: no reason needed, and the warning goes.
-    c.ctl(&["scrub", "set", "--pool", "1", "--hole-repair", "repair"])
+    c.ctl_again(&["scrub", "set", "--pool", "1", "--hole-repair", "repair"])
         .ok();
     wait_for("the warning to go", 20, || {
         c.ctl(&["status"]).has("health  ok").then_some(())

@@ -13,13 +13,15 @@
 //! so two renames can't make a cycle between them.
 //!
 //! Clients' sessions and the files they have open are rows of the same
-//! table ([`session`]); the metadata server (`hyperstor-fsmeta`, H2b)
+//! table ([`session`](mod@session)); the metadata server (`hyperstor-fsmeta`, H2b)
 //! renews and ends them, blocklists the clients of those that end, and
 //! issues capabilities.
 
 pub mod attr;
 pub mod client;
+pub mod data;
 pub mod errno;
+pub mod file;
 pub mod info;
 pub mod keys;
 pub mod perm;
@@ -915,10 +917,24 @@ impl<'s> Fs<'s> {
                     _ => return Err(Errno::Inval.into()),
                 }
                 check(c, &a, W)?;
+                // One cut at a time: a later one from a lower size would
+                // drop what was written under the earlier one's version
+                // where its fence is done, and one from a higher size
+                // would leave older data where it isn't (D483).
+                if size != a.size && a.cut.is_some() {
+                    return Err(Errno::Again.into());
+                }
                 if size != a.size {
+                    let old = a.size;
                     a.size = size;
-                    // Caches of its data are stale (§32.5).
+                    // Caches of its data are stale (§32.5), and writes made
+                    // under the older version are refused once fenced:
+                    // the chunks past the lower size are cut (D483).
                     a.data_version += 1;
+                    if a.layout.is_some() {
+                        a.cut = Some((a.data_version, old.min(size)));
+                        x.put(&self.table, &cut(ino), CUT, &[])?;
+                    }
                 }
                 a.mtime = at;
             }
@@ -1072,6 +1088,80 @@ impl<'s> Fs<'s> {
             .collect())
     }
 
+    /// Files with a truncate whose fences aren't all answered (D483), up
+    /// to `limit`: what a sweep fences again.
+    pub async fn cuts(&self, limit: usize) -> Result<Vec<u64>> {
+        let x = self.store.begin().await?;
+        let scan = Scan {
+            from: CUT,
+            to: None,
+            prefix: CUT,
+            limit: limit.max(1),
+        };
+        let page = x.scan(&self.table, &scan).await?;
+        Ok(page
+            .rows
+            .iter()
+            .filter_map(|r| orphan_ino(&r.row))
+            .collect())
+    }
+
+    /// Ends `ino`'s cut made at data version `version`, once its fences
+    /// are all answered (D483). A later truncate's cut is kept.
+    pub async fn cut_done(&self, ino: u64, version: u64) -> Result<()> {
+        self.run(async |x| {
+            let mut w = Work::default();
+            let mut a = match w.get(self, x, ino).await {
+                Ok(a) => a,
+                // Reclaimed meanwhile: its row went with it.
+                Err(e) if e == Errno::NoEnt.into() => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            if a.cut.is_some_and(|(v, _)| v == version) {
+                a.cut = None;
+                x.delete(&self.table, &cut(ino), CUT)?;
+                w.set(ino, a);
+                w.flush(self, x).await?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Readies orphan `ino`'s data to be reclaimed, unless a live session
+    /// has it open (F11, D483): a cut from byte 0 under a new data
+    /// version, or a cut already pending, which its caller fences before
+    /// it calls [`Fs::reclaim`] (and again, if that cut was a truncate's
+    /// from further on). None when there is nothing to cut: not an
+    /// orphan, open, or no file's data.
+    pub async fn reclaim_cut(&self, ino: u64) -> Result<Option<Attr>> {
+        self.run(async |x| {
+            let t = &self.table;
+            if x.get(t, &orphan(ino), ORPHAN).await?.is_none() || self.is_open(x, ino).await? {
+                return Ok(None);
+            }
+            let mut w = Work::default();
+            let mut a = match w.get(self, x, ino).await {
+                Ok(a) => a,
+                Err(e) if e == Errno::NoEnt.into() => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            if a.kind != Kind::File || a.layout.is_none() {
+                return Ok(None);
+            }
+            if a.cut.is_none() {
+                a.data_version += 1;
+                a.size = 0;
+                a.cut = Some((a.data_version, 0));
+                x.put(t, &cut(ino), CUT, &[])?;
+                w.set(ino, a.clone());
+                w.flush(self, x).await?;
+            }
+            Ok(Some(a))
+        })
+        .await
+    }
+
     /// Removes orphan `ino` unless a live session has it open (F11):
     /// whether it did. An open of it racing this conflicts with it.
     pub async fn reclaim(&self, ino: u64) -> Result<bool> {
@@ -1087,6 +1177,7 @@ impl<'s> Fs<'s> {
                 return Err(errno::corrupt("an orphan with links"));
             }
             x.delete(t, &orphan(ino), ORPHAN)?;
+            x.delete(t, &cut(ino), CUT)?;
             w.remove(ino);
             w.flush(self, x).await?;
             Ok(true)

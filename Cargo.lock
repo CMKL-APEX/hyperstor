@@ -1440,9 +1440,12 @@ dependencies = [
  "buffa-types",
  "connectrpc",
  "connectrpc-build",
+ "http",
+ "hyperstor-pki",
  "protox",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -1482,6 +1485,7 @@ dependencies = [
  "hyperstor-codec",
  "hyperstor-fabric",
  "hyperstor-map",
+ "hyperstor-pki",
  "hyperstor-placement",
  "hyperstor-proto",
  "hyperstor-reactor",
@@ -1531,6 +1535,7 @@ dependencies = [
  "http",
  "hyperstor-api",
  "hyperstor-client",
+ "hyperstor-codec",
  "hyperstor-engine",
  "hyperstor-fabric",
  "hyperstor-fsmeta",
@@ -1573,10 +1578,13 @@ dependencies = [
 name = "hyperstor-fsmeta"
 version = "0.1.0"
 dependencies = [
+ "hyperstor-api",
  "hyperstor-client",
  "hyperstor-codec",
  "hyperstor-kv",
  "hyperstor-map",
+ "hyperstor-pki",
+ "hyperstor-placement",
  "hyperstor-proto",
  "hyperstor-reactor",
  "libc",

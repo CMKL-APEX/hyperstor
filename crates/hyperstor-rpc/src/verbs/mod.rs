@@ -83,14 +83,31 @@
 //! one tells [`prepare`] with the network's [`Class`], whose service
 //! level the queue pair then sends with (D31).
 //!
+//! **The payload region.** A process may have one region of memory
+//! that payloads are put in ([`arena`]; off unless asked for). Each side
+//! registers it once, when the side is made: the answering side for its
+//! own reads and writes, the calling side for its windows, which is all
+//! a caller uses it for (one with no windows registers nothing). A piece
+//! of a payload that lies in it then needs no bulk buffer and no copy:
+//! the answerer reads a request's payload straight into the buffer the
+//! frame hands on, and writes an answer's payload from where it is; the
+//! caller binds a bulk buffer's window onto the payload it lends, in
+//! place of copying it into the buffer. The region is no more reachable
+//! than the bulk buffers: registered for local use, and lent only
+//! through a window bound for one session, onto one piece, for as long
+//! as it is lent. A payload outside the region, or a side that could
+//! not register it, goes through the bulk buffers as before. An answer
+//! still lands in the caller's bulk buffers and is copied out.
+//! [`in_place`] and [`copied`] count the pieces each way.
+//!
 //! **Not yet:** RoCE (addresses by GID, DSCP and a PFC priority for its
-//! class), and payloads without a copy at each end (the frames' own
-//! buffers aren't registered).
+//! class), and answers landing where their reader wants them.
 
 pub mod sys;
 
+use crate::stage::{self, Stage};
 use crate::{Frame, Got, OWN_READ, RpcError, counter_of, traffic};
-use hyperstor_codec::{AlignedBuf, IoBuf};
+use hyperstor_codec::{AlignedBuf, IoBuf, arena};
 use hyperstor_proto::{HEADER_LEN, Header, Msg};
 use hyperstor_reactor::chan::Receiver;
 use hyperstor_reactor::net::TcpStream;
@@ -104,7 +121,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ptr::null_mut;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -371,6 +388,48 @@ static DISABLED: AtomicBool = AtomicBool::new(false);
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 
+/// How large the process's payload region is ([`arena`]), if it has
+/// one: [`in_place`] and [`copied`] are worth reporting then.
+pub fn region_bytes() -> Option<usize> {
+    arena::region().map(|(_, len)| len)
+}
+
+/// The ways a piece of a large payload moves, as [`in_place`] and
+/// [`copied`] count them: an answerer reads a request's piece from its
+/// caller, an answerer writes an answer's piece to its caller, a caller
+/// lends a request's piece, and a caller takes an answer's piece that
+/// landed in its bulk buffers.
+pub const MOVES: [&str; 4] = ["read", "write", "lend", "land"];
+const READ: usize = 0;
+const WRITE: usize = 1;
+const LEND: usize = 2;
+const LAND: usize = 3;
+
+static IN_PLACE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static COPIED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Pieces of large payloads this process moved with no copy of its own,
+/// by kind ([`MOVES`]): read into the payload's own buffer, written
+/// from it, lent from it. Such a piece is in the payload region
+/// ([`arena`]), registered on that side. An answer never lands in
+/// place: `land` stays 0.
+pub fn in_place() -> [u64; 4] {
+    [0, 1, 2, 3].map(|k| IN_PLACE[k].load(Ordering::Relaxed))
+}
+
+/// Pieces of large payloads this process moved through a bulk buffer,
+/// by kind ([`MOVES`]): read into one and copied to the payload, copied
+/// into one and written from it, copied into one and lent, and copied
+/// out of the one an answer was written into.
+pub fn copied() -> [u64; 4] {
+    [0, 1, 2, 3].map(|k| COPIED[k].load(Ordering::Relaxed))
+}
+
+fn count(kind: usize, in_place: bool) {
+    let counters = if in_place { &IN_PLACE } else { &COPIED };
+    counters[kind].fetch_add(1, Ordering::Relaxed);
+}
+
 /// Ends of sessions on queue pairs in this process, now.
 pub fn sessions() -> usize {
     LIVE.load(Ordering::Relaxed)
@@ -393,11 +452,49 @@ thread_local! {
     static DEVICES: RefCell<HashMap<(String, u8), Rc<Device>>> = RefCell::new(HashMap::new());
 }
 
+/// Whether this thread's callers go without windows, as on a device
+/// that has none: only a test says so.
+#[cfg(test)]
+fn windowless() -> bool {
+    probe::WINDOWLESS.with(Cell::get)
+}
+#[cfg(not(test))]
+fn windowless() -> bool {
+    false
+}
+
 /// Names the device and port this thread's sessions use, whatever
 /// interface their connection is on (None: the connection's own again).
 /// For tests over loopback.
 pub fn use_device(dev: Option<(&str, u8)>) {
     FORCED.with(|f| *f.borrow_mut() = dev.map(|(n, p)| (n.to_string(), p)));
+}
+
+/// With a payload region in the process ([`arena`]): opens this
+/// thread's device for the port `ip` is on and makes its calling side
+/// now, and its answering side too if `answers`, so the region is
+/// registered before a session needs it. A registration pins the
+/// region's pages, which takes long enough to hold a reactor (24 to
+/// 28 ms for 512 MiB where it was timed, I553): a node does it before
+/// it serves, a client before it asks. Nothing without a region, where
+/// the host has no such port, or where a side is made already. A
+/// calling side with no windows is made and registers nothing.
+pub fn warm(ip: IpAddr, answers: bool) {
+    if !enabled() || arena::region().is_none() {
+        return;
+    }
+    let found = match FORCED.with(|f| f.borrow().clone()) {
+        Some(d) => Some(d),
+        None => device_of(ip),
+    };
+    if let Some((name, port)) = found
+        && let Some(dev) = Device::get(&name, port)
+    {
+        let _ = dev.side(false);
+        if answers {
+            let _ = dev.side(true);
+        }
+    }
 }
 
 /// An InfiniBand port that is up on this host, if it has one: device
@@ -572,6 +669,7 @@ impl Slots {
     }
 
     /// Buffer `i`'s first `len` bytes, under key `rkey`.
+    #[cfg(test)]
     fn desc(&self, i: u32, len: usize, rkey: u32) -> Desc {
         Desc {
             addr: self.at(i) as u64,
@@ -586,6 +684,25 @@ impl Drop for Slots {
         // SAFETY: this structure's registration, released once; the
         // queues that used the memory are gone before it (a side's
         // sessions and its shared receive queue).
+        unsafe { (self.lib.dereg_mr)(self.mr) };
+    }
+}
+
+/// The payload region ([`arena`]) as one side registered it: what is
+/// sent from it, read into it or lent of it needs no bulk buffer's
+/// memory and no copy.
+struct Region {
+    lib: &'static sys::Lib,
+    mr: *mut sys::ibv_mr,
+    lkey: u32,
+    /// Registered for windows to be bound to it.
+    binds: bool,
+}
+
+impl Drop for Region {
+    fn drop(&mut self) {
+        // SAFETY: this structure's registration, released once, after
+        // the side's queue pairs and windows.
         unsafe { (self.lib.dereg_mr)(self.mr) };
     }
 }
@@ -622,6 +739,9 @@ struct Side {
     /// A caller's: each bulk buffer's window (the module's note). Empty
     /// on the answering side, and where the device has none.
     windows: Vec<Window>,
+    /// The payload region, if the process has one and it could be
+    /// registered here.
+    region: Option<Region>,
     ctx: *mut sys::ibv_context,
     /// Last, so it goes after what was made in it.
     pd: Domain,
@@ -667,7 +787,7 @@ impl Side {
         let tx = Slots::new(lib, pd.1, TX_SLOTS, CHUNK, local)?;
         // Nothing is reachable from the other end as registered: what a
         // caller lends is, through a window bound for it.
-        let bulk = match answers {
+        let bulk = match answers || windowless() {
             true => None,
             false => Slots::new(lib, pd.1, BULK_SLOTS, BULK, local | sys::IBV_ACCESS_MW_BIND),
         };
@@ -698,6 +818,47 @@ impl Side {
                 }
             }
         }
+        // An answerer's is registered to read into and write from. A
+        // caller's is registered for its windows and used for nothing
+        // else: it lends what a window is bound onto. So a caller with
+        // no windows registers nothing, and pins nothing.
+        let binds = !answers && !windows.is_empty();
+        let region = arena::region().filter(|_| answers || binds);
+        let region = region.and_then(|(p, len)| {
+            let access = match binds {
+                true => local | sys::IBV_ACCESS_MW_BIND,
+                false => local,
+            };
+            let began = Instant::now();
+            // SAFETY: the region lives as long as the process.
+            let mr = unsafe { (lib.reg_mr)(pd.1, p as *mut c_void, len, access) };
+            let side = if answers { "answering" } else { "calling" };
+            if mr.is_null() {
+                // Not silent: the side works, and copies every payload
+                // through its bulk buffers. Most often the limit on
+                // locked memory.
+                eprintln!(
+                    "hyperstor-rpc: RDMA: the payload region ({} MiB) could not be registered \
+                     for the {side} side: {}; its payloads are copied",
+                    len >> 20,
+                    std::io::Error::last_os_error()
+                );
+                return None;
+            }
+            eprintln!(
+                "hyperstor-rpc: RDMA: payload region of {} MiB registered for the {side} side \
+                 in {} ms",
+                len >> 20,
+                began.elapsed().as_millis()
+            );
+            Some(Region {
+                lib,
+                mr,
+                // SAFETY: a registration the library just returned.
+                lkey: unsafe { (*mr).lkey },
+                binds,
+            })
+        });
         let mut init = sys::ibv_srq_init_attr {
             srq_context: null_mut(),
             max_wr: SRQ_RECVS as u32,
@@ -720,6 +881,7 @@ impl Side {
             promised: Cell::new(0),
             starved: RefCell::new(Vec::new()),
             windows,
+            region,
             ctx: dev.ctx,
             pd,
         };
@@ -733,6 +895,20 @@ impl Side {
     /// window for each.
     fn lends(&self) -> bool {
         !self.windows.is_empty()
+    }
+
+    /// The key of the `len` bytes at `p`, to send from or receive into
+    /// where they are: they are in the payload region, registered here.
+    fn region_key(&self, p: *const u8, len: usize) -> Option<u32> {
+        let r = self.region.as_ref()?;
+        arena::holds(p, len).then_some(r.lkey)
+    }
+
+    /// The registration to bind a window onto the `len` bytes at `p`
+    /// with: they are in the payload region, registered here for it.
+    fn region_binds(&self, p: *const u8, len: usize) -> Option<*mut sys::ibv_mr> {
+        let r = self.region.as_ref().filter(|r| r.binds)?;
+        arena::holds(p, len).then_some(r.mr)
     }
 
     /// Gives back bulk buffer `i` of a session whose queue pair is gone:
@@ -793,6 +969,9 @@ struct Retired {
     /// destroyed.
     tx: Vec<u32>,
     bulk: Vec<u32>,
+    /// Payloads in the region its requests may still be at, let go once
+    /// it is destroyed.
+    _keep: Vec<IoBuf>,
 }
 
 /// A map by a number this host chose or a peer's request number: looked
@@ -1264,12 +1443,14 @@ enum Dest {
 }
 
 impl Dest {
-    /// A place for `n` bytes: block-aligned if `aligned` and large.
+    /// A place for `n` bytes: block-aligned if `aligned` and large, and
+    /// then a piece of the payload region where there is one
+    /// ([`AlignedBuf::payload_for_receive`]).
     fn new(n: usize, aligned: bool) -> Dest {
         if aligned && n >= OWN_READ {
             // SAFETY: whoever fills this hands it on only once all of its
             // `n` bytes were written; one never filled is dropped unread.
-            Dest::Aligned(unsafe { AlignedBuf::for_receive(n) }, 0)
+            Dest::Aligned(unsafe { AlignedBuf::payload_for_receive(n) }, 0)
         } else {
             Dest::Vec(Vec::with_capacity(n))
         }
@@ -1299,6 +1480,14 @@ impl Dest {
                 };
                 *filled += b.len();
             }
+        }
+    }
+
+    /// `n` more bytes were written into it where it is.
+    fn wrote(&mut self, n: usize) {
+        if let Dest::Aligned(buf, filled) = self {
+            assert!(*filled + n <= buf.len());
+            *filled += n;
         }
     }
 
@@ -1424,17 +1613,20 @@ enum Held {
     Tx(u32),
     /// The bulk buffer an RDMA WRITE reads from.
     Write(u32),
+    /// The payload in the region an RDMA WRITE reads from where it is.
+    Keep(IoBuf),
     /// The invalidation of a lent or named bulk buffer's window: the
     /// buffer is free once it completed.
     Unbind(u32),
     /// An RDMA READ: the frame it is for (its place in the order of
     /// arrival), where in that frame's payload its bytes go, how many,
-    /// and the bulk buffer they are read into.
+    /// and the bulk buffer they are read into: none if they are read
+    /// straight into the payload.
     Read {
         frame: u64,
         at: usize,
         len: usize,
-        slot: u32,
+        slot: Option<u32>,
     },
 }
 
@@ -1447,6 +1639,9 @@ enum Arrived {
         msg: Msg,
         dest: Dest,
         left: usize,
+        /// When the frame arrived, if its payload is large and stages
+        /// are timed ([`stage`]).
+        since: Option<Instant>,
     },
 }
 
@@ -1455,6 +1650,11 @@ struct Wanted {
     frame: u64,
     at: usize,
     from: Desc,
+    /// Where its bytes go, and that memory's key, when the frame's
+    /// payload is in the region: read straight into it. The payload is
+    /// its frame's in `inbox` until every read of it completed, and the
+    /// queue pair's after that ([`Retired`]).
+    into: Option<(*mut u8, u32)>,
 }
 
 /// A session's queue pair and what it sends and receives with.
@@ -1507,9 +1707,16 @@ struct Inner {
     /// and the invalidations posted).
     unbinding: RefCell<VecDeque<u32>>,
     freeing: Cell<usize>,
+    /// A caller's lent bulk buffers whose windows are bound onto a
+    /// payload in the region instead, by buffer: the payload, kept until
+    /// the window is invalidated.
+    onto: RefCell<Numbers<u64, IoBuf>>,
     /// Sends holding a chunk buffer posted since one asked for its
     /// completion.
     tx_quiet: Cell<usize>,
+    /// Where stages are timed ([`stage`]): the RDMA WRITEs of large
+    /// pieces not yet known complete, each with when it was posted.
+    wrote: RefCell<VecDeque<(u64, Instant)>>,
     dead: RefCell<Option<RpcError>>,
     /// The session's frames go by the queue pair ([`connect`]): its end
     /// is then the connection's too.
@@ -1541,12 +1748,26 @@ impl Drop for Inner {
         let stopped = unsafe { (self.dev.lib.modify_qp)(self.qp, &mut a, sys::IBV_QP_STATE) } == 0;
         // What it held goes back once it is destroyed (the module's
         // note): until then its requests may still be at the buffers.
-        let (mut tx, mut bulk) = (Vec::new(), Vec::new());
+        let (mut tx, mut bulk, mut keep) = (Vec::new(), Vec::new(), Vec::new());
         for (_, h) in self.held.get_mut().drain(..) {
             match h {
                 Held::Nothing => {}
                 Held::Tx(i) => tx.push(i),
-                Held::Write(i) | Held::Unbind(i) | Held::Read { slot: i, .. } => bulk.push(i),
+                Held::Write(i) | Held::Unbind(i) => bulk.push(i),
+                Held::Read { slot, .. } => bulk.extend(slot),
+                Held::Keep(b) => keep.push(b),
+            }
+        }
+        // Payloads lent where they are, and those its reads go straight
+        // into.
+        keep.extend(self.onto.get_mut().drain().map(|(_, b)| b));
+        for a in self.inbox.get_mut().drain(..) {
+            if let Arrived::Reading {
+                dest: Dest::Aligned(b, _),
+                ..
+            } = a
+            {
+                keep.push(b.into());
             }
         }
         bulk.extend(self.lent.get_mut().drain(..));
@@ -1583,6 +1804,7 @@ impl Drop for Inner {
             last: !stopped,
             tx,
             bulk,
+            _keep: keep,
         };
         self.dev.retired.borrow_mut().push(retired);
     }
@@ -1721,6 +1943,21 @@ impl Inner {
     /// chunk that names it goes after, on the same queue pair, so the
     /// window is bound before the peer can know its key.
     fn bind(&self, i: u32, len: usize, write: bool) -> Option<Desc> {
+        let (mr, addr) = (self.side.bulk.mr, self.side.bulk.at(i) as u64);
+        self.bind_onto(i, mr, addr, len, write)
+    }
+
+    /// [`Inner::bind`], with the window bound onto the `len` bytes at
+    /// `addr` of this side's registration `mr` instead of the buffer's
+    /// own.
+    fn bind_onto(
+        &self,
+        i: u32,
+        mr: *mut sys::ibv_mr,
+        addr: u64,
+        len: usize,
+        write: bool,
+    ) -> Option<Desc> {
         let w = &self.side.windows[i as usize];
         let old = w.rkey.get();
         // The key's low byte is the window's to change (ibv_inc_rkey).
@@ -1730,8 +1967,8 @@ impl Inner {
         wr.opcode = sys::IBV_WR_BIND_MW;
         wr.bind_mw = w.mw.get();
         wr.bind_rkey = rkey;
-        wr.bind_mr = self.side.bulk.mr;
-        wr.bind_addr = self.side.bulk.at(i) as u64;
+        wr.bind_mr = mr;
+        wr.bind_addr = addr;
         wr.bind_length = len as u64;
         wr.bind_access = if write {
             sys::IBV_ACCESS_REMOTE_WRITE
@@ -1744,7 +1981,11 @@ impl Inner {
         w.bound.set(true);
         // SAFETY: the request names no memory of its own; the window and
         // registration are the side's, which outlives the queue pair.
-        unsafe { self.post_wr(&mut wr, Held::Nothing) }.then(|| self.side.bulk.desc(i, len, rkey))
+        unsafe { self.post_wr(&mut wr, Held::Nothing) }.then_some(Desc {
+            addr,
+            len: len as u32,
+            rkey,
+        })
     }
 
     /// Bulk buffer `i`, lent or named, is done with: its window is
@@ -1837,15 +2078,27 @@ impl Inner {
         }
         // It and those before it are done.
         self.done.set(wc.wr_id + 1);
+        loop {
+            let front = self.wrote.borrow().front().copied();
+            match front {
+                Some((seq, at)) if seq <= wc.wr_id => {
+                    self.wrote.borrow_mut().pop_front();
+                    stage::record(Stage::NodeWire, at.elapsed());
+                }
+                _ => break,
+            }
+        }
         while matches!(self.held.borrow().front(), Some((seq, _)) if *seq <= wc.wr_id) {
             let (_, h) = self.held.borrow_mut().pop_front().expect("checked above");
             match h {
                 Held::Nothing => {}
                 Held::Tx(i) => self.side.tx.give(i),
                 Held::Write(i) => self.side.bulk.give(i),
+                Held::Keep(_) => {}
                 Held::Unbind(i) => {
                     self.side.windows[i as usize].bound.set(false);
                     self.freeing.set(self.freeing.get() - 1);
+                    self.onto.borrow_mut().remove(&(i as u64));
                     self.side.bulk.give(i);
                 }
                 Held::Read {
@@ -1864,7 +2117,7 @@ impl Inner {
 
     /// An RDMA READ completed: its bytes go into their frame's payload,
     /// and the frame to the reader once it has them all.
-    fn was_read(&self, frame: u64, at: usize, len: usize, slot: u32) {
+    fn was_read(&self, frame: u64, at: usize, len: usize, slot: Option<u32>) {
         self.reading.set(self.reading.get() - 1);
         self.read.set(self.read.get().saturating_add(1));
         let mut inbox = self.inbox.borrow_mut();
@@ -1873,20 +2126,37 @@ impl Inner {
             // Reads complete in the order they were started, which is the
             // order of the payload's pieces.
             assert_eq!(dest.len(), at);
-            // SAFETY: bulk buffer `slot` was this read's alone, and the
-            // device wrote its first `len` bytes.
-            dest.push(unsafe { std::slice::from_raw_parts(self.side.bulk.at(slot), len) });
+            match slot {
+                Some(slot) => {
+                    let from = self.side.bulk.at(slot);
+                    // SAFETY: bulk buffer `slot` was this read's alone,
+                    // and the device wrote its first `len` bytes.
+                    dest.push(unsafe { std::slice::from_raw_parts(from, len) })
+                }
+                // The device wrote them into the payload itself.
+                None => dest.wrote(len),
+            }
             *left -= 1;
             if *left == 0 {
-                let Some(Arrived::Reading { h, msg, dest, .. }) = inbox.remove(i) else {
+                let Some(Arrived::Reading {
+                    h,
+                    msg,
+                    dest,
+                    since,
+                    ..
+                }) = inbox.remove(i)
+                else {
                     unreachable!("matched above");
                 };
+                stage::add(Stage::NodePull, since);
                 inbox.insert(i, Arrived::Ready(h, msg, dest.done()));
                 Self::wake(&self.reader);
             }
         }
         drop(inbox);
-        self.side.bulk.give(slot);
+        if let Some(slot) = slot {
+            self.side.bulk.give(slot);
+        }
     }
 
     /// Starts the reads that wait, as far as the queue pair and the bulk
@@ -1896,26 +2166,31 @@ impl Inner {
             let Some(w) = self.wanted.borrow_mut().pop_front() else {
                 return;
             };
-            let Some(slot) = self.side.bulk.take() else {
-                // Looked at again when one comes free ([`Device::drain`]).
-                self.wanted.borrow_mut().push_front(w);
-                self.side.starved.borrow_mut().push(Rc::downgrade(self));
-                return;
-            };
             let len = w.from.len as usize;
+            let (slot, to) = match w.into {
+                // Straight into the frame's payload: no bulk buffer.
+                Some((p, lkey)) => (None, (p as *const u8, len, lkey)),
+                None => {
+                    let Some(slot) = self.side.bulk.take() else {
+                        // Looked at again when one comes free
+                        // ([`Device::drain`]).
+                        self.wanted.borrow_mut().push_front(w);
+                        self.side.starved.borrow_mut().push(Rc::downgrade(self));
+                        return;
+                    };
+                    let to = self.side.bulk.at(slot) as *const u8;
+                    (Some(slot), (to, len, self.side.bulk.lkey))
+                }
+            };
             let held = Held::Read {
                 frame: w.frame,
                 at: w.at,
                 len,
                 slot,
             };
+            count(READ, slot.is_none());
             self.reading.set(self.reading.get() + 1);
             self.moved.set((self.moved.get().0 + 1, self.moved.get().1));
-            let to = (
-                self.side.bulk.at(slot) as *const u8,
-                len,
-                self.side.bulk.lkey,
-            );
             if !self.post(sys::IBV_WR_RDMA_READ, to, Some(w.from), false, held) {
                 return;
             }
@@ -1985,6 +2260,7 @@ impl Inner {
             Carried::Chunks(g) => Ok(Arrived::Ready(w.h, w.msg, g)),
             Carried::Landed => match &named {
                 Some(slots) if n <= slots.len() * BULK => {
+                    let landing = stage::start(n);
                     let mut v = Vec::with_capacity(n);
                     for (k, i) in slots.iter().enumerate().take(n.div_ceil(BULK)) {
                         let len = (n - k * BULK).min(BULK);
@@ -1995,7 +2271,9 @@ impl Inner {
                         v.extend_from_slice(unsafe {
                             std::slice::from_raw_parts(self.side.bulk.at(*i), len)
                         });
+                        count(LAND, false);
                     }
+                    stage::add(Stage::ClientLand, landing);
                     Ok(Arrived::Ready(w.h, w.msg, Got::Vec(v)))
                 }
                 _ => Err(protocol(
@@ -2006,20 +2284,32 @@ impl Inner {
                 let frame = self.first.get() + self.inbox.borrow().len() as u64;
                 let mut at = 0;
                 let mut wanted = self.wanted.borrow_mut();
+                let mut dest = Dest::new(n, true);
+                // A payload in the region is read into where it is, if
+                // what was named is exactly its length.
+                let named: usize = descs.iter().map(|d| d.len as usize).sum();
+                let direct = match &mut dest {
+                    Dest::Aligned(buf, _) if named == n => {
+                        let p = buf.as_mut_ptr();
+                        self.side.region_key(p, n).map(|lkey| (p, lkey))
+                    }
+                    _ => None,
+                };
                 for from in &descs {
                     wanted.push_back(Wanted {
                         frame,
                         at,
                         from: *from,
+                        into: direct.map(|(p, lkey)| (p.wrapping_add(at), lkey)),
                     });
                     at += from.len as usize;
                 }
-                let dest = Dest::new(n, true);
                 Ok(Arrived::Reading {
                     h: w.h,
                     msg: w.msg,
                     dest,
                     left: descs.len(),
+                    since: stage::start(n),
                 })
             }
         };
@@ -2147,7 +2437,9 @@ pub fn prepare(
         targets: RefCell::new(Numbers::default()),
         unbinding: RefCell::new(VecDeque::new()),
         freeing: Cell::new(0),
+        onto: RefCell::new(Numbers::default()),
         tx_quiet: Cell::new(0),
+        wrote: RefCell::new(VecDeque::new()),
         dead: RefCell::new(None),
         live: Cell::new(false),
         armed: Cell::new(false),
@@ -2307,7 +2599,11 @@ impl Verbs {
     /// buffers for the answerer to read and returns their names. Empty
     /// if it must go in chunks: too many pieces, or no buffer free and
     /// none of this session's about to be.
-    async fn lend(&self, tail: &[u8]) -> Result<Vec<Desc>, RpcError> {
+    ///
+    /// `whole` is the payload `tail` is of: a piece in the region is lent
+    /// where it is, the buffer's window bound onto it, and the buffer's
+    /// own memory not used.
+    async fn lend(&self, tail: &[u8], whole: Option<&IoBuf>) -> Result<Vec<Desc>, RpcError> {
         let s = &self.0;
         let pieces = tail.len().div_ceil(BULK);
         if pieces > MAX_DESCS || !s.side.lends() {
@@ -2335,12 +2631,32 @@ impl Verbs {
         s.lent.borrow_mut().extend(&slots);
         for (piece, i) in tail.chunks(BULK).zip(slots) {
             self.until(|s| s.room()).await?;
-            // SAFETY: bulk buffer `i` is this session's alone until the
-            // answerer said it read it; a piece is at most a buffer.
-            unsafe {
-                std::ptr::copy_nonoverlapping(piece.as_ptr(), s.side.bulk.at(i), piece.len())
+            let direct = whole.and_then(|w| {
+                let mr = s.side.region_binds(piece.as_ptr(), piece.len())?;
+                Some((w, mr))
+            });
+            count(LEND, direct.is_some());
+            let named = match direct {
+                Some((w, mr)) => {
+                    // Kept until the window is invalidated.
+                    s.onto.borrow_mut().insert(i as u64, w.clone());
+                    s.bind_onto(i, mr, piece.as_ptr() as u64, piece.len(), false)
+                }
+                None => {
+                    // SAFETY: bulk buffer `i` is this session's alone
+                    // until the answerer said it read it; a piece is at
+                    // most a buffer.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            piece.as_ptr(),
+                            s.side.bulk.at(i),
+                            piece.len(),
+                        )
+                    };
+                    s.bind(i, piece.len(), false)
+                }
             };
-            match s.bind(i, piece.len(), false) {
+            match named {
                 Some(d) => descs.push(d),
                 None => return Err(s.broken().unwrap_or(RpcError::Closed)),
             }
@@ -2353,7 +2669,15 @@ impl Verbs {
     /// few, or no bulk buffer is free to write from and none of this
     /// session's is about to be. What was written before that is the
     /// caller's to forget: it frees what it named when the answer comes.
-    async fn write(&self, tail: &[u8], into: &[Desc]) -> Result<bool, RpcError> {
+    ///
+    /// `whole` is the payload `tail` is of: a piece in the region is
+    /// written from where it is, with no bulk buffer.
+    async fn write(
+        &self,
+        tail: &[u8],
+        whole: Option<&IoBuf>,
+        into: &[Desc],
+    ) -> Result<bool, RpcError> {
         let s = &self.0;
         let pieces = tail.len().div_ceil(BULK);
         if into.len() < pieces
@@ -2365,6 +2689,27 @@ impl Verbs {
             return Ok(false);
         }
         for (piece, to) in tail.chunks(BULK).zip(into) {
+            if let Some(w) = whole
+                && let Some(lkey) = s.side.region_key(piece.as_ptr(), piece.len())
+            {
+                self.until(|s| s.room()).await?;
+                let from = (piece.as_ptr(), piece.len(), lkey);
+                let to = Desc {
+                    len: piece.len() as u32,
+                    ..*to
+                };
+                s.moved.set((s.moved.get().0, s.moved.get().1 + 1));
+                if let Some(at) = stage::start(piece.len()) {
+                    s.wrote.borrow_mut().push_back((s.posted.get(), at));
+                }
+                // The payload is kept until the write completed.
+                let held = Held::Keep(w.clone());
+                count(WRITE, true);
+                if !s.post(sys::IBV_WR_RDMA_WRITE, from, Some(to), false, held) {
+                    return Err(s.broken().unwrap_or(RpcError::Closed));
+                }
+                continue;
+            }
             let i = loop {
                 if let Some(i) = s.side.bulk.take() {
                     break i;
@@ -2400,7 +2745,11 @@ impl Verbs {
                 len: piece.len() as u32,
                 ..*to
             };
+            if let Some(at) = stage::start(piece.len()) {
+                s.wrote.borrow_mut().push_back((s.posted.get(), at));
+            }
             s.moved.set((s.moved.get().0, s.moved.get().1 + 1));
+            count(WRITE, false);
             if !s.post(
                 sys::IBV_WR_RDMA_WRITE,
                 from,
@@ -2433,9 +2782,9 @@ impl Verbs {
         let large = s.bulk && !tail.is_empty() && f.head.len() + tail.len() > room;
         let (mut remote, mut landed) = (Vec::new(), false);
         if large && s.caller {
-            remote = self.lend(tail).await?;
+            remote = self.lend(tail, f.tail.as_ref()).await?;
         } else if large && let Some(into) = &into {
-            landed = self.write(tail, into).await?;
+            landed = self.write(tail, f.tail.as_ref(), into).await?;
         }
         // A caller names room for an answer that may carry a payload.
         let mut landing = Vec::new();
@@ -2535,9 +2884,20 @@ impl crate::transport::Transport for Verbs {
                 let _ = flushed.send(());
                 continue;
             }
+            // A frame with a large payload: how long it waited to be
+            // sent, and how long sending it takes ([`stage`]). A caller's
+            // is a request, an answerer's an answer.
+            let (queued, sent) = if s.caller {
+                (Stage::LendQueue, Stage::LendSend)
+            } else {
+                (Stage::NodeQueue, Stage::NodeSend)
+            };
+            stage::add(queued, f.born);
+            let sending = f.born.map(|_| Instant::now());
             if self.send(&f).await.is_err() {
                 return self.shutdown();
             }
+            stage::add(sent, sending);
             if let Some(c) = &self.0.counter {
                 c.sent(f.len());
             }
@@ -2663,6 +3023,20 @@ pub(crate) mod probe {
         Device::get(dev.0, dev.1)
             .and_then(|d| d.side(false))
             .is_some_and(|s| s.lends())
+    }
+
+    thread_local! {
+        /// Set by a test before its thread's first session: its callers
+        /// get no windows, as on a device that has none.
+        pub(crate) static WINDOWLESS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Whether a side on this thread's use of `dev` registered the
+    /// payload region. None if the side isn't made.
+    pub(crate) fn registered(dev: (&str, u8), answers: bool) -> Option<bool> {
+        let d = Device::get(dev.0, dev.1)?;
+        let s = d.sides.borrow()[answers as usize].clone()?;
+        Some(s.region.is_some())
     }
 
     /// Fills the buffer `at` names, on this host, with `byte`.

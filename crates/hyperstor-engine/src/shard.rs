@@ -69,6 +69,31 @@ pub const INDEX_CACHE_SHARE: u64 = 512;
 
 /// Pages a shard with a tree keeps ready for a round's changes.
 const TREE_RESERVE: u64 = 1024;
+/// Pages of the reserve kept for lists that only free space (#587): they
+/// may draw it below the low mark growth stops at, down to this. A delete
+/// of an object scattered over the device drew 15 to 22 (I529).
+const FREEING_FLOOR: u64 = 64;
+
+/// Whether a list only frees space or removes entries: deletes,
+/// truncates, zeroed ranges, removed attributes and keys, and checks
+/// (#587). Such a list takes no data blocks and few tree pages.
+fn only_frees(list: &OpList) -> bool {
+    !list.ops.is_empty()
+        && list.ops.iter().all(|op| {
+            matches!(
+                op,
+                Op::Delete
+                    | Op::Truncate(_)
+                    | Op::Zero { .. }
+                    | Op::RmAttr(_)
+                    | Op::KvDel(_)
+                    | Op::KvDelRange(..)
+                    | Op::AssertRevision(_)
+                    | Op::AssertExists
+                    | Op::AssertAbsent
+            )
+        })
+}
 
 /// Bytes of an object's keys and values a conversion writes into the
 /// metadata tree between top-ups of the reserve.
@@ -992,6 +1017,29 @@ impl ReadPlan {
             }
         }
         Ok(buf)
+    }
+
+    /// [`ReadPlan::finish`], with the CRC of each 4 KiB block of the
+    /// data, as an answer to a read carries them. A block read from the
+    /// device has the CRC it was just checked against, not one computed
+    /// again: whatever happens to the bytes from here on, the reader's
+    /// own check finds it. A hole's, or that of a block still in memory,
+    /// is computed here.
+    pub fn finish_crcs(self, buf: AlignedBuf) -> Result<(AlignedBuf, Vec<u32>), EngineError> {
+        let mut known: Vec<Option<u32>> = vec![None; buf.len() / BLOCK];
+        for &(lb, crc) in &self.crcs {
+            let i = (lb - self.lb0) as usize;
+            if crc32c(&buf[i * BLOCK..(i + 1) * BLOCK]) != crc {
+                return Err(EngineError::Checksum { lblock: lb });
+            }
+            known[i] = Some(crc);
+        }
+        let crcs = known
+            .iter()
+            .enumerate()
+            .map(|(i, c)| c.unwrap_or_else(|| crc32c(&buf[i * BLOCK..(i + 1) * BLOCK])))
+            .collect();
+        Ok((buf, crcs))
     }
 }
 
@@ -2964,6 +3012,13 @@ impl Shard {
             // over a full device took every PG on it down.
             match self.top_up_tree_pages_for(self.tree_bytes(list)) {
                 Ok(()) => {}
+                // A list that only frees space may draw the reserve below
+                // its low mark, down to a floor kept for such lists (#587):
+                // growth stops at the low mark, so without this a device
+                // with no free block could never free any.
+                Err(EngineError::NoSpace)
+                    if only_frees(list)
+                        && self.tree_pages.borrow().len() as u64 >= FREEING_FLOOR => {}
                 Err(EngineError::NoSpace) => {
                     lists.pop_front();
                     results.push(Err(OpError::NoSpace));
@@ -4373,7 +4428,7 @@ impl Shard {
     /// The device reads hold the caller's thread, and end before anything
     /// else can change the shard.
     pub fn read(&self, key: &ObjKey, off: u64, len: u64) -> Result<AlignedBuf, EngineError> {
-        let plan = self.plan_object(key, off, len)?;
+        let plan = self.plan_object(key, off, len, false)?;
         self.tree_error()?;
         self.read_through(plan)
     }
@@ -4387,12 +4442,33 @@ impl Shard {
         off: u64,
         len: u64,
     ) -> Result<ReadPlan, EngineError> {
-        let plan = self.plan_object(key, off, len)?;
+        let plan = self.plan_object(key, off, len, false)?;
         self.tree_error()?;
         self.track(plan)
     }
 
-    fn plan_object(&self, key: &ObjKey, off: u64, len: u64) -> Result<ReadPlan, EngineError> {
+    /// [`Shard::read_begin`], for a read whose buffer goes to the wire
+    /// as it is (a client's read): it is a payload buffer by name
+    /// ([`AlignedBuf::payload`]), a piece of the payload region where
+    /// the process has one.
+    pub fn read_payload_begin(
+        &mut self,
+        key: &ObjKey,
+        off: u64,
+        len: u64,
+    ) -> Result<ReadPlan, EngineError> {
+        let plan = self.plan_object(key, off, len, true)?;
+        self.tree_error()?;
+        self.track(plan)
+    }
+
+    fn plan_object(
+        &self,
+        key: &ObjKey,
+        off: u64,
+        len: u64,
+        payload: bool,
+    ) -> Result<ReadPlan, EngineError> {
         self.check()?;
         if !off.is_multiple_of(BLOCK as u64) || !len.is_multiple_of(BLOCK as u64) {
             return Err(EngineError::Unaligned);
@@ -4404,7 +4480,7 @@ impl Shard {
         let lb0 = off / BLOCK as u64;
         let locs = o.lookup_range(lb0, len / BLOCK as u64);
         Ok(
-            self.plan_read(off, len, |lb| match locs[(lb - lb0) as usize] {
+            self.plan_read(off, len, payload, |lb| match locs[(lb - lb0) as usize] {
                 Loc::Mapped { pblock, crc } => Some((pblock, crc)),
                 Loc::Hole => None,
             }),
@@ -4506,14 +4582,20 @@ impl Shard {
 
     /// Plans reading `[off, off + len)` with `locate` saying where each
     /// logical block is (physical block and CRC; none: a hole). Blocks
-    /// whose deferred write is still in memory are copied now.
+    /// whose deferred write is still in memory are copied now. With
+    /// `payload` the buffer is a payload buffer by name
+    /// ([`AlignedBuf::payload`]).
     fn plan_read(
         &self,
         off: u64,
         len: u64,
+        payload: bool,
         locate: impl Fn(u64) -> Option<(u64, u32)>,
     ) -> ReadPlan {
-        let mut out = AlignedBuf::zeroed(len as usize);
+        let mut out = match payload {
+            true => AlignedBuf::payload(len as usize),
+            false => AlignedBuf::zeroed(len as usize),
+        };
         let lb0 = off / BLOCK as u64;
         let n = len / BLOCK as u64;
         // (first logical block, first physical block, count) of each run
@@ -5020,7 +5102,7 @@ impl Shard {
         off: u64,
         len: u64,
     ) -> Result<AlignedBuf, EngineError> {
-        let plan = self.plan_layered(layers, off, len)?;
+        let plan = self.plan_layered(layers, off, len, false)?;
         self.read_through(plan)
     }
 
@@ -5031,11 +5113,29 @@ impl Shard {
         off: u64,
         len: u64,
     ) -> Result<ReadPlan, EngineError> {
-        let plan = self.plan_layered(layers, off, len)?;
+        let plan = self.plan_layered(layers, off, len, false)?;
         self.track(plan)
     }
 
-    fn plan_layered(&self, layers: &[ObjKey], off: u64, len: u64) -> Result<ReadPlan, EngineError> {
+    /// [`Shard::read_layered_begin`], into a payload buffer by name, as
+    /// [`Shard::read_payload_begin`].
+    pub fn read_layered_payload_begin(
+        &mut self,
+        layers: &[ObjKey],
+        off: u64,
+        len: u64,
+    ) -> Result<ReadPlan, EngineError> {
+        let plan = self.plan_layered(layers, off, len, true)?;
+        self.track(plan)
+    }
+
+    fn plan_layered(
+        &self,
+        layers: &[ObjKey],
+        off: u64,
+        len: u64,
+        payload: bool,
+    ) -> Result<ReadPlan, EngineError> {
         self.check()?;
         if !off.is_multiple_of(BLOCK as u64) || !len.is_multiple_of(BLOCK as u64) {
             return Err(EngineError::Unaligned);
@@ -5050,7 +5150,7 @@ impl Shard {
         if objs.is_empty() {
             return Err(EngineError::NotFound);
         }
-        Ok(self.plan_read(off, len, |lb| {
+        Ok(self.plan_read(off, len, payload, |lb| {
             objs.iter().find_map(|o| match o.lookup(lb) {
                 Loc::Mapped { pblock, crc } => Some((pblock, crc)),
                 Loc::Hole => None,
@@ -5237,6 +5337,121 @@ mod tests {
             ops: vec![Op::KvPut(b"after".to_vec(), b"1".to_vec())],
         }])
         .unwrap();
+    }
+
+    /// #587: on a tree device with no free block and its page reserve
+    /// below its low mark (growth refused there, I513), lists that only
+    /// free space still go through, down to a floor kept for them; past
+    /// the floor they are refused too, and the shard never fails.
+    #[test]
+    fn a_device_without_room_still_frees_space() {
+        let d: Arc<dyn BlockDev> = Arc::new(MemDev::new(16_384 * BLOCK as u64));
+        crate::format(
+            &d,
+            &crate::DeviceConfig {
+                device_id: 7,
+                cluster_id: 9,
+                shards: 1,
+                log_blocks: None,
+                features: crate::Features::with_tree(),
+            },
+        )
+        .unwrap();
+        let mut sh = crate::open(&d).unwrap().1.pop().unwrap();
+        sh.set_full_ratio(0);
+        let key = |i: u64| ObjKey::new(1, 3, Namespace::Vol, format!("f{i}").into_bytes(), 0);
+        let one = |sh: &mut Shard, i: u64, ops: Vec<Op>| {
+            sh.commit(vec![OpList { key: key(i), ops }])
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        let write = |sh: &mut Shard, i: u64| {
+            one(
+                sh,
+                i,
+                vec![
+                    Op::Write {
+                        off: 0,
+                        data: vec![i as u8; 4 * BLOCK].into(),
+                        crcs: None,
+                    },
+                    Op::KvPut(b"k".to_vec(), vec![1; 100]),
+                ],
+            )
+        };
+        for i in 0..400 {
+            write(&mut sh, i).unwrap();
+        }
+        // No free block, and the reserve drawn below half its target.
+        let stolen = sh.alloc.alloc(sh.alloc.free_blocks()).unwrap();
+        let low = sh.tree_reserve() / 2;
+        let taken: Vec<u64> = {
+            let mut r = sh.tree_pages.borrow_mut();
+            let keep = (low as usize - 1).min(r.len());
+            let n = r.len() - keep;
+            r.drain(..n).collect()
+        };
+        assert_eq!(
+            write(&mut sh, 1000),
+            Err(OpError::NoSpace),
+            "growth refused"
+        );
+        let kv_put = one(&mut sh, 0, vec![Op::KvPut(b"k2".to_vec(), vec![1; 100])]);
+        assert_eq!(kv_put, Err(OpError::NoSpace), "growth in the trees refused");
+        // Freeing lists of each kind go through; their blocks go back to
+        // the allocator, kept here so the reserve can't be topped up.
+        let freeing = [
+            vec![Op::Delete],
+            vec![Op::Truncate(0)],
+            vec![Op::Zero {
+                off: 0,
+                len: 4 * BLOCK as u64,
+            }],
+            vec![Op::KvDel(b"k".to_vec())],
+            vec![Op::RmAttr(b"absent".to_vec()), Op::Delete],
+        ];
+        let mut more = Vec::new();
+        let mut i = 0u64;
+        while i < 400 {
+            let r = one(&mut sh, i, freeing[i as usize % freeing.len()].clone());
+            let free = sh.alloc.free_blocks();
+            if free > 0 {
+                more.extend(sh.alloc.alloc(free).unwrap());
+            }
+            match r {
+                Ok(_) => {}
+                Err(OpError::NoSpace) => {
+                    assert!(
+                        (sh.tree_pages.borrow().len() as u64) < FREEING_FLOOR + 16,
+                        "refused only near the floor: {} left",
+                        sh.tree_pages.borrow().len()
+                    );
+                    break;
+                }
+                Err(e) => panic!("list {i}: {e:?}"),
+            }
+            i += 1;
+        }
+        assert!(i >= 50, "only {i} freeing lists went through");
+        assert!(
+            !sh.poisoned && sh.failure_note().is_none(),
+            "the shard never failed"
+        );
+        // Room again: growth goes through.
+        for (s, n) in stolen.into_iter().chain(more) {
+            sh.alloc.free(s, n);
+        }
+        sh.tree_pages.borrow_mut().extend(taken);
+        // A checkpoint stalled for want of room (as for any device) runs
+        // again with the next rounds; then growth is let through.
+        let mut rounds = 0;
+        while sh.ckpt_stalled {
+            one(&mut sh, 399, vec![Op::KvDel(b"absent".to_vec())]).unwrap();
+            rounds += 1;
+            assert!(rounds < 10_000, "no checkpoint completed");
+        }
+        write(&mut sh, 2000).expect("room again");
     }
 
     /// #571 R3: a client read planned without index reads, restarted on a
@@ -6239,6 +6454,132 @@ mod tests {
             sh.dev.read(dev_off, &mut buf[at..at + len]).unwrap();
         }
         buf
+    }
+
+    /// A block whose deferred write is still in memory, waiting or being
+    /// written in place, has no device read to check: its CRC in a read's
+    /// answer is computed from the bytes the read copied, and is the one
+    /// the index holds for it, which a read finds once it is written.
+    #[test]
+    fn a_reads_crcs_cover_blocks_still_in_memory() {
+        let mut sh = small_shard(512);
+        sh.set_defer_max(DEFER_MAX);
+        let a = key(1);
+        let len = 6 * BLOCK as u64;
+        // Blocks 0 to 3 and 5 are on the device; 4 is a hole.
+        put(&mut sh, &a, 0, vec![1; 4 * BLOCK]);
+        put(&mut sh, &a, 5 * BLOCK as u64, vec![5; BLOCK]);
+        sh.apply_deferred().unwrap();
+        // A small overwrite of block 1 is deferred: it waits in memory.
+        put(&mut sh, &a, BLOCK as u64, vec![7; BLOCK]);
+        assert_eq!(sh.pending_blocks(), 1);
+        let mut want = vec![1u8; 4 * BLOCK];
+        want[BLOCK..2 * BLOCK].fill(7);
+        want.extend(vec![0u8; BLOCK]);
+        want.extend(vec![5u8; BLOCK]);
+        let stored = |sh: &Shard| -> Vec<u32> {
+            let o = sh.index.objects.get(&a).unwrap();
+            (0..6)
+                .map(|lb| match o.lookup(lb) {
+                    Loc::Mapped { crc, .. } => crc,
+                    Loc::Hole => crc32c(&[0u8; BLOCK]),
+                })
+                .collect()
+        };
+        let read = |sh: &mut Shard| {
+            let mut plan = sh.read_begin(&a, 0, len).unwrap();
+            let from_device: usize = plan.ios().iter().map(|io| io.2).sum();
+            let buf = complete(sh, &mut plan);
+            sh.read_end(&plan);
+            let (got, crcs) = plan.finish_crcs(buf).unwrap();
+            assert_eq!(got[..], want[..]);
+            let computed: Vec<u32> = got.chunks(BLOCK).map(crc32c).collect();
+            assert_eq!(crcs, computed);
+            assert_eq!(crcs, stored(sh));
+            from_device / BLOCK
+        };
+        // Waiting: block 1 comes from memory, four blocks from the device.
+        assert_eq!(read(&mut sh), 4);
+        // Being written in place: reads still find it in memory.
+        sh.stage_deferred();
+        assert_eq!(sh.pending_blocks(), 0);
+        assert_eq!(sh.applying.len(), 1);
+        assert_eq!(read(&mut sh), 4);
+        // Written: it is read from the device and checked as the others.
+        sh.write_staged().unwrap();
+        assert!(sh.applying.is_empty());
+        assert_eq!(read(&mut sh), 5);
+    }
+
+    /// A layered read's CRCs are those of its data too: each block's is
+    /// the one its own layer stores for it, and a block no layer holds
+    /// has that of zeros. A block that fails its layer's check fails the
+    /// read.
+    #[test]
+    fn a_layered_reads_crcs_are_those_of_its_data() {
+        let mut sh = small_shard(512);
+        sh.set_defer_max(0);
+        let (top, under) = (key(1), key(2));
+        // The lower layer holds blocks 0 to 3; the upper one block 1 and
+        // block 5; no layer holds block 4.
+        put(&mut sh, &under, 0, vec![1; 4 * BLOCK]);
+        put(&mut sh, &top, BLOCK as u64, vec![7; BLOCK]);
+        put(&mut sh, &top, 5 * BLOCK as u64, vec![5; BLOCK]);
+        let layers = [top.clone(), under.clone()];
+        let mut want = vec![1u8; 4 * BLOCK];
+        want[BLOCK..2 * BLOCK].fill(7);
+        want.extend(vec![0u8; BLOCK]);
+        want.extend(vec![5u8; BLOCK]);
+        let mut plan = sh.read_layered_begin(&layers, 0, 6 * BLOCK as u64).unwrap();
+        let buf = complete(&sh, &mut plan);
+        sh.read_end(&plan);
+        let (got, crcs) = plan.finish_crcs(buf).unwrap();
+        assert_eq!(got[..], want[..]);
+        let computed: Vec<u32> = got.chunks(BLOCK).map(crc32c).collect();
+        assert_eq!(crcs, computed);
+
+        // Block 1 is the upper layer's: damage to it is found by the
+        // upper layer's CRC, though the lower layer holds a block there.
+        let mut plan = sh.read_layered_begin(&layers, 0, 6 * BLOCK as u64).unwrap();
+        let mut buf = complete(&sh, &mut plan);
+        sh.read_end(&plan);
+        buf[BLOCK + 9] ^= 1;
+        assert!(matches!(
+            plan.finish_crcs(buf),
+            Err(EngineError::Checksum { lblock: 1 })
+        ));
+    }
+
+    /// A read's CRCs are those its blocks were checked against, and a
+    /// hole's computed: together, those of its data, block by block. A
+    /// block that fails its check fails the read all the same.
+    #[test]
+    fn a_reads_crcs_are_those_of_its_data() {
+        let mut sh = small_shard(512);
+        sh.set_defer_max(0);
+        let a = key(1);
+        // Blocks 0, 1, 4 and 5 are written; 2 and 3 are a hole.
+        let bytes = |m: usize| (0..2 * BLOCK).map(|i| (i % m) as u8).collect::<Vec<u8>>();
+        put(&mut sh, &a, 0, bytes(251));
+        put(&mut sh, &a, 4 * BLOCK as u64, bytes(241));
+        let mut plan = sh.read_begin(&a, 0, 6 * BLOCK as u64).unwrap();
+        let buf = complete(&sh, &mut plan);
+        sh.read_end(&plan);
+        let (got, crcs) = plan.finish_crcs(buf).unwrap();
+        assert_eq!(got[..2 * BLOCK], bytes(251)[..]);
+        assert!(got[2 * BLOCK..4 * BLOCK].iter().all(|b| *b == 0));
+        assert_eq!(got[4 * BLOCK..], bytes(241)[..]);
+        let computed: Vec<u32> = got.chunks(BLOCK).map(crc32c).collect();
+        assert_eq!(crcs, computed);
+
+        let mut plan = sh.read_begin(&a, 0, 6 * BLOCK as u64).unwrap();
+        let mut buf = complete(&sh, &mut plan);
+        sh.read_end(&plan);
+        buf[5 * BLOCK + 7] ^= 1;
+        assert!(matches!(
+            plan.finish_crcs(buf),
+            Err(EngineError::Checksum { lblock: 5 })
+        ));
     }
 
     /// D190: an extent freed while a read that may use it is in flight

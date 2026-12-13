@@ -23,7 +23,7 @@ hyperstor-proto = { path = "../hyperstor-proto" }
 hyperstor-reactor = { path = "../hyperstor-reactor" }
 # The sealing keys, fetched from the cluster API by a thread of their own
 # (D370): tokio never runs on a reactor (D3).
-hyperstor-api = { path = "../hyperstor-api", features = ["client"] }
+hyperstor-api = { path = "../hyperstor-api", features = ["client", "sealing"] }
 hyperstor-pki = { path = "../hyperstor-pki" }
 connectrpc = { version = "=0.9.1", default-features = false, features = ["json", "client", "client-tls"] }
 http = "1"
@@ -34,6 +34,8 @@ tokio = { version = "1", features = ["rt", "net", "time"] }
 tokio = { version = "1", features = ["sync"] }
 rand.workspace = true
 hyperstor-rpc = { path = "../hyperstor-rpc" }
+# The payload region, made by the test of it.
+hyperstor-codec = { path = "../hyperstor-codec" }
 hyperstor-s3 = { path = "../hyperstor-s3" }
 hyperstor-fsmeta = { path = "../hyperstor-fsmeta" }
 md-5 = "0.11"

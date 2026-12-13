@@ -189,6 +189,9 @@ at port 8853.
 - The token is never saved. Later runs of the installer, such as the
   daily timer's, need none; they renew the host's certificate through
   the API with the certificate itself.
+  A storage node, `hyperstor-vhost` or `hyperstor-ublk` takes a renewed
+  certificate in within 10 minutes, with no restart: connections made
+  from then on show it, those open keep theirs.
 - Installing a host again with the same addresses gets its node back.
 
 **Several map service members.** Install the first member with the

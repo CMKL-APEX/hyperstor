@@ -1369,38 +1369,154 @@ fn reads_longer_than_a_frame_are_refused_and_reads_go_on() {
                     assert!(payload.is_empty());
                 }
             }
-            // The longest read one answer holds is still served.
-            let (reply, payload) = conn
-                .call(
-                    &Msg::Read {
-                        to,
+            // A read straight to the PG's primary, as the client would send
+            // it, on this connection while the primary stays the same. Under
+            // load the PG can move on between the map and the read (a new
+            // epoch, a new primary, peering); the client refreshes its map and
+            // retries, so this does too (#563).
+            let first = map.device_addr(info.primary().unwrap()).unwrap();
+            let direct = async |len: u64| -> (Msg, Vec<u8>) {
+                let t = std::time::Instant::now();
+                loop {
+                    let map = cl.map();
+                    let info = map.pg(POOL, pg).unwrap();
+                    let addr = map.device_addr(info.primary().unwrap()).unwrap();
+                    let ask = Msg::Read {
+                        to: Target {
+                            pool: POOL,
+                            pg,
+                            map_epoch: map.epoch,
+                            pg_epoch: info.epoch,
+                            lease: 0,
+                        },
                         key: key.clone(),
                         off: 0,
-                        len: MAX_PAYLOAD as u64,
-                    },
-                    &[],
-                )
-                .await
-                .unwrap();
+                        len,
+                    };
+                    let (reply, payload) = if addr == first {
+                        conn.call(&ask, &[]).await.unwrap()
+                    } else {
+                        let other = hyperstor_rpc::Conn::connect(addr).await.unwrap();
+                        other.call(&ask, &[]).await.unwrap()
+                    };
+                    match reply {
+                        Msg::Error {
+                            code: Code::StaleMap | Code::NotPrimary | Code::Unavailable,
+                            ..
+                        } if t.elapsed().as_secs() < 30 => {
+                            hyperstor_reactor::time::sleep(std::time::Duration::from_millis(50))
+                                .await;
+                            cl.refresh_map().await.unwrap();
+                        }
+                        reply => return (reply, payload),
+                    }
+                }
+            };
+            // The longest read one answer holds is still served.
+            let (reply, payload) = direct(MAX_PAYLOAD as u64).await;
             assert!(matches!(reply, Msg::ReadOk { .. }), "{reply:?}");
             assert_eq!(payload.len(), MAX_PAYLOAD);
             assert!(payload[..data.len()] == data[..]);
             // And reads go on, on this connection and through the client.
-            let (reply, payload) = conn
-                .call(
-                    &Msg::Read {
-                        to,
-                        key,
-                        off: 0,
-                        len: data.len() as u64,
-                    },
-                    &[],
-                )
-                .await
-                .unwrap();
+            let (reply, payload) = direct(data.len() as u64).await;
             assert!(matches!(reply, Msg::ReadOk { .. }), "{reply:?}");
             assert!(payload[..] == data[..]);
             assert!(cl.read(POOL, v, 0, data.len() as u64).await.unwrap() == data);
+        })
+    })
+    .join()
+    .unwrap();
+}
+
+/// A read's answer carries the CRC of each block of the bytes it sends,
+/// whichever kind of read it is (plain or through layers, to the primary
+/// or to a member for it) and wherever the block comes from: the device,
+/// a small overwrite a node may still hold in memory, a hole, a chunk
+/// never written.
+#[test]
+fn every_kind_of_read_answers_with_the_crcs_of_its_bytes() {
+    use hyperstor_proto::{Msg, Target, WireKey, block_crcs};
+    let c = Cluster::start(3, 1);
+    let meta = c.meta_addr;
+    std::thread::spawn(move || {
+        block_on(async move {
+            let cl = Client::connect(meta, 99).await.unwrap();
+            let v = 6u128;
+            // Blocks 0 to 3, 6 and 7 are written, 4 and 5 are a hole; then
+            // block 1 is overwritten alone, which a node defers.
+            let mut want = pattern(6, 8 * 4096);
+            cl.write(POOL, v, 0, want[..4 * 4096].to_vec())
+                .await
+                .unwrap();
+            cl.write(POOL, v, 6 * 4096, want[6 * 4096..].to_vec())
+                .await
+                .unwrap();
+            want[4 * 4096..6 * 4096].fill(0);
+            let small = pattern(7, 4096);
+            cl.write(POOL, v, 4096, small.clone()).await.unwrap();
+            want[4096..2 * 4096].copy_from_slice(&small);
+            let map = cl.map();
+            let layers = vec![(0u32, 0u64, u64::MAX)];
+            // Chunk 0 holds the data; chunk 1 was never written.
+            for (chunk, want) in [(0, want.clone()), (1, vec![0u8; 8 * 4096])] {
+                let pg = pg_of(v, chunk, map.pools[&POOL].pg_count);
+                let info = map.pg(POOL, pg).unwrap();
+                let conn =
+                    hyperstor_rpc::Conn::connect(map.device_addr(info.primary().unwrap()).unwrap())
+                        .await
+                        .unwrap();
+                let to = Target {
+                    pool: POOL,
+                    pg,
+                    map_epoch: map.epoch,
+                    pg_epoch: info.epoch,
+                    lease: 0,
+                };
+                let key = WireKey {
+                    ns: hyperstor_client::NS_VOL,
+                    name: chunk_name(v, chunk),
+                    version: 0,
+                };
+                let len = want.len() as u64;
+                let asks = [
+                    Msg::Read {
+                        to,
+                        key: key.clone(),
+                        off: 0,
+                        len,
+                    },
+                    Msg::ReadAt {
+                        to,
+                        key: key.clone(),
+                        layers: layers.clone(),
+                        off: 0,
+                        len,
+                    },
+                    Msg::ReadCopy {
+                        to,
+                        key: key.clone(),
+                        layers: None,
+                        off: 0,
+                        len,
+                    },
+                    Msg::ReadCopy {
+                        to,
+                        key: key.clone(),
+                        layers: Some(layers.clone()),
+                        off: 0,
+                        len,
+                    },
+                ];
+                for ask in asks {
+                    let (reply, payload) = conn.call(&ask, &[]).await.unwrap();
+                    let crcs = match reply {
+                        Msg::ReadOk { crcs } | Msg::ReadAtOk { crcs, .. } => crcs,
+                        m => panic!("chunk {chunk}: {ask:?} was answered with {m:?}"),
+                    };
+                    assert!(payload[..] == want[..], "chunk {chunk}: {ask:?}");
+                    assert_eq!(crcs, block_crcs(&payload), "chunk {chunk}: {ask:?}");
+                }
+            }
         })
     })
     .join()
@@ -12006,11 +12122,20 @@ fn encryption_is_refused_until_every_node_keeps_an_encrypted_session() {
     assert!(e.contains("set the mode to allow first"), "{e}");
     c.data_tls(DataTls::Allow).unwrap();
     c.older.set_no_ktls(1, true);
-    // Right after, the map in `allow` may not be published yet.
+    // Right after, the map in `allow` may not be published yet, or not
+    // reached every node; on a loaded host a node may answer slowly. Each
+    // is "try again", not a node blamed (#515).
     let t0 = std::time::Instant::now();
     let e = loop {
         let e = c.data_tls_encrypt(DataTls::Allow, Some(true)).unwrap_err();
-        if !e.contains("isn't published yet") {
+        if ![
+            "isn't published yet",
+            "haven't this map yet",
+            "didn't answer",
+        ]
+        .iter()
+        .any(|w| e.contains(w))
+        {
             break e;
         }
         assert!(t0.elapsed() < std::time::Duration::from_secs(20), "{e}");
@@ -12816,6 +12941,7 @@ async fn hsfs_consistent(
     let mut inodes = BTreeMap::new();
     let mut names = BTreeMap::new();
     let mut orphans = BTreeSet::new();
+    let mut cuts = BTreeSet::new();
     let mut counter = 0;
     // Open records by inode and by session, each as (inode, session).
     let (mut sessions, mut opens, mut opened) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
@@ -12843,6 +12969,9 @@ async fn hsfs_consistent(
                 }
                 b'o' => {
                     orphans.insert(keys::orphan_ino(&r.row).unwrap());
+                }
+                b'c' => {
+                    cuts.insert(keys::orphan_ino(&r.row).unwrap());
                 }
                 b'n' => counter = be(col(keys::COUNTER).unwrap()),
                 b's' => {
@@ -12908,6 +13037,13 @@ async fn hsfs_consistent(
             assert_eq!(a.nlink, 2 + n, "directory {ino}'s links");
         }
     }
+    // A pending cut is kept by its inode and indexed by a row (D483).
+    let pending: BTreeSet<u64> = inodes
+        .iter()
+        .filter(|(_, a)| a.cut.is_some())
+        .map(|(i, _)| *i)
+        .collect();
+    assert_eq!(cuts, pending, "cuts");
     for o in &orphans {
         assert_eq!(inodes[o].nlink, 0);
     }
@@ -14361,6 +14497,8 @@ fn hsfs_metadata_servers_serve_mounts_and_move_on() {
             ));
             let m = Rc::new(Mount::mount(one.clone(), FS, false).await.unwrap());
             assert_eq!((m.info().name.as_str(), m.root().nlink), ("served", 2));
+            // A server without sealing keys seals nothing.
+            assert!(m.capability().is_empty());
             hyperstor_reactor::spawn(m.clone().keep_alive());
             let user = Creds::user(1000, 1000);
             let entry = |a: Result<Answer, Errno>| match a {
@@ -14574,6 +14712,757 @@ fn hsfs_metadata_servers_serve_mounts_and_move_on() {
             assert!(!inodes.contains_key(&f));
             assert!(fs.sessions().await.unwrap().is_empty());
             stays.stop();
+        })
+    })
+    .join()
+    .unwrap();
+}
+
+/// H2c (D130, D365, D482): a file's data in chunks named by its lineage,
+/// inode and layout, each segment's chunks over its stripe group. Writes
+/// at any offset and length, against a model: partial blocks are merged,
+/// what was never written reads as zeros, and the file reads the same
+/// after its pool's PGs split in two.
+#[test]
+fn hsfs_file_data_is_striped_and_read_back() {
+    use hyperstor_fsmeta::Layout;
+    use hyperstor_fsmeta::data::FileData;
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    // Small chunks, so a few hundred KiB cross many of them.
+    let layout = Layout {
+        pool: POOL,
+        chunk: 16 << 10,
+        stripe: 4,
+    };
+    const SPAN: usize = 600 << 10;
+    let f = FileData::new(0xf11e, 7, &layout).unwrap();
+    let other = FileData::new(0xf11e, 8, &layout).unwrap();
+    let model = with_client(meta, 5, move |cl| async move {
+        // Each segment's chunks on W PGs in turn, from its base.
+        let m = cl.map();
+        let pgs = m.pools[&POOL].pg_count;
+        let pg = |i: u64| m.pools[&POOL].pg_of_key(hyperstor_placement::NS_FS, &f.chunk_name(i));
+        for i in 0..8 {
+            assert_eq!(pg(i), (pg(0) + (i % 4) as u32) % pgs, "chunk {i}");
+        }
+        let mut rng = SmallRng::seed_from_u64(0xda7a);
+        let mut model = vec![0u8; SPAN];
+        for round in 0..60u64 {
+            let off = rng.random_range(0..SPAN - 1);
+            let len = rng.random_range(1..=(SPAN - off).min(70_000));
+            let data = pattern(round, len);
+            f.write(&cl, off as u64, &data).await.unwrap();
+            model[off..off + len].copy_from_slice(&data);
+            if round % 10 == 9 {
+                let off = rng.random_range(0..SPAN - 1);
+                let len = rng.random_range(1..=SPAN - off);
+                let got = f.read(&cl, off as u64, len as u64).await.unwrap();
+                assert!(got == model[off..off + len], "round {round}: {off}+{len}");
+            }
+        }
+        assert!(f.read(&cl, 0, SPAN as u64).await.unwrap() == model);
+        // Past what was written, and another file of the same lineage:
+        // zeros.
+        assert_eq!(
+            f.read(&cl, (SPAN + 100_000) as u64, 5000).await.unwrap(),
+            vec![0; 5000]
+        );
+        assert_eq!(other.read(&cl, 0, 5000).await.unwrap(), vec![0; 5000]);
+        model
+    });
+    c.split(POOL, 128);
+    with_client(meta, 6, move |cl| async move {
+        let t = std::time::Instant::now();
+        loop {
+            cl.refresh_map().await.unwrap();
+            let m = cl.map();
+            let p = &m.pools[&POOL];
+            if p.pg_count == 128
+                && p.placement == p.pg_count
+                && m.pgs.values().all(|i| i.acting == i.up)
+            {
+                break;
+            }
+            assert!(t.elapsed().as_secs() < 120, "pool {POOL} still moving");
+            hyperstor_reactor::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(f.read(&cl, 0, SPAN as u64).await.unwrap() == model);
+    });
+}
+
+/// H2c part 3: files opened through two mounts on two hosts, read and
+/// written straight to storage nodes, sizes committed by `fsync`, and
+/// truncates through either, at random against a model. A writer behind
+/// another's truncate learns the new data version and writes again; a
+/// write past the mark raises it. Then a file unlinked while open goes at
+/// its last close, its data with it, and its inode.
+#[test]
+fn hsfs_mounts_read_and_write_files_through_their_sessions() {
+    use hyperstor_fsmeta::client::Mount;
+    use hyperstor_fsmeta::data::FileData;
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::wire::{Answer, Op};
+    use hyperstor_fsmeta::{Creds, Errno, Fs, ROOT, SetAttr};
+    use hyperstor_kv::Store;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+    const STORE: u64 = 24;
+    const FS: u128 = 0xf4;
+    const FAR: u64 = 1 << 36;
+    const SPAN: u64 = 12 << 20;
+    let c = Cluster::start(4, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    let mut o = Options::new("fs-io", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+    o.store = STORE;
+    o.ttl = Duration::from_secs(30);
+    o.heartbeat = Duration::from_millis(200);
+    o.sweep = Duration::from_millis(300);
+    std::thread::spawn(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            let fs = Fs::make(&s, &hsfs_info(FS, "io"), POOL, &Creds::root(), 0o777)
+                .await
+                .unwrap();
+            let _server = Server::start(o).unwrap();
+            let host = async |name: &str| {
+                let cl = Client::connect(meta, 6).await.unwrap();
+                cl.set_host(name);
+                let until = Instant::now() + Duration::from_secs(20);
+                while cl.map().fsmeta.is_empty() {
+                    assert!(Instant::now() < until);
+                    hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+                    cl.refresh_map().await.unwrap();
+                }
+                Rc::new(Mount::mount(cl, FS, false).await.unwrap())
+            };
+            let mounts = [host("host-1").await, host("host-2").await];
+            let user = Creds::user(1000, 1000);
+            let Ok(Answer::Entry(ino, _)) = mounts[0]
+                .call(
+                    &user,
+                    Op::Create {
+                        parent: ROOT,
+                        name: b"f".to_vec(),
+                        perm: 0o644,
+                    },
+                )
+                .await
+            else {
+                panic!("create");
+            };
+            let files = [
+                mounts[0].open(&user, ino, true, true).await.unwrap(),
+                mounts[1].open(&user, ino, true, true).await.unwrap(),
+            ];
+            let mut rng = SmallRng::seed_from_u64(0x10);
+            // The file: its bytes from 0 and from FAR (zeros past each),
+            // and its committed size.
+            let (mut near, mut far, mut size) = (Vec::<u8>::new(), Vec::<u8>::new(), 0u64);
+            let put = |v: &mut Vec<u8>, off: u64, data: &[u8]| {
+                let end = off as usize + data.len();
+                if v.len() < end {
+                    v.resize(end, 0);
+                }
+                v[off as usize..end].copy_from_slice(data);
+            };
+            let expect = |v: &[u8], base: u64, size: u64, off: u64, len: u64| {
+                let end = (off + len).min(size).max(off);
+                (off..end)
+                    .map(|i| v.get((i - base) as usize).copied().unwrap_or(0))
+                    .collect::<Vec<u8>>()
+            };
+            let (mut truncates, mut far_writes, mut reads) = (0, 0, 0);
+            for step in 0..150u64 {
+                let f = &files[rng.random_range(0..2)];
+                match rng.random_range(0..10) {
+                    0..4 => {
+                        let off = rng.random_range(0..SPAN);
+                        let len = rng.random_range(1..=200_000u64);
+                        let data = pattern(step, len as usize);
+                        f.write(off, &data).await.unwrap();
+                        put(&mut near, off, &data);
+                        size = size.max(off + len);
+                        f.sync().await.unwrap();
+                    }
+                    4 => {
+                        // In the second segment: past the mark at first.
+                        let off = rng.random_range(0..100_000u64);
+                        let data = pattern(step, 5000);
+                        f.write(FAR + off, &data).await.unwrap();
+                        put(&mut far, off, &data);
+                        size = size.max(FAR + off + 5000);
+                        f.sync().await.unwrap();
+                        far_writes += 1;
+                    }
+                    5 => {
+                        let to = rng.random_range(0..SPAN);
+                        let set = SetAttr {
+                            size: Some(to),
+                            ..Default::default()
+                        };
+                        let m = &mounts[rng.random_range(0..2)];
+                        let Ok(Answer::Attr(a)) = m.call(&user, Op::Setattr { ino, set }).await
+                        else {
+                            panic!("truncate");
+                        };
+                        assert_eq!(a.size, to);
+                        near.truncate(to.min(near.len() as u64) as usize);
+                        far.clear();
+                        size = to;
+                        truncates += 1;
+                    }
+                    _ => {
+                        // Each open learns the committed size, then reads.
+                        f.sync().await.unwrap();
+                        assert_eq!(f.size(), size, "step {step}");
+                        let (base, v) = if rng.random_range(0..4) == 0 {
+                            (FAR, &far)
+                        } else {
+                            (0, &near)
+                        };
+                        let off = base + rng.random_range(0..SPAN);
+                        let len = rng.random_range(1..=300_000u64);
+                        let got = f.read(off, len).await.unwrap();
+                        assert!(
+                            got == expect(v, base, size, off, len),
+                            "step {step}: {off}+{len} of {size}"
+                        );
+                        reads += 1;
+                    }
+                }
+            }
+            assert!(
+                truncates > 3 && far_writes > 3 && reads > 30,
+                "{truncates} {far_writes} {reads}"
+            );
+
+            // Unlinked while open: kept until the last close, then its
+            // data and inode go.
+            let Ok(Answer::Done) = mounts[0]
+                .call(
+                    &user,
+                    Op::Unlink {
+                        parent: ROOT,
+                        name: b"f".to_vec(),
+                    },
+                )
+                .await
+            else {
+                panic!("unlink");
+            };
+            files[0].close().await.unwrap();
+            assert!(fs.getattr(ino).await.is_ok(), "still open on host-2");
+            let a = files[1].close().await.unwrap();
+            assert_eq!(a.nlink, 0);
+            assert_eq!(
+                fs.getattr(ino).await,
+                Err(hyperstor_fsmeta::FsError::Errno(Errno::NoEnt))
+            );
+            assert!(fs.cuts(10).await.unwrap().is_empty());
+            assert!(fs.orphans(10).await.unwrap().is_empty());
+            let left = FileData::new(FS, ino, &a.layout.unwrap()).unwrap();
+            let cl = mounts[0].client();
+            assert!(
+                left.read(cl, 0, SPAN)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+            assert!(
+                left.read(cl, FAR, 200_000)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+        });
+    })
+    .join()
+    .unwrap();
+}
+
+/// D483 through a metadata server: a writer raises the file's mark
+/// before writing in a later segment; a truncate answers once writes
+/// under the older data version are refused and the chunks past the new
+/// size, in every segment below the mark, are cut. A truncate whose fences
+/// can't all be answered fails with EIO and keeps its cut, which the sweep
+/// finishes; a later truncate cuts from the lower of the two sizes.
+#[test]
+fn hsfs_truncates_through_the_metadata_server_fence_writers() {
+    use hyperstor_fsmeta::client::Mount;
+    use hyperstor_fsmeta::data::FileData;
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::wire::{Answer, Op};
+    use hyperstor_fsmeta::{Attr, Creds, Errno, Fs, ROOT, SetAttr};
+    use hyperstor_kv::Store;
+    use hyperstor_proto::Code;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+    const STORE: u64 = 23;
+    const FS: u128 = 0xf3;
+    const FAR: u64 = 1 << 36;
+    let c = Cluster::start(4, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    let older = c.older.clone();
+    let mut o = Options::new("fs-cut", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+    o.store = STORE;
+    o.ttl = Duration::from_secs(30);
+    o.heartbeat = Duration::from_millis(200);
+    o.sweep = Duration::from_millis(300);
+    std::thread::spawn(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            let fs = Fs::make(&s, &hsfs_info(FS, "cut"), POOL, &Creds::root(), 0o777)
+                .await
+                .unwrap();
+            let _server = Server::start(o).unwrap();
+            let cl = Client::connect(meta, 6).await.unwrap();
+            cl.set_host("host-1");
+            let until = Instant::now() + Duration::from_secs(20);
+            while cl.map().fsmeta.is_empty() {
+                assert!(Instant::now() < until);
+                hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+                cl.refresh_map().await.unwrap();
+            }
+            let m = Rc::new(Mount::mount(cl.clone(), FS, false).await.unwrap());
+            let user = Creds::user(1000, 1000);
+            let attr = |a: Result<Answer, Errno>| match a {
+                Ok(Answer::Attr(a)) | Ok(Answer::Entry(_, a)) => a,
+                a => panic!("{a:?}"),
+            };
+            let Ok(Answer::Entry(ino, a)) = m
+                .call(
+                    &user,
+                    Op::Create {
+                        parent: ROOT,
+                        name: b"f".to_vec(),
+                        perm: 0o644,
+                    },
+                )
+                .await
+            else {
+                panic!("create");
+            };
+            // A mark only through a writing open.
+            assert_eq!(
+                m.call(&user, Op::Mark { ino, end: FAR + 1 }).await,
+                Err(Errno::Stale)
+            );
+            attr(
+                m.call(
+                    &user,
+                    Op::Open {
+                        ino,
+                        read: true,
+                        write: true,
+                    },
+                )
+                .await,
+            );
+            let a2 = attr(m.call(&user, Op::Mark { ino, end: FAR + 1 }).await);
+            assert_eq!(a2.mark, 2 * FAR);
+            let mut f = FileData::new(FS, ino, &a.layout.unwrap()).unwrap();
+            f.version = a.data_version;
+            let one = pattern(1, 3 << 20);
+            f.write(&cl, 0, &one).await.unwrap();
+            f.write(&cl, FAR, &pattern(2, 9000)).await.unwrap();
+            let truncate = async |size: u64| -> Result<Attr, Errno> {
+                attr_or(
+                    m.call(
+                        &user,
+                        Op::Setattr {
+                            ino,
+                            set: SetAttr {
+                                size: Some(size),
+                                ..Default::default()
+                            },
+                        },
+                    )
+                    .await,
+                )
+            };
+            fn attr_or(a: Result<Answer, Errno>) -> Result<Attr, Errno> {
+                match a {
+                    Ok(Answer::Attr(a)) => Ok(a),
+                    Ok(a) => panic!("{a:?}"),
+                    Err(e) => Err(e),
+                }
+            }
+            // Committed, as a client does before it truncates: what a
+            // truncate keeps is what the size covers.
+            let written = hyperstor_fsmeta::Written {
+                end: FAR + 9000,
+                version: f.version,
+                mtime: hyperstor_fsmeta::Time::now(),
+            };
+            let a = attr(m.call(&user, Op::Commit { ino, written }).await);
+            assert_eq!(a.size, FAR + 9000);
+            f.version = truncate(5000).await.unwrap().data_version;
+            let mut stale = f;
+            stale.version = 0;
+            let refused = |r: Result<(), hyperstor_client::ClientError>| {
+                matches!(
+                    r,
+                    Err(hyperstor_client::ClientError::Server {
+                        code: Code::Truncated,
+                        ..
+                    })
+                )
+            };
+            assert!(refused(stale.write(&cl, 100, b"stale").await));
+            let mut want = one[..5000].to_vec();
+            want.resize(3 << 20, 0);
+            assert!(f.read(&cl, 0, 3 << 20).await.unwrap() == want);
+            assert!(
+                f.read(&cl, FAR, 9000)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+            assert_eq!(fs.cuts(10).await.unwrap(), Vec::<u64>::new());
+            assert_eq!(fs.getattr(ino).await.unwrap().cut, None);
+
+            // The current version writes again; a fence that can't reach
+            // its PG fails the truncate, and the cut stays for the sweep.
+            f.write(&cl, 0, &one).await.unwrap();
+            let fence = hyperstor_proto::Msg::FsFence {
+                to: hyperstor_proto::Target {
+                    pool: 0,
+                    pg: 0,
+                    map_epoch: 0,
+                    pg_epoch: 0,
+                    lease: 0,
+                },
+                key: hyperstor_proto::WireKey {
+                    ns: 0,
+                    name: Vec::new(),
+                    version: 0,
+                },
+                version: 0,
+                from: 0,
+            }
+            .kind();
+            let fences = |dropped: bool| {
+                for n in 0..4 {
+                    older.set(n, fence, dropped);
+                }
+            };
+            let failed_truncate = async |size: u64| {
+                fences(true);
+                let r =
+                    hyperstor_reactor::time::timeout(Duration::from_secs(20), truncate(size)).await;
+                assert!(!matches!(r, Ok(Ok(_))), "{r:?}");
+                let a = fs.getattr(ino).await.unwrap();
+                assert_eq!(a.cut.map(|c| c.1), Some(size), "{a:?}");
+                assert_eq!(fs.cuts(10).await.unwrap(), vec![ino]);
+                a
+            };
+            let a = failed_truncate(3000).await;
+            f.version = a.data_version;
+            // Another truncate waits for it.
+            let again = SetAttr {
+                size: Some(9000),
+                ..Default::default()
+            };
+            assert_eq!(
+                fs.setattr(&user, ino, &again).await,
+                Err(hyperstor_fsmeta::FsError::Errno(Errno::Again))
+            );
+            fences(false);
+            let until = Instant::now() + Duration::from_secs(20);
+            while !fs.cuts(10).await.unwrap().is_empty() {
+                assert!(Instant::now() < until, "the sweep didn't finish the cut");
+                hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+            }
+            let mut want = one[..3000].to_vec();
+            want.resize(1 << 20, 0);
+            assert!(f.read(&cl, 0, 1 << 20).await.unwrap() == want);
+
+            // A truncate behind an unfinished one finishes it first.
+            f.write(&cl, 0, &one).await.unwrap();
+            failed_truncate(2000).await;
+            fences(false);
+            let a = truncate(4000).await.unwrap();
+            assert_eq!((a.size, a.cut), (4000, None));
+            f.version = a.data_version;
+            // A getattr behind an unfinished cut finishes it too, so a
+            // writer taking its version from it isn't cut later.
+            failed_truncate(1000).await;
+            fences(false);
+            let a = attr(m.call(&user, Op::Getattr { ino }).await);
+            assert_eq!(a.cut, None);
+            f.version = a.data_version;
+            f.write(&cl, 1000, &pattern(3, 500)).await.unwrap();
+            assert!(fs.cuts(10).await.unwrap().is_empty());
+            let got = f.read(&cl, 0, 1 << 20).await.unwrap();
+            assert!(got[..1000] == one[..1000]);
+            assert!(got[1000..1500] == pattern(3, 500)[..]);
+            assert!(got[1500..].iter().all(|&b| b == 0));
+        });
+    })
+    .join()
+    .unwrap();
+}
+
+/// G65, D483: writers racing a truncate's fences, at random offsets and
+/// times. Once the fences return, nothing past the cut is left, in a
+/// later segment either, and every write under the older data version
+/// is refused; writes under the new one land, and the same fences sent
+/// again don't cut them. Between races, writes and reads against a model.
+#[test]
+fn hsfs_truncates_fence_writes_made_before_them() {
+    use hyperstor_fsmeta::Layout;
+    use hyperstor_fsmeta::data::FileData;
+    use hyperstor_proto::Code;
+    use std::cell::Cell;
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    let layout = Layout {
+        pool: POOL,
+        chunk: 16 << 10,
+        stripe: 4,
+    };
+    const SPAN: u64 = 256 << 10;
+    // A second segment's start: one chunk written there.
+    const FAR: u64 = 1 << 36;
+    let mark = 2 * FAR;
+    let commits = c.commit_delays.clone();
+    with_client(meta, 5, move |cl| async move {
+        let mut f = FileData::new(0xfe9ce, 11, &layout).unwrap();
+        let mut rng = SmallRng::seed_from_u64(0x665);
+        let truncated = |r: Result<(), hyperstor_client::ClientError>| {
+            matches!(
+                r,
+                Err(hyperstor_client::ClientError::Server {
+                    code: Code::Truncated,
+                    ..
+                })
+            )
+        };
+        for round in 0..16u64 {
+            // Every other round with slow commits, so writes that passed
+            // the older version are still queued when the fence comes.
+            let slow = std::time::Duration::from_millis(if round % 2 == 1 { 4 } else { 0 });
+            for d in [0, 1000, 2000, 3000] {
+                commits.set(d, slow);
+            }
+            // Writers under this version, racing the fences.
+            let stop = std::rc::Rc::new(Cell::new(false));
+            let writers: Vec<_> = (0..3u64)
+                .map(|w| {
+                    let (cl, stop) = (cl.clone(), stop.clone());
+                    spawn(async move {
+                        let mut rng = SmallRng::seed_from_u64(round * 10 + w);
+                        let mut refused = false;
+                        while !stop.get() {
+                            let off = rng.random_range(0..SPAN - 1);
+                            let len = rng.random_range(1..=(SPAN - off).min(40_000));
+                            let at = if rng.random_range(0..8) == 0 {
+                                FAR + off
+                            } else {
+                                off
+                            };
+                            match f.write(&cl, at, &pattern(round + at, len as usize)).await {
+                                Ok(()) => assert!(!refused, "written once refused"),
+                                Err(hyperstor_client::ClientError::Server {
+                                    code: Code::Truncated,
+                                    ..
+                                }) => refused = true,
+                                Err(e) => panic!("{e}"),
+                            }
+                            if refused {
+                                return;
+                            }
+                        }
+                    })
+                })
+                .collect();
+            hyperstor_reactor::time::sleep(std::time::Duration::from_millis(
+                rng.random_range(0..30),
+            ))
+            .await;
+            let from = rng.random_range(0..SPAN);
+            f.fence(&cl, f.version + 1, from, mark).await.unwrap();
+            stop.set(true);
+            for w in writers {
+                w.await;
+            }
+            // Nothing past the cut, in either segment.
+            let past = f.read(&cl, from, SPAN - from).await.unwrap();
+            assert!(
+                past.iter().all(|&b| b == 0),
+                "round {round}: data past {from}"
+            );
+            let far = f.read(&cl, FAR, SPAN).await.unwrap();
+            assert!(
+                far.iter().all(|&b| b == 0),
+                "round {round}: data in segment 1"
+            );
+            // The older version is refused, before the cut too.
+            assert!(truncated(f.write(&cl, 0, b"stale").await));
+            assert!(truncated(f.write(&cl, from, b"stale").await));
+            // The new one writes, past the cut too, and a fence sent again
+            // leaves it.
+            f.version += 1;
+            let mut model = f.read(&cl, 0, SPAN).await.unwrap();
+            for i in 0..8u64 {
+                let off = rng.random_range(0..SPAN - 1);
+                let len = rng.random_range(1..=(SPAN - off).min(50_000));
+                let data = pattern(1000 * round + i, len as usize);
+                f.write(&cl, off, &data).await.unwrap();
+                model[off as usize..(off + len) as usize].copy_from_slice(&data);
+            }
+            f.fence(&cl, f.version, from, mark).await.unwrap();
+            assert!(
+                f.read(&cl, 0, SPAN).await.unwrap() == model,
+                "round {round}"
+            );
+        }
+    });
+}
+
+/// H2b (D363, D476): a metadata server with sealing keys seals each mount
+/// a capability for its filesystem's data, bound to the client instance
+/// and host, read-write or read-only as the mount, until the session's
+/// expiry; the client shows it to storage nodes, so a pool that requires
+/// capabilities serves the mount its filesystem's lineage and nothing
+/// else; a renewal seals a later one. A client's mounts of one filesystem
+/// share what it shows, the strongest (D480). The filesystem's table is in
+/// the same pool: the map service and the metadata server reach it by
+/// their certificates' roles, clients not at all (D479, D481).
+#[test]
+fn hsfs_mounts_carry_sealed_capabilities() {
+    use hyperstor_fsmeta::client::Mount;
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::{Creds, Fs};
+    use hyperstor_kv::Store;
+    use hyperstor_pki::seal::{Access, SealingKey, SealingKeys};
+    use hyperstor_reactor::time::sleep;
+    use std::time::{Duration, Instant};
+    const STORE: u64 = 21;
+    const FS: u128 = 6;
+    use hyperstor_pki::Role;
+    let c = Cluster::start(4, 1);
+    let keys = || SealingKeys::new(vec![SealingKey::new(1, [3; 32])]);
+    c.sealing.set(keys());
+    c.data_tls(hyperstor_meta::DataTls::Allow).unwrap();
+    c.require_capabilities(POOL, true);
+    let meta = c.meta_addr;
+    let sealing = c.sealing.clone();
+    let member = c.pki.identity(Role::Meta, "1");
+    let fsmeta = c.pki.identity(Role::Fsmeta, "fs-c");
+    let other = c.pki.identity(Role::Host, "h3");
+    std::thread::spawn(move || {
+        block_on(async move {
+            // Made as the map service makes it, by a member's certificate.
+            let made = Client::connect(meta, 5).await.unwrap();
+            made.set_identity(member);
+            let s = Store::open(made, STORE);
+            // Not until the nodes have the requirement, which a member's
+            // certificate passes.
+            let probe = Client::connect(meta, 7).await.unwrap();
+            let until = Instant::now() + Duration::from_secs(20);
+            while probe.write(POOL, FS, 0, vec![1; 4096]).await.is_ok() {
+                assert!(Instant::now() < until, "capabilities never required");
+                sleep(Duration::from_millis(50)).await;
+            }
+            Fs::make(&s, &hsfs_info(FS, "sealed"), POOL, &Creds::root(), 0o777)
+                .await
+                .unwrap();
+            // A client, with or without a certificate, reaches none of it:
+            // only chunks are served for capabilities.
+            for who in [None, Some(other)] {
+                let cl = Client::connect(meta, 8).await.unwrap();
+                if let Some(i) = who {
+                    cl.set_identity(i);
+                }
+                let st = Store::open(cl, STORE);
+                let fs = Fs::open(&st, FS).await.unwrap().unwrap();
+                assert!(fs.getattr(hyperstor_fsmeta::ROOT).await.is_err());
+            }
+            let mut o = Options::new("fs-c", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+            o.store = STORE;
+            o.heartbeat = Duration::from_millis(200);
+            o.sealing = Some(sealing);
+            o.identity = Some(fsmeta);
+            let server = Server::start(o).unwrap();
+            let host = async |name: &str| {
+                let cl = Client::connect(meta, 6).await.unwrap();
+                cl.set_host(name);
+                cl
+            };
+            let one = host("h1").await;
+            let data = vec![0x5a; 8192];
+            assert!(one.write(POOL, FS, 0, data.clone()).await.is_err());
+
+            let m = Mount::mount(one.clone(), FS, false).await.unwrap();
+            let opened = |sealed: &[u8], instance: u64, host: &str| {
+                keys().open(sealed, hyperstor_fsmeta::now_ms() / 1000, instance, host)
+            };
+            let cap = opened(&m.capability(), one.instance, "h1").unwrap();
+            assert_eq!(
+                (cap.tenant, cap.lineage, cap.branch, cap.access),
+                (0, FS, 0, Access::ReadWrite)
+            );
+            let session = hyperstor_fsmeta::now_ms() / 1000;
+            assert!(cap.expires_unix > session && cap.expires_unix <= session + 31);
+            // Bound to its client and host.
+            assert!(opened(&m.capability(), one.instance + 1, "h1").is_err());
+            assert!(opened(&m.capability(), one.instance, "h2").is_err());
+            // Shown by the mount: its lineage is served, no other.
+            one.write(POOL, FS, 0, data.clone()).await.unwrap();
+            assert!(one.read(POOL, FS, 0, 8192).await.unwrap() == data);
+            assert!(one.write(POOL, FS + 1, 0, data.clone()).await.is_err());
+            // Its files' chunks too (D482), and not another lineage's.
+            let layout = hyperstor_fsmeta::Layout {
+                pool: POOL,
+                chunk: 1 << 20,
+                stripe: 4,
+            };
+            let file = hyperstor_fsmeta::data::FileData::new(FS, 9, &layout).unwrap();
+            file.write(&one, 100, b"striped").await.unwrap();
+            assert_eq!(file.read(&one, 100, 7).await.unwrap(), b"striped");
+            let theirs = hyperstor_fsmeta::data::FileData::new(FS + 1, 9, &layout).unwrap();
+            assert!(theirs.write(&one, 0, b"no").await.is_err());
+
+            // A read-only mount: reads, no writes.
+            let two = host("h2").await;
+            let ro = Mount::mount(two.clone(), FS, true).await.unwrap();
+            let cap = opened(&ro.capability(), two.instance, "h2").unwrap();
+            assert_eq!(cap.access, Access::Read);
+            assert!(two.read(POOL, FS, 0, 8192).await.unwrap() == data);
+            assert!(two.write(POOL, FS, 0, data.clone()).await.is_err());
+
+            // A renewal seals a later one.
+            let before = opened(&m.capability(), one.instance, "h1")
+                .unwrap()
+                .expires_unix;
+            sleep(Duration::from_millis(1100)).await;
+            m.renew().await.unwrap();
+            let after = opened(&m.capability(), one.instance, "h1")
+                .unwrap()
+                .expires_unix;
+            assert!(after > before, "{before} then {after}");
+
+            // A read-only mount on the same client takes nothing from its
+            // read-write one (D480), shown later or unmounted.
+            let also = Mount::mount(one.clone(), FS, true).await.unwrap();
+            one.write(POOL, FS, 0, data.clone()).await.unwrap();
+            assert_eq!(also.unmount().await, Ok(()));
+            one.write(POOL, FS, 0, data.clone()).await.unwrap();
+
+            assert_eq!(m.unmount().await, Ok(()));
+            assert_eq!(ro.unmount().await, Ok(()));
+            server.stop();
         })
     })
     .join()

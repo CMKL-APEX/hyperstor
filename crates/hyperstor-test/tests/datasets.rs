@@ -398,7 +398,8 @@ fn a_name_is_taken_once_however_many_ask() {
 }
 
 /// Filesystems (D472, D474): made by `hsfs create` with their layout from
-/// `-o` or inherited, their names claimed among the project's datasets,
+/// `-o` or inherited (their metadata in a pool of their own, D481), their
+/// names claimed among the project's datasets,
 /// listed with them, and deleted while empty, which frees the name.
 #[test]
 fn filesystems_are_made_in_projects_and_deleted_empty() {
@@ -451,9 +452,19 @@ fn filesystems_are_made_in_projects_and_deleted_empty() {
     assert_eq!(prop("stripe")["enforced"], true);
     assert_eq!(prop("chunk")["enforced"], true);
 
-    // `-o` sets a layout's property; the tenant's default project is `-`.
-    c.hsfs(&["create", "-o", "chunk=1M", "-o", "pool=1", "acme/-/scratch"])
-        .ok();
+    // `-o` sets a layout's property, its metadata's pool too (D481); the
+    // tenant's default project is `-`.
+    c.hsfs(&[
+        "create",
+        "-o",
+        "chunk=1M",
+        "-o",
+        "pool=1",
+        "-o",
+        "index_pool=fast",
+        "acme/-/scratch",
+    ])
+    .ok();
     let all = c.hsfs(&["list", "acme"]).ok();
     assert!(all.has("acme/default/scratch"), "{}", all.out);
 
@@ -475,6 +486,10 @@ fn filesystems_are_made_in_projects_and_deleted_empty() {
     c.hsfs(&["create", "-o", "chunk=3K", "acme/ml/a"]).expect(1);
     c.hsfs(&["create", "-o", "pool=nowhere", "acme/ml/a"])
         .expect(1);
+    // Nor its metadata in the `.meta` pool, which serves every client.
+    let r = c.hsfs(&["create", "-o", "index_pool=.meta", "acme/ml/a"]);
+    assert!(r.code == 1 && r.has("index pool .meta"), "{}", r.out);
+    c.hsfs(&["set", "index_pool=.meta", "acme/ml"]).expect(1);
     c.hsfs(&["create", "nobody/ml/a"]).expect(1);
     c.hsfs(&["create", "acme/ml"]).expect(1);
     // Not an argument create takes, or a kind it makes.

@@ -37,6 +37,7 @@ mod shard_cell;
 pub mod space;
 use shard_cell::ReadKind;
 
+use hyperstor_client::rpc::stage::{Spans, Stage};
 use hyperstor_client::rpc::{CALL_TIMEOUT, Conn, Frame, Link, Transport};
 use hyperstor_client::volume::{
     DELEGATES_ATTR, Holder, LEASE_ATTR, decode_delegates, decode_holder, encode_delegates,
@@ -49,6 +50,7 @@ use hyperstor_engine::{
 };
 use hyperstor_meta::{ClusterMap, NO_DEVICE, PgInfo, ScrubSettings};
 use hyperstor_pki::seal::{Access, Capability};
+use hyperstor_placement::FileChunk;
 use hyperstor_proto::{
     Code, DAMAGED, HeldBlocks, LEASE_EXPIRES, LEASE_LOST, LEASE_RENEWED, LEASE_RETRY, LEASE_RW,
     Looked, Msg, ScrubDetail, Target, VERSION, WATCH_CHANGED, WATCH_QUIESCE, WireKey, WireObject,
@@ -513,6 +515,46 @@ const UDP_KEYED_PONG: [u8; 4] = *b"HSK!";
 const UDP_PLAIN_LEN: usize = 12;
 /// How many addresses served without a certificate a device remembers.
 const UNAUTHENTICATED_KEPT: usize = 256;
+/// How often a device logs handshakes that failed (#519): a peer that
+/// gives up while a reactor is held fails one handshake per connection,
+/// several a minute, and one line a minute says as much.
+const TLS_FAILED_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// One line now and then for something that can happen many times a
+/// second (#519): the first is logged, and then at most one each
+/// `every`, saying how many were left out since.
+struct Quieted {
+    every: std::time::Duration,
+    /// When the last line was logged; None: never.
+    last: Option<std::time::Instant>,
+    /// Left out since then.
+    skipped: u64,
+}
+
+impl Quieted {
+    fn new(every: std::time::Duration) -> Self {
+        Self {
+            every,
+            last: None,
+            skipped: 0,
+        }
+    }
+
+    /// Whether to log this one, and if so how many were left out before
+    /// it.
+    fn note(&mut self, now: std::time::Instant) -> Option<u64> {
+        match self.last {
+            Some(l) if now.saturating_duration_since(l) < self.every => {
+                self.skipped += 1;
+                None
+            }
+            _ => {
+                self.last = Some(now);
+                Some(std::mem::take(&mut self.skipped))
+            }
+        }
+    }
+}
 const UDP_KEYED_LEN: usize = 17 + hyperstor_pki::seal::PING_MAC_LEN;
 
 /// A keyed ping or answer.
@@ -797,6 +839,10 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
                         *st.partitions.borrow_mut() = partitions.map(|p| (node, p));
                         *st.older.borrow_mut() = older.map(|o| (node, o));
                         *st.sealing.borrow_mut() = sealing;
+                        st.tls_follows.set(
+                            tls.as_ref()
+                                .map_or(0, hyperstor_client::process_generation_of),
+                        );
                         *st.tls.borrow_mut() = tls;
                         *st.commit_delays.borrow_mut() = commit_delays;
                         let no_udp = ping_faults.as_ref().is_some_and(|f| f.no_udp(node));
@@ -859,6 +905,11 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
                         if !kv_jobs.off {
                             spawn(st.clone().kv_ranges(kv_jobs));
                         }
+                        // A payload region is registered now, before
+                        // the reactor serves: not by its first session.
+                        if let Ok(a) = l.local_addr() {
+                            hyperstor_client::rpc::verbs::warm(a.ip(), true);
+                        }
                         spawn(st.clone().accept(l));
                         // The same reactor answers on each endpoint (D207),
                         // and its pings there (D210).
@@ -867,6 +918,9 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
                                 && let Ok(u) = l.local_addr().and_then(UdpSocket::bind)
                             {
                                 spawn(st.clone().udp_pings(Rc::new(u), node));
+                            }
+                            if let Ok(a) = l.local_addr() {
+                                hyperstor_client::rpc::verbs::warm(a.ip(), true);
                             }
                             spawn(st.clone().accept(TcpListener::from_std(l)));
                         }
@@ -970,6 +1024,8 @@ struct ShardState {
     /// certificate (D373): how many, and when last. Reported to the map
     /// service ([`ShardState::unauthenticated_report`]).
     unauthenticated: RefCell<HashMap<std::net::IpAddr, (u32, std::time::Instant)>>,
+    /// Handshakes that failed, logged once a minute (#519).
+    tls_failed: RefCell<Quieted>,
     batches: Cell<u64>,
     /// Backfills this primary is running: (pool, pg, target) -> whether a
     /// write or push to the target failed meanwhile (the copy may then be
@@ -1010,6 +1066,12 @@ struct ShardState {
     splitting: RefCell<HashMap<(u32, u32), u64>>,
     /// Writes accepted as primary and not yet answered, per PG.
     pg_inflight: RefCell<HashMap<(u32, u32), u32>>,
+    /// Files' fences as this primary knows them (D483), by the fence's
+    /// key: the PG epoch they were read at, the version, and whether the
+    /// cut is done. Read from the engine at a write's first look, set by
+    /// fences as they take a version, and read again at another epoch:
+    /// what a write checks with no wait before it is queued.
+    fences: RefCell<HashMap<ObjKey, (u64, u64, bool)>>,
     /// The test hook of `NodeConfig::meta_blocked`.
     blocked: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// The test hook of `NodeConfig::no_digests`.
@@ -1065,6 +1127,11 @@ struct ShardState {
     sealing: RefCell<Option<Arc<sealing::Sealing>>>,
     /// The node's data-path identity (`NodeConfig::tls`).
     tls: RefCell<Option<hyperstor_client::rpc::TlsIdentity>>,
+    /// The generation of the process's identity `tls` is, while it
+    /// follows it (`hyperstor_client::reload_process_identity`): a
+    /// renewed certificate is answered and called with from the next
+    /// tick, without a restart. 0: it doesn't follow it.
+    tls_follows: Cell<u64>,
     /// Objects the last scrub of each PG left unresolved, as reported.
     inconsistent: RefCell<HashMap<(u32, u32), u32>>,
     /// PGs this device has peered as primary (I61): the PG epoch, and
@@ -1233,13 +1300,37 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Whether a connection holding `caps` may read, or with `write` change,
-/// the object `key` in a pool that requires capabilities (D371): the
-/// object must be a chunk of a lineage's branch (`heat::volume_of`) that
-/// one of them grants, for writing if it writes, and not expired. Else
+/// The lineage and branch of a dataset's chunk: a volume's
+/// (`heat::volume_of`) or a file's, in the `fs` namespace (D482).
+fn dataset_chunk(key: &WireKey) -> Option<(u128, u32)> {
+    if key.ns == hyperstor_placement::NS_FS
+        && let Some((c, branch)) = hyperstor_placement::FileChunk::parse(&key.name)
+    {
+        return Some((c.lineage, branch));
+    }
+    heat::volume_of(&key.name)
+}
+
+/// Whether a connection holding `caps`, with a certificate of `role` if
+/// it showed one, may read, or with `write` change, the object `key` in a
+/// pool that requires capabilities (D371): a chunk of a lineage's branch
+/// (`heat::volume_of`) that one of them grants, for writing if it
+/// writes, and not expired; or, for the cluster's own services (storage
+/// nodes' key-value jobs, map service members, metadata servers), any
+/// object that is no dataset's chunk, such as their tables (D479). Else
 /// why not.
-fn allowed(caps: &[Capability], key: &WireKey, write: bool, now_unix: u64) -> Result<(), String> {
-    let Some((lineage, branch)) = heat::volume_of(&key.name) else {
+fn allowed(
+    caps: &[Capability],
+    role: Option<hyperstor_pki::Role>,
+    key: &WireKey,
+    write: bool,
+    now_unix: u64,
+) -> Result<(), String> {
+    use hyperstor_pki::Role;
+    let Some((lineage, branch)) = dataset_chunk(key) else {
+        if matches!(role, Some(Role::Node | Role::Meta | Role::Fsmeta)) {
+            return Ok(());
+        }
         return Err("this pool requires capabilities, and the object is no dataset's chunk".into());
     };
     let Some(c) = caps
@@ -1852,6 +1943,7 @@ impl ShardState {
             udp_pings: RefCell::new(HashMap::new()),
             udp_pongs: RefCell::new(HashMap::new()),
             unauthenticated: RefCell::new(HashMap::new()),
+            tls_failed: RefCell::new(Quieted::new(TLS_FAILED_EVERY)),
             batches: Cell::new(0),
             backfills: RefCell::new(HashMap::new()),
             backfill_retry: RefCell::new(HashMap::new()),
@@ -1865,6 +1957,7 @@ impl ShardState {
             unpeered: RefCell::new(HashMap::new()),
             splitting: RefCell::new(HashMap::new()),
             pg_inflight: RefCell::new(HashMap::new()),
+            fences: RefCell::new(HashMap::new()),
             no_digests: Cell::new(false),
             scrubbing: RefCell::new(HashSet::new()),
             scrub_asked: RefCell::new(BTreeMap::new()),
@@ -1886,6 +1979,7 @@ impl ShardState {
             older: RefCell::new(None),
             sealing: RefCell::new(None),
             tls: RefCell::new(None),
+            tls_follows: Cell::new(0),
             watches: RefCell::new(HashMap::new()),
             quiesce: RefCell::new(HashMap::new()),
             peered: RefCell::new(HashMap::new()),
@@ -2608,7 +2702,7 @@ impl ShardState {
     /// certificate (D384), saying so once in the log.
     fn refuse_revoked(&self, s: &TcpStream, p: &hyperstor_client::rpc::tls::Peer) {
         eprintln!(
-            "hyperstord: node {}: {} at {} shows the revoked certificate {}: connection dropped",
+            "hyperstord: device {}: {} at {} shows the revoked certificate {}: connection dropped",
             self.me,
             p.who.uri(),
             s.peer_addr().map_or("?".into(), |a| a.to_string()),
@@ -2616,6 +2710,20 @@ impl ShardState {
         );
         metrics::ShardMetrics::add(&self.metrics.revoked, 1);
         let _ = s.shutdown();
+    }
+
+    /// Takes the process's identity in, if this node follows it and a
+    /// renewal has come since: connections made from then on, answered
+    /// or called, show the new certificate; those open stay as they are.
+    fn follow_identity(&self) {
+        let seen = self.tls_follows.get();
+        if seen == 0 || seen == hyperstor_client::process_identity_generation() {
+            return;
+        }
+        if let Some((id, generation)) = hyperstor_client::process_identity_now() {
+            *self.tls.borrow_mut() = Some(id);
+            self.tls_follows.set(generation);
+        }
     }
 
     /// What this node calls `addr` with (D373): its identity unless the
@@ -2789,7 +2897,7 @@ impl ShardState {
 
     /// Copies the engine's counters into the admin port's gauges, once a
     /// second: `stats()` is constant-time (I37). Once a minute, sizes the
-    /// index cache (D454).
+    /// index cache (D454). Each second, takes a renewed identity in.
     async fn gauges(self: Rc<Self>) {
         use std::sync::atomic::Ordering::Relaxed;
         let block = hyperstor_engine::BLOCK as u64;
@@ -2799,6 +2907,7 @@ impl ShardState {
             if tick.is_multiple_of(60) {
                 self.size_index_cache().await;
             }
+            self.follow_identity();
             {
                 let st = self.shard.get().await.stats();
                 let m = &self.metrics;
@@ -2878,6 +2987,9 @@ impl ShardState {
     }
 
     async fn serve(self: Rc<Self>, s: TcpStream) {
+        // The caller's address, taken now: once it has closed, the
+        // socket no longer knows it (#519).
+        let from = s.peer_addr().map_or("?".into(), |a| a.to_string());
         let s = Rc::new(s);
         // What carries the session's frames (13-protocol.md §13.2): the
         // connection itself. `s` stays the session's connection, for its
@@ -3001,11 +3113,7 @@ impl ShardState {
                     if !refused {
                         refused = true;
                         metrics::ShardMetrics::add(&self.metrics.refused, 1);
-                        eprintln!(
-                            "hyperstord: node {}: {} refused: {why}",
-                            self.me,
-                            s.peer_addr().map_or("?".into(), |a| a.to_string())
-                        );
+                        eprintln!("hyperstord: device {}: {from} refused: {why}", self.me);
                     }
                     reply(&err(Code::Denied, &map, &why), &[]);
                     continue;
@@ -3034,7 +3142,13 @@ impl ShardState {
                     .pools
                     .get(&to.pool)
                     .is_some_and(|p| p.capabilities)
-                && let Err(why) = allowed(&caps, key, write, unix_now())
+                && let Err(why) = allowed(
+                    &caps,
+                    peer.as_ref().map(|p| p.who.role),
+                    key,
+                    write,
+                    unix_now(),
+                )
             {
                 reply(&err(Code::Denied, &self.map(), why), &[]);
                 continue;
@@ -3132,12 +3246,22 @@ impl ShardState {
                         }
                         // The stream is mid-handshake: nothing more can
                         // be read from it as frames.
+                        // A peer that gave up while this reactor was held
+                        // fails one per connection: logged once a minute.
                         Err(e) => {
-                            eprintln!(
-                                "hyperstord: node {}: TLS with {}: {e}",
-                                self.me,
-                                s.peer_addr().map_or("?".into(), |a| a.to_string())
-                            );
+                            let n = self.tls_failed.borrow_mut().note(std::time::Instant::now());
+                            match n {
+                                Some(0) => eprintln!(
+                                    "hyperstord: device {}: TLS with {from}: {e}",
+                                    self.me
+                                ),
+                                Some(n) => eprintln!(
+                                    "hyperstord: device {}: TLS with {from}: {e} \
+                                     ({n} more handshakes failed since the last such line)",
+                                    self.me
+                                ),
+                                None => {}
+                            }
                             let _ = s.shutdown();
                             return;
                         }
@@ -3254,8 +3378,68 @@ impl ShardState {
                         true,
                         payload.len() as u64,
                     );
-                    self.write(h.req, instance, to, key, off, crcs, payload, tx.clone())
-                        .await;
+                    self.write(
+                        h.req,
+                        instance,
+                        to,
+                        key,
+                        off,
+                        crcs,
+                        payload,
+                        None,
+                        tx.clone(),
+                    )
+                    .await;
+                }
+                Msg::FsWrite {
+                    to,
+                    key,
+                    off,
+                    crcs,
+                    version,
+                } => {
+                    metrics::ShardMetrics::add(&self.metrics.writes, 1);
+                    metrics::ShardMetrics::add(&self.metrics.write_bytes, payload.len() as u64);
+                    let file = match (key.ns, FileChunk::parse(&key.name)) {
+                        (hyperstor_placement::NS_FS, Some((c, branch))) => FileWrite {
+                            fence: ObjKey::new(
+                                to.pool,
+                                to.pg,
+                                Namespace::Fs,
+                                c.fence_name(branch),
+                                0,
+                            ),
+                            version,
+                        },
+                        _ => {
+                            reply(&err(Code::Invalid, &self.map(), "not a file chunk"), &[]);
+                            continue;
+                        }
+                    };
+                    self.write(
+                        h.req,
+                        instance,
+                        to,
+                        key,
+                        off,
+                        crcs,
+                        payload,
+                        Some(file),
+                        tx.clone(),
+                    )
+                    .await;
+                }
+                Msg::FsFence {
+                    to,
+                    key,
+                    version,
+                    from,
+                } => {
+                    let (me, tx, req) = (self.clone(), tx.clone(), h.req);
+                    spawn(async move {
+                        let m = me.fs_fence(instance, to, key, version, from).await;
+                        let _ = tx.send(Frame::new(req, &m, &[]));
+                    });
                 }
                 Msg::Repl {
                     to,
@@ -3364,12 +3548,15 @@ impl ShardState {
                     let (pool, pg, vol) = (to.pool, to.pg, heat::volume_of(&key.name));
                     spawn(async move {
                         let arrived = std::time::Instant::now();
-                        let (m, p) = me.read(to, key, off, len).await;
+                        let spans = Spans::begin(len as usize);
+                        let (m, p) = me.read(to, key, off, len, &spans).await;
                         me.heat.request(pool, pg, vol, false, p.len() as u64);
                         me.metrics.read_latency.observe(arrived.elapsed());
                         metrics::ShardMetrics::add(&me.metrics.reads, 1);
                         metrics::ShardMetrics::add(&me.metrics.read_bytes, p.len() as u64);
-                        let _ = tx.send(Frame::owned(req, &m, p));
+                        let f = Frame::shared(req, &m, &p);
+                        read_timed(spans, &m, len, &p);
+                        let _ = tx.send(f);
                     });
                 }
                 // Cut off from the map service (test hook): its messages
@@ -3433,12 +3620,15 @@ impl ShardState {
                     let (pool, pg, vol) = (to.pool, to.pg, heat::volume_of(&key.name));
                     spawn(async move {
                         let arrived = std::time::Instant::now();
-                        let (m, p) = me.read_at(to, key, layers, off, len, true).await;
+                        let spans = Spans::begin(len as usize);
+                        let (m, p) = me.read_at(to, key, layers, off, len, true, &spans).await;
                         me.heat.request(pool, pg, vol, false, p.len() as u64);
                         me.metrics.read_latency.observe(arrived.elapsed());
                         metrics::ShardMetrics::add(&me.metrics.reads, 1);
                         metrics::ShardMetrics::add(&me.metrics.read_bytes, p.len() as u64);
-                        let _ = tx.send(Frame::owned(req, &m, p));
+                        let f = Frame::shared(req, &m, &p);
+                        read_timed(spans, &m, len, &p);
+                        let _ = tx.send(f);
                     });
                 }
                 Msg::Sources {
@@ -3448,7 +3638,9 @@ impl ShardState {
                     off,
                     len,
                 } => {
-                    let (m, p) = self.read_at(to, key, layers, off, len, false).await;
+                    let (m, p) = self
+                        .read_at(to, key, layers, off, len, false, &Spans::off())
+                        .await;
                     reply(&m, &p);
                 }
                 Msg::Versions { to, key } => {
@@ -3536,11 +3728,17 @@ impl ShardState {
                     // queued before it (D190).
                     let (me, tx, req) = (self.clone(), tx.clone(), h.req);
                     spawn(async move {
+                        let spans = Spans::begin(len as usize);
                         let (m, p) = match layers {
-                            Some(l) => me.read_at_as(to, key, l, off, len, true, false).await,
-                            None => me.read_as(to, key, off, len, false).await,
+                            Some(l) => {
+                                me.read_at_as(to, key, l, off, len, true, false, &spans)
+                                    .await
+                            }
+                            None => me.read_as(to, key, off, len, false, &spans).await,
                         };
-                        let _ = tx.send(Frame::owned(req, &m, p));
+                        let f = Frame::shared(req, &m, &p);
+                        read_timed(spans, &m, len, &p);
+                        let _ = tx.send(f);
                     });
                 }
                 Msg::Fetch { to, key } => {
@@ -3613,9 +3811,13 @@ impl ShardState {
         off: u64,
         crcs: Vec<u32>,
         data: IoBuf,
+        file: Option<FileWrite>,
         tx: Sender<Frame>,
     ) {
         let arrived = std::time::Instant::now();
+        // A large write is timed stage by stage, where stages are
+        // ([`Spans`]).
+        let spans = Spans::begin(data.len());
         // Every write is answered once: an error is counted here, success
         // is timed where it's answered.
         let counts = self.metrics.clone();
@@ -3629,9 +3831,14 @@ impl ShardState {
             Ok(p) => p,
             Err(m) => return send(m),
         };
+        if let Some(f) = &file {
+            self.know_fence(&f.fence, to.pg_epoch).await;
+        }
+        spans.mark();
         if verify_crcs(&data, &crcs).is_err() {
             return send(err(Code::Checksum, &self.map(), "payload checksum"));
         }
+        spans.lap(Stage::NodeWriteVerify);
         let Ok(okey) = engine_key(&to, &key) else {
             return send(err(Code::Invalid, &self.map(), "bad namespace"));
         };
@@ -3653,6 +3860,43 @@ impl ShardState {
         // write could be overwritten by the copy fetched. Rare; retried.
         if !self.exec_locks.borrow().is_empty() && self.exec_locks.borrow().contains(&okey) {
             return send(err(Code::Unavailable, &self.map(), "object being repaired"));
+        }
+        // A file's write against its fence, with no wait from here to its
+        // queueing: a fence sets its newer version once every queued
+        // commit is done, so a write that passed the older one is in the
+        // engine before the fence cuts, and every later one is refused
+        // (D483).
+        if let Some(f) = file {
+            let known = self
+                .fences
+                .borrow()
+                .get(&f.fence)
+                .filter(|e| e.0 == to.pg_epoch)
+                .map(|e| (e.1, e.2));
+            let Some((fenced_at, done)) = known else {
+                return send(err(
+                    Code::Unavailable,
+                    &self.map(),
+                    "the file's fence is being read",
+                ));
+            };
+            if fenced_at > f.version {
+                return send(err(
+                    Code::Truncated,
+                    &self.map(),
+                    format!(
+                        "data version {} is older than the file's fence, {fenced_at}",
+                        f.version
+                    ),
+                ));
+            }
+            if fenced_at == f.version && !done {
+                return send(err(
+                    Code::Unavailable,
+                    &self.map(),
+                    "the file's fence is cutting",
+                ));
+            }
         }
         // Counted until answered, so a fence waits for it.
         *self
@@ -3691,6 +3935,7 @@ impl ShardState {
                 (*d, c.start_shared(&repl, &data))
             })
             .collect();
+        spans.mark();
         let local = self.enqueue(OpList {
             key: okey,
             ops: vec![Op::Write {
@@ -3715,12 +3960,26 @@ impl ShardState {
         let me2 = self.clone();
         spawn(async move {
             let r = local.await;
+            spans.lap(Stage::NodeWriteCommit);
             let m = me2.metrics.clone();
             let failed = me2.await_replicas(to, remote, deadline).await;
+            spans.lap(Stage::NodeWriteReplicas);
             let m2 = me2.clone();
             let _inflight = InflightGuard(me2, (to.pool, to.pg));
             let ok = r.is_ok() && failed.is_none();
             let failed_dev = m2.failed.get();
+            if ok {
+                // Counted before the answer goes: whoever gets it finds
+                // its stages counted.
+                spans.end(
+                    Stage::NodeWrite,
+                    &[
+                        Stage::NodeWriteVerify,
+                        Stage::NodeWriteCommit,
+                        Stage::NodeWriteReplicas,
+                    ],
+                );
+            }
             send(match (r, failed) {
                 (Ok(c), None) => Msg::WriteOk {
                     revision: c.revision,
@@ -3994,6 +4253,168 @@ impl ShardState {
         });
     }
 
+    /// A file's fence as its PG's primary (D483): takes `version` unless
+    /// the fence has a newer one (or has cut at this one), then drops the
+    /// file's chunks in the PG past byte `from` (cuts the one holding it),
+    /// and marks the cut done.
+    /// The answer: `ExecOk`, or why not; any step may be retried.
+    async fn fs_fence(
+        self: &Rc<Self>,
+        instance: u64,
+        to: Target,
+        key: WireKey,
+        version: u64,
+        from: u64,
+    ) -> Msg {
+        let Some((fence, branch)) = (key.ns == hyperstor_placement::NS_FS)
+            .then(|| FileChunk::parse_fence(&key.name))
+            .flatten()
+        else {
+            return err(Code::Invalid, &self.map(), "not a file's fence");
+        };
+        let answered = Cell::new(false);
+        let took = self
+            .decide_and_apply(instance, to, key.clone(), |me, okey| {
+                let (at, done) = fence_state(&me.shard.borrow(), okey);
+                if at > version || (at == version && done) {
+                    me.set_fence(okey, to.pg_epoch, at, done);
+                    answered.set(true);
+                    return Ok(Vec::new());
+                }
+                // Writes refused from now: those that passed are queued.
+                me.set_fence(okey, to.pg_epoch, version, false);
+                Ok(vec![
+                    WireOp::Touch,
+                    WireOp::SetAttr(FENCE_VERSION.to_vec(), version.to_be_bytes().to_vec()),
+                    WireOp::SetAttr(FENCE_DONE.to_vec(), vec![0]),
+                ])
+            })
+            .await
+            .await;
+        if let Err(m) = took {
+            return m;
+        }
+        if answered.get() {
+            return Msg::ExecOk;
+        }
+        // Every write that passed the older version was committed before
+        // the version was taken (`decide_and_apply` decides once the queue
+        // is empty, with no wait before the version is set): the chunks
+        // they made are listed, and every copy applies the cut after them.
+        let mut prefix = fence.lineage.to_be_bytes().to_vec();
+        prefix.extend_from_slice(&fence.inode.to_be_bytes());
+        let mut past = prefix.clone();
+        past.extend_from_slice(&[0xff; 32]);
+        let keys = self.shard.get().await.list(
+            &ObjKey::new(to.pool, to.pg, Namespace::Fs, prefix, 0),
+            &ObjKey::new(to.pool, to.pg, Namespace::Fs, past, 0),
+        );
+        let size = 1u64 << fence.shift;
+        for k in keys {
+            let Some((c, b)) = FileChunk::parse(&k.name) else {
+                continue;
+            };
+            let start = c.chunk.saturating_mul(size);
+            if b != branch || start.saturating_add(size) <= from {
+                continue;
+            }
+            let wk = WireKey {
+                ns: hyperstor_placement::NS_FS,
+                name: k.name.clone(),
+                version: k.version,
+            };
+            // The chunk holding the cut keeps what is before it: its
+            // blocks past it unmapped, and the block holding it, which a
+            // truncate keeps whole, written again with zeros from the cut.
+            let at = from.saturating_sub(start);
+            let decide = async |me: &Self, okey: &ObjKey| -> Result<Vec<WireOp>, Msg> {
+                let Some(size) = me.shard.borrow().stat(okey).map(|s| s.size) else {
+                    return Ok(Vec::new());
+                };
+                if start >= from {
+                    return Ok(vec![WireOp::Delete]);
+                }
+                if size <= at {
+                    return Ok(Vec::new());
+                }
+                let mut effects = vec![WireOp::Truncate(at)];
+                let block = at / FS_BLOCK * FS_BLOCK;
+                if at != block {
+                    let mut kept = match me
+                        .device_read(ReadKind::Background, |sh| {
+                            sh.read_begin(okey, block, FS_BLOCK)
+                        })
+                        .await
+                    {
+                        Ok(b) => b.to_vec(),
+                        Err(EngineError::NotFound) => vec![0; FS_BLOCK as usize],
+                        Err(e) => return Err(err(Code::Io, &me.map(), e.to_string())),
+                    };
+                    kept[(at - block) as usize..].fill(0);
+                    effects.push(WireOp::Write {
+                        off: block,
+                        data: kept,
+                    });
+                }
+                Ok(effects)
+            };
+            let cut = self
+                .decide_and_apply_with(instance, to, wk, decide)
+                .await
+                .await;
+            if let Err(m) = cut {
+                return m;
+            }
+        }
+        let done = self
+            .decide_and_apply(instance, to, key.clone(), |me, okey| {
+                Ok(if fence_state(&me.shard.borrow(), okey).0 == version {
+                    vec![WireOp::SetAttr(FENCE_DONE.to_vec(), vec![1])]
+                } else {
+                    Vec::new()
+                })
+            })
+            .await
+            .await;
+        match done {
+            Ok(()) => {
+                if let Ok(okey) = engine_key(&to, &key) {
+                    let now = self
+                        .fences
+                        .borrow()
+                        .get(&okey)
+                        .is_some_and(|e| e.0 == to.pg_epoch && e.1 == version);
+                    if now {
+                        self.set_fence(&okey, to.pg_epoch, version, true);
+                    }
+                }
+                Msg::ExecOk
+            }
+            Err(m) => m,
+        }
+    }
+
+    /// Reads fence `key` from the engine into `fences` unless it is known
+    /// at PG epoch `epoch` (D483).
+    async fn know_fence(&self, key: &ObjKey, epoch: u64) {
+        if self.fences.borrow().get(key).is_some_and(|e| e.0 == epoch) {
+            return;
+        }
+        let (version, done) = fence_state(&*self.shard.get().await, key);
+        // A fence that took a version meanwhile knows better.
+        if !self.fences.borrow().get(key).is_some_and(|e| e.0 == epoch) {
+            self.set_fence(key, epoch, version, done);
+        }
+    }
+
+    fn set_fence(&self, key: &ObjKey, epoch: u64, version: u64, done: bool) {
+        let mut f = self.fences.borrow_mut();
+        if f.len() >= FENCES_KEPT && !f.contains_key(key) {
+            f.clear();
+        }
+        f.insert(key.clone(), (epoch, version, done));
+    }
+
     /// Changes one object as its primary (06-metadata.md §4.2): holding the
     /// key, once every queued commit is done, `decide` looks at the object
     /// as it is and returns the effects to apply (or the answer, if
@@ -4210,7 +4631,9 @@ impl ShardState {
     }
 
     /// A read of a volume chunk at an epoch, through its versions and its
-    /// clone parents (D101).
+    /// clone parents (D101). As [`Self::read`], what was read is the
+    /// engine's buffer as it is.
+    #[allow(clippy::too_many_arguments)]
     async fn read_at(
         &self,
         to: Target,
@@ -4219,8 +4642,10 @@ impl ShardState {
         off: u64,
         len: u64,
         data: bool,
-    ) -> (Msg, Vec<u8>) {
-        self.read_at_as(to, key, layers, off, len, data, true).await
+        spans: &Spans,
+    ) -> (Msg, IoBuf) {
+        self.read_at_as(to, key, layers, off, len, data, true, spans)
+            .await
     }
 
     /// [`Self::read_at`] by the primary, or by a member for the primary
@@ -4235,17 +4660,21 @@ impl ShardState {
         len: u64,
         data: bool,
         primary: bool,
-    ) -> (Msg, Vec<u8>) {
+        spans: &Spans,
+    ) -> (Msg, IoBuf) {
         if let Err(m) = self.read_len(len) {
-            return (m, Vec::new());
+            return (m, IoBuf::default());
         }
         let pg = match self.read_check(&to, primary).await {
             Ok(p) => p,
-            Err(m) => return (m, Vec::new()),
+            Err(m) => return (m, IoBuf::default()),
         };
         self.shard.idle().await;
         let Ok(keyed) = self.layer_keys(&to, &key, &layers) else {
-            return (err(Code::Invalid, &self.map(), "bad namespace"), Vec::new());
+            return (
+                err(Code::Invalid, &self.map(), "bad namespace"),
+                IoBuf::default(),
+            );
         };
         let keys: Vec<ObjKey> = keyed.iter().map(|(k, _)| k.clone()).collect();
         // Where each block comes from, for the client's cache (D102).
@@ -4263,21 +4692,29 @@ impl ShardState {
                     crcs: Vec::new(),
                     sources,
                 },
-                Vec::new(),
+                IoBuf::default(),
             );
         }
         let r = self
-            .device_read(ReadKind::Client, |sh| {
-                sh.read_layered_begin(&keys, off, len)
+            .device_read_crcs(ReadKind::Client, spans, |sh| {
+                sh.read_layered_payload_begin(&keys, off, len)
             })
             .await;
-        let data = match r {
-            Ok(b) => b.to_vec(),
-            Err(EngineError::NotFound) => vec![0; len as usize],
+        let (data, crcs) = match r {
+            // The engine's buffer as it is, and the CRCs its blocks were
+            // checked against, each one its layer's.
+            Ok((b, crcs)) => (IoBuf::from(b), crcs),
+            // No layer exists: reads as zeros.
+            Err(EngineError::NotFound) => {
+                let zeros = vec![0; len as usize];
+                let crcs = block_crcs(&zeros);
+                spans.lap(Stage::NodeFinish);
+                (zeros.into(), crcs)
+            }
             Err(EngineError::Checksum { lblock }) => {
                 return (
                     err(Code::Checksum, &self.map(), format!("block {lblock}")),
-                    Vec::new(),
+                    IoBuf::default(),
                 );
             }
             Err(e) if primary && timed_out(&e) => {
@@ -4288,22 +4725,20 @@ impl ShardState {
                     off,
                     len,
                 };
-                return self.read_elsewhere(&pg, m, &e).await;
+                // A member's read answers: it counts its own stages, this
+                // read none.
+                spans.abandon();
+                let (m, p) = self.read_elsewhere(&pg, m, &e).await;
+                return (m, p.into());
             }
             Err(e) => {
                 if matches!(e, EngineError::Io(_) | EngineError::Poisoned) && !timed_out(&e) {
                     self.failed.set(true);
                 }
-                return (err(Code::Io, &self.map(), e.to_string()), Vec::new());
+                return (err(Code::Io, &self.map(), e.to_string()), IoBuf::default());
             }
         };
-        (
-            Msg::ReadAtOk {
-                crcs: block_crcs(&data),
-                sources,
-            },
-            data,
-        )
+        (Msg::ReadAtOk { crcs, sources }, data)
     }
 
     /// Deletes the versions of `key`'s name with epochs from `from` to
@@ -5470,18 +5905,23 @@ impl ShardState {
         data: IoBuf,
         tx: Sender<Frame>,
     ) {
+        // Timed stage by stage as a client's write is ([`Self::write`]).
+        let spans = Spans::begin(data.len());
         let send = move |m: Msg| {
             let _ = tx.send(Frame::new(req, &m, &[]));
         };
         if let Err(m) = self.check(&to, false).await {
             return send(m);
         }
+        spans.mark();
         if verify_crcs(&data, &crcs).is_err() {
             return send(err(Code::Checksum, &self.map(), "payload checksum"));
         }
+        spans.lap(Stage::NodeReplVerify);
         let Ok(okey) = engine_key(&to, &key) else {
             return send(err(Code::Invalid, &self.map(), "bad namespace"));
         };
+        spans.mark();
         let local = self.enqueue(OpList {
             key: okey,
             ops: vec![Op::Write {
@@ -5491,7 +5931,15 @@ impl ShardState {
             }],
         });
         spawn(async move {
-            send(match local.await {
+            let r = local.await;
+            spans.lap(Stage::NodeReplCommit);
+            if r.is_ok() {
+                spans.end(
+                    Stage::NodeRepl,
+                    &[Stage::NodeReplVerify, Stage::NodeReplCommit],
+                );
+            }
+            send(match r {
                 Ok(c) => Msg::ReplOk {
                     revision: c.revision,
                 },
@@ -8251,8 +8699,18 @@ impl ShardState {
         (Msg::FetchPartOk { found: true, next }, encode_object(&obj))
     }
 
-    async fn read(&self, to: Target, key: WireKey, off: u64, len: u64) -> (Msg, Vec<u8>) {
-        self.read_as(to, key, off, len, true).await
+    /// What was read is the engine's buffer as it is: the frame that
+    /// answers shares it. `spans` adds up the read's stages
+    /// ([`read_timed`]).
+    async fn read(
+        &self,
+        to: Target,
+        key: WireKey,
+        off: u64,
+        len: u64,
+        spans: &Spans,
+    ) -> (Msg, IoBuf) {
+        self.read_as(to, key, off, len, true, spans).await
     }
 
     /// [`Self::read`] by the primary, or by a member for the primary
@@ -8264,19 +8722,25 @@ impl ShardState {
         off: u64,
         len: u64,
         primary: bool,
-    ) -> (Msg, Vec<u8>) {
+        spans: &Spans,
+    ) -> (Msg, IoBuf) {
         if let Err(m) = self.read_len(len) {
-            return (m, Vec::new());
+            return (m, IoBuf::default());
         }
         let pg = match self.read_check(&to, primary).await {
             Ok(p) => p,
-            Err(m) => return (m, Vec::new()),
+            Err(m) => return (m, IoBuf::default()),
         };
         let Ok(okey) = engine_key(&to, &key) else {
-            return (err(Code::Invalid, &self.map(), "bad namespace"), Vec::new());
+            return (
+                err(Code::Invalid, &self.map(), "bad namespace"),
+                IoBuf::default(),
+            );
         };
         let mut r = self
-            .device_read(ReadKind::Client, |sh| sh.read_begin(&okey, off, len))
+            .device_read_crcs(ReadKind::Client, spans, |sh| {
+                sh.read_payload_begin(&okey, off, len)
+            })
             .await;
         // A block that fails its checksum (09-replication.md §8.2): this copy
         // is replaced by a member's, and the read served from it.
@@ -8293,15 +8757,21 @@ impl ShardState {
                     .repair_own(to, &okey, m, "read: a block failed its checksum")
                     .await
                 {
+                    // The repair is in the whole, not in the read's parts.
+                    spans.mark();
                     r = self
-                        .device_read(ReadKind::Client, |sh| sh.read_begin(&okey, off, len))
+                        .device_read_crcs(ReadKind::Client, spans, |sh| {
+                            sh.read_payload_begin(&okey, off, len)
+                        })
                         .await;
                     break;
                 }
             }
         }
-        let data = match r {
-            Ok(b) => b.to_vec(),
+        let (data, crcs) = match r {
+            // The engine's buffer as it is, and the CRCs its blocks were
+            // checked against.
+            Ok((b, crcs)) => (IoBuf::from(b), crcs),
             // A cache pool's miss is a miss: the caller recomputes (D45).
             Err(EngineError::NotFound)
                 if self.map().pools.get(&to.pool).map(|p| p.kind)
@@ -8309,15 +8779,20 @@ impl ShardState {
             {
                 return (
                     err(Code::NotFound, &self.map(), "not in the cache"),
-                    Vec::new(),
+                    IoBuf::default(),
                 );
             }
             // Never written: reads as zeros.
-            Err(EngineError::NotFound) => vec![0; len as usize],
+            Err(EngineError::NotFound) => {
+                let zeros = vec![0; len as usize];
+                let crcs = block_crcs(&zeros);
+                spans.lap(Stage::NodeFinish);
+                (zeros.into(), crcs)
+            }
             Err(EngineError::Checksum { lblock }) => {
                 return (
                     err(Code::Checksum, &self.map(), format!("block {lblock}")),
-                    Vec::new(),
+                    IoBuf::default(),
                 );
             }
             Err(e) if primary && timed_out(&e) => {
@@ -8328,21 +8803,20 @@ impl ShardState {
                     off,
                     len,
                 };
-                return self.read_elsewhere(&pg, m, &e).await;
+                // A member's read answers: it counts its own stages, this
+                // read none.
+                spans.abandon();
+                let (m, p) = self.read_elsewhere(&pg, m, &e).await;
+                return (m, p.into());
             }
             Err(e) => {
                 if matches!(e, EngineError::Io(_) | EngineError::Poisoned) && !timed_out(&e) {
                     self.failed.set(true);
                 }
-                return (err(Code::Io, &self.map(), e.to_string()), Vec::new());
+                return (err(Code::Io, &self.map(), e.to_string()), IoBuf::default());
             }
         };
-        (
-            Msg::ReadOk {
-                crcs: block_crcs(&data),
-            },
-            data,
-        )
+        (Msg::ReadOk { crcs }, data)
     }
 
     /// A read's answer carries its data in one frame, so a read is at
@@ -8431,8 +8905,37 @@ impl ShardState {
     async fn device_read(
         &self,
         kind: ReadKind,
-        mut plan: impl FnMut(&mut hyperstor_engine::Shard) -> Result<ReadPlan, EngineError>,
+        plan: impl FnMut(&mut hyperstor_engine::Shard) -> Result<ReadPlan, EngineError>,
     ) -> Result<AlignedBuf, EngineError> {
+        self.device_read_as(kind, &Spans::off(), plan, ReadPlan::finish)
+            .await
+    }
+
+    /// [`Self::device_read`], with the CRC of each block of what was read
+    /// ([`ReadPlan::finish_crcs`]): a client's read, whose stages `spans`
+    /// adds up. Its plans are made into payload buffers
+    /// (`read_payload_begin`), as what is read goes to the wire as it is.
+    async fn device_read_crcs(
+        &self,
+        kind: ReadKind,
+        spans: &Spans,
+        plan: impl FnMut(&mut hyperstor_engine::Shard) -> Result<ReadPlan, EngineError>,
+    ) -> Result<(AlignedBuf, Vec<u32>), EngineError> {
+        self.device_read_as(kind, spans, plan, ReadPlan::finish_crcs)
+            .await
+    }
+
+    /// [`Self::device_read`], with `finish` making the result of the plan
+    /// and the buffer its reads landed in. `spans` gets the read's
+    /// stages as far as it comes: everything up to the plan, the
+    /// device's reads if there are any, and `finish`.
+    async fn device_read_as<T>(
+        &self,
+        kind: ReadKind,
+        spans: &Spans,
+        mut plan: impl FnMut(&mut hyperstor_engine::Shard) -> Result<ReadPlan, EngineError>,
+        finish: impl FnOnce(ReadPlan, AlignedBuf) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
         let _slot = self.shard.read_slot(kind).await;
         // Planned without index reads (D462, #571 R3): the pages a plan
         // misses are read through the ring and it is planned again; a
@@ -8452,8 +8955,8 @@ impl ShardState {
                 }
             }
         }
-        let mut plan = match planned {
-            Some(p) => p?,
+        let plan = match planned {
+            Some(p) => p,
             None => {
                 let mut sh = self.shard.get_mut().await;
                 let before = sh.index_reads();
@@ -8463,12 +8966,18 @@ impl ShardState {
                     ReadKind::Background => IndexPath::Background,
                 };
                 self.index_note(path, before, sh.index_reads());
-                plan?
+                plan
             }
         };
+        spans.lap(Stage::NodePlan);
+        let mut plan = plan?;
         let buf = plan.take_buf();
         if plan.ios().is_empty() {
-            return plan.finish(buf);
+            // Holes and blocks still in memory: nothing is read from
+            // the device.
+            let done = finish(plan, buf);
+            spans.lap(Stage::NodeFinish);
+            return done;
         }
         let ios = plan.ios().to_vec();
         let delay = self
@@ -8501,6 +9010,7 @@ impl ShardState {
         self.heat.begin();
         let began = std::time::Instant::now();
         let r = hyperstor_reactor::time::timeout(limit, io).await;
+        spans.lap(Stage::NodeDevice);
         self.heat.end(
             hyperstor_proto::perf::Service::READ,
             began.elapsed(),
@@ -8511,7 +9021,9 @@ impl ShardState {
         match r {
             Ok(r) => {
                 self.read_timeouts.set(0);
-                plan.finish(r?)
+                let done = finish(plan, r?);
+                spans.lap(Stage::NodeFinish);
+                done
             }
             Err(_) => {
                 metrics::ShardMetrics::add(&self.metrics.read_timeouts, 1);
@@ -8587,8 +9099,54 @@ fn timed_out(e: &EngineError) -> bool {
     matches!(e, EngineError::Io(io) if io.kind() == std::io::ErrorKind::TimedOut)
 }
 
+/// A client's read is answered: its stages are counted together if the
+/// answer is a read's and carries what was asked for ([`Spans`]); a read
+/// that failed counts nothing, nor one a member answered
+/// ([`Spans::abandon`]).
+fn read_timed(spans: Spans, m: &Msg, len: u64, payload: &IoBuf) {
+    if matches!(m, Msg::ReadOk { .. } | Msg::ReadAtOk { .. }) && payload.len() as u64 == len {
+        spans.end(
+            Stage::NodeRead,
+            &[Stage::NodePlan, Stage::NodeDevice, Stage::NodeFinish],
+        );
+    }
+}
+
 /// Decrements a PG's count of unanswered writes when dropped.
 struct InflightGuard(Rc<ShardState>, (u32, u32));
+
+/// A file fence's data version and whether its cut is done (D483): an
+/// absent fence is version 0, done.
+fn fence_state(sh: &hyperstor_engine::Shard, key: &ObjKey) -> (u64, bool) {
+    let Some(a) = sh.attrs(key) else {
+        return (0, true);
+    };
+    let version = a
+        .get(FENCE_VERSION)
+        .and_then(|v| v.as_slice().try_into().ok())
+        .map_or(0, u64::from_be_bytes);
+    let done = a.get(FENCE_DONE).is_none_or(|d| d.first() == Some(&1));
+    (version, done)
+}
+
+/// A fence's attributes: its data version (8 bytes, big-endian), and 1
+/// once its cut is done, 0 while it cuts.
+const FENCE_VERSION: &[u8] = b"v";
+
+/// The most fences a primary keeps in memory: past it, it forgets them
+/// all and reads each again at its next write.
+const FENCES_KEPT: usize = 1 << 16;
+
+/// A block, as file chunks are written and cut (D365).
+const FS_BLOCK: u64 = hyperstor_engine::BLOCK as u64;
+const FENCE_DONE: &[u8] = b"done";
+
+/// The data version a file chunk's write is made under, checked against
+/// its fence (D483): the fence's key and the version.
+struct FileWrite {
+    fence: ObjKey,
+    version: u64,
+}
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
@@ -8769,7 +9327,90 @@ async fn push_all(conn: &Conn, parts: Vec<(Msg, Vec<u8>)>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_handshakes_are_logged_once_a_minute() {
+        use std::time::{Duration, Instant};
+        let mut q = super::Quieted::new(Duration::from_secs(60));
+        let t = Instant::now();
+        assert_eq!(q.note(t), Some(0), "the first is logged");
+        for i in 1..=5 {
+            assert_eq!(q.note(t + Duration::from_secs(i)), None);
+        }
+        assert_eq!(
+            q.note(t + Duration::from_secs(60)),
+            Some(5),
+            "a minute on, one line says how many were left out"
+        );
+        assert_eq!(q.note(t + Duration::from_secs(61)), None);
+        assert_eq!(q.note(t + Duration::from_secs(200)), Some(1));
+        assert_eq!(q.note(t + Duration::from_secs(400)), Some(0));
+    }
+
     use super::{Verdict, verdict};
+
+    /// In a pool that requires capabilities, the cluster's own services
+    /// reach objects that are no dataset's chunk, as their tables, and
+    /// nothing gets a chunk without its capability (D371, D479).
+    #[test]
+    fn services_reach_their_tables_and_chunks_need_capabilities() {
+        use super::{Access, Capability, allowed};
+        use hyperstor_pki::Role;
+        use hyperstor_proto::WireKey;
+        let key = |name: Vec<u8>| WireKey {
+            ns: 0,
+            name,
+            version: 0,
+        };
+        let chunk = key([7u128.to_be_bytes().as_slice(), &[0; 8]].concat());
+        let table = key(b"kv/3/range/1".to_vec());
+        let cap = Capability {
+            tenant: 0,
+            lineage: 7,
+            branch: 0,
+            access: Access::ReadWrite,
+            instance: 1,
+            host: "h1".into(),
+            expires_unix: 100,
+        };
+        let held = std::slice::from_ref(&cap);
+        for role in [Role::Node, Role::Meta, Role::Fsmeta] {
+            assert_eq!(allowed(&[], Some(role), &table, true, 50), Ok(()));
+            // A chunk is no service's by its role.
+            assert!(allowed(&[], Some(role), &chunk, false, 50).is_err());
+        }
+        // A file's chunk is its lineage's (D482).
+        let file = WireKey {
+            ns: hyperstor_placement::NS_FS,
+            name: hyperstor_placement::FileChunk {
+                lineage: 7,
+                inode: 3,
+                chunk: 9,
+                stripe: 16,
+                shift: 22,
+            }
+            .name(0),
+            version: 0,
+        };
+        let other = WireKey {
+            name: hyperstor_placement::FileChunk {
+                lineage: 8,
+                inode: 3,
+                chunk: 9,
+                stripe: 16,
+                shift: 22,
+            }
+            .name(0),
+            ..file.clone()
+        };
+        for role in [None, Some(Role::Host), Some(Role::S3), Some(Role::Admin)] {
+            assert_eq!(allowed(held, role, &file, true, 50), Ok(()));
+            assert!(allowed(held, role, &other, false, 50).is_err());
+            assert!(allowed(&[], role, &table, false, 50).is_err());
+            assert!(allowed(held, role, &table, false, 50).is_err());
+            assert_eq!(allowed(held, role, &chunk, true, 50), Ok(()));
+            assert!(allowed(held, role, &chunk, false, 100).is_err());
+        }
+    }
 
     /// A failed backfill waits longer each time, up to half a minute, and
     /// a device answers a few index questions at once (I531).

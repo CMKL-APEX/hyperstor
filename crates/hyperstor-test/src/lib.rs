@@ -29,7 +29,7 @@ use std::process::{Child, Command, Output};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
-pub const BINARIES: [&str; 7] = [
+pub const BINARIES: [&str; 8] = [
     "hyperstor-install",
     "hyperstor-meta",
     "hyperstord",
@@ -37,6 +37,7 @@ pub const BINARIES: [&str; 7] = [
     "hyperstor-mgmt",
     "hyperstor-authd",
     "hyperstor-s3",
+    "hyperstor-fsmeta",
 ];
 
 /// The workspace root.
@@ -354,6 +355,17 @@ fn run_ctl(mut c: Command, args: &[&str]) -> Run {
         began.elapsed().as_millis()
     );
     r
+}
+
+/// How long [`Cluster::ctl_again`] asks a change again while the map
+/// service answers that it isn't published yet.
+const NOT_PUBLISHED_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether `hsctl` ended with the map service's `not_published`: no
+/// steady commit yet (a loaded host), and the change may still commit a
+/// moment later.
+fn not_published(r: &Run) -> bool {
+    r.code == 3 && r.out.contains("(not_published)")
 }
 
 /// Hard-links the built binaries into `root/usr/local/bin`, so an install
@@ -1215,6 +1227,22 @@ impl Cluster {
         run_ctl(c, args)
     }
 
+    /// `hsctl` as the administrator, for a change that ends the same when
+    /// asked twice (a setting, not a create): asked again every 500 ms for
+    /// up to 30 s while the map service answers `not_published`, as the
+    /// installer asks `AddDevice` again (#528, #562). Plain [`Cluster::ctl`]
+    /// for creates: once the first try commits, a second is refused.
+    pub fn ctl_again(&self, args: &[&str]) -> Run {
+        let began = std::time::Instant::now();
+        loop {
+            let r = self.ctl(args);
+            if !not_published(&r) || began.elapsed() >= NOT_PUBLISHED_FOR {
+                return r;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+
     pub fn ctl_via(&self, via: Via, args: &[&str]) -> Run {
         let mut c = Command::new(self.bin.join("hsctl"));
         match via {
@@ -1380,5 +1408,31 @@ mod tests {
             .join(a.to_string());
         let f = std::fs::OpenOptions::new().write(true).open(lock).unwrap();
         assert!(f.try_lock().is_err(), "held by this process");
+    }
+}
+
+#[cfg(test)]
+mod not_published_tests {
+    use super::*;
+
+    fn run(code: i32, out: &str) -> Run {
+        Run {
+            code,
+            out: out.into(),
+            what: String::new(),
+        }
+    }
+
+    /// Only `not_published` is asked again (#562): other refusals and
+    /// successes are kept as they are.
+    #[test]
+    fn only_not_published_is_asked_again() {
+        let text = "hsctl: <loopback API>: the change isn't published yet (map epoch 9): \
+                    the map service can't commit; it is published if this member keeps \
+                    the lead (not_published)";
+        assert!(not_published(&run(3, text)));
+        assert!(!not_published(&run(0, "ok")));
+        assert!(!not_published(&run(3, "hsctl: refused (invalid)")));
+        assert!(!not_published(&run(2, text)));
     }
 }
