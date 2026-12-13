@@ -1528,8 +1528,11 @@ tests = [
 
 [[milestone.item]]
 what = "hsfs H2d, part 3: sizes committed after F5's time limit, and the page cache kept across opens while the data version is unchanged (keep_cache)"
-spec = ["00-filesystem.md F5", "00-filesystem.md F10"]
-status = "planned"
+spec = ["00-filesystem.md F5", "00-filesystem.md F6", "00-filesystem.md F10", "I573"]
+status = "done"
+tests = [
+    "cluster::hsfs_fuse_commits_in_time_and_keeps_caches_while_unchanged",
+]
 
 [[milestone]]
 id = "HS15"

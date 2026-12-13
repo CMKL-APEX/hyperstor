@@ -90,6 +90,24 @@ pub mod fattr {
 pub const GETATTR_FH: u32 = 1;
 /// `fuse_open_out.open_flags`: keep the page cache from an earlier open.
 pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;
+/// `fuse_notify_code`: `FUSE_NOTIFY_INVAL_INODE`.
+pub const NOTIFY_INVAL_INODE: i32 = 2;
+
+/// A notification that the kernel's attributes of `ino` are stale
+/// (`fuse_notify_inval_inode_out` with offset -1: its pages are left
+/// alone). Written to `/dev/fuse` unasked: `unique` 0, the code in
+/// `error`.
+pub fn inval_attr(ino: u64) -> Vec<u8> {
+    let mut w = Writer::default();
+    OutHeader {
+        len: (OUT_HEADER + 24) as u32,
+        error: NOTIFY_INVAL_INODE,
+        unique: 0,
+    }
+    .encode(&mut w);
+    w.u64(ino).u64(-1i64 as u64).u64(0);
+    w.0
+}
 /// `fuse_rename2_in.flags`.
 pub const RENAME_NOREPLACE: u32 = 1 << 0;
 pub const RENAME_EXCHANGE: u32 = 1 << 1;

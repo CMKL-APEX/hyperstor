@@ -238,6 +238,19 @@ turns FUSE over io_uring on at once and at every boot (D484), and the
 helper turns it on when it is off. `hsfs mount NAME PATH` finds the id
 by name through the cluster API and runs the helper.
 
+**Commits in time and caches kept (H2d, I573).** An open's writes are
+committed at most 5 s after the first one not yet committed, while the
+file stays open (F5), besides at `flush`, `fsync` and close. A commit
+keeps pending any writes made while it was on its way. An open keeps
+the kernel's page cache of its file (`keep_cache`, F10) when the file's
+data version, size, mtime and ctime are those of this mount's last open
+of it. Writes don't move the data version, only truncates do, but every
+commit moves the ctime, so an unchanged ctime means no host committed
+since. Otherwise the cache is dropped, and the kernel is first told its
+attributes of the file are stale (`FUSE_NOTIFY_INVAL_INODE`), so an
+`fstat` right after the open sees what was closed elsewhere (F6). A
+`forget` ends what the mount remembers of an inode.
+
 **Capabilities and installation (I567).** A metadata server fetches
 the sealing keys from the cluster API with its `fsmeta` certificate,
 as storage nodes do (D370), and seals each mount a capability for its

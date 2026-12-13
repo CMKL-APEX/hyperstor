@@ -14,6 +14,15 @@
 //! doesn't shrink the kernel's file, and a read through one open sees
 //! another's writes. A truncate commits their writes first: it keeps only
 //! what the committed size covers (D483).
+//!
+//! An open's writes are committed at its `flush` and `fsync`, at its
+//! close, and at most 5 s after its first write not yet committed (F5).
+//! An open keeps the kernel's page cache of its file (`keep_cache`, F10)
+//! when the file's data version, size and times are those of this
+//! mount's last open of it: every commit moves its ctime, so nothing was
+//! committed since by any host. Otherwise the kernel drops the cache, and
+//! is told first that its attributes are stale, so the open sees the
+//! size and times of what was closed elsewhere (close-to-open, F6).
 
 use crate::abi::{self, op};
 use hyperstor_fsmeta::client::Mount;
@@ -23,7 +32,7 @@ use hyperstor_fsmeta::{
     Attr, Creds, DirEntry, Errno, Kind, RenameFlags, SetAttr, SetTime, Time, XattrSet,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -52,6 +61,8 @@ pub struct Options {
     /// Whether a caller's supplementary groups are read from
     /// `/proc/PID/status` (a real mount; tests give none).
     pub proc_groups: bool,
+    /// How long an open's writes may wait for their commit (F5: 5 s).
+    pub commit_after: Duration,
 }
 
 impl Default for Options {
@@ -61,6 +72,7 @@ impl Default for Options {
             entry_ttl: Duration::from_secs(1),
             max_write: 1 << 20,
             proc_groups: true,
+            commit_after: Duration::from_secs(5),
         }
     }
 }
@@ -91,13 +103,45 @@ struct Dir {
     cursors: HashMap<u64, Vec<u8>>,
 }
 
+/// What says a file's cached pages are still its data (F10): a commit
+/// moves `ctime`, a truncate the data version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    data_version: u64,
+    size: u64,
+    mtime: Time,
+    ctime: Time,
+}
+
+impl Stamp {
+    fn of(a: &Attr) -> Stamp {
+        Stamp {
+            data_version: a.data_version,
+            size: a.size,
+            mtime: a.mtime,
+            ctime: a.ctime,
+        }
+    }
+}
+
 /// A mount's FUSE requests.
 pub struct FuseFs {
     mount: Rc<Mount>,
     opts: Options,
     next_fh: Cell<u64>,
-    files: RefCell<HashMap<u64, Rc<OpenFile>>>,
+    /// Shared with the commits of F5's time limit, which look for their
+    /// open still there.
+    files: Rc<RefCell<HashMap<u64, Rc<OpenFile>>>>,
+    /// Opens with such a commit due.
+    due: Rc<RefCell<HashSet<u64>>>,
     dirs: RefCell<HashMap<u64, Dir>>,
+    /// Each inode's attributes at this mount's last open of it, while the
+    /// kernel holds the inode (F10).
+    opened: RefCell<HashMap<u64, Stamp>>,
+    /// The connection notifications are written to; without one (tests)
+    /// they are kept in `notes`.
+    dev: Cell<Option<std::os::fd::RawFd>>,
+    notes: RefCell<Vec<Vec<u8>>>,
 }
 
 fn entry_of(a: Result<Answer, Errno>) -> Result<(u64, Attr), Errno> {
@@ -169,9 +213,69 @@ impl FuseFs {
             mount,
             opts,
             next_fh: Cell::new(1),
-            files: RefCell::new(HashMap::new()),
+            files: Rc::new(RefCell::new(HashMap::new())),
+            due: Rc::new(RefCell::new(HashSet::new())),
             dirs: RefCell::new(HashMap::new()),
+            opened: RefCell::new(HashMap::new()),
+            dev: Cell::new(None),
+            notes: RefCell::new(Vec::new()),
         }
+    }
+
+    /// Writes notifications to the connection `dev` from now on.
+    pub fn notify_to(&self, dev: std::os::fd::RawFd) {
+        self.dev.set(Some(dev));
+    }
+
+    /// The notifications kept for want of a connection, oldest first.
+    pub fn take_notes(&self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.notes.borrow_mut())
+    }
+
+    async fn notify(&self, note: Vec<u8>) {
+        match self.dev.get() {
+            // One for an inode the kernel already let go of is refused
+            // (ENOENT): nothing of it is cached.
+            Some(dev) => {
+                let _ = hyperstor_reactor::fd::write(dev, note).await;
+            }
+            None => self.notes.borrow_mut().push(note),
+        }
+    }
+
+    /// An open's `open_flags` (F10): the page cache kept if nothing was
+    /// committed to the file since this mount's last open of it, else
+    /// dropped, and the kernel's attributes with it.
+    async fn open_flags(&self, ino: u64, a: &Attr) -> u32 {
+        let now = Stamp::of(a);
+        let before = self.opened.borrow_mut().insert(ino, now);
+        if before == Some(now) {
+            return abi::FOPEN_KEEP_CACHE;
+        }
+        self.notify(abi::inval_attr(ino)).await;
+        0
+    }
+
+    /// Commits `fh`'s writes once F5's time limit passes, unless they are
+    /// committed before: armed by a write that leaves some pending.
+    fn commit_later(&self, fh: u64, f: &Rc<OpenFile>) {
+        if !f.pending() || !self.due.borrow_mut().insert(fh) {
+            return;
+        }
+        let (files, due, f) = (self.files.clone(), self.due.clone(), f.clone());
+        let after = self.opts.commit_after;
+        hyperstor_reactor::spawn(async move {
+            hyperstor_reactor::time::sleep(after).await;
+            due.borrow_mut().remove(&fh);
+            // Closed meanwhile: its close committed them.
+            let open = files.borrow().get(&fh).is_some_and(|g| Rc::ptr_eq(g, &f));
+            if open
+                && f.pending()
+                && let Err(e) = f.sync().await
+            {
+                eprintln!("hyperstor-fuse: commit of inode {}: {e:?}", f.ino());
+            }
+        });
     }
 
     pub fn mount(&self) -> &Rc<Mount> {
@@ -301,7 +405,23 @@ impl FuseFs {
         };
         let bad = || Errno::Inval;
         Ok(match h.opcode {
-            op::FORGET | op::BATCH_FORGET | op::INTERRUPT => Reply::None,
+            // The kernel let go of the inode, and of its pages with it.
+            op::FORGET => {
+                self.opened.borrow_mut().remove(&ino);
+                Reply::None
+            }
+            op::BATCH_FORGET => {
+                let mut r = abi::Reader::new(payload);
+                let n = abi::first_u32(arg).unwrap_or(0) as usize;
+                let mut opened = self.opened.borrow_mut();
+                for _ in 0..n.min(payload.len() / 16) {
+                    let ino = r.u64();
+                    let _nlookup = r.u64();
+                    opened.remove(&ino);
+                }
+                Reply::None
+            }
+            op::INTERRUPT => Reply::None,
             op::DESTROY => Reply::Data(Vec::new()),
             op::LOOKUP => {
                 let o = Op::Lookup {
@@ -400,8 +520,10 @@ impl FuseFs {
             op::OPEN => {
                 let o = abi::OpenIn::decode(arg).ok_or_else(bad)?;
                 let fh = self.open(h, ino, o.flags).await?;
+                let a = self.file(fh)?.attr();
+                let open_flags = self.open_flags(ino, &a).await;
                 let mut w = abi::Writer::default();
-                abi::OpenOut { fh, open_flags: 0 }.encode(&mut w);
+                abi::OpenOut { fh, open_flags }.encode(&mut w);
                 Reply::Data(w.0)
             }
             op::CREATE => {
@@ -418,7 +540,9 @@ impl FuseFs {
             op::WRITE => {
                 let r = abi::IoIn::decode(arg).ok_or_else(bad)?;
                 let data = payload.get(..r.size as usize).ok_or_else(bad)?;
-                self.file(r.fh)?.write(r.offset, data).await?;
+                let f = self.file(r.fh)?;
+                f.write(r.offset, data).await?;
+                self.commit_later(r.fh, &f);
                 let mut w = abi::Writer::default();
                 w.u32(r.size).zeros(4);
                 Reply::Data(w.0)
@@ -627,6 +751,8 @@ impl FuseFs {
         };
         let fh = self.open(h, ino, m.flags).await?;
         let a = self.file(fh)?.attr();
+        // The entry answered carries its attributes: nothing to tell.
+        self.opened.borrow_mut().insert(ino, Stamp::of(&a));
         let a = self.seen(ino, a);
         let mut w = abi::Writer::default();
         self.entry_out(ino, &a).encode(&mut w);
