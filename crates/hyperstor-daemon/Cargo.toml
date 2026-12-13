@@ -34,6 +34,8 @@ tokio = { version = "1", features = ["rt", "net", "time"] }
 tokio = { version = "1", features = ["sync"] }
 rand.workspace = true
 hyperstor-rpc = { path = "../hyperstor-rpc" }
+# The payload region, made by the test of it.
+hyperstor-codec = { path = "../hyperstor-codec" }
 hyperstor-s3 = { path = "../hyperstor-s3" }
 hyperstor-fsmeta = { path = "../hyperstor-fsmeta" }
 md-5 = "0.11"
