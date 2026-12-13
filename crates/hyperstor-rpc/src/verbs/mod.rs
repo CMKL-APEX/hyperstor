@@ -685,17 +685,26 @@ fn roce_gid(port: &Path, want: Option<&str>) -> Option<u8> {
 }
 
 /// A port that is up on this host for sessions to move on, if it has
-/// one: device name and port number, from sysfs. An InfiniBand port
-/// before an Ethernet one, which must have a RoCE v2 GID. Where
-/// `HS_TEST_RDMA_DEVICE` names a device, a port of that one only: a
-/// host may have one that tests should leave alone, or one rdma-core
-/// has no driver for there. For tests.
+/// one: device name and port number, from sysfs. Unasked, an
+/// InfiniBand port only. Where `HS_TEST_RDMA_DEVICE` names a device, a
+/// port of that one only: a host may have one that tests should leave
+/// alone, or one rdma-core has no driver for there. An Ethernet port,
+/// which must have a RoCE v2 GID, is taken only so named: a host's
+/// network card may list such GIDs where nothing can move a session on
+/// it (a guest's card in a cloud), and sysfs doesn't tell that card
+/// from one that can. For tests.
 pub fn any_device() -> Option<(String, u8)> {
     let only = std::env::var("HS_TEST_RDMA_DEVICE").ok();
-    let mut ports = ports(Path::new(SYSFS));
-    ports.retain(|(name, _, fabric, dir)| {
-        only.as_ref().is_none_or(|o| o == name)
-            && (*fabric == Fabric::Ib || roce_gid(dir, None).is_some())
+    port_among(Path::new(SYSFS), only.as_deref())
+}
+
+/// [`any_device`]'s port among those under `root`, with `only` the
+/// device named.
+fn port_among(root: &Path, only: Option<&str>) -> Option<(String, u8)> {
+    let mut ports = ports(root);
+    ports.retain(|(name, _, fabric, dir)| match only {
+        Some(only) => only == name && (*fabric == Fabric::Ib || roce_gid(dir, None).is_some()),
+        None => *fabric == Fabric::Ib,
     });
     // InfiniBand's first, each kind in the order of their names.
     ports.sort_by_key(|(_, _, fabric, _)| *fabric != Fabric::Ib);
@@ -3583,6 +3592,45 @@ mod tests {
         assert_eq!(roce_gid(&eth, None), Some(4));
         assert_eq!(roce_gid(&soft, None), Some(0));
         assert_eq!(roce_gid(&port_dir(&root, "mlx5_0", 1), Some(v6)), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Tests move sessions on an InfiniBand port that is up, unasked,
+    /// and on an Ethernet port only where `HS_TEST_RDMA_DEVICE` names
+    /// its device: a network card may list RoCE v2 GIDs on a host where
+    /// nothing can move a session on it. A device so named is the only
+    /// one taken, and an Ethernet port of it needs a RoCE v2 GID.
+    #[test]
+    fn tests_take_an_ethernet_port_only_where_its_device_is_named() {
+        let root = std::env::temp_dir().join(format!("hs-ports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // A port that is up, as sysfs shows it, with one GID.
+        let port = |dev: &str, layer: &str, kind: &str| {
+            let dir = port_dir(&root, dev, 1);
+            std::fs::create_dir_all(dir.join("gids")).unwrap();
+            std::fs::create_dir_all(dir.join("gid_attrs/types")).unwrap();
+            std::fs::write(dir.join("state"), "4: ACTIVE\n").unwrap();
+            std::fs::write(dir.join("link_layer"), format!("{layer}\n")).unwrap();
+            let gid = "0000:0000:0000:0000:0000:ffff:c000:020a\n";
+            std::fs::write(dir.join("gids/0"), gid).unwrap();
+            std::fs::write(dir.join("gid_attrs/types/0"), format!("{kind}\n")).unwrap();
+        };
+        let at = |dev: &str| Some((dev.to_string(), 1));
+        // A host whose only port is its network card's, with a RoCE v2
+        // GID for its address.
+        port("mlx5_1", "Ethernet", "RoCE v2");
+        assert_eq!(port_among(&root, None), None);
+        assert_eq!(port_among(&root, Some("mlx5_1")), at("mlx5_1"));
+        assert_eq!(port_among(&root, Some("mlx5_0")), None);
+        assert_eq!(port_among(&root, Some("")), None);
+        // With an InfiniBand port too: that one, unasked.
+        port("mlx5_0", "InfiniBand", "IB/RoCE v1");
+        assert_eq!(port_among(&root, None), at("mlx5_0"));
+        assert_eq!(port_among(&root, Some("mlx5_0")), at("mlx5_0"));
+        assert_eq!(port_among(&root, Some("mlx5_1")), at("mlx5_1"));
+        // An Ethernet port that speaks RoCE v1 alone moves none.
+        port("mlx5_2", "Ethernet", "IB/RoCE v1");
+        assert_eq!(port_among(&root, Some("mlx5_2")), None);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

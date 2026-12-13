@@ -411,7 +411,7 @@ fn large_reads_and_writes_count_their_stages_together() {
 
     let (Some(ip), Some(_)) = (verbs::any_address(), verbs::any_device()) else {
         return eprintln!(
-            "queue pairs skipped: no InfiniBand port, and no Ethernet port with RoCE, that is up, with an address, on this host"
+            "queue pairs skipped: no InfiniBand port that is up, with an address, on this host, and no such Ethernet port with RoCE that HS_TEST_RDMA_DEVICE names"
         );
     };
     let (listed, moves) = moving();

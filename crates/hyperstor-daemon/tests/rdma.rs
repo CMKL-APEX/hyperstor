@@ -5,8 +5,9 @@
 //! port), makes them again when its traffic class changes (a service
 //! level on InfiniBand, a DSCP value and a priority on RoCE), and takes
 //! them back to TCP when it lists `tcp` alone. On a
-//! host with such a port that is up and has an IPv4 address; skipped
-//! elsewhere.
+//! host with such a port that is up and has an IPv4 address (an
+//! Ethernet one only where `HS_TEST_RDMA_DEVICE` names its device);
+//! skipped elsewhere.
 
 use hyperstor_client::Client;
 use hyperstor_daemon::*;
@@ -91,7 +92,7 @@ async fn io(cl: &std::rc::Rc<Client>, round: u8) {
 fn sessions_follow_their_networks_transports_in_the_map() {
     let (Some(ip), Some((dev, port))) = (verbs::any_address(), verbs::any_device()) else {
         return eprintln!(
-            "skipped: no InfiniBand port, and no Ethernet port with RoCE, that is up, with an address, on this host"
+            "skipped: no InfiniBand port that is up, with an address, on this host, and no such Ethernet port with RoCE that HS_TEST_RDMA_DEVICE names"
         );
     };
     // What the network lists to move its sessions on that port, and

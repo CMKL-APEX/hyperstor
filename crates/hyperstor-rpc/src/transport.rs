@@ -227,8 +227,9 @@ mod tests {
     }
 
     /// Two ends of a session moved to queue pairs on this host's port
-    /// (`verbs::any_device`), each reaching the other through the port
-    /// itself. None on a host without one.
+    /// (`verbs::any_device`: an Ethernet one only where it is named),
+    /// each reaching the other through the port itself. None on a host
+    /// without one.
     async fn verbs_pair() -> Option<(Link, Link)> {
         crate::verbs::any_device()?;
         Some(
@@ -261,8 +262,7 @@ mod tests {
         Some((Link::Verbs(a), Link::Verbs(b)))
     }
 
-    const NO_PORT: &str =
-        "skipped: no InfiniBand port, and no Ethernet port with RoCE, that is up on this host";
+    const NO_PORT: &str = "skipped: no InfiniBand port that is up on this host, and no Ethernet port with RoCE that HS_TEST_RDMA_DEVICE names";
 
     use crate::verbs::{self, BULK, MAX_DESCS, probe};
     use std::time::Duration;

@@ -1275,7 +1275,7 @@ mod rdma_tests {
             let _port = verbs::probe::PORT.lock();
             let Some((name, port)) = verbs::any_device() else {
                 return eprintln!(
-                    "skipped: no InfiniBand port, and no Ethernet port with RoCE, that is up on this host"
+                    "skipped: no InfiniBand port that is up on this host, and no Ethernet port with RoCE that HS_TEST_RDMA_DEVICE names"
                 );
             };
             // The transport's name: the fabric's, as the map lists it.
