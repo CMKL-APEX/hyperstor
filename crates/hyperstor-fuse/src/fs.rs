@@ -1,0 +1,736 @@
+//! FUSE requests served from an hsfs mount (H2d; 00-filesystem.md F5,
+//! F6, F8, F10; 29-hsfs.md §32.4): each opcode becomes the metadata
+//! server's operation, or a read or write of an open file's data, and its
+//! answer the kernel's structure.
+//!
+//! The kernel's inode numbers are hsfs's own, its root 1 included, so a
+//! node id needs no table and `forget` nothing. Permissions are the
+//! metadata server's to check, with each request's caller (D485): the
+//! mount runs without `default_permissions`.
+//!
+//! The opens of one inode on this mount share what the kernel sees of it:
+//! its size is the largest of the committed one and the ends of their
+//! writes not yet committed, so a getattr between a write and its commit
+//! doesn't shrink the kernel's file, and a read through one open sees
+//! another's writes. A truncate commits their writes first: it keeps only
+//! what the committed size covers (D483).
+
+use crate::abi::{self, op};
+use hyperstor_fsmeta::client::Mount;
+use hyperstor_fsmeta::file::OpenFile;
+use hyperstor_fsmeta::wire::{Answer, Op, READDIR_MAX};
+use hyperstor_fsmeta::{
+    Attr, Creds, DirEntry, Errno, Kind, RenameFlags, SetAttr, SetTime, Time, XattrSet,
+};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::Duration;
+
+const O_ACCMODE: u32 = 0o3;
+const O_RDONLY: u32 = 0;
+const O_WRONLY: u32 = 0o1;
+const O_EXCL: u32 = 0o200;
+const S_IFMT: u32 = 0o170000;
+const ERANGE: i32 = 34;
+const EOPNOTSUPP: i32 = 95;
+/// `access`'s `R_OK`.
+const R_OK: u16 = 4;
+/// Cursors a directory's open keeps, for `seekdir` back into what it read
+/// lately; past that it reads from the start again.
+const CURSORS_KEPT: usize = 4096;
+
+/// How a mount answers.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// How long the kernel may keep attributes (F10: 1 s).
+    pub attr_ttl: Duration,
+    /// How long it may keep a name's inode.
+    pub entry_ttl: Duration,
+    /// The most bytes one write carries; also `st_blksize`.
+    pub max_write: u32,
+    /// Whether a caller's supplementary groups are read from
+    /// `/proc/PID/status` (a real mount; tests give none).
+    pub proc_groups: bool,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            attr_ttl: Duration::from_secs(1),
+            entry_ttl: Duration::from_secs(1),
+            max_write: 1 << 20,
+            proc_groups: true,
+        }
+    }
+}
+
+/// An answer to the kernel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reply {
+    /// None at all: `forget`, `interrupt`.
+    None,
+    /// An error number, positive.
+    Error(i32),
+    /// Success, and its body (possibly empty).
+    Data(Vec<u8>),
+}
+
+impl From<Errno> for Reply {
+    fn from(e: Errno) -> Reply {
+        Reply::Error(e.code())
+    }
+}
+
+/// An open directory: its parent, for `..`, and where to continue.
+struct Dir {
+    ino: u64,
+    parent: u64,
+    creds: Creds,
+    /// The cursor after each entry lately answered, by its offset.
+    cursors: HashMap<u64, Vec<u8>>,
+}
+
+/// A mount's FUSE requests.
+pub struct FuseFs {
+    mount: Rc<Mount>,
+    opts: Options,
+    next_fh: Cell<u64>,
+    files: RefCell<HashMap<u64, Rc<OpenFile>>>,
+    dirs: RefCell<HashMap<u64, Dir>>,
+}
+
+fn entry_of(a: Result<Answer, Errno>) -> Result<(u64, Attr), Errno> {
+    match a? {
+        Answer::Entry(ino, a) => Ok((ino, a)),
+        _ => Err(Errno::Io),
+    }
+}
+
+fn attr_of(a: Result<Answer, Errno>) -> Result<Attr, Errno> {
+    match a? {
+        Answer::Attr(a) | Answer::Entry(_, a) => Ok(a),
+        _ => Err(Errno::Io),
+    }
+}
+
+fn kind_of(mode: u32) -> Option<Kind> {
+    Some(match mode & S_IFMT {
+        0o100000 => Kind::File,
+        0o040000 => Kind::Dir,
+        0o120000 => Kind::Symlink,
+        0o010000 => Kind::Fifo,
+        0o140000 => Kind::Socket,
+        0o020000 => Kind::Char,
+        0o060000 => Kind::Block,
+        _ => return None,
+    })
+}
+
+fn split_ttl(d: Duration) -> (u64, u32) {
+    (d.as_secs(), d.subsec_nanos())
+}
+
+fn set_time(now: bool, given: bool, sec: u64, nsec: u32) -> Option<SetTime> {
+    if now {
+        Some(SetTime::Now)
+    } else if given {
+        Some(SetTime::At(Time {
+            sec: sec as i64,
+            nsec,
+        }))
+    } else {
+        None
+    }
+}
+
+/// A caller's supplementary groups, from `/proc/PID/status`; none if it
+/// can't be read (the caller gone, or the kernel itself as pid 0).
+fn proc_groups(pid: u32) -> Vec<u32> {
+    if pid == 0 {
+        return Vec::new();
+    }
+    let Ok(s) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return Vec::new();
+    };
+    s.lines()
+        .find_map(|l| l.strip_prefix("Groups:"))
+        .map(|g| {
+            g.split_whitespace()
+                .filter_map(|x| x.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+impl FuseFs {
+    pub fn new(mount: Rc<Mount>, opts: Options) -> FuseFs {
+        FuseFs {
+            mount,
+            opts,
+            next_fh: Cell::new(1),
+            files: RefCell::new(HashMap::new()),
+            dirs: RefCell::new(HashMap::new()),
+        }
+    }
+
+    pub fn mount(&self) -> &Rc<Mount> {
+        &self.mount
+    }
+
+    /// Opens of files and directories held now.
+    pub fn handles(&self) -> usize {
+        self.files.borrow().len() + self.dirs.borrow().len()
+    }
+
+    fn fh(&self) -> u64 {
+        let fh = self.next_fh.get();
+        self.next_fh.set(fh + 1);
+        fh
+    }
+
+    fn creds(&self, h: &abi::InHeader) -> Creds {
+        Creds {
+            uid: h.uid,
+            gid: h.gid,
+            groups: if self.opts.proc_groups {
+                proc_groups(h.pid)
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn file(&self, fh: u64) -> Result<Rc<OpenFile>, Errno> {
+        self.files.borrow().get(&fh).cloned().ok_or(Errno::BadF)
+    }
+
+    fn opens(&self, ino: u64) -> Vec<Rc<OpenFile>> {
+        self.files
+            .borrow()
+            .values()
+            .filter(|f| f.ino() == ino)
+            .cloned()
+            .collect()
+    }
+
+    /// `a` as the kernel should see it: its opens here learn it, and its
+    /// size covers their writes not yet committed.
+    fn seen(&self, ino: u64, mut a: Attr) -> Attr {
+        for o in self.opens(ino) {
+            o.learn(a.clone());
+            a.size = a.size.max(o.size());
+        }
+        a
+    }
+
+    fn fuse_attr(&self, ino: u64, a: &Attr) -> abi::FuseAttr {
+        abi::FuseAttr {
+            ino,
+            size: a.size,
+            blocks: a.size.div_ceil(512),
+            atime: a.atime.sec as u64,
+            mtime: a.mtime.sec as u64,
+            ctime: a.ctime.sec as u64,
+            atimensec: a.atime.nsec,
+            mtimensec: a.mtime.nsec,
+            ctimensec: a.ctime.nsec,
+            mode: a.mode(),
+            nlink: a.nlink,
+            uid: a.uid,
+            gid: a.gid,
+            rdev: a.rdev as u32,
+            blksize: self.opts.max_write,
+            flags: 0,
+        }
+    }
+
+    fn entry_out(&self, ino: u64, a: &Attr) -> abi::EntryOut {
+        let (ev, evn) = split_ttl(self.opts.entry_ttl);
+        let (av, avn) = split_ttl(self.opts.attr_ttl);
+        abi::EntryOut {
+            nodeid: ino,
+            generation: 0,
+            entry_valid: ev,
+            attr_valid: av,
+            entry_valid_nsec: evn,
+            attr_valid_nsec: avn,
+            attr: self.fuse_attr(ino, a),
+        }
+    }
+
+    fn entry(&self, ino: u64, a: Attr) -> Reply {
+        let a = self.seen(ino, a);
+        let mut w = abi::Writer::default();
+        self.entry_out(ino, &a).encode(&mut w);
+        Reply::Data(w.0)
+    }
+
+    fn attr(&self, ino: u64, a: Attr) -> Reply {
+        let a = self.seen(ino, a);
+        let (av, avn) = split_ttl(self.opts.attr_ttl);
+        let mut w = abi::Writer::default();
+        abi::AttrOut {
+            attr_valid: av,
+            attr_valid_nsec: avn,
+            attr: self.fuse_attr(ino, &a),
+        }
+        .encode(&mut w);
+        Reply::Data(w.0)
+    }
+
+    /// Serves one request: `arg` is its opcode's own structure and
+    /// `payload` what follows (names, a write's data).
+    pub async fn handle(&self, h: &abi::InHeader, arg: &[u8], payload: &[u8]) -> Reply {
+        match self.serve(h, arg, payload).await {
+            Ok(r) => r,
+            Err(e) => e.into(),
+        }
+    }
+
+    async fn call(&self, creds: &Creds, o: Op) -> Result<Answer, Errno> {
+        self.mount.call(creds, o).await
+    }
+
+    async fn serve(&self, h: &abi::InHeader, arg: &[u8], payload: &[u8]) -> Result<Reply, Errno> {
+        let ino = h.nodeid;
+        let name = || {
+            abi::name(payload)
+                .map(|(n, _)| n.to_vec())
+                .ok_or(Errno::Inval)
+        };
+        let bad = || Errno::Inval;
+        Ok(match h.opcode {
+            op::FORGET | op::BATCH_FORGET | op::INTERRUPT => Reply::None,
+            op::DESTROY => Reply::Data(Vec::new()),
+            op::LOOKUP => {
+                let o = Op::Lookup {
+                    parent: ino,
+                    name: name()?,
+                };
+                let (i, a) = entry_of(self.call(&self.creds(h), o).await)?;
+                self.entry(i, a)
+            }
+            op::GETATTR => {
+                let a = attr_of(self.call(&self.creds(h), Op::Getattr { ino }).await)?;
+                self.attr(ino, a)
+            }
+            op::SETATTR => {
+                let s = abi::SetattrIn::decode(arg).ok_or_else(bad)?;
+                self.setattr(h, s).await?
+            }
+            op::READLINK => match self.call(&self.creds(h), Op::Readlink { ino }).await? {
+                Answer::Bytes(t) => Reply::Data(t),
+                _ => return Err(Errno::Io),
+            },
+            op::SYMLINK => {
+                let (n, rest) = abi::name(payload).ok_or_else(bad)?;
+                let (target, _) = abi::name(rest).ok_or_else(bad)?;
+                let o = Op::Symlink {
+                    parent: ino,
+                    name: n.to_vec(),
+                    target: target.to_vec(),
+                };
+                let (i, a) = entry_of(self.call(&self.creds(h), o).await)?;
+                self.entry(i, a)
+            }
+            op::MKNOD | op::MKDIR => {
+                let m = abi::MakeIn::decode(h.opcode, arg).ok_or_else(bad)?;
+                let perm = (m.mode & 0o7777) as u16;
+                let o = if h.opcode == op::MKDIR {
+                    Op::Mkdir {
+                        parent: ino,
+                        name: name()?,
+                        perm,
+                    }
+                } else {
+                    Op::Mknod {
+                        parent: ino,
+                        name: name()?,
+                        kind: kind_of(m.mode).ok_or_else(bad)?,
+                        perm,
+                        rdev: u64::from(m.rdev),
+                    }
+                };
+                let (i, a) = entry_of(self.call(&self.creds(h), o).await)?;
+                self.entry(i, a)
+            }
+            op::UNLINK | op::RMDIR => {
+                let (parent, name) = (ino, name()?);
+                let o = if h.opcode == op::RMDIR {
+                    Op::Rmdir { parent, name }
+                } else {
+                    Op::Unlink { parent, name }
+                };
+                self.call(&self.creds(h), o).await?;
+                Reply::Data(Vec::new())
+            }
+            op::RENAME | op::RENAME2 => {
+                let r = abi::RenameIn::decode(h.opcode, arg).ok_or_else(bad)?;
+                if r.flags & !(abi::RENAME_NOREPLACE | abi::RENAME_EXCHANGE) != 0 {
+                    // RENAME_WHITEOUT: overlay filesystems' own.
+                    return Err(Errno::Inval);
+                }
+                let (sname, rest) = abi::name(payload).ok_or_else(bad)?;
+                let (dname, _) = abi::name(rest).ok_or_else(bad)?;
+                let o = Op::Rename {
+                    sparent: ino,
+                    sname: sname.to_vec(),
+                    dparent: r.newdir,
+                    dname: dname.to_vec(),
+                    flags: RenameFlags {
+                        no_replace: r.flags & abi::RENAME_NOREPLACE != 0,
+                        exchange: r.flags & abi::RENAME_EXCHANGE != 0,
+                    },
+                };
+                self.call(&self.creds(h), o).await?;
+                Reply::Data(Vec::new())
+            }
+            op::LINK => {
+                let old = abi::fh(arg).ok_or_else(bad)?;
+                let o = Op::Link {
+                    ino: old,
+                    parent: ino,
+                    name: name()?,
+                };
+                // The server answers with the linked inode's attributes.
+                let a = attr_of(self.call(&self.creds(h), o).await)?;
+                self.entry(old, a)
+            }
+            op::OPEN => {
+                let o = abi::OpenIn::decode(arg).ok_or_else(bad)?;
+                let fh = self.open(h, ino, o.flags).await?;
+                let mut w = abi::Writer::default();
+                abi::OpenOut { fh, open_flags: 0 }.encode(&mut w);
+                Reply::Data(w.0)
+            }
+            op::CREATE => {
+                let m = abi::MakeIn::decode(h.opcode, arg).ok_or_else(bad)?;
+                self.create(h, m, name()?).await?
+            }
+            op::READ => {
+                let r = abi::IoIn::decode(arg).ok_or_else(bad)?;
+                let f = self.file(r.fh)?;
+                let size = self.opens(f.ino()).iter().map(|o| o.size()).max();
+                let size = size.unwrap_or(0);
+                Reply::Data(f.read_within(r.offset, u64::from(r.size), size).await?)
+            }
+            op::WRITE => {
+                let r = abi::IoIn::decode(arg).ok_or_else(bad)?;
+                let data = payload.get(..r.size as usize).ok_or_else(bad)?;
+                self.file(r.fh)?.write(r.offset, data).await?;
+                let mut w = abi::Writer::default();
+                w.u32(r.size).zeros(4);
+                Reply::Data(w.0)
+            }
+            op::FLUSH => {
+                let f = self.file(abi::fh(arg).ok_or_else(bad)?)?;
+                // Close-to-open (F6): what this open wrote is seen by
+                // opens that follow its close.
+                if f.pending() {
+                    f.sync().await?;
+                }
+                Reply::Data(Vec::new())
+            }
+            op::FSYNC => {
+                self.file(abi::fh(arg).ok_or_else(bad)?)?.sync().await?;
+                Reply::Data(Vec::new())
+            }
+            op::RELEASE => {
+                let fh = abi::fh(arg).ok_or_else(bad)?;
+                let f = self.files.borrow_mut().remove(&fh);
+                if let Some(f) = f {
+                    // The kernel takes no answer to heart; the server's
+                    // sweep ends what a lost close leaves (F11).
+                    if let Err(e) = f.close().await {
+                        eprintln!("hyperstor-fuse: close of inode {}: {e:?}", f.ino());
+                    }
+                }
+                Reply::Data(Vec::new())
+            }
+            op::STATFS => {
+                // The filesystem has no size of its own: the pools' space
+                // is the cluster's (§32.4), so a nominal petabyte.
+                let mut w = abi::Writer::default();
+                abi::StatfsOut {
+                    blocks: 1 << 38,
+                    bfree: 1 << 38,
+                    bavail: 1 << 38,
+                    files: 1 << 40,
+                    ffree: 1 << 40,
+                    bsize: 4096,
+                    namelen: 255,
+                    frsize: 4096,
+                }
+                .encode(&mut w);
+                Reply::Data(w.0)
+            }
+            op::SETXATTR => {
+                let s = abi::SetxattrIn::decode(arg).ok_or_else(bad)?;
+                let (n, rest) = abi::name(payload).ok_or_else(bad)?;
+                let value = rest.get(..s.size as usize).ok_or_else(bad)?;
+                let how = match s.flags & (abi::XATTR_CREATE | abi::XATTR_REPLACE) {
+                    0 => XattrSet::Either,
+                    abi::XATTR_CREATE => XattrSet::Create,
+                    abi::XATTR_REPLACE => XattrSet::Replace,
+                    _ => return Err(Errno::Inval),
+                };
+                let o = Op::Setxattr {
+                    ino,
+                    name: n.to_vec(),
+                    value: value.to_vec(),
+                    how,
+                };
+                self.call(&self.creds(h), o).await?;
+                Reply::Data(Vec::new())
+            }
+            op::GETXATTR | op::LISTXATTR => {
+                let size = abi::first_u32(arg).ok_or_else(bad)? as usize;
+                let value = if h.opcode == op::GETXATTR {
+                    let o = Op::Getxattr { ino, name: name()? };
+                    match self.call(&self.creds(h), o).await? {
+                        Answer::Bytes(v) => v,
+                        _ => return Err(Errno::Io),
+                    }
+                } else {
+                    match self.call(&self.creds(h), Op::Listxattr { ino }).await? {
+                        Answer::Names(names) => names
+                            .into_iter()
+                            .flat_map(|mut n| {
+                                n.push(0);
+                                n
+                            })
+                            .collect(),
+                        _ => return Err(Errno::Io),
+                    }
+                };
+                if size == 0 {
+                    let mut w = abi::Writer::default();
+                    w.u32(value.len() as u32).zeros(4);
+                    Reply::Data(w.0)
+                } else if value.len() > size {
+                    Reply::Error(ERANGE)
+                } else {
+                    Reply::Data(value)
+                }
+            }
+            op::REMOVEXATTR => {
+                let o = Op::Removexattr { ino, name: name()? };
+                self.call(&self.creds(h), o).await?;
+                Reply::Data(Vec::new())
+            }
+            op::ACCESS => {
+                let mask = abi::first_u32(arg).ok_or_else(bad)? as u16;
+                self.call(&self.creds(h), Op::Access { ino, mask }).await?;
+                Reply::Data(Vec::new())
+            }
+            op::OPENDIR => {
+                let creds = self.creds(h);
+                let mask = R_OK;
+                self.call(&creds, Op::Access { ino, mask }).await?;
+                let a = attr_of(self.call(&creds, Op::Getattr { ino }).await)?;
+                if a.kind != Kind::Dir {
+                    return Err(Errno::NotDir);
+                }
+                let fh = self.fh();
+                let d = Dir {
+                    ino,
+                    parent: a.parent,
+                    creds,
+                    cursors: HashMap::new(),
+                };
+                self.dirs.borrow_mut().insert(fh, d);
+                let mut w = abi::Writer::default();
+                abi::OpenOut { fh, open_flags: 0 }.encode(&mut w);
+                Reply::Data(w.0)
+            }
+            op::READDIR => {
+                let r = abi::IoIn::decode(arg).ok_or_else(bad)?;
+                Reply::Data(self.readdir(r).await?)
+            }
+            op::RELEASEDIR => {
+                let fh = abi::fh(arg).ok_or_else(bad)?;
+                self.dirs.borrow_mut().remove(&fh);
+                Reply::Data(Vec::new())
+            }
+            op::FSYNCDIR => Reply::Data(Vec::new()),
+            // Deallocating a range waits for H2c's deallocate (D483).
+            op::FALLOCATE => Reply::Error(EOPNOTSUPP),
+            _ => Reply::Error(abi::ENOSYS),
+        })
+    }
+
+    async fn setattr(&self, h: &abi::InHeader, s: abi::SetattrIn) -> Result<Reply, Errno> {
+        use abi::fattr;
+        let ino = h.nodeid;
+        let has = |b: u32| s.valid & b != 0;
+        let set = SetAttr {
+            mode: has(fattr::MODE).then_some((s.mode & 0o7777) as u16),
+            uid: has(fattr::UID).then_some(s.uid),
+            gid: has(fattr::GID).then_some(s.gid),
+            size: has(fattr::SIZE).then_some(s.size),
+            atime: set_time(
+                has(fattr::ATIME_NOW),
+                has(fattr::ATIME),
+                s.atime,
+                s.atimensec,
+            ),
+            mtime: set_time(
+                has(fattr::MTIME_NOW),
+                has(fattr::MTIME),
+                s.mtime,
+                s.mtimensec,
+            ),
+        };
+        if set.size.is_some() {
+            // A truncate keeps only what the committed size covers: what
+            // the opens here wrote commits first.
+            for o in self.opens(ino) {
+                if o.pending() {
+                    o.sync().await?;
+                }
+            }
+        }
+        let a = attr_of(self.call(&self.creds(h), Op::Setattr { ino, set }).await)?;
+        Ok(self.attr(ino, a))
+    }
+
+    async fn open(&self, h: &abi::InHeader, ino: u64, flags: u32) -> Result<u64, Errno> {
+        let acc = flags & O_ACCMODE;
+        let (read, write) = (acc != O_WRONLY, acc != O_RDONLY);
+        let f = self.mount.open(&self.creds(h), ino, read, write).await?;
+        let fh = self.fh();
+        self.files.borrow_mut().insert(fh, Rc::new(f));
+        Ok(fh)
+    }
+
+    async fn create(
+        &self,
+        h: &abi::InHeader,
+        m: abi::MakeIn,
+        name: Vec<u8>,
+    ) -> Result<Reply, Errno> {
+        let creds = self.creds(h);
+        let parent = h.nodeid;
+        let perm = (m.mode & 0o7777) as u16;
+        let o = Op::Create {
+            parent,
+            name: name.clone(),
+            perm,
+        };
+        let (ino, _) = match entry_of(self.call(&creds, o).await) {
+            // Made by another meanwhile: opened, unless exclusive.
+            Err(Errno::Exist) if m.flags & O_EXCL == 0 => {
+                entry_of(self.call(&creds, Op::Lookup { parent, name }).await)?
+            }
+            r => r?,
+        };
+        let fh = self.open(h, ino, m.flags).await?;
+        let a = self.file(fh)?.attr();
+        let a = self.seen(ino, a);
+        let mut w = abi::Writer::default();
+        self.entry_out(ino, &a).encode(&mut w);
+        abi::OpenOut { fh, open_flags: 0 }.encode(&mut w);
+        Ok(Reply::Data(w.0))
+    }
+
+    /// One `readdir`: `.` at offset 1, `..` at 2, then the entries from
+    /// 3, as many as fit in `r.size` bytes.
+    async fn readdir(&self, r: abi::IoIn) -> Result<Vec<u8>, Errno> {
+        let (ino, parent, creds, start) = {
+            let dirs = self.dirs.borrow();
+            let d = dirs.get(&r.fh).ok_or(Errno::BadF)?;
+            let start = match r.offset {
+                0..=2 => Some(None),
+                off => d.cursors.get(&off).cloned().map(Some),
+            };
+            (d.ino, d.parent, d.creds.clone(), start)
+        };
+        let space = r.size as usize;
+        let mut w = abi::Writer::default();
+        let fits = |w: &abi::Writer, name: usize| w.0.len() + abi::Dirent::size(name) <= space;
+        let dot = |w: &mut abi::Writer, off: u64, ino: u64, name: &[u8]| {
+            abi::Dirent {
+                ino,
+                off,
+                typ: 4,
+                name: name.to_vec(),
+            }
+            .encode(w)
+        };
+        if r.offset == 0 {
+            dot(&mut w, 1, ino, b".");
+        }
+        if r.offset <= 1 && fits(&w, 2) {
+            dot(&mut w, 2, parent, b"..");
+        }
+        let mut off = r.offset.max(2);
+        let mut cursor = match start {
+            Some(c) => c,
+            None => {
+                // An offset from before the cursors kept: read again from
+                // the start, past the entries it names.
+                let mut skip = off - 2;
+                let mut c = None;
+                while skip > 0 {
+                    let limit = skip.min(u64::from(READDIR_MAX)) as u32;
+                    let (page, more) = self.page(&creds, ino, c, limit).await?;
+                    skip -= page.len() as u64;
+                    c = page.last().map(|e| e.cursor.clone());
+                    if !more || page.is_empty() {
+                        return Ok(w.0);
+                    }
+                }
+                c
+            }
+        };
+        let mut answered = Vec::new();
+        'pages: loop {
+            let room = space.saturating_sub(w.0.len()) / abi::Dirent::size(1);
+            if room == 0 {
+                break;
+            }
+            let limit = room.min(READDIR_MAX as usize) as u32;
+            let (page, more) = self.page(&creds, ino, cursor.clone(), limit).await?;
+            for e in &page {
+                if !fits(&w, e.name.len()) {
+                    break 'pages;
+                }
+                off += 1;
+                abi::Dirent {
+                    ino: e.ino,
+                    off,
+                    typ: e.kind.mode_bits() >> 12,
+                    name: e.name.clone(),
+                }
+                .encode(&mut w);
+                answered.push((off, e.cursor.clone()));
+                cursor = Some(e.cursor.clone());
+            }
+            if !more || page.is_empty() {
+                break;
+            }
+        }
+        if let Some(d) = self.dirs.borrow_mut().get_mut(&r.fh) {
+            if d.cursors.len() + answered.len() > CURSORS_KEPT {
+                d.cursors.clear();
+            }
+            d.cursors.extend(answered);
+        }
+        Ok(w.0)
+    }
+
+    async fn page(
+        &self,
+        creds: &Creds,
+        ino: u64,
+        cursor: Option<Vec<u8>>,
+        limit: u32,
+    ) -> Result<(Vec<DirEntry>, bool), Errno> {
+        let o = Op::Readdir { ino, cursor, limit };
+        match self.call(creds, o).await? {
+            Answer::Entries(e, more) => Ok((e, more)),
+            _ => Err(Errno::Io),
+        }
+    }
+}

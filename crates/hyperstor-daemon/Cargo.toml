@@ -38,6 +38,7 @@ hyperstor-rpc = { path = "../hyperstor-rpc" }
 hyperstor-codec = { path = "../hyperstor-codec" }
 hyperstor-s3 = { path = "../hyperstor-s3" }
 hyperstor-fsmeta = { path = "../hyperstor-fsmeta" }
+hyperstor-fuse = { path = "../hyperstor-fuse" }
 md-5 = "0.11"
 crc32c.workspace = true
 tempfile = "3"

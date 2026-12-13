@@ -10,6 +10,7 @@ members = [
     "crates/hyperstor-fabric",
     "crates/hyperstor-install",
     "crates/hyperstor-fsmeta",
+    "crates/hyperstor-fuse",
     "crates/hyperstor-kv",
     "crates/hyperstor-bench",
     "crates/hyperstor-map",

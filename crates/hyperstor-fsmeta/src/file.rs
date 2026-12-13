@@ -116,8 +116,20 @@ impl OpenFile {
         Ok(())
     }
 
-    /// Learns the file's attributes and data version again.
-    fn learn(&self, a: Attr) {
+    /// Whether it wrote anything not yet committed.
+    pub fn pending(&self) -> bool {
+        self.written.get().is_some()
+    }
+
+    /// Whether it was opened for writing.
+    pub fn writing(&self) -> bool {
+        self.write
+    }
+
+    /// Learns the file's attributes and data version again: from a
+    /// getattr made elsewhere on its mount. Its writes not yet committed
+    /// are dropped if the version moved on.
+    pub fn learn(&self, a: Attr) {
         let mut d = self.data.get();
         if d.version != a.data_version {
             // What was written under the older version commits nothing.
@@ -130,8 +142,14 @@ impl OpenFile {
 
     /// Reads up to `len` bytes at `off`, fewer at the end of the file.
     pub async fn read(&self, off: u64, len: u64) -> Result<Vec<u8>, Errno> {
+        self.read_within(off, len, self.size()).await
+    }
+
+    /// Reads up to `len` bytes at `off`, fewer past `size`: the file's
+    /// size as its mount sees it, other opens' writes included.
+    pub async fn read_within(&self, off: u64, len: u64, size: u64) -> Result<Vec<u8>, Errno> {
         self.check()?;
-        let len = len.min(self.size().saturating_sub(off));
+        let len = len.min(size.saturating_sub(off));
         if len == 0 {
             return Ok(Vec::new());
         }

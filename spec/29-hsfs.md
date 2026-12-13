@@ -208,6 +208,21 @@ links goes at its last close, or at the sweep: its data cut from byte 0
 under a new data version, fenced to the mark, then its inode removed
 (F11).
 
+**FUSE requests (H2d, I571).** `hyperstor-fuse` serves the kernel's
+FUSE requests (protocol 7.45) from a mount: each opcode becomes the
+metadata server's operation, or a read or write of an open file. Node
+ids are hsfs's inode numbers, the root 1 in both, so there is no table
+and `forget` keeps nothing. Each request carries its caller to the
+server, which checks the mode bits (D485). The opens of one inode on a
+mount share its size: the committed one, or the furthest of their writes
+not yet committed, so a getattr between a write and its commit doesn't
+shrink the kernel's file and one open reads another's writes. A truncate
+commits those writes first. `flush`, at every `close(2)`, commits what
+its open wrote (F6). A directory reads `.` and `..`, then its entries a
+page at a time; an offset maps back to the server's cursor, and one from
+before the cursors kept is reached by reading from the start again.
+Attributes and names are cached for 1 s (F10).
+
 **Capabilities and installation (I567).** A metadata server fetches
 the sealing keys from the cluster API with its `fsmeta` certificate,
 as storage nodes do (D370), and seals each mount a capability for its

@@ -2270,3 +2270,14 @@ H2b: how a filesystem is made, and how clients find the servers.
 | 416 | (2026-12-10) Where a filesystem's metadata goes, now that `.meta` can't require capabilities: an index pool chosen at creation, named or inherited (recommended); the data pool; the exemption only, tables kept in `.meta` | Chosen at creation | D481 |
 | 417 | (2026-12-11) File chunks' on-disk names, so nodes can place them in stripe groups from the name: the layout (W, chunk size) in the name (recommended); the client's segment and slot in the name; no stripe groups | Layout in the name | D482 |
 | 418 | (2026-12-11) How primaries learn of truncates (G65): a fence per PG of each cut segment, bounded by a high-water mark in the inode (recommended); a tombstone per chunk; versions checked at read time | Fences per PG | D483 |
+
+## hsfs H2d, the FUSE mount (2026-12-13)
+
+Before building H2d (#631). FG2's first answer: Ubuntu's Linux 7.0 has
+FUSE over io_uring, with the `fuse` module's `enable_uring` off.
+
+| # | Question and options | Choice | Decision |
+|---|---|---|---|
+| 419 | (2026-12-13) FUSE over io_uring ships off and D470 allows no other path: Hyperstor turns it on, the installer for boots and the mount helper at once (recommended); the operator does, told by the error; revisit D470 and read `/dev/fuse` when it is off | Hyperstor turns it on | D484 |
+| 420 | (2026-12-13) Who mounts: root only, `allow_other`, permissions checked at the server with each request's caller (recommended); users too, through `fusermount3` | Root only | D485 |
+
