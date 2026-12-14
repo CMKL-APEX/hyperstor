@@ -3207,8 +3207,19 @@ fn demote_host(root: &Path, real: bool, s: &mut Settings, force: bool, given_joi
     placed.unwrap_or_else(|e| fail(&format!("{}: {e}", backup.display())));
     println!("Backed up the map service's store to {}.", backup.display());
     // 2. Its node's own certificate: a node token, and a join with the
-    // node's addresses, which gives that node back.
-    if !pki.join("node.crt").exists() {
+    // node's addresses, which gives that node back. A `node.crt` kept
+    // from a storage join before a promotion has had nothing renew it
+    // since (I563): once expired it can't renew itself, so the node
+    // joins again as if there were none.
+    let held = fs::read_to_string(pki.join("node.crt")).ok();
+    let live = held
+        .as_deref()
+        .and_then(|c| hyperstor_pki::not_after(c).ok())
+        .is_some_and(|end| end > std::time::SystemTime::now());
+    if held.is_some() && !live {
+        println!("This host's node.crt has expired: its node joins again.");
+    }
+    if !live {
         let token = on_leader(&r, &api, |a| {
             let tls = host_tls(root, "admin").ok_or("no administrator's certificate")?;
             api_call(a, tls, |c| async move {
