@@ -2274,6 +2274,12 @@ status = "done"
 tests = ["hyperstor_daemon::metrics::tests::index_reads_no_path_counted_never_go_back"]
 
 [[milestone.item]]
+what = "Every index read in a reactor's own calls has a label (open, strays among them), and a peer's catching up lists and compares PGs in batches (I577)"
+spec = ["I577", "I535", "D462"]
+status = "done"
+tests = ["cluster::index_reads_at_start_and_a_peers_restart_are_labelled"]
+
+[[milestone.item]]
 what = "#571 R2: leaf sizing and PG walks (holds, digests) read the index pages they miss in batches through the reactor's io_uring and run again, falling back to their own reads after a few rounds (D462, D464)"
 spec = ["D462", "D464", "I542", "33-index-io.md §36.9"]
 status = "done"
