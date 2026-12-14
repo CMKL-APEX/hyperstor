@@ -89,3 +89,5 @@ datasets and checkpoints shared by many GPU nodes.
   library instead): this check decides where H2d's mount runs. Its gain
   over `/dev/fuse` for small-file and metadata-heavy workloads is worth
   measuring once, but no longer decides anything.
+  First answer (2026-12-13): Ubuntu's 7.0.0-44 kernel has it (FUSE
+  7.45), with the `fuse` module's `enable_uring` off; D484 turns it on.

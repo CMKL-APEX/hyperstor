@@ -1,0 +1,13 @@
+[package]
+name = "hyperstor-fuse"
+description = "hyperstor-fuse: hsfs mounted through FUSE over io_uring"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hyperstor-fsmeta = { path = "../hyperstor-fsmeta" }
+
+[lints]
+workspace = true
