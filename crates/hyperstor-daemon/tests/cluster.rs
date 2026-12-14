@@ -15968,6 +15968,314 @@ fn hsfs_fuse_requests_match_a_model() {
     .unwrap();
 }
 
+/// A FUSE mount made by `hyperstor-fuse` through `sudo` (root, D485), run
+/// only with `HS_FUSE=1`: it needs FUSE over io_uring in the kernel
+/// (D470, D484), which CI's runners lack. Unmounted when dropped.
+struct FuseMount {
+    dir: std::path::PathBuf,
+    _tmp: tempfile::TempDir,
+}
+
+impl FuseMount {
+    fn new(fs: u128, meta: SocketAddr, host: &str) -> FuseMount {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("mnt");
+        std::fs::create_dir(&dir).unwrap();
+        let bin =
+            std::path::Path::new(&std::env::var("HS_BIN_DIR").unwrap_or("target/release".into()))
+                .join("hyperstor-fuse");
+        let out = std::process::Command::new("sudo")
+            .arg("-n")
+            .arg(&bin)
+            .arg(format!("fs-{fs:032x}"))
+            .arg(&dir)
+            .arg("-o")
+            .arg(format!("meta={meta},host={host}"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "mounting: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        FuseMount { dir, _tmp: tmp }
+    }
+}
+
+impl Drop for FuseMount {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("sudo")
+            .args(["-n", "umount", "-l"])
+            .arg(&self.dir)
+            .status();
+        // Its process ends its session before it exits: waited for, so
+        // the cluster outlives it.
+        let dir = self.dir.to_string_lossy().into_owned();
+        let serving = || {
+            std::fs::read_dir("/proc").unwrap().flatten().any(|e| {
+                std::fs::read(e.path().join("cmdline"))
+                    .is_ok_and(|c| String::from_utf8_lossy(&c).contains(&dir))
+            })
+        };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while serving() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+/// hsfs mounted by `hyperstor-fuse` (H2d), served over FUSE over io_uring
+/// (D470): files written whole and at offsets through several opens, read,
+/// truncated, renamed and removed, directories made, listed and removed,
+/// through the kernel at random against a model; then all of it read
+/// through a second mount on another host.
+#[test]
+fn hsfs_mounts_through_fuse_over_io_uring() {
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::{Creds, Fs};
+    use hyperstor_kv::Store;
+    use std::time::Duration;
+    if std::env::var("HS_FUSE").as_deref() != Ok("1") {
+        eprintln!("skipped: set HS_FUSE=1 (needs sudo and FUSE over io_uring)");
+        return;
+    }
+    const STORE: u64 = 26;
+    const FS: u128 = 0xf6;
+    let c = Cluster::start(4, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    let mut o = Options::new("fs-mount", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+    o.store = STORE;
+    o.ttl = Duration::from_secs(30);
+    o.heartbeat = Duration::from_millis(200);
+    o.sweep = Duration::from_millis(300);
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            Fs::make(&s, &hsfs_info(FS, "mounted"), POOL, &Creds::root(), 0o777)
+                .await
+                .unwrap();
+            let _server = Server::start(o).unwrap();
+            // Served until the test is done with the mount.
+            while rx.try_recv().is_err() {
+                hyperstor_reactor::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    });
+    // The server registers in the map before a mount finds it.
+    std::thread::sleep(Duration::from_secs(1));
+    let m = FuseMount::new(FS, meta, "host-1");
+    let d = m.dir.clone();
+    // At random against a model, through the kernel: whole files written,
+    // written at offsets through several open files at once, read back
+    // whole and in ranges, truncated, renamed, linked and removed, and
+    // directories made, listed and removed.
+    use std::collections::BTreeMap;
+    use std::io::{Seek, Write};
+    use std::os::unix::fs::FileExt;
+    let mut rng = SmallRng::seed_from_u64(0xf05e);
+    // Paths (relative) to contents; directories; open files by path.
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut dirs: Vec<String> = vec![String::new()];
+    let mut open: Vec<(String, std::fs::File)> = Vec::new();
+    let names = ["a", "b", "c", "d"];
+    let put = |v: &mut Vec<u8>, off: usize, data: &[u8]| {
+        if v.len() < off + data.len() {
+            v.resize(off + data.len(), 0);
+        }
+        v[off..off + data.len()].copy_from_slice(data);
+    };
+    let mut counts = BTreeMap::<&str, u32>::new();
+    for step in 0..200u64 {
+        let dir = dirs[rng.random_range(0..dirs.len())].clone();
+        let path = if dir.is_empty() {
+            names[rng.random_range(0..names.len())].to_string()
+        } else {
+            format!("{dir}/{}", names[rng.random_range(0..names.len())])
+        };
+        let is_dir = dirs.contains(&path);
+        let held = open
+            .iter()
+            .any(|o| o.0 == path || o.0.starts_with(&format!("{path}/")));
+        let file = files
+            .keys()
+            .nth(rng.random_range(0..files.len().max(1)))
+            .cloned();
+        let what = match rng.random_range(0..100) {
+            0..15 if !is_dir => {
+                let data = pattern(step, rng.random_range(0..300_000));
+                std::fs::write(d.join(&path), &data).unwrap();
+                // Truncated by the open: the opens held see it too.
+                files.insert(path.clone(), data);
+                "write"
+            }
+            15..25 => {
+                if open.len() >= 4 {
+                    continue;
+                }
+                let Some(f) = file else { continue };
+                let h = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(d.join(&f))
+                    .unwrap();
+                open.push((f, h));
+                "open"
+            }
+            25..40 => {
+                if open.is_empty() {
+                    continue;
+                }
+                let i = rng.random_range(0..open.len());
+                let off = rng.random_range(0..400_000usize);
+                let data = pattern(step, rng.random_range(1..100_000));
+                open[i].1.write_all_at(&data, off as u64).unwrap();
+                put(files.get_mut(&open[i].0).unwrap(), off, &data);
+                "pwrite"
+            }
+            40..55 => {
+                let Some(f) = file else { continue };
+                // Through an open file if one is held, else a new one.
+                let want = &files[&f];
+                let off = rng.random_range(0..want.len() + 10);
+                let len = rng.random_range(1..200_000);
+                let mut buf = vec![0u8; len];
+                let n = match open.iter().find(|o| o.0 == f) {
+                    Some((_, h)) => h.read_at(&mut buf, off as u64).unwrap(),
+                    None => std::fs::File::open(d.join(&f))
+                        .unwrap()
+                        .read_at(&mut buf, off as u64)
+                        .unwrap(),
+                };
+                let end = (off + len).min(want.len()).max(off);
+                assert!(
+                    buf[..n] == want[off.min(want.len())..end],
+                    "step {step}: {f} {off}+{len} of {}: {n} read",
+                    want.len()
+                );
+                "read"
+            }
+            55..62 => {
+                let Some(f) = file else { continue };
+                let to = rng.random_range(0..400_000u64);
+                match open.iter_mut().find(|o| o.0 == f) {
+                    Some((_, h)) => h.set_len(to).unwrap(),
+                    None => std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(d.join(&f))
+                        .unwrap()
+                        .set_len(to)
+                        .unwrap(),
+                }
+                files.get_mut(&f).unwrap().resize(to as usize, 0);
+                assert_eq!(
+                    std::fs::metadata(d.join(&f)).unwrap().len(),
+                    to,
+                    "step {step}"
+                );
+                "truncate"
+            }
+            62..68 => {
+                if open.is_empty() {
+                    continue;
+                }
+                let (f, mut h) = open.remove(rng.random_range(0..open.len()));
+                h.flush().unwrap();
+                h.sync_all().unwrap();
+                let len = h.seek(std::io::SeekFrom::End(0)).unwrap();
+                assert_eq!(len, files[&f].len() as u64, "step {step}: {f}");
+                "close"
+            }
+            68..76 if !is_dir && !held => {
+                let Some(f) = file else { continue };
+                if f == path || open.iter().any(|o| o.0 == f) {
+                    continue;
+                }
+                std::fs::rename(d.join(&f), d.join(&path)).unwrap();
+                let v = files.remove(&f).unwrap();
+                files.insert(path.clone(), v);
+                "rename"
+            }
+            76..82 if !held => {
+                let Some(f) = file else { continue };
+                if open.iter().any(|o| o.0 == f) {
+                    continue;
+                }
+                std::fs::remove_file(d.join(&f)).unwrap();
+                files.remove(&f);
+                "unlink"
+            }
+            82..88 if !files.contains_key(&path) && !is_dir && dirs.len() < 6 => {
+                std::fs::create_dir(d.join(&path)).unwrap();
+                dirs.push(path.clone());
+                "mkdir"
+            }
+            88..92 if is_dir && !held => {
+                let empty = !files.keys().any(|f| f.starts_with(&format!("{path}/")))
+                    && !dirs.iter().any(|x| x.starts_with(&format!("{path}/")));
+                let r = std::fs::remove_dir(d.join(&path));
+                if empty {
+                    r.unwrap();
+                    dirs.retain(|x| *x != path);
+                } else {
+                    assert_eq!(r.unwrap_err().raw_os_error(), Some(39), "step {step}");
+                }
+                "rmdir"
+            }
+            92..100 => {
+                let mut have: Vec<String> = std::fs::read_dir(d.join(&dir))
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect();
+                have.sort();
+                let under = |p: &String| {
+                    let rest = if dir.is_empty() {
+                        Some(p.as_str())
+                    } else {
+                        p.strip_prefix(&format!("{dir}/"))
+                    };
+                    rest.filter(|r| !r.is_empty() && !r.contains('/'))
+                        .map(String::from)
+                };
+                let mut want: Vec<String> =
+                    files.keys().chain(dirs.iter()).filter_map(under).collect();
+                want.sort();
+                assert_eq!(have, want, "step {step}: /{dir}");
+                "readdir"
+            }
+            _ => continue,
+        };
+        *counts.entry(what).or_default() += 1;
+    }
+    for (_, mut h) in open.drain(..) {
+        h.flush().unwrap();
+    }
+    for (f, want) in &files {
+        assert!(std::fs::read(d.join(f)).unwrap() == *want, "{f}");
+    }
+    // Another host sees it all once the attributes cached there time out
+    // (1 s, F10): close-to-open within that time is part 3's.
+    let m2 = FuseMount::new(FS, meta, "host-2");
+    for (f, want) in &files {
+        assert!(
+            std::fs::read(m2.dir.join(f)).unwrap() == *want,
+            "{f} on host-2"
+        );
+    }
+    for k in [
+        "write", "pwrite", "read", "truncate", "rename", "readdir", "close",
+    ] {
+        assert!(counts.get(k).copied().unwrap_or(0) >= 3, "{counts:?}");
+    }
+    drop(m2);
+    drop(m);
+    let _ = tx.send(());
+    server.join().unwrap();
+}
+
 /// D483 through a metadata server: a writer raises the file's mark
 /// before writing in a later segment; a truncate answers once writes
 /// under the older data version are refused and the chunks past the new

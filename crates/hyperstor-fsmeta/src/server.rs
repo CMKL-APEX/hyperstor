@@ -755,6 +755,14 @@ async fn serve_conn(l: Rc<Local>, s: TcpStream) {
                         Ok(r) => l.call(r, &who).await,
                         Err(_) => Err(Errno::Inval.into()),
                     };
+                    // The store's failures reach the caller as EIO alone:
+                    // why is said here.
+                    if let Err(crate::FsError::Kv(e)) = &answer {
+                        eprintln!(
+                            "hyperstor-fsmeta: {}: a call failed in the store: {e}",
+                            l.o.id
+                        );
+                    }
                     let _ = tx.send(Frame::new(h.req, &Msg::FsReply, &encode_answer(&answer)));
                 });
             }

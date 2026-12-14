@@ -223,6 +223,21 @@ page at a time; an offset maps back to the server's cursor, and one from
 before the cursors kept is reached by reading from the start again.
 Attributes and names are cached for 1 s (F10).
 
+**The mount (H2d, I572).** `mount.fuse.hsfs` (`hyperstor-fuse`, by its
+installed link's name) takes a filesystem's id, mounts `/dev/fuse` as
+`fuse.hsfs` with `allow_other` (D485), answers `INIT` offering FUSE over
+io_uring, and refuses a kernel that doesn't offer it (D470). It then
+registers each possible CPU's queue on a ring of 128-byte entries of its
+own, beside the reactor's, and serves every request from the reactor's
+thread; `/dev/fuse` carries only what the kernel still sends there
+(`forget`, `interrupt`). It returns once the mount serves, from a
+process that goes on in the background. Its defaults are
+`/etc/hyperstor/hsfs.conf`'s, which the installer writes (the map
+service's addresses and the host's certificates); the installer also
+turns FUSE over io_uring on at once and at every boot (D484), and the
+helper turns it on when it is off. `hsfs mount NAME PATH` finds the id
+by name through the cluster API and runs the helper.
+
 **Capabilities and installation (I567).** A metadata server fetches
 the sealing keys from the cluster API with its `fsmeta` certificate,
 as storage nodes do (D370), and seals each mount a capability for its
@@ -417,6 +432,9 @@ Part of HS14, in stages. N0 (22-nfs.md §26.10) needs H0–H2.
   `SOURCE TARGET -o OPTIONS`, `_netdev` and `nofail` included; a name
   starting with `-` needs `--source` or fstab (I466). Still to check: an
   actual mount through the helper (H2) and `mount` on Debian and Fedora.
+  The helper mounts and serves on Ubuntu 26.04's 7.0 kernel, run
+  directly and through `hsfs mount` (I572); `mount -t fuse.hsfs`
+  reaching it is still to check on a host where it is installed.
 - **G66. What interception catches** (D369). With `libhsfs-preload.so`:
   Python (CPython's `open`, NumPy, PyTorch's `DataLoader` workers after
   `fork`), `dd`, `cp`, `tar`, a Go binary and a statically linked one.

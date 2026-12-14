@@ -93,7 +93,7 @@ use std::process::Command;
 
 const USAGE: &str = "usage: hyperstor-install check|install|uninstall|root-backup|root-restore|format-device|convert-device [--all-in-one] [--cluster FILE] [--join API] [--token-file F] [--token T] [--address IP] [--reactors N] [--rack R] [--role R] [--node N] [--map ADDR] [--members LIST] [--member-id N] [--raft-port P] [--force] [--nodes N] [--size-gib G] [--data-dir DIR] [--api-port P] [--map-port P] [--node-port P] [--admin-port P] [--mgmt-port P] [--root DIR] [--no-start] [--json] [--out FILE] [--in FILE] [--passphrase-file F] [--remove-key] [--ui DIR] [--libblkid-deb DIR] [--mgmt-listen all|loopback] [--endpoints auto|off] [--client-networks auto|none|NAME,...] [--web-tls DIR] [--mgmt-hosts NAME,...] [--mgmt-proxy-ca FILE] [--mgmt-trusted-proxies CIDR,...] [--mgmt-proxy-only on|off] [--tailscale-cert] [--no-tailscale-cert] [--vhost] [--no-vhost] [--vhost-user NAME]... [--vhost-cpus auto|LIST] [--index-cache-mib auto|N] [--api-addresses IP,...] [--api IP:PORT,...] [--s3] [--no-s3] [--s3-port P] [--s3-tls DIR] [--s3-realm NAME] [--s3-domain NAME] [--fsmeta] [--no-fsmeta] [--fsmeta-port P] [--device PATH]... [--device-address IP:PORT] [--remove-device ID]... [--path P] [--id D] [--force-format] [--index runs|tree]";
 
-const BINARIES: [&str; 9] = [
+const BINARIES: [&str; 10] = [
     "hyperstor-meta",
     "hyperstord",
     "hsctl",
@@ -103,7 +103,21 @@ const BINARIES: [&str; 9] = [
     "hyperstor-smart",
     "hyperstor-s3",
     "hyperstor-fsmeta",
+    "hyperstor-fuse",
 ];
+
+/// mount(8)'s helper for `mount -t fuse.hsfs` and fstab lines (D361,
+/// G64): a link to `hyperstor-fuse`, since cargo names no binary with
+/// dots.
+const MOUNT_HELPER: &str = "/sbin/mount.fuse.hsfs";
+/// Where a mount finds the map service and the host's identity.
+const HSFS_CONF: &str = "/etc/hyperstor/hsfs.conf";
+/// FUSE over io_uring at every boot (D484): Ubuntu's kernels have it off.
+const FUSE_MODPROBE: &str = "/etc/modprobe.d/hyperstor-fuse.conf";
+const FUSE_MODPROBE_CONF: &str = "# Written by hyperstor-install (D484): FUSE over io_uring, the only way\n\
+     # hsfs mounts are served (D470).\n\
+     options fuse enable_uring=1\n";
+const FUSE_URING: &str = "/sys/module/fuse/parameters/enable_uring";
 
 /// `hsfs`: a link to hsctl, which reads the name it is run by
 /// (29-hsfs.md §32.4, D361).
@@ -4134,6 +4148,19 @@ fn files(s: &Settings, p: &Plan) -> Vec<(String, String, u32)> {
             0o644,
         ));
     }
+    if !p.map.is_empty() {
+        // Where mount.fuse.hsfs finds the cluster (D484), and the host's
+        // identity on the data path where it has one (D373, D375), as
+        // hyperstor-vhost has it.
+        let mut conf = format!(
+            "# Written by hyperstor-install: what hsfs mounts on this host use.\nmeta={}\n",
+            p.map
+        );
+        if (s.role == "vhost" && !s.join.is_empty()) || node_api(s, p).is_some() {
+            conf += "identity=/etc/hyperstor/pki\n";
+        }
+        out.push((HSFS_CONF.to_string(), conf, 0o644));
+    }
     if p.meta.is_none() {
         // A storage host's `hsctl` takes its clients' networks too
         // (D340); written even empty, so a line no longer true goes.
@@ -5047,6 +5074,20 @@ fn install(
             changed.push(link.to_string());
         }
     }
+    {
+        let path = under(root, MOUNT_HELPER);
+        let to = Path::new("/usr/local/bin/hyperstor-fuse");
+        if fs::read_link(&path).ok().as_deref() != Some(to) {
+            let _ = fs::remove_file(&path);
+            if let Some(dir) = path.parent() {
+                let _ = fs::create_dir_all(dir);
+            }
+            if let Err(e) = std::os::unix::fs::symlink(to, &path) {
+                fail(&format!("{MOUNT_HELPER}: {e}"));
+            }
+            changed.push(MOUNT_HELPER.to_string());
+        }
+    }
 
     // 1b. The patched libblkid (D332), when asked for; a host installed
     // into a scratch root has no packages to change.
@@ -5187,6 +5228,35 @@ fn install(
         println!(
             "warning: modprobe tls failed: this host's sessions can't be encrypted (hyperstor-install check)"
         );
+    }
+    // FUSE over io_uring (D484): at every boot, and now. A kernel without
+    // it (before Linux 6.14) isn't an error: the host mounts no hsfs
+    // (D470), and mount.fuse.hsfs says so.
+    if converge(
+        &under(root, FUSE_MODPROBE),
+        FUSE_MODPROBE_CONF.as_bytes(),
+        0o644,
+    ) {
+        changed.push(FUSE_MODPROBE.into());
+    }
+    if real {
+        if !Path::new(FUSE_URING).exists() {
+            let _ = run("modprobe", &["fuse"]);
+        }
+        let on = fs::read_to_string(FUSE_URING).map(|v| matches!(v.trim(), "Y" | "1"));
+        match on {
+            Ok(true) => {}
+            Ok(false) => {
+                if fs::write(FUSE_URING, "Y").is_err() {
+                    println!(
+                        "warning: FUSE over io_uring couldn't be turned on: no hsfs mounts until a reboot"
+                    );
+                }
+            }
+            Err(_) => println!(
+                "warning: this kernel has no FUSE over io_uring (Linux 6.14 or later): no hsfs mounts on this host"
+            ),
+        }
     }
 
     // 3. Certificates (§23.8), then configuration and units.
@@ -6665,6 +6735,9 @@ fn uninstall(root: &Path, real: bool, s: &Settings) {
     }
     for p in [
         KTLS_MODULES_LOAD,
+        FUSE_MODPROBE,
+        MOUNT_HELPER,
+        HSFS_CONF,
         LIBBLKID_APT_CONF,
         LIBBLKID_HOOK,
         &format!("/{LIBBLKID_MARK}"),

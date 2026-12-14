@@ -1517,8 +1517,14 @@ tests = [
 
 [[milestone.item]]
 what = "hsfs H2d, part 2: the kernel's side: /dev/fuse and FUSE over io_uring queues on the reactor, mount(2), mount.fuse.hsfs and hsfs mount, FUSE over io_uring turned on by the installer and the helper"
-spec = ["29-hsfs.md §32.10", "00-filesystem.md FG2", "D361", "D470", "D484", "G64"]
-status = "planned"
+spec = ["29-hsfs.md §32.10", "00-filesystem.md FG2", "D361", "D470", "D484", "D485", "G64", "I572"]
+status = "done"
+tests = [
+    "hyperstor_fuse::sys::tests::ring_commands_carry_the_request_and_the_buffers",
+    "hyperstor_fuse::sys::tests::possible_cpus_are_counted",
+    "cluster::hsfs_mounts_through_fuse_over_io_uring",
+    "fuse::filesystems_mount_by_name",
+]
 
 [[milestone.item]]
 what = "hsfs H2d, part 3: sizes committed after F5's time limit, and the page cache kept across opens while the data version is unchanged (keep_cache)"
