@@ -1917,7 +1917,7 @@ tests = ["hyperstor_install::tests::a_storage_join_is_recorded_and_outlives_node
 what = "Storage nodes, VM hosts and ublk hosts take a renewed certificate in without a restart"
 spec = ["I564"]
 status = "done"
-tests = ["renewal::nodes_and_clients_take_a_renewed_certificate_without_a_restart"]
+tests = ["renewal::nodes_and_clients_take_a_renewed_certificate_without_a_restart", "hyperstor_daemon::sealing::tests::fetches_present_a_renewed_certificate_without_a_restart"]
 
 [[milestone.item]]
 what = "The fabric reconciler in the map service's leader: port roles as leases, weights from counters, dwell and revocation (stage 3; built: nodes' port reports with hyperstor's own bytes, the reconciler every 10 s in the leader, leases and weights in the map, senders weighting endpoints by their ports, roles set by the operator; G52 to tune it)"

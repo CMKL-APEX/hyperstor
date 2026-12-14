@@ -1326,10 +1326,35 @@ fn a_storage_host_is_promoted_and_a_member_demoted() {
         )
         .ok();
     }
+    // An expired `node.crt` left from a storage join before a promotion
+    // (I563): nothing renewed it, it can't renew itself, and the node
+    // joins again as if there were none.
+    let stale = {
+        let root = hyperstor_pki::new_root("stale").unwrap();
+        let ca = hyperstor_pki::new_intermediate(&root, "stale").unwrap();
+        let who = hyperstor_pki::Identity {
+            cluster: "stale".into(),
+            role: hyperstor_pki::Role::Node,
+            id: n.to_string(),
+        };
+        hyperstor_pki::issue(&ca, &who, &[], &[], 0).unwrap()
+    };
+    let tpki = roots[t].join("etc/hyperstor/pki");
+    std::fs::write(tpki.join("node.crt"), &stale.cert).unwrap();
+    std::fs::write(tpki.join("node.key"), &stale.key).unwrap();
+    let expired = hyperstor_pki::not_after(&stale.cert).unwrap();
+    while std::time::SystemTime::now() <= expired {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     // Only leaders record their API: name another member's.
     let r = install(&roots[t], &["--role", "storage", "--join", &apis[a]]).ok();
     assert!(
         r.has(&format!("Demoted: this host is storage node {n} only")),
+        "{}",
+        r.out
+    );
+    assert!(
+        r.has("node.crt has expired: its node joins again"),
         "{}",
         r.out
     );
@@ -1366,6 +1391,12 @@ fn a_storage_host_is_promoted_and_a_member_demoted() {
         (who.role, who.id),
         (hyperstor_pki::Role::Node, n.to_string())
     );
+    let node_crt = std::fs::read_to_string(etc.join("pki/node.crt")).unwrap();
+    assert_ne!(
+        node_crt, stale.cert,
+        "a new certificate, not the expired one"
+    );
+    assert!(hyperstor_pki::not_after(&node_crt).unwrap() > std::time::SystemTime::now());
     let conf = std::fs::read_to_string(etc.join("install.conf")).unwrap();
     assert!(
         conf.contains("role = storage") && conf.contains(&format!("node = {n}")),
