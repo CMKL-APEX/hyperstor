@@ -125,6 +125,18 @@ thread_local! {
     static SPACE_EVERY: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
 }
 
+/// `std::thread::spawn` with a 16 MiB stack, for a test whose whole run
+/// is one future on the thread: more than the 2 MiB default holds in a
+/// debug build.
+fn spawn_big<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> std::thread::JoinHandle<T> {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(f)
+        .unwrap()
+}
+
 /// A node's listener, on a port held for the cluster's lifetime: a
 /// bound socket that never listens keeps the port while the node is
 /// stopped (#276). Another bind, or an outgoing connection's ephemeral
@@ -3695,7 +3707,7 @@ fn kv_transactions_are_snapshot_isolated_in_one_range() {
         commit: Option<u64>,
     }
 
-    std::thread::spawn(move || {
+    spawn_big(move || {
         block_on(async move {
             let a = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
             let t = a
@@ -6837,7 +6849,7 @@ where
     F: FnOnce(std::rc::Rc<Client>) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = T>,
 {
-    std::thread::spawn(move || {
+    spawn_big(move || {
         block_on(async move {
             let cl = Client::connect(meta, id).await.unwrap();
             f(cl).await
@@ -10299,7 +10311,7 @@ fn s3_objects_match_a_model() {
     );
     let meta = c.meta_addr;
     let (to_main, from_client) = std::sync::mpsc::channel::<usize>();
-    let client = std::thread::spawn(move || {
+    let client = spawn_big(move || {
         block_on(async move {
             let cfg = Config {
                 inline: INLINE,
@@ -13143,7 +13155,7 @@ fn hsfs_metadata_follows_posix_rules() {
     fn e<T>(n: Errno) -> Result<T, FsError> {
         Err(FsError::Errno(n))
     }
-    std::thread::spawn(move || {
+    spawn_big(move || {
         block_on(async move {
             let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
             let root = Creds::root();
@@ -13654,7 +13666,7 @@ fn hsfs_sessions_keep_open_files_and_end() {
     fn e<T>(n: Errno) -> Result<T, FsError> {
         Err(FsError::Errno(n))
     }
-    std::thread::spawn(move || {
+    spawn_big(move || {
         block_on(async move {
             let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
             let root = Creds::root();
@@ -14068,7 +14080,7 @@ fn hsfs_metadata_matches_a_model() {
     };
     let c = Cluster::start(4, 1);
     let meta = c.meta_addr;
-    std::thread::spawn(move || {
+    spawn_big(move || {
         block_on(async move {
             for seed in seeds {
                 hsfs_model_run(meta, seed).await;
@@ -15311,7 +15323,7 @@ fn hsfs_fuse_requests_match_a_model() {
     o.ttl = Duration::from_secs(30);
     o.heartbeat = Duration::from_millis(200);
     o.sweep = Duration::from_millis(300);
-    std::thread::spawn(move || {
+    spawn_big(move || {
         block_on(async move {
             let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
             Fs::make(&s, &hsfs_info(FS, "fuse"), POOL, &Creds::root(), 0o755)
