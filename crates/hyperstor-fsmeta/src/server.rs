@@ -250,6 +250,7 @@ struct Seen {
     client: u64,
     host: String,
     readonly: bool,
+    checked: bool,
     expires_ms: u64,
 }
 
@@ -311,6 +312,7 @@ impl Local {
                         client: s.client,
                         host: s.host,
                         readonly: s.readonly,
+                        checked: s.checked,
                         expires_ms: s.expires_ms,
                     };
                     self.sessions
@@ -357,8 +359,7 @@ impl Local {
     /// Answers one call.
     async fn call(&self, r: Request, who: &Caller) -> Result<Answer> {
         let fs = self.fs(r.fs).await?;
-        let c = &r.creds;
-        if let Op::Mount { readonly } = r.op {
+        if let Op::Mount { readonly, checked } = r.op {
             let map = self.map();
             let info = fs.info();
             // F12: the host's realms (D251, D259).
@@ -368,7 +369,7 @@ impl Local {
             let s = loop {
                 let sid = hyperstor_client::random_u64().max(1);
                 match fs
-                    .begin_session(sid, who.instance, &who.host, readonly, self.o.ttl)
+                    .begin_session(sid, who.instance, &who.host, readonly, checked, self.o.ttl)
                     .await
                 {
                     Err(FsError::Errno(Errno::Exist)) => continue,
@@ -381,6 +382,7 @@ impl Local {
                     client: s.client,
                     host: s.host.clone(),
                     readonly,
+                    checked,
                     expires_ms: s.expires_ms,
                 },
             );
@@ -397,6 +399,10 @@ impl Local {
         if seen.readonly && r.op.changes() {
             return Err(Errno::RoFs.into());
         }
+        // The session's, never the request's (D490).
+        let mut r = r;
+        r.creds.checked = seen.checked;
+        let c = &r.creds;
         let sid = r.session;
         Ok(match r.op {
             Op::Mount { .. } => unreachable!("answered above"),

@@ -46,6 +46,9 @@ pub struct Session {
     pub host: String,
     /// A read-only mount: no file is opened for writing in it.
     pub readonly: bool,
+    /// Mounted for a VM, whose kernel checks permissions itself (D490):
+    /// its calls aren't refused for them here.
+    pub checked: bool,
     pub made_ms: u64,
     /// When it ends unless renewed.
     pub expires_ms: u64,
@@ -67,7 +70,8 @@ impl Session {
             .u64(self.made_ms)
             .u64(self.expires_ms)
             .bool(self.ended)
-            .bool(self.expired);
+            .bool(self.expired)
+            .bool(self.checked);
         e.into_vec()
     }
 
@@ -85,6 +89,8 @@ impl Session {
             expires_ms: d.u64()?,
             ended: d.bool()?,
             expired: d.bool()?,
+            // Absent in sessions written before D490.
+            checked: d.remaining() > 0 && d.bool()?,
         })
     }
 
@@ -157,6 +163,7 @@ impl<'s> Fs<'s> {
         client: u64,
         host: &str,
         readonly: bool,
+        checked: bool,
         ttl: Duration,
     ) -> Result<Session> {
         let now = now_ms();
@@ -165,6 +172,7 @@ impl<'s> Fs<'s> {
             client,
             host: host.to_string(),
             readonly,
+            checked,
             made_ms: now,
             expires_ms: now + ttl.as_millis() as u64,
             ended: false,
@@ -497,12 +505,21 @@ mod tests {
             client: 77,
             host: "host-a".into(),
             readonly: true,
+            checked: false,
             made_ms: 1,
             expires_ms: 30_001,
             ended: false,
             expired: false,
         };
         assert_eq!(Session::decode(9, &s.encode()).unwrap(), s);
+        // D490's flag, and a record written before it: not checked.
+        let vm = Session {
+            checked: true,
+            ..s.clone()
+        };
+        assert_eq!(Session::decode(9, &vm.encode()).unwrap(), vm);
+        let old = vm.encode();
+        assert_eq!(Session::decode(9, &old[..old.len() - 1]).unwrap(), s);
         let gone = Session {
             ended: true,
             expired: true,

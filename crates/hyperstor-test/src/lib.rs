@@ -22,6 +22,7 @@
 //! default (`cargo test -p hyperstor-test --release -- --ignored`).
 
 pub mod vhost;
+pub mod virtiofs;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

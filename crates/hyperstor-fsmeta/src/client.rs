@@ -179,11 +179,23 @@ impl Mount {
     /// Mounts filesystem `fs` through `client`, whose instance and host
     /// the session is bound to.
     pub async fn mount(client: Rc<Client>, fs: u128, readonly: bool) -> Result<Mount, MountError> {
+        Mount::mount_with(client, fs, readonly, false).await
+    }
+
+    /// As [`Mount::mount`], for a VM's kernel that checks permissions
+    /// itself if `checked`: the server then refuses nothing for them,
+    /// since the guest's users' other groups don't reach it (D490).
+    pub async fn mount_with(
+        client: Rc<Client>,
+        fs: u128,
+        readonly: bool,
+        checked: bool,
+    ) -> Result<Mount, MountError> {
         let req = Request {
             fs,
             session: 0,
             creds: Creds::root(),
-            op: Op::Mount { readonly },
+            op: Op::Mount { readonly, checked },
         }
         .encode();
         let (at, answer) = call_any(&client, None, &req, FIND_FOR)

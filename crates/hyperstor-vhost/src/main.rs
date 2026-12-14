@@ -1,16 +1,18 @@
 //! `hyperstor-vhost serve --meta ADDR[,ADDR...] [--dir DIR] [--allow-uid UID]... [--group GID] [--queues N] [--hold-full SECS] [--hold-outage SECS] [--hold-standby SECS] [--networks NAME[,NAME...]] [--host NAME] [--identity DIR] [--cpus LIST] [--poll-us N]`
-//! `hyperstor-vhost ctl [--dir DIR] hello | list | attach ID [--serial S] [--take-over | --preempt | --delegate D] [--holder NAME] [--poll] [--for USER] | detach ID [--force] | delegate ID | undelegate ID D | promote ID`
+//! `hyperstor-vhost ctl [--dir DIR] hello | list | attach ID [--serial S] [--take-over | --preempt | --delegate D] [--holder NAME] [--poll] [--for USER] | detach ID [--force] | delegate ID | undelegate ID D | promote ID | fs-attach FILESYSTEM NAME [--readonly] [--for USER] | fs-detach NAME [--force]`
 //!
 //! `serve` runs the service (11-frontends.md §11.1) until SIGINT or SIGTERM,
 //! then detaches every volume. `ctl` sends one request to a running
 //! service's control socket and prints the reply (04-decisions.md D117).
+//! `fs-attach` mounts a filesystem (its 32-digit id) for one VM as NAME,
+//! served over virtio-fs on `<dir>/fs-NAME.sock` with tag NAME (H2e, D487).
 
 use hyperstor_vhost::{Options, control_path, serve};
 use serde_json::json;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: hyperstor-vhost serve --meta ADDR[,ADDR...] [--dir DIR] [--allow-uid UID]... [--group GID] [--queues N] [--hold-full SECS] [--hold-outage SECS] [--hold-standby SECS] [--networks NAME[,NAME...]] [--host NAME] [--identity DIR] [--cpus LIST] [--poll-us N] | ctl [--dir DIR] hello | list | attach ID [--serial S] [--take-over | --preempt | --delegate D] [--holder NAME] [--poll] [--for USER] | detach ID [--force] | delegate ID | undelegate ID D | promote ID";
+const USAGE: &str = "usage: hyperstor-vhost serve --meta ADDR[,ADDR...] [--dir DIR] [--allow-uid UID]... [--group GID] [--queues N] [--hold-full SECS] [--hold-outage SECS] [--hold-standby SECS] [--networks NAME[,NAME...]] [--host NAME] [--identity DIR] [--cpus LIST] [--poll-us N] | ctl [--dir DIR] hello | list | attach ID [--serial S] [--take-over | --preempt | --delegate D] [--holder NAME] [--poll] [--for USER] | detach ID [--force] | delegate ID | undelegate ID D | promote ID | fs-attach FILESYSTEM NAME [--readonly] [--for USER] | fs-detach NAME [--force]";
 const DIR: &str = "/run/hyperstor/vhost";
 
 fn usage() -> ! {
@@ -172,6 +174,16 @@ fn main() {
                     "volume": id,
                     "force": has("--force"),
                 }}),
+                ["fs-attach", fs, name] => json!({"id": 1, "op": "fs_attach", "args": {
+                    "filesystem": fs,
+                    "name": name,
+                    "readonly": has("--readonly"),
+                    "for": for_user(get("--for")),
+                }}),
+                ["fs-detach", name] => json!({"id": 1, "op": "fs_detach", "args": {
+                    "name": name,
+                    "force": has("--force"),
+                }}),
                 ["attach", id] => {
                     let delegate = get("--delegate");
                     let take = match (has("--take-over"), has("--preempt"), &delegate) {
@@ -180,14 +192,7 @@ fn main() {
                         (false, true, None) => "preempt",
                         _ => usage(),
                     };
-                    // The user root attaches for (D355), by name.
-                    let user = get("--for").map(|name| match user_ids(&name) {
-                        Some((uid, gid)) => json!({"uid": uid, "gid": gid}),
-                        None => {
-                            eprintln!("hyperstor-vhost: --for {name}: no such user");
-                            std::process::exit(2)
-                        }
-                    });
+                    let user = for_user(get("--for"));
                     json!({"id": 1, "op": "attach", "args": {
                         "volume": id,
                         "serial": get("--serial").unwrap_or_default(),
@@ -224,6 +229,17 @@ fn main() {
         }
         _ => usage(),
     }
+}
+
+/// The user root attaches for (D355), by name, as the request names it.
+fn for_user(name: Option<String>) -> Option<serde_json::Value> {
+    name.map(|name| match user_ids(&name) {
+        Some((uid, gid)) => json!({"uid": uid, "gid": gid}),
+        None => {
+            eprintln!("hyperstor-vhost: --for {name}: no such user");
+            std::process::exit(2)
+        }
+    })
 }
 
 /// A user's uid and primary gid.

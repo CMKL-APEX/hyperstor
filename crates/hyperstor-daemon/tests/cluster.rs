@@ -13141,6 +13141,7 @@ fn hsfs_metadata_follows_posix_rules() {
                 uid: 1001,
                 gid: 1001,
                 groups: vec![50],
+                checked: false,
             };
             fs.setattr(
                 &root,
@@ -13595,16 +13596,16 @@ fn hsfs_sessions_keep_open_files_and_end() {
             hsfs_split(s.client(), STORE, fs.table()).await;
             let long = Duration::from_secs(60);
             let a = fs
-                .begin_session(1, 101, "host-a", false, long)
+                .begin_session(1, 101, "host-a", false, false, long)
                 .await
                 .unwrap();
             assert_eq!((a.client, a.host.as_str(), a.ended), (101, "host-a", false));
             assert_eq!(
-                fs.begin_session(1, 102, "host-b", false, long).await,
+                fs.begin_session(1, 102, "host-b", false, false, long).await,
                 e(Errno::Exist)
             );
             let ro = fs
-                .begin_session(3, 103, "host-c", true, long)
+                .begin_session(3, 103, "host-c", true, false, long)
                 .await
                 .unwrap();
 
@@ -13631,7 +13632,7 @@ fn hsfs_sessions_keep_open_files_and_end() {
             fs.open_file(&user, a.id, f, true, true).await.unwrap();
             fs.open_file(&user, a.id, f, true, false).await.unwrap();
             let b = fs
-                .begin_session(2, 102, "host-b", false, long)
+                .begin_session(2, 102, "host-b", false, false, long)
                 .await
                 .unwrap();
             fs.open_file(&other, b.id, f, true, false).await.unwrap();
@@ -17003,6 +17004,215 @@ fn hsfs_mounts_carry_sealed_capabilities() {
             assert_eq!(m.unmount().await, Ok(()));
             assert_eq!(ro.unmount().await, Ok(()));
             server.stop();
+        })
+    })
+    .join()
+    .unwrap();
+}
+
+/// H2e, D488: what a restarted `hyperstor-vhost` does with a guest's file
+/// handles. One process's mount (epoch 1) answers opens; a second mount
+/// (epoch 2), as the next process's, serves the guest's requests on
+/// those handles by opening the files again, in the mode each carries.
+/// Writes the first committed before it stopped are there. Handles of the
+/// second's own epoch it doesn't know, and a directory's used for a file,
+/// stay `EBADF`. Requests go through virtio-fs's entry point, `INIT`
+/// first.
+#[test]
+fn hsfs_virtio_handles_outlive_their_process() {
+    use hyperstor_fsmeta::client::Mount;
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::{Creds, Fs, ROOT};
+    use hyperstor_fuse::FuseFs;
+    use hyperstor_fuse::abi::{self, op};
+    use hyperstor_kv::Store;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+    const STORE: u64 = 26;
+    const FS: u128 = 0xf6;
+    const ROOTW: (u32, u32) = (0, 0);
+    const EBADF: i32 = 9;
+    let c = Cluster::start(4, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    let mut o = Options::new("fs-virtio", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+    o.store = STORE;
+    o.ttl = Duration::from_secs(30);
+    o.heartbeat = Duration::from_millis(200);
+    std::thread::spawn(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            Fs::make(&s, &hsfs_info(FS, "virtio"), POOL, &Creds::root(), 0o755)
+                .await
+                .unwrap();
+            let _server = Server::start(o).unwrap();
+            let process = async |epoch: u16| {
+                let cl = Client::connect(meta, 6 + epoch as u64).await.unwrap();
+                cl.set_host("vm-host");
+                let until = Instant::now() + Duration::from_secs(20);
+                while cl.map().fsmeta.is_empty() {
+                    assert!(Instant::now() < until);
+                    hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+                    cl.refresh_map().await.unwrap();
+                }
+                let m = Rc::new(Mount::mount(cl, FS, false).await.unwrap());
+                let opts = hyperstor_fuse::Options {
+                    proc_groups: false,
+                    notify: false,
+                    fh_epoch: epoch,
+                    ..Default::default()
+                };
+                FuseFs::new(m, opts)
+            };
+            // One request as virtio-fs carries it: the answer's error and
+            // body.
+            let virtio =
+                async |fs: &FuseFs, opcode: u32, node: u64, arg: Vec<u8>, payload: &[u8]| {
+                    let mut b = arg;
+                    b.extend_from_slice(payload);
+                    let mut w = abi::Writer::default();
+                    abi::InHeader {
+                        len: (abi::IN_HEADER + b.len()) as u32,
+                        opcode,
+                        unique: 77,
+                        nodeid: node,
+                        uid: ROOTW.0,
+                        gid: ROOTW.1,
+                        pid: 4242,
+                        total_extlen: 0,
+                    }
+                    .encode(&mut w);
+                    w.bytes(&b);
+                    let out = hyperstor_fuse::virtio::request(fs, &w.0).await;
+                    let out = out.expect("an answer");
+                    let h = abi::OutHeader::decode(&out).unwrap();
+                    assert_eq!((h.unique, h.len as usize), (77, out.len()));
+                    (h.error, out[abi::OUT_HEADER..].to_vec())
+                };
+            let io = |fh: u64, offset: u64, size: u32| {
+                fuse_enc(|w| {
+                    abi::IoIn {
+                        fh,
+                        offset,
+                        size,
+                        ..Default::default()
+                    }
+                    .encode(w)
+                })
+            };
+            let fh_arg = |fh: u64| {
+                fuse_enc(|w| {
+                    w.u64(fh).zeros(16);
+                })
+            };
+            let first = process(1).await;
+            // INIT: what the guest offers, never FUSE over io_uring.
+            let init = fuse_enc(|w| {
+                abi::InitIn {
+                    major: 7,
+                    minor: 41,
+                    max_readahead: 128 << 10,
+                    flags: abi::init::ASYNC_READ | abi::init::BIG_WRITES | abi::init::OVER_IO_URING,
+                }
+                .encode(w)
+            });
+            let (e, body) = virtio(&first, op::INIT, 0, init, &[]).await;
+            assert_eq!(e, 0);
+            let o = abi::InitOut::decode(&body).unwrap();
+            assert_eq!(o.flags & abi::init::OVER_IO_URING, 0);
+            assert_eq!(
+                o.flags & (abi::init::ASYNC_READ | abi::init::BIG_WRITES),
+                abi::init::ASYNC_READ | abi::init::BIG_WRITES
+            );
+            assert_eq!((o.minor, o.max_write), (41, 1 << 20));
+            // A file opened for reading and writing, one for reading, and
+            // the root directory, by the first process.
+            let create = |flags: u32| {
+                fuse_enc(|w| {
+                    abi::MakeIn {
+                        flags,
+                        mode: 0o100644,
+                        ..Default::default()
+                    }
+                    .encode(op::CREATE, w)
+                })
+            };
+            let (e, body) = virtio(&first, op::CREATE, ROOT, create(2), &fuse_z(&[b"f"])).await;
+            assert_eq!(e, 0);
+            let entry = abi::EntryOut::decode(&body).unwrap();
+            let ino = entry.nodeid;
+            let rw = abi::OpenOut::decode(&body[abi::EntryOut::SIZE..])
+                .unwrap()
+                .fh;
+            let (e, _) = virtio(&first, op::WRITE, ino, io(rw, 0, 5), b"hello").await;
+            assert_eq!(e, 0);
+            let ro_arg = fuse_enc(|w| abi::OpenIn { flags: 0 }.encode(w));
+            let (e, body) = virtio(&first, op::OPEN, ino, ro_arg, &[]).await;
+            assert_eq!(e, 0);
+            let ro = abi::OpenOut::decode(&body).unwrap().fh;
+            let (e, body) = virtio(
+                &first,
+                op::OPENDIR,
+                ROOT,
+                fuse_enc(|w| abi::OpenIn { flags: 0 }.encode(w)),
+                &[],
+            )
+            .await;
+            assert_eq!(e, 0);
+            let dir = abi::OpenOut::decode(&body).unwrap().fh;
+            assert_ne!(rw >> 48, 0, "a handle carries its process's epoch");
+            // The first process stops: its writes are committed first.
+            first.commit_all().await.unwrap();
+            let second = process(2).await;
+            assert_eq!(second.handles(), 0);
+            // Its handles work on the second, which opens the files again.
+            let (e, _) = virtio(&second, op::WRITE, ino, io(rw, 5, 6), b" world").await;
+            assert_eq!(e, 0);
+            let (e, data) = virtio(&second, op::READ, ino, io(rw, 0, 64), &[]).await;
+            assert_eq!((e, data.as_slice()), (0, &b"hello world"[..]));
+            let (e, _) = virtio(&second, op::FLUSH, ino, fh_arg(rw), &[]).await;
+            assert_eq!(e, 0);
+            let (e, data) = virtio(&second, op::READ, ino, io(ro, 0, 64), &[]).await;
+            assert_eq!((e, data.as_slice()), (0, &b"hello world"[..]));
+            // In the mode it was opened in: not for writing.
+            let (e, _) = virtio(&second, op::WRITE, ino, io(ro, 0, 1), b"x").await;
+            assert_eq!(e, -EBADF);
+            // The directory reads from an offset its cursors no longer
+            // know (past `f`: nothing), and from the start: `.`, `..`, `f`.
+            let (e, rest) = virtio(&second, op::READDIR, ROOT, io(dir, 3, 4096), &[]).await;
+            assert_eq!((e, rest.len()), (0, 0));
+            let (e, list) = virtio(&second, op::READDIR, ROOT, io(dir, 0, 4096), &[]).await;
+            assert_eq!(e, 0);
+            let size = abi::Dirent::size;
+            assert_eq!(list.len(), size(1) + size(2) + size(1), "{list:?}");
+            assert_eq!(second.handles(), 3);
+            // A handle of its own epoch it doesn't know, one of no epoch,
+            // and a directory's used for a file stay unknown.
+            for bad in [(2u64 << 48) | (2 << 40) | 999, 5, dir] {
+                let (e, _) = virtio(&second, op::READ, ino, io(bad, 0, 1), &[]).await;
+                assert_eq!(e, -EBADF, "{bad:x}");
+            }
+            for fh in [rw, ro] {
+                let (e, _) = virtio(&second, op::RELEASE, ino, fh_arg(fh), &[]).await;
+                assert_eq!(e, 0);
+            }
+            let (e, _) = virtio(&second, op::RELEASEDIR, ROOT, fh_arg(dir), &[]).await;
+            assert_eq!(e, 0);
+            assert_eq!(second.handles(), 0);
+            // `forget` has no answer.
+            let mut w = abi::Writer::default();
+            abi::InHeader {
+                len: (abi::IN_HEADER + 8) as u32,
+                opcode: op::FORGET,
+                unique: 78,
+                nodeid: ino,
+                ..Default::default()
+            }
+            .encode(&mut w);
+            w.u64(1);
+            assert_eq!(hyperstor_fuse::virtio::request(&second, &w.0).await, None);
         })
     })
     .join()

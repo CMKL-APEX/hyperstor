@@ -63,6 +63,15 @@ pub struct Options {
     pub proc_groups: bool,
     /// How long an open's writes may wait for their commit (F5: 5 s).
     pub commit_after: Duration,
+    /// Whether the connection takes notifications (`/dev/fuse` does;
+    /// virtio-fs has no queue for them in Linux): without, none are made.
+    pub notify: bool,
+    /// This process's number among those serving the mount, put in each
+    /// file handle with the open's mode (04-decisions.md D488). A handle
+    /// of another number, given by a kernel that outlived the process
+    /// that answered it, is opened again from what it carries. 0: none
+    /// (a FUSE mount ends with its process).
+    pub fh_epoch: u16,
 }
 
 impl Default for Options {
@@ -73,8 +82,22 @@ impl Default for Options {
             max_write: 1 << 20,
             proc_groups: true,
             commit_after: Duration::from_secs(5),
+            notify: true,
+            fh_epoch: 0,
         }
     }
+}
+
+/// What a file handle carries besides its number (D488): the process's
+/// epoch in its top 16 bits, then a byte of the open's mode, then 40 bits
+/// of sequence.
+const FH_SEQ_BITS: u32 = 40;
+/// The mode byte's bit for a directory's open.
+const FH_DIR: u8 = 1 << 7;
+
+/// A handle's epoch and mode byte.
+fn fh_parts(fh: u64) -> (u16, u8) {
+    ((fh >> 48) as u16, (fh >> FH_SEQ_BITS) as u8)
 }
 
 /// An answer to the kernel.
@@ -233,6 +256,9 @@ impl FuseFs {
     }
 
     async fn notify(&self, note: Vec<u8>) {
+        if !self.opts.notify {
+            return;
+        }
         match self.dev.get() {
             // One for an inode the kernel already let go of is refused
             // (ENOENT): nothing of it is cached.
@@ -287,10 +313,68 @@ impl FuseFs {
         self.files.borrow().len() + self.dirs.borrow().len()
     }
 
-    fn fh(&self) -> u64 {
-        let fh = self.next_fh.get();
-        self.next_fh.set(fh + 1);
-        fh
+    /// A new handle, carrying this process's epoch and the open's mode
+    /// byte (D488).
+    fn fh(&self, mode: u8) -> u64 {
+        let seq = self.next_fh.get();
+        self.next_fh.set(seq + 1);
+        (u64::from(self.opts.fh_epoch) << 48)
+            | (u64::from(mode) << FH_SEQ_BITS)
+            | (seq & ((1 << FH_SEQ_BITS) - 1))
+    }
+
+    /// Whether `fh`, unknown here, was answered by an earlier process
+    /// serving this mount, and so is opened again (D488).
+    fn answered_before(&self, fh: u64) -> bool {
+        let (epoch, _) = fh_parts(fh);
+        self.opts.fh_epoch != 0 && epoch != 0 && epoch != self.opts.fh_epoch
+    }
+
+    /// The open `fh` of inode `ino`: this process's, or one an earlier
+    /// process answered, opened again in the mode it carries (D488). Its
+    /// opener was checked then; it is opened as root, so a mode changed
+    /// since doesn't take it away. Writes the earlier process hadn't
+    /// committed when it died are lost, as at any client's crash (F5).
+    async fn open_file(&self, fh: u64, ino: u64) -> Result<Rc<OpenFile>, Errno> {
+        if let Ok(f) = self.file(fh) {
+            return Ok(f);
+        }
+        let (_, mode) = fh_parts(fh);
+        if !self.answered_before(fh) || mode & FH_DIR != 0 {
+            return Err(Errno::BadF);
+        }
+        let acc = u32::from(mode) & O_ACCMODE;
+        let (read, write) = (acc != O_WRONLY, acc != O_RDONLY);
+        let f = Rc::new(self.mount.open(&Creds::root(), ino, read, write).await?);
+        // Two requests on the handle may have opened it together: the
+        // first kept is the one.
+        let kept = self
+            .files
+            .borrow_mut()
+            .entry(fh)
+            .or_insert(f.clone())
+            .clone();
+        if !Rc::ptr_eq(&kept, &f) {
+            let _ = f.close().await;
+        }
+        Ok(kept)
+    }
+
+    /// Commits every open's writes not yet committed: before the process
+    /// serving the mount stops (D488). The first failure is answered,
+    /// after every open was tried.
+    pub async fn commit_all(&self) -> Result<(), Errno> {
+        let opens: Vec<Rc<OpenFile>> = self.files.borrow().values().cloned().collect();
+        let mut r = Ok(());
+        for f in opens {
+            if f.pending()
+                && let Err(e) = f.sync().await
+            {
+                eprintln!("hyperstor-fuse: commit of inode {}: {e:?}", f.ino());
+                r = r.and(Err(e));
+            }
+        }
+        r
     }
 
     fn creds(&self, h: &abi::InHeader) -> Creds {
@@ -302,6 +386,8 @@ impl FuseFs {
             } else {
                 Vec::new()
             },
+            // The server's to set, from the session (D490).
+            checked: false,
         }
     }
 
@@ -532,7 +618,7 @@ impl FuseFs {
             }
             op::READ => {
                 let r = abi::IoIn::decode(arg).ok_or_else(bad)?;
-                let f = self.file(r.fh)?;
+                let f = self.open_file(r.fh, ino).await?;
                 let size = self.opens(f.ino()).iter().map(|o| o.size()).max();
                 let size = size.unwrap_or(0);
                 Reply::Data(f.read_within(r.offset, u64::from(r.size), size).await?)
@@ -540,7 +626,7 @@ impl FuseFs {
             op::WRITE => {
                 let r = abi::IoIn::decode(arg).ok_or_else(bad)?;
                 let data = payload.get(..r.size as usize).ok_or_else(bad)?;
-                let f = self.file(r.fh)?;
+                let f = self.open_file(r.fh, ino).await?;
                 f.write(r.offset, data).await?;
                 self.commit_later(r.fh, &f);
                 let mut w = abi::Writer::default();
@@ -548,7 +634,7 @@ impl FuseFs {
                 Reply::Data(w.0)
             }
             op::FLUSH => {
-                let f = self.file(abi::fh(arg).ok_or_else(bad)?)?;
+                let f = self.open_file(abi::fh(arg).ok_or_else(bad)?, ino).await?;
                 // Close-to-open (F6): what this open wrote is seen by
                 // opens that follow its close.
                 if f.pending() {
@@ -557,7 +643,8 @@ impl FuseFs {
                 Reply::Data(Vec::new())
             }
             op::FSYNC => {
-                self.file(abi::fh(arg).ok_or_else(bad)?)?.sync().await?;
+                let f = self.open_file(abi::fh(arg).ok_or_else(bad)?, ino).await?;
+                f.sync().await?;
                 Reply::Data(Vec::new())
             }
             op::RELEASE => {
@@ -656,7 +743,7 @@ impl FuseFs {
                 if a.kind != Kind::Dir {
                     return Err(Errno::NotDir);
                 }
-                let fh = self.fh();
+                let fh = self.fh(FH_DIR);
                 let d = Dir {
                     ino,
                     parent: a.parent,
@@ -670,6 +757,7 @@ impl FuseFs {
             }
             op::READDIR => {
                 let r = abi::IoIn::decode(arg).ok_or_else(bad)?;
+                self.reopen_dir(r.fh, ino).await?;
                 Reply::Data(self.readdir(r).await?)
             }
             op::RELEASEDIR => {
@@ -723,7 +811,7 @@ impl FuseFs {
         let acc = flags & O_ACCMODE;
         let (read, write) = (acc != O_WRONLY, acc != O_RDONLY);
         let f = self.mount.open(&self.creds(h), ino, read, write).await?;
-        let fh = self.fh();
+        let fh = self.fh(acc as u8);
         self.files.borrow_mut().insert(fh, Rc::new(f));
         Ok(fh)
     }
@@ -758,6 +846,30 @@ impl FuseFs {
         self.entry_out(ino, &a).encode(&mut w);
         abi::OpenOut { fh, open_flags: 0 }.encode(&mut w);
         Ok(Reply::Data(w.0))
+    }
+
+    /// A directory's open an earlier process answered (D488), opened again
+    /// as root: its cursors are gone, so it reads from the start again to
+    /// an offset it is asked for.
+    async fn reopen_dir(&self, fh: u64, ino: u64) -> Result<(), Errno> {
+        if self.dirs.borrow().contains_key(&fh) || !self.answered_before(fh) {
+            return Ok(());
+        }
+        if fh_parts(fh).1 & FH_DIR == 0 {
+            return Err(Errno::BadF);
+        }
+        let creds = Creds::root();
+        let a = attr_of(self.call(&creds, Op::Getattr { ino }).await)?;
+        if a.kind != Kind::Dir {
+            return Err(Errno::NotDir);
+        }
+        self.dirs.borrow_mut().entry(fh).or_insert(Dir {
+            ino,
+            parent: a.parent,
+            creds,
+            cursors: HashMap::new(),
+        });
+        Ok(())
     }
 
     /// One `readdir`: `.` at offset 1, `..` at 2, then the entries from

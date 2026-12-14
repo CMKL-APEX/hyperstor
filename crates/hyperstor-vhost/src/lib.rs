@@ -15,6 +15,12 @@
 //! `<dir>/state.json` names them and the instance that held them, and the
 //! next start takes them back from that instance, which the hypervisors
 //! then reconnect to. A volume another client took meanwhile is dropped.
+//!
+//! Filesystems are served to VMs too, over virtio-fs (H2e, [`vfs`]): each
+//! `fs_attach` is a mount of its own, for one VM, with its socket
+//! `<dir>/fs-<name>.sock` (D487). The state file names them, and the next
+//! start mounts them again, its file handles opened again from what they
+//! carry (D488).
 
 pub mod blk;
 pub mod budget;
@@ -23,6 +29,7 @@ pub mod device;
 pub mod inflight;
 pub mod numa;
 pub mod reactors;
+pub mod vfs;
 
 use control::{Reply, Request, Take};
 use device::Disk;
@@ -120,6 +127,25 @@ pub struct State {
     /// rings are polled (D293) and who it is for (D355; None in a file
     /// written before).
     pub disks: Vec<(u128, String, u64, String, bool, Option<Owner>)>,
+    /// The filesystems' mounts (H2e, D488).
+    pub filesystems: Vec<FsState>,
+}
+
+/// A filesystem's mount, as the state file names it (D488).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FsState {
+    pub name: String,
+    pub filesystem: u128,
+    pub readonly: bool,
+    pub owner: Owner,
+    /// The number the process serving it put in its file handles: the
+    /// next takes the one after.
+    pub epoch: u16,
+}
+
+/// The epoch after `e`, never 0 (which names none, D488).
+pub fn next_epoch(e: u16) -> u16 {
+    e.wrapping_add(1).max(1)
 }
 
 impl State {
@@ -142,8 +168,26 @@ impl State {
                 d
             })
             .collect();
-        serde_json::json!({"instance": format!("{:016x}", self.instance), "disks": disks})
-            .to_string()
+        let filesystems: Vec<serde_json::Value> = self
+            .filesystems
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "name": f.name,
+                    "filesystem": format!("{:032x}", f.filesystem),
+                    "readonly": f.readonly,
+                    "uid": f.owner.uid,
+                    "gid": f.owner.gid,
+                    "epoch": f.epoch,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "instance": format!("{:016x}", self.instance),
+            "disks": disks,
+            "filesystems": filesystems,
+        })
+        .to_string()
     }
 
     pub fn parse(text: &str) -> Result<State, String> {
@@ -186,13 +230,89 @@ impl State {
                 owner,
             ));
         }
-        Ok(State { instance, disks })
+        let mut filesystems = Vec::new();
+        // None in a file from before H2e.
+        for f in v["filesystems"].as_array().into_iter().flatten() {
+            let name = hex(&f["name"], "name")?;
+            if !control::fs_name_ok(&name) {
+                return Err(format!("filesystem mount name {name:?}"));
+            }
+            let filesystem = u128::from_str_radix(&hex(&f["filesystem"], "filesystem")?, 16)
+                .map_err(|e| format!("filesystem: {e}"))?;
+            let num = |what: &str| {
+                f[what]
+                    .as_u64()
+                    .ok_or_else(|| format!("filesystem mount {name}: {what}"))
+            };
+            let uid = u32::try_from(num("uid")?).map_err(|e| format!("uid: {e}"))?;
+            let gid = match &f["gid"] {
+                serde_json::Value::Null => None,
+                g => Some(
+                    g.as_u64()
+                        .and_then(|g| u32::try_from(g).ok())
+                        .ok_or_else(|| format!("filesystem mount {name}: gid"))?,
+                ),
+            };
+            let epoch = u16::try_from(num("epoch")?).map_err(|e| format!("epoch: {e}"))?;
+            filesystems.push(FsState {
+                name,
+                filesystem,
+                readonly: f["readonly"].as_bool().unwrap_or(false),
+                owner: Owner { uid, gid },
+                epoch,
+            });
+        }
+        Ok(State {
+            instance,
+            disks,
+            filesystems,
+        })
     }
 }
 
 /// A disk socket's path in `dir`.
 pub fn disk_path(dir: &Path, volume: u128) -> PathBuf {
     dir.join(format!("{volume:032x}.sock"))
+}
+
+/// A filesystem mount's socket path in `dir` (D487).
+pub fn fs_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("fs-{name}.sock"))
+}
+
+/// A filesystem's mount served here (H2e, D487).
+struct ServedFs {
+    filesystem: u128,
+    readonly: bool,
+    owner: Owner,
+    /// The number in its file handles (D488).
+    epoch: u16,
+    /// The reactor its mount is on; it stays there.
+    home: usize,
+    /// Mounted: false while a restart is still mounting it again, its
+    /// socket listening meanwhile.
+    mounted: Rc<Cell<bool>>,
+    socket: PathBuf,
+    listener: UnixListener,
+    conn: Rc<RefCell<Option<UnixStream>>>,
+    stopping: Rc<Cell<bool>>,
+    task: hyperstor_reactor::JoinHandle<()>,
+}
+
+/// The code and message a failed mount answers with.
+fn mount_refused(
+    filesystem: u128,
+    e: &hyperstor_fsmeta::client::MountError,
+) -> (&'static str, String) {
+    use hyperstor_fsmeta::Errno;
+    use hyperstor_fsmeta::client::MountError;
+    let code = match e {
+        MountError::Refused(Errno::NoEnt) => "not_found",
+        MountError::Refused(Errno::Acces | Errno::Perm) => "denied",
+        MountError::Refused(_) => "invalid",
+        MountError::Unreachable(_) => "unavailable",
+    };
+    (code, format!("filesystem {filesystem:032x}: {e}"))
 }
 
 struct Served {
@@ -233,6 +353,8 @@ struct Service {
     opts: Options,
     client: Rc<Client>,
     disks: RefCell<BTreeMap<u128, Served>>,
+    /// Filesystems' mounts, by name (H2e, D487).
+    filesystems: RefCell<BTreeMap<String, ServedFs>>,
     /// Volumes a restart is still taking back (I507): kept in the state
     /// file and listed, their sockets listening, until taken or given up.
     pending: RefCell<BTreeMap<u128, Pending>>,
@@ -380,6 +502,7 @@ pub fn serve(
             opts,
             client,
             disks: RefCell::new(BTreeMap::new()),
+            filesystems: RefCell::new(BTreeMap::new()),
             pending: RefCell::new(BTreeMap::new()),
             reactors,
             load: RefCell::new(vec![0; n]),
@@ -387,6 +510,13 @@ pub fn serve(
         // Take-backs still trying when the control socket answers.
         let mut background = Vec::new();
         // Before glidex can ask: the volumes the last instance had.
+        if let Some(prev) = &previous {
+            // Mounted again in the background, each socket listening from
+            // now (D488).
+            for f in prev.filesystems.clone() {
+                svc.remount(f);
+            }
+        }
         if let Some(prev) = previous {
             // A file from before D355: D144's owner, the first allowed user
             // and the sockets' group.
@@ -479,6 +609,9 @@ pub fn serve(
         let _background = background;
         let _ = rx.recv().await;
         svc.refuse_connections();
+        // What guests wrote is committed before the process goes; the
+        // next one opens their files again (D488).
+        svc.commit_filesystems().await;
         // The volumes stay attached for the next start (D143): their
         // leases lapse with this process, and the state file names them.
         let _ = std::fs::remove_file(&path);
@@ -660,7 +793,31 @@ impl Service {
                         .as_deref(),
                 ),
             ),
-            Request::List => Reply::ok(id, control::list(self.list().await)),
+            Request::List => Reply::ok(
+                id,
+                control::list(self.list().await, self.list_filesystems().await),
+            ),
+            Request::FsAttach {
+                filesystem,
+                name,
+                readonly,
+                user,
+            } => {
+                // SAFETY: getuid has no preconditions.
+                let own = unsafe { libc::getuid() };
+                let owner = match owner_for(peer, own, &self.opts.allow_uids, user) {
+                    Ok(o) => o,
+                    Err((code, msg)) => return Reply::error(id, code, &msg),
+                };
+                match self.fs_attach(filesystem, name, readonly, owner).await {
+                    Ok(v) => Reply::ok(id, v),
+                    Err((code, msg)) => Reply::error(id, code, &msg),
+                }
+            }
+            Request::FsDetach { name, force } => match self.fs_detach(&name, force).await {
+                Ok(()) => Reply::ok(id, control::detached()),
+                Err((code, msg)) => Reply::error(id, code, &msg),
+            },
             Request::Attach {
                 volume,
                 serial,
@@ -975,6 +1132,18 @@ impl Service {
                         }),
                 )
                 .collect(),
+            filesystems: self
+                .filesystems
+                .borrow()
+                .iter()
+                .map(|(name, f)| FsState {
+                    name: name.clone(),
+                    filesystem: f.filesystem,
+                    readonly: f.readonly,
+                    owner: f.owner,
+                    epoch: f.epoch,
+                })
+                .collect(),
         };
         let path = state_path(&self.opts.dir);
         if let Err(e) = write_private(&path, &state.to_json()) {
@@ -1211,6 +1380,11 @@ impl Service {
             // SAFETY: shutdown on a socket this service owns; later
             // connects to it are refused.
             unsafe { libc::shutdown(d.listener.as_raw_fd(), libc::SHUT_RDWR) };
+        }
+        for f in self.filesystems.borrow().values() {
+            f.stopping.set(true);
+            // SAFETY: as above.
+            unsafe { libc::shutdown(f.listener.as_raw_fd(), libc::SHUT_RDWR) };
         }
     }
 
@@ -1450,6 +1624,441 @@ impl Service {
     }
 }
 
+/// How often a mount a restart is mounting again is tried, while the
+/// cluster can't serve it yet (D488, D486).
+const REMOUNT_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl Service {
+    /// Mounts `filesystem` for a VM as `name` and opens its socket (D487);
+    /// for a name attached here already to the same filesystem, mode and
+    /// user, answers with its socket (a retry, or glidex restarting).
+    async fn fs_attach(
+        self: &Rc<Self>,
+        filesystem: u128,
+        name: String,
+        readonly: bool,
+        owner: Owner,
+    ) -> Result<control::Value, (&'static str, String)> {
+        let socket = fs_path(&self.opts.dir, &name);
+        if let Some(f) = self.filesystems.borrow().get(&name) {
+            if f.owner != owner {
+                return Err((
+                    "denied",
+                    format!("{name} is attached here for another user"),
+                ));
+            }
+            if f.filesystem != filesystem || f.readonly != readonly {
+                return Err((
+                    "invalid",
+                    format!(
+                        "{name} is attached here already, to filesystem {:032x}{}",
+                        f.filesystem,
+                        if f.readonly { ", read-only" } else { "" }
+                    ),
+                ));
+            }
+            return Ok(control::fs_attached(&f.socket, &name));
+        }
+        if socket.as_os_str().len() > 107 {
+            return Err((
+                "invalid",
+                format!(
+                    "{}: too long for a socket (at most 107 bytes)",
+                    socket.display()
+                ),
+            ));
+        }
+        let home = self.least_loaded();
+        let epoch = 1;
+        self.mount_fs(home, &name, filesystem, readonly, epoch)
+            .await?;
+        let listener = match bind_shared(&socket, 0o660, owner.gid) {
+            Ok(l) => l,
+            Err(e) => {
+                self.unmount_fs(home, &name).await;
+                return Err(("internal", e));
+            }
+        };
+        let f = FsState {
+            name: name.clone(),
+            filesystem,
+            readonly,
+            owner,
+            epoch,
+        };
+        if let Err(e) = self.serve_fs(f, home, listener, true) {
+            self.unmount_fs(home, &name).await;
+            return Err(("internal", e));
+        }
+        self.save_state();
+        Ok(control::fs_attached(&socket, &name))
+    }
+
+    /// The reactor serving the fewest connections and mounts: a new mount
+    /// goes there and stays.
+    fn least_loaded(&self) -> usize {
+        let load = self.load.borrow();
+        (0..load.len()).min_by_key(|&i| load[i]).unwrap_or(0)
+    }
+
+    /// Mounts `filesystem` on reactor `home` as `name`, through that
+    /// reactor's client, its file handles numbered `epoch` (D488).
+    async fn mount_fs(
+        &self,
+        home: usize,
+        name: &str,
+        filesystem: u128,
+        readonly: bool,
+        epoch: u16,
+    ) -> Result<(), (&'static str, String)> {
+        let spec = self.reactors.spec();
+        let name = name.to_string();
+        self.reactors
+            .run_on(home, move || async move {
+                let client = reactors::client(&spec)
+                    .await
+                    .map_err(|e| ("unavailable", e))?;
+                let m =
+                    hyperstor_fsmeta::client::Mount::mount_with(client, filesystem, readonly, true)
+                        .await
+                        .map_err(|e| mount_refused(filesystem, &e))?;
+                let m = Rc::new(m);
+                hyperstor_reactor::spawn(m.clone().keep_alive());
+                let opts = hyperstor_fuse::Options {
+                    max_write: hyperstor_fuse::virtio::MAX_WRITE,
+                    // The guest's processes aren't this host's.
+                    proc_groups: false,
+                    notify: false,
+                    fh_epoch: epoch,
+                    ..Default::default()
+                };
+                let ffs = Rc::new(hyperstor_fuse::FuseFs::new(m, opts));
+                vfs::hold_fs(&name, Rc::new(vfs::FsDev { ffs, filesystem }));
+                Ok(())
+            })
+            .await
+            .unwrap_or_else(|| Err(("internal", "its reactor stopped".into())))
+    }
+
+    /// Lets go of mount `name` on reactor `home`: its opens' writes
+    /// committed, its session ended.
+    async fn unmount_fs(&self, home: usize, name: &str) {
+        let name = name.to_string();
+        self.reactors
+            .run_on(home, move || async move {
+                if let Some(f) = vfs::drop_fs(&name) {
+                    let _ = f.ffs.commit_all().await;
+                    if let Err(e) = f.ffs.mount().unmount().await {
+                        eprintln!("hyperstor-vhost: filesystem mount {name}: unmount: {e:?}");
+                    }
+                }
+            })
+            .await;
+    }
+
+    /// Serves `f`'s socket from `listener`: recorded, and its connections
+    /// accepted once it is mounted.
+    fn serve_fs(
+        self: &Rc<Self>,
+        f: FsState,
+        home: usize,
+        listener: UnixListener,
+        mounted: bool,
+    ) -> Result<(), String> {
+        let socket = fs_path(&self.opts.dir, &f.name);
+        let accepting = listener
+            .try_clone()
+            .map_err(|e| format!("{}: {e}", socket.display()))?;
+        let mounted = Rc::new(Cell::new(mounted));
+        let conn = Rc::new(RefCell::new(None));
+        let stopping = Rc::new(Cell::new(false));
+        let task = hyperstor_reactor::spawn(serve_fs_socket(
+            self.clone(),
+            f.name.clone(),
+            home,
+            accepting,
+            f.owner.uid,
+            mounted.clone(),
+            conn.clone(),
+            stopping.clone(),
+        ));
+        self.load.borrow_mut()[home] += 1;
+        self.filesystems.borrow_mut().insert(
+            f.name,
+            ServedFs {
+                filesystem: f.filesystem,
+                readonly: f.readonly,
+                owner: f.owner,
+                epoch: f.epoch,
+                home,
+                mounted,
+                socket,
+                listener,
+                conn,
+                stopping,
+                task,
+            },
+        );
+        Ok(())
+    }
+
+    /// After a restart: mounts `f` again in the background (D488), its
+    /// socket listening at once so the hypervisor's reconnect waits in its
+    /// backlog. Tried again while the cluster can't serve it, for as long
+    /// as an outage's I/O is held (D354); given up otherwise.
+    fn remount(self: &Rc<Self>, mut f: FsState) {
+        f.epoch = next_epoch(f.epoch);
+        let socket = fs_path(&self.opts.dir, &f.name);
+        let listener = match bind_shared(&socket, 0o660, f.owner.gid) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("hyperstor-vhost: filesystem mount {}: dropped: {e}", f.name);
+                return;
+            }
+        };
+        let home = self.least_loaded();
+        let (name, filesystem, readonly, epoch) =
+            (f.name.clone(), f.filesystem, f.readonly, f.epoch);
+        if let Err(e) = self.serve_fs(f, home, listener, false) {
+            eprintln!("hyperstor-vhost: filesystem mount {name}: dropped: {e}");
+            return;
+        }
+        let svc = self.clone();
+        hyperstor_reactor::spawn(async move {
+            let until = std::time::Instant::now() + svc.opts.hold_outage;
+            let mut tries = 0u32;
+            let r = loop {
+                match svc.mount_fs(home, &name, filesystem, readonly, epoch).await {
+                    Ok(()) => break Ok(()),
+                    Err(("unavailable", e)) if std::time::Instant::now() < until => {
+                        tries += 1;
+                        if tries == 1 || tries.is_multiple_of(60) {
+                            eprintln!(
+                                "hyperstor-vhost: filesystem mount {name}: not mounted again yet ({e}); trying again"
+                            );
+                        }
+                    }
+                    Err((_, e)) => break Err(e),
+                }
+                hyperstor_reactor::time::sleep(REMOUNT_EVERY).await;
+                // Detached meanwhile.
+                if !svc.filesystems.borrow().contains_key(&name) {
+                    return;
+                }
+            };
+            let served = svc
+                .filesystems
+                .borrow()
+                .get(&name)
+                .map(|f| f.mounted.clone());
+            match (r, served) {
+                (Ok(()), Some(m)) => {
+                    m.set(true);
+                    eprintln!("hyperstor-vhost: filesystem mount {name}: mounted again");
+                }
+                // Detached while it mounted.
+                (Ok(()), None) => svc.unmount_fs(home, &name).await,
+                (Err(e), _) => {
+                    eprintln!("hyperstor-vhost: filesystem mount {name}: dropped: {e}");
+                    let _ = svc.fs_detach(&name, true).await;
+                }
+            }
+            svc.save_state();
+        });
+        self.save_state();
+    }
+
+    /// Closes mount `name`'s socket, cuts off its frontend and unmounts
+    /// it. Refused (`busy`) while a hypervisor is connected, unless
+    /// `force` (D256).
+    async fn fs_detach(&self, name: &str, force: bool) -> Result<(), (&'static str, String)> {
+        if !force {
+            let t = std::time::Instant::now();
+            loop {
+                let connected = self
+                    .filesystems
+                    .borrow()
+                    .get(name)
+                    .is_some_and(|f| f.conn.borrow().as_ref().is_some_and(peer_open));
+                if !connected {
+                    break;
+                }
+                if t.elapsed() >= HANGUP_GRACE {
+                    return Err((
+                        "busy",
+                        format!(
+                            "{name}: a hypervisor is connected; stop it first, or detach with force"
+                        ),
+                    ));
+                }
+                hyperstor_reactor::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        let Some(f) = self.filesystems.borrow_mut().remove(name) else {
+            return Err(("not_attached", format!("{name} isn't attached here")));
+        };
+        f.stopping.set(true);
+        // SAFETY: shutdown on sockets this service owns; it wakes the
+        // accept and the connection's read, which then end.
+        unsafe {
+            libc::shutdown(f.listener.as_raw_fd(), libc::SHUT_RDWR);
+            if let Some(c) = f.conn.borrow().as_ref() {
+                libc::shutdown(c.as_raw_fd(), libc::SHUT_RDWR);
+            }
+        }
+        f.task.await;
+        let _ = std::fs::remove_file(&f.socket);
+        self.load.borrow_mut()[f.home] -= 1;
+        self.save_state();
+        if f.mounted.get() {
+            self.unmount_fs(f.home, name).await;
+        }
+        Ok(())
+    }
+
+    async fn list_filesystems(&self) -> Vec<control::ListedFs> {
+        let served: Vec<(String, u128, PathBuf, bool, bool, usize, bool)> = self
+            .filesystems
+            .borrow()
+            .iter()
+            .map(|(n, f)| {
+                (
+                    n.clone(),
+                    f.filesystem,
+                    f.socket.clone(),
+                    f.readonly,
+                    f.conn.borrow().is_some(),
+                    f.home,
+                    f.mounted.get(),
+                )
+            })
+            .collect();
+        let mut out = Vec::new();
+        for (name, filesystem, socket, readonly, connected, home, mounted) in served {
+            let opens = if mounted {
+                let n = name.clone();
+                let ask = self.reactors.run_on(home, move || async move {
+                    vfs::local_fs(&n).map(|f| f.ffs.handles())
+                });
+                hyperstor_reactor::time::timeout(LIST_WAIT, ask)
+                    .await
+                    .ok()
+                    .flatten()
+                    .flatten()
+                    .or(Some(0))
+            } else {
+                None
+            };
+            out.push(control::ListedFs {
+                name,
+                filesystem,
+                socket,
+                readonly,
+                connected,
+                reactor: home,
+                opens,
+            });
+        }
+        out
+    }
+
+    /// Commits what every mount's opens wrote, before the process exits
+    /// (D488). The sessions are left to lapse: the next process opens the
+    /// files again, and a file only its guest still held open is kept
+    /// meanwhile.
+    async fn commit_filesystems(&self) {
+        let mounts: Vec<(String, usize)> = self
+            .filesystems
+            .borrow()
+            .iter()
+            .filter(|(_, f)| f.mounted.get())
+            .map(|(n, f)| (n.clone(), f.home))
+            .collect();
+        for (name, home) in mounts {
+            let n = name.clone();
+            let done = self
+                .reactors
+                .run_on(home, move || async move {
+                    match vfs::local_fs(&n) {
+                        Some(f) => f.ffs.commit_all().await.is_ok(),
+                        None => true,
+                    }
+                })
+                .await;
+            if done != Some(true) {
+                eprintln!(
+                    "hyperstor-vhost: filesystem mount {name}: not every write was committed before the stop"
+                );
+            }
+        }
+    }
+}
+
+/// Accepts one frontend at a time on a filesystem mount's socket, once
+/// it is mounted, until detached. Each connection starts on the first
+/// reactor and goes on on the mount's (D292).
+#[allow(clippy::too_many_arguments)]
+async fn serve_fs_socket(
+    svc: Rc<Service>,
+    name: String,
+    home: usize,
+    listener: UnixListener,
+    user: u32,
+    mounted: Rc<Cell<bool>>,
+    conn: Rc<RefCell<Option<UnixStream>>>,
+    stopping: Rc<Cell<bool>>,
+) {
+    // SAFETY: getuid has no preconditions.
+    let own = unsafe { libc::getuid() };
+    // A restart's connection waits in the backlog until it is mounted.
+    while !mounted.get() {
+        if stopping.get() {
+            return;
+        }
+        hyperstor_reactor::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let queues = 1 + svc.opts.queues;
+    loop {
+        if fd::readable(listener.as_raw_fd()).await.is_err() || stopping.get() {
+            return;
+        }
+        let Ok((s, _)) = listener.accept() else {
+            if stopping.get() {
+                return;
+            }
+            continue;
+        };
+        if !may_use(peer_cred(&s).map(|p| p.0), own, &[user]) {
+            eprintln!(
+                "hyperstor-vhost: filesystem mount {name}: refused a connection from a user it isn't for"
+            );
+            continue;
+        }
+        let Ok(keep) = s.try_clone() else { continue };
+        *conn.borrow_mut() = Some(keep);
+        let mut ended = device::serve_fs_connection(name.clone(), queues, s).await;
+        let r = loop {
+            let moving = match ended {
+                device::Ended::Closed(r) => break r,
+                device::Ended::Place(m, _) => m,
+            };
+            let node = svc.reactors.all[home].node;
+            ended = svc
+                .reactors
+                .run_on(home, move || device::resume(moving, node))
+                .await
+                .unwrap_or_else(|| device::Ended::Closed(Err("its reactor stopped".into())));
+        };
+        *conn.borrow_mut() = None;
+        if stopping.get() {
+            return;
+        }
+        if let Err(e) = r {
+            eprintln!("hyperstor-vhost: filesystem mount {name}: connection ended: {e}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1480,8 +2089,42 @@ mod tests {
                 ),
                 (8, String::new(), 2, "vhost".into(), false, None),
             ],
+            filesystems: vec![
+                FsState {
+                    name: "vm1-data".into(),
+                    filesystem: u128::MAX - 1,
+                    readonly: false,
+                    owner: Owner {
+                        uid: 994,
+                        gid: Some(984),
+                    },
+                    epoch: 7,
+                },
+                FsState {
+                    name: "vm2.ro".into(),
+                    filesystem: 3,
+                    readonly: true,
+                    owner: Owner { uid: 0, gid: None },
+                    epoch: u16::MAX,
+                },
+            ],
         };
         assert_eq!(State::parse(&s.to_json()), Ok(s));
+        // A file from before H2e has no filesystems; a bad name is refused.
+        assert!(
+            State::parse(r#"{"instance": "1", "disks": []}"#)
+                .unwrap()
+                .filesystems
+                .is_empty()
+        );
+        assert!(
+            State::parse(
+                r#"{"instance": "1", "disks": [], "filesystems": [{"name": "../x", "filesystem": "1", "uid": 0, "epoch": 1}]}"#
+            )
+            .is_err()
+        );
+        // The epoch after the last is 1: 0 names none (D488).
+        assert_eq!((next_epoch(1), next_epoch(u16::MAX)), (2, 1));
         // A file from before lease identities: their leases are the
         // instance's (D150).
         let old = State::parse(r#"{"instance": "5", "disks": [{"volume": "1", "serial": "s"}]}"#)
