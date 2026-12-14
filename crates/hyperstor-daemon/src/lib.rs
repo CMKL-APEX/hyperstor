@@ -329,7 +329,8 @@ fn legacy_index_note(format: u8) -> Option<String> {
 /// (#571's counters, R0): the label of `hyperstor_index_sync_reads_total`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IndexPath {
-    /// Planning a client's read (`ReadKind::Client`).
+    /// Serving a request: planning a client's read (`ReadKind::Client`),
+    /// an object's versions, a fence's or a cache PG's listing.
     Client,
     /// Planning recovery's, backfill's or scrub's reads.
     Background,
@@ -342,16 +343,23 @@ pub(crate) enum IndexPath {
     Leaves,
     /// Usage walks.
     Usage,
+    /// Opening the device: the index read in to start (I577).
+    Open,
+    /// The sweep of copies no longer served (D177): the PGs held, and a
+    /// stray copy's objects to delete.
+    Strays,
 }
 
 impl IndexPath {
-    pub(crate) const ALL: [IndexPath; 6] = [
+    pub(crate) const ALL: [IndexPath; 8] = [
         IndexPath::Client,
         IndexPath::Background,
         IndexPath::Commit,
         IndexPath::Walk,
         IndexPath::Leaves,
         IndexPath::Usage,
+        IndexPath::Open,
+        IndexPath::Strays,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -362,7 +370,24 @@ impl IndexPath {
             IndexPath::Walk => "walk",
             IndexPath::Leaves => "leaves",
             IndexPath::Usage => "usage",
+            IndexPath::Open => "open",
+            IndexPath::Strays => "strays",
         }
+    }
+}
+
+/// Counts index reads against a path until dropped ([`ShardState::noting`]).
+struct IndexNote<'a> {
+    st: &'a ShardState,
+    sh: &'a hyperstor_engine::Shard,
+    path: IndexPath,
+    before: (u64, u64),
+}
+
+impl Drop for IndexNote<'_> {
+    fn drop(&mut self) {
+        self.st
+            .index_note(self.path, self.before, self.sh.index_reads());
     }
 }
 
@@ -834,6 +859,7 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
                             tls.clone(),
                         )
                         .await?;
+                        st.note_opened().await;
                         st.no_digests.set(no_digests);
                         st.push_part_bytes.set(push_part_bytes);
                         *st.partitions.borrow_mut() = partitions.map(|p| (node, p));
@@ -2344,7 +2370,11 @@ impl ShardState {
         // first) wouldn't be listed, and would stay in the old PG (#330).
         // The PG takes no more writes while it splits.
         self.drained().await;
-        let lists = split_lists(&self.shard.borrow(), pool, pg, pg_count);
+        let lists = {
+            let sh = self.shard.borrow();
+            let _n = self.noting(IndexPath::Background, &sh);
+            split_lists(&sh, pool, pg, pg_count)
+        };
         if lists.is_empty() {
             return true;
         }
@@ -2425,7 +2455,12 @@ impl ShardState {
         for pg in held {
             let flipped = pg >= n || p.split.as_ref().is_some_and(|s| s.done.contains(&pg));
             let count = if flipped { n * 2 } else { n };
-            if split_lists(&*self.shard.get().await, p.id, pg, count).is_empty() {
+            let none = {
+                let sh = self.shard.get().await;
+                let _n = self.noting(IndexPath::Background, &sh);
+                split_lists(&sh, p.id, pg, count).is_empty()
+            };
+            if none {
                 continue;
             }
             let k = (p.id, pg);
@@ -2486,7 +2521,9 @@ impl ShardState {
                 self.cache_gens.borrow_mut().insert(k, generation);
                 // Committed here, after anything already queued and before
                 // this request goes on: reads don't pass through the queue.
-                let keys = self.shard.get().await.list_pg(to.pool, to.pg);
+                let keys = self
+                    .off_reactor(IndexPath::Client, |sh| sh.list_pg(to.pool, to.pg))
+                    .await;
                 self.queue.borrow_mut().extend(
                     keys.into_iter()
                         .map(|k| OpList {
@@ -3648,7 +3685,9 @@ impl ShardState {
                         Err(m) => m,
                         Ok(_) => match engine_key(&to, &key) {
                             Ok(k) => Msg::VersionsOk {
-                                versions: self.shard.get().await.versions(&k),
+                                versions: self
+                                    .off_reactor(IndexPath::Client, |sh| sh.versions(&k))
+                                    .await,
                             },
                             Err(()) => err(Code::Invalid, &self.map(), "bad namespace"),
                         },
@@ -4305,10 +4344,13 @@ impl ShardState {
         prefix.extend_from_slice(&fence.inode.to_be_bytes());
         let mut past = prefix.clone();
         past.extend_from_slice(&[0xff; 32]);
-        let keys = self.shard.get().await.list(
-            &ObjKey::new(to.pool, to.pg, Namespace::Fs, prefix, 0),
-            &ObjKey::new(to.pool, to.pg, Namespace::Fs, past, 0),
+        let (lo, hi) = (
+            ObjKey::new(to.pool, to.pg, Namespace::Fs, prefix, 0),
+            ObjKey::new(to.pool, to.pg, Namespace::Fs, past, 0),
         );
+        let keys = self
+            .off_reactor(IndexPath::Client, |sh| sh.list(&lo, &hi))
+            .await;
         let size = 1u64 << fence.shift;
         for k in keys {
             let Some((c, b)) = FileChunk::parse(&k.name) else {
@@ -4400,7 +4442,11 @@ impl ShardState {
         if self.fences.borrow().get(key).is_some_and(|e| e.0 == epoch) {
             return;
         }
-        let (version, done) = fence_state(&*self.shard.get().await, key);
+        let (version, done) = {
+            let sh = self.shard.get().await;
+            let _n = self.noting(IndexPath::Client, &sh);
+            fence_state(&sh, key)
+        };
         // A fence that took a version meanwhile knows better.
         if !self.fences.borrow().get(key).is_some_and(|e| e.0 == epoch) {
             self.set_fence(key, epoch, version, done);
@@ -5538,7 +5584,9 @@ impl ShardState {
                 continue;
             };
             let sh = self.shard.get().await;
+            let n = self.noting(IndexPath::Client, &sh);
             let attrs = sh.attrs(&okey).filter(|_| sh.stat(&okey).is_some());
+            drop(n);
             let version = attrs.map_or(0, header_version);
             let holder = attrs
                 .and_then(|a| a.get(LEASE_ATTR))
@@ -5699,6 +5747,7 @@ impl ShardState {
             self.read_marked(&to, &okey, read_ts).await;
         }
         let sh = self.shard.get().await;
+        let _n = self.noting(IndexPath::Client, &sh);
         let Some(st) = sh.stat(&okey) else {
             return (Msg::LookupOk { found: false }, Vec::new());
         };
@@ -5964,6 +6013,37 @@ impl ShardState {
     /// node before the request is in it (09-replication.md §8.5).
     /// Counts the index pages read in this thread's own calls between
     /// `before` and `after` ([`hyperstor_engine::Shard::index_reads`]) against `path` (R0).
+    /// Counts what opening the device read of its index, all of it in
+    /// this thread's calls before anything else ran, against
+    /// [`IndexPath::Open`] (I577): the engine's total less what the paths
+    /// counted meanwhile, so nothing is counted twice.
+    async fn note_opened(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let total = self.shard.get().await.index_reads();
+        let m = &self.metrics;
+        let counted: u64 = m.index_sync_reads.iter().map(|a| a.load(Relaxed)).sum();
+        let counted_us: u64 = m.index_sync_read_us.iter().map(|a| a.load(Relaxed)).sum();
+        let i = IndexPath::ALL
+            .iter()
+            .position(|p| *p == IndexPath::Open)
+            .unwrap();
+        m.index_sync_reads[i].fetch_add(total.0.saturating_sub(counted), Relaxed);
+        m.index_sync_read_us[i].fetch_add((total.1 / 1000).saturating_sub(counted_us), Relaxed);
+    }
+
+    /// Counts the index pages read in this thread's calls on `sh` from now
+    /// until the guard drops against `path` (I577): for a call that reads
+    /// the shard in place, with returns at several points. Never nested in
+    /// another count, or its reads would be counted twice.
+    fn noting<'a>(&'a self, path: IndexPath, sh: &'a hyperstor_engine::Shard) -> IndexNote<'a> {
+        IndexNote {
+            st: self,
+            sh,
+            path,
+            before: sh.index_reads(),
+        }
+    }
+
     fn index_note(&self, path: IndexPath, before: (u64, u64), after: (u64, u64)) {
         use std::sync::atomic::Ordering::Relaxed;
         let i = IndexPath::ALL.iter().position(|p| *p == path).unwrap();
@@ -6119,7 +6199,9 @@ impl ShardState {
     /// [`Self::holds`] of this device, from the index, paced by
     /// [`Pacer`].
     async fn local_holds(&self, pool: u32, pg: u32) -> Vec<(ObjKey, HeldBlocks)> {
-        let keys = self.shard.get().await.list_pg(pool, pg);
+        let keys = self
+            .off_reactor(IndexPath::Walk, |sh| sh.list_pg(pool, pg))
+            .await;
         let mut out = Vec::with_capacity(keys.len());
         let mut pacer = Pacer::new();
         // A batch of objects at a time, their leaves read through the ring
@@ -6147,7 +6229,9 @@ impl ShardState {
     /// looks twice before it repairs, and backfill sends what differs,
     /// with live writes covering the rest.
     async fn local_digests(&self, pool: u32, pg: u32) -> Vec<(ObjKey, u64)> {
-        let keys = self.shard.get().await.list_pg(pool, pg);
+        let keys = self
+            .off_reactor(IndexPath::Walk, |sh| sh.list_pg(pool, pg))
+            .await;
         let mut out = Vec::with_capacity(keys.len());
         let mut pacer = Pacer::new();
         for (i, k) in keys.iter().enumerate() {
@@ -6223,7 +6307,9 @@ impl ShardState {
     /// that fail. At most the pool's deep rate (D224); the reads wait for
     /// the device on the ring, so I/O goes on.
     async fn verify_pg(&self, pool: u32, pg: u32) {
-        let keys = self.shard.get().await.list_pg(pool, pg);
+        let keys = self
+            .off_reactor(IndexPath::Background, |sh| sh.list_pg(pool, pg))
+            .await;
         for key in keys {
             // On the ring, with recovery's share of reads (I257).
             let read = self
@@ -7123,7 +7209,9 @@ impl ShardState {
                 continue;
             }
             let map = self.map();
-            let held = self.shard.get().await.held_pgs();
+            let held = self
+                .off_reactor(IndexPath::Strays, |sh| sh.held_pgs())
+                .await;
             clean.retain(|k, _| held.contains(k));
             for (pool, pg) in held {
                 let Some(epoch) = is_stray(&map, self.me, pool, pg) else {
@@ -7159,7 +7247,9 @@ impl ShardState {
     /// Deletes this device's objects of PG `pool`.`pg` while it is still a
     /// stray at `epoch`; returns how many went.
     async fn drop_copy(&self, pool: u32, pg: u32, epoch: u64) -> usize {
-        let keys = self.shard.get().await.list_pg(pool, pg);
+        let keys = self
+            .off_reactor(IndexPath::Strays, |sh| sh.list_pg(pool, pg))
+            .await;
         let mut done = 0;
         for batch in keys.chunks(DIGEST_BATCH) {
             if is_stray(&self.map(), self.me, pool, pg) != Some(epoch) {
@@ -7340,15 +7430,18 @@ impl ShardState {
         let listed = std::time::Instant::now();
         // Compared paced by time, as `local_digests` digests (I183, I519). A key that changes meanwhile is compared as its
         // batch finds it; live writes reach this target anyway.
-        let ours = self.shard.get().await.list_pg(pool, pg);
-        let mut keys: BTreeSet<ObjKey> = {
-            let sh = self.shard.get().await;
-            theirs
-                .keys()
-                .filter(|k| sh.stat(k).is_none())
-                .cloned()
-                .collect()
-        };
+        let ours = self
+            .off_reactor(IndexPath::Walk, |sh| sh.list_pg(pool, pg))
+            .await;
+        let mut keys: BTreeSet<ObjKey> = self
+            .off_reactor(IndexPath::Walk, |sh| {
+                theirs
+                    .keys()
+                    .filter(|k| sh.stat(k).is_none())
+                    .cloned()
+                    .collect()
+            })
+            .await;
         let deletes = keys.len();
         let mut pacer = Pacer::new();
         for k in &ours {
@@ -7530,6 +7623,7 @@ impl ShardState {
         }
         let limit = self.push_part_bytes.get();
         let sh = self.shard.borrow();
+        let _n = self.noting(IndexPath::Background, &sh);
         let attrs = sh
             .attrs(key)
             .map(|a| a.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
@@ -7615,6 +7709,7 @@ impl ShardState {
             return Some((m, Vec::new()));
         };
         let sh = self.shard.borrow();
+        let _n = self.noting(IndexPath::Background, &sh);
         if legacy {
             // A node from before whole objects (a rolling upgrade): data
             // only, as before. It would fill holes with zeros, so an
@@ -7825,7 +7920,13 @@ impl ShardState {
             };
             if i == 0 {
                 pages = self.shard.get().await.stats().checkpoint_pages as usize;
-                let r = self.shard.get_mut().await.index_scrub_start();
+                let r = {
+                    let mut sh = self.shard.get_mut().await;
+                    let before = sh.index_reads();
+                    let r = sh.index_scrub_start();
+                    self.index_note(IndexPath::Background, before, sh.index_reads());
+                    r
+                };
                 match r {
                     Ok(n) => index = n,
                     Err(e) => {
@@ -7839,7 +7940,8 @@ impl ShardState {
             sleep(period / ((pages + index) as u32).saturating_add(1)).await;
             let r = {
                 let mut sh = self.shard.get_mut().await;
-                if i < pages {
+                let before = sh.index_reads();
+                let r = if i < pages {
                     sh.scrub_checkpoint_page(i).map(|d| {
                         d.then(|| format!("checkpoint page {i} was damaged; rewrote it (D269)"))
                     })
@@ -7861,7 +7963,9 @@ impl ShardState {
                     sh.scrub_checkpoint_directory().map(|d| {
                         d.then(|| "checkpoint directory was damaged; rewrote it (D269)".to_string())
                     })
-                }
+                };
+                self.index_note(IndexPath::Background, before, sh.index_reads());
+                r
             };
             match r {
                 Ok(Some(what)) => eprintln!("hyperstord: device {}: {what}", self.me),
@@ -8660,6 +8764,7 @@ impl ShardState {
         );
         if !first {
             let sh = self.shard.get().await;
+            let _n = self.noting(IndexPath::Background, &sh);
             if sh.stat(&okey).is_none() {
                 return absent;
             }
@@ -8685,6 +8790,7 @@ impl ShardState {
             }
         };
         let sh = self.shard.borrow();
+        let _n = self.noting(IndexPath::Background, &sh);
         let (kv, next) = kv_part(&sh, &okey, &kv_from, self.push_part_bytes.get());
         let obj = WireObject {
             size,

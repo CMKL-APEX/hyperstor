@@ -2197,6 +2197,76 @@ fn a_flapping_node_leads_none_of_its_pgs() {
     c.stop();
 }
 
+/// I577: the index pages a node reads in its own calls are counted by
+/// what it was doing, none as `other`: opening the device as `open`, and
+/// what a peer's restart asks of it (the PG listings behind its digests
+/// and holds, backfill's) as walks, read many at a time where pages are
+/// missed.
+#[test]
+fn index_reads_at_start_and_a_peers_restart_are_labelled() {
+    TREE_FORMAT.with(|f| f.set(true));
+    INDEX_CACHE.with(|c| c.set(256 << 10));
+    let mut c = Cluster::start_with(
+        3,
+        1,
+        LEASE,
+        DOWN_AFTER,
+        std::time::Duration::ZERO,
+        std::time::Duration::from_millis(200),
+    );
+    let meta = c.meta_addr;
+    with_client(meta, 5, move |cl| async move {
+        for i in 0..4000u64 {
+            cl.write(POOL, 1, i * CHUNK as u64, vec![(i % 251) as u8; 4096])
+                .await
+                .unwrap();
+        }
+        wait_backfilled(&cl).await;
+    });
+    c.kill(0);
+    c.restart(0);
+    with_client(meta, 6, move |cl| async move {
+        wait_all_up(&cl).await;
+        wait_backfilled(&cl).await;
+    });
+    let m = c.nodes[0].as_ref().unwrap().metrics[0].1.clone();
+    use std::sync::atomic::Ordering::Relaxed;
+    // `IndexPath::ALL`'s order: client, background, commit, walk, leaves,
+    // usage, open, strays.
+    // Counted once the device is open, before it serves.
+    let began = std::time::Instant::now();
+    while m.index_sync_reads[6].load(Relaxed) == 0 {
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(30),
+            "opening read the index"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let walks = |m: &hyperstor_daemon::metrics::ShardMetrics| {
+        m.index_sync_reads[3].load(Relaxed) + m.index_ring_reads.load(Relaxed)
+    };
+    let before = walks(&m);
+    // A peer goes and comes back: node 0 answers its catching up.
+    c.kill(1);
+    with_client(meta, 7, move |cl| async move {
+        wait_map(&cl, "node 1 down", |m| !m.nodes[&1].up).await;
+    });
+    c.restart(1);
+    with_client(meta, 8, move |cl| async move {
+        wait_all_up(&cl).await;
+        wait_backfilled(&cl).await;
+    });
+    assert!(walks(&m) > before, "the peer's restart walked node 0's PGs");
+    // The gauges work out `other` once a second.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert_eq!(
+        m.index_sync_reads_other.load(Relaxed),
+        0,
+        "nothing unlabelled"
+    );
+    c.stop();
+}
+
 /// #571 R2 (D462, D464): with an index cache far smaller than the index,
 /// a node started again sizes its leaves and walks its PGs reading the
 /// pages it misses many at a time, outside its own calls: the leaf gauges

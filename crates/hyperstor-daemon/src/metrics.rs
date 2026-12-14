@@ -130,8 +130,8 @@ pub struct ShardMetrics {
     pub cache_reads: AtomicU64,
     /// Index pages read in the reactor's own calls, by [`crate::IndexPath`]
     /// (`crate::IndexPath::ALL`'s order), and in all (R0, #571).
-    pub index_sync_reads: [AtomicU64; 6],
-    pub index_sync_read_us: [AtomicU64; 6],
+    pub index_sync_reads: [AtomicU64; 8],
+    pub index_sync_read_us: [AtomicU64; 8],
     /// The engine's index reads that no path counted, worked out by the
     /// gauges once a second from the engine's total and the paths' sums at
     /// the same moment, so it never goes back (I540).
@@ -387,8 +387,8 @@ pub fn render(node: u32, shards: &[(u32, Arc<ShardMetrics>)]) -> String {
     for (name, help, of, other) in [
         (
             "hyperstor_index_sync_reads_total",
-            "Index pages read in the reactor's own calls, which held it meanwhile, by what it was doing: planning client reads, background reads, commits, walks of a PG's digests or holds, leaf sizing, usage walks, and the rest (other).",
-            (|m: &ShardMetrics| &m.index_sync_reads) as fn(&ShardMetrics) -> &[AtomicU64; 6],
+            "Index pages read in the reactor's own calls, which held it meanwhile, by what it was doing: serving requests (client), background reads, commits, walks of a PG's digests or holds, leaf sizing, usage walks, opening the device, the sweep of stray copies, and the rest (other).",
+            (|m: &ShardMetrics| &m.index_sync_reads) as fn(&ShardMetrics) -> &[AtomicU64; 8],
             (|m: &ShardMetrics| &m.index_sync_reads_other) as fn(&ShardMetrics) -> &AtomicU64,
         ),
         (
@@ -753,6 +753,11 @@ mod tests {
         assert!(t.contains(
             "hyperstor_index_sync_reads_total{node=\"4\",device=\"4000\",kind=\"walk\"} 0\n"
         ));
+        for kind in ["open", "strays"] {
+            assert!(t.contains(&format!(
+                "hyperstor_index_sync_reads_total{{node=\"4\",device=\"4000\",kind=\"{kind}\"}} 0\n"
+            )));
+        }
         assert!(t.contains(
             "hyperstor_index_sync_read_microseconds_total{node=\"4\",device=\"4000\",kind=\"other\"} 0\n"
         ));
