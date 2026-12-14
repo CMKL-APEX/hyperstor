@@ -1982,7 +1982,8 @@ async fn ask<T>(
 ) -> Result<Next, connectrpc::ConnectError>
 where
     T: connectrpc::client::ClientTransport,
-    <T::ResponseBody as http_body::Body>::Error: std::fmt::Display,
+    <T::ResponseBody as http_body::Body>::Error:
+        std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
     T::ResponseBody: Unpin,
 {
     match call {
@@ -2042,7 +2043,8 @@ async fn scrub<T>(
 ) -> Result<Next, connectrpc::ConnectError>
 where
     T: connectrpc::client::ClientTransport,
-    <T::ResponseBody as http_body::Body>::Error: std::fmt::Display,
+    <T::ResponseBody as http_body::Body>::Error:
+        std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
     T::ResponseBody: Unpin,
 {
     // `scrub status` and `scrub pgs` (D227): what was last scrubbed when.
@@ -2188,7 +2190,8 @@ async fn manage<T>(
 ) -> Result<Next, connectrpc::ConnectError>
 where
     T: connectrpc::client::ClientTransport,
-    <T::ResponseBody as http_body::Body>::Error: std::fmt::Display,
+    <T::ResponseBody as http_body::Body>::Error:
+        std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
     T::ResponseBody: Unpin,
 {
     match cmd.split_once(' ').map_or(cmd, |(g, _)| g) {
@@ -3518,7 +3521,8 @@ async fn tokens<T>(
 ) -> Result<Next, connectrpc::ConnectError>
 where
     T: connectrpc::client::ClientTransport,
-    <T::ResponseBody as http_body::Body>::Error: std::fmt::Display,
+    <T::ResponseBody as http_body::Body>::Error:
+        std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     Ok(match cmd {
         "token create" => {
@@ -3607,7 +3611,8 @@ async fn s3<T>(
 ) -> Result<Next, connectrpc::ConnectError>
 where
     T: connectrpc::client::ClientTransport,
-    <T::ResponseBody as http_body::Body>::Error: std::fmt::Display,
+    <T::ResponseBody as http_body::Body>::Error:
+        std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     match cmd {
         "s3 key create" => {
@@ -3744,7 +3749,8 @@ async fn datasets<T>(
 ) -> Result<Next, connectrpc::ConnectError>
 where
     T: connectrpc::client::ClientTransport,
-    <T::ResponseBody as http_body::Body>::Error: std::fmt::Display,
+    <T::ResponseBody as http_body::Body>::Error:
+        std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let dataset = || a.dataset.clone().expect("checked with the arguments");
     match cmd {
@@ -3916,7 +3922,8 @@ async fn tenants<T>(
 ) -> Result<Next, connectrpc::ConnectError>
 where
     T: connectrpc::client::ClientTransport,
-    <T::ResponseBody as http_body::Body>::Error: std::fmt::Display,
+    <T::ResponseBody as http_body::Body>::Error:
+        std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     match cmd {
         "tenant create" => {
@@ -4048,7 +4055,8 @@ async fn trust<T>(
 ) -> Result<Next, connectrpc::ConnectError>
 where
     T: connectrpc::client::ClientTransport,
-    <T::ResponseBody as http_body::Body>::Error: std::fmt::Display,
+    <T::ResponseBody as http_body::Body>::Error:
+        std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let slug = a.tenant_text.clone().unwrap_or_default();
     let directory = a.directory.clone().unwrap_or_default();
@@ -4364,7 +4372,8 @@ async fn realms<T>(
 ) -> Result<Next, connectrpc::ConnectError>
 where
     T: connectrpc::client::ClientTransport,
-    <T::ResponseBody as http_body::Body>::Error: std::fmt::Display,
+    <T::ResponseBody as http_body::Body>::Error:
+        std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let realm = a.realm.clone().unwrap_or_default();
     match cmd {
@@ -4523,7 +4532,8 @@ async fn audit<T>(
 ) -> Result<Next, connectrpc::ConnectError>
 where
     T: connectrpc::client::ClientTransport,
-    <T::ResponseBody as http_body::Body>::Error: std::fmt::Display,
+    <T::ResponseBody as http_body::Body>::Error:
+        std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     Ok(match cmd {
         "audit list" => {
@@ -4598,7 +4608,8 @@ async fn trash<T>(
 ) -> Result<Next, connectrpc::ConnectError>
 where
     T: connectrpc::client::ClientTransport,
-    <T::ResponseBody as http_body::Body>::Error: std::fmt::Display,
+    <T::ResponseBody as http_body::Body>::Error:
+        std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let id = || a.id.clone().unwrap_or_default();
     let what = || match a.epoch {
@@ -4716,7 +4727,8 @@ async fn snapshots<T>(
 ) -> Result<Next, connectrpc::ConnectError>
 where
     T: connectrpc::client::ClientTransport,
-    <T::ResponseBody as http_body::Body>::Error: std::fmt::Display,
+    <T::ResponseBody as http_body::Body>::Error:
+        std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let id = || a.id.clone().unwrap_or_default();
     let epoch = a.epoch.unwrap_or_default();
@@ -4926,7 +4938,8 @@ async fn members<T>(
 ) -> Result<Next, connectrpc::ConnectError>
 where
     T: connectrpc::client::ClientTransport,
-    <T::ResponseBody as http_body::Body>::Error: std::fmt::Display,
+    <T::ResponseBody as http_body::Body>::Error:
+        std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let id = || -> Result<u64, connectrpc::ConnectError> {
         a.id.as_deref()
@@ -4996,7 +5009,8 @@ async fn map_backup<T>(
 ) -> Result<Next, connectrpc::ConnectError>
 where
     T: connectrpc::client::ClientTransport,
-    <T::ResponseBody as http_body::Body>::Error: std::fmt::Display,
+    <T::ResponseBody as http_body::Body>::Error:
+        std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let out = a.out.clone().expect("checked with the arguments");
     // A large map is tens of megabytes: above the default limit.
@@ -5038,7 +5052,8 @@ async fn sealing_keys<T>(
 ) -> Result<Next, connectrpc::ConnectError>
 where
     T: connectrpc::client::ClientTransport,
-    <T::ResponseBody as http_body::Body>::Error: std::fmt::Display,
+    <T::ResponseBody as http_body::Body>::Error:
+        std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     if cmd == "sealing-key list" {
         let r = client
@@ -5064,7 +5079,8 @@ async fn certs<T>(
 ) -> Result<Next, connectrpc::ConnectError>
 where
     T: connectrpc::client::ClientTransport,
-    <T::ResponseBody as http_body::Body>::Error: std::fmt::Display,
+    <T::ResponseBody as http_body::Body>::Error:
+        std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     if cmd == "cert list" {
         let r = client
@@ -5103,7 +5119,8 @@ async fn operations<T>(
 ) -> Result<Next, connectrpc::ConnectError>
 where
     T: connectrpc::client::ClientTransport,
-    <T::ResponseBody as http_body::Body>::Error: std::fmt::Display,
+    <T::ResponseBody as http_body::Body>::Error:
+        std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
     T::ResponseBody: Unpin,
 {
     let get = |id: String| {
@@ -5187,7 +5204,8 @@ async fn follow<T>(
 ) -> Result<Next, connectrpc::ConnectError>
 where
     T: connectrpc::client::ClientTransport,
-    <T::ResponseBody as http_body::Body>::Error: std::fmt::Display,
+    <T::ResponseBody as http_body::Body>::Error:
+        std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
     T::ResponseBody: Unpin,
 {
     let deadline = Instant::now()
