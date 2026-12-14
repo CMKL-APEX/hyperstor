@@ -2280,4 +2280,5 @@ FUSE over io_uring, with the `fuse` module's `enable_uring` off.
 |---|---|---|---|
 | 419 | (2026-12-13) FUSE over io_uring ships off and D470 allows no other path: Hyperstor turns it on, the installer for boots and the mount helper at once (recommended); the operator does, told by the error; revisit D470 and read `/dev/fuse` when it is off | Hyperstor turns it on | D484 |
 | 420 | (2026-12-13) Who mounts: root only, `allow_other`, permissions checked at the server with each request's caller (recommended); users too, through `fusermount3` | Root only | D485 |
+| 421 | (2026-12-13) An fstab line tried before the cluster serves (G64): the helper retries for a bounded time, `retry=` (recommended); document systemd ordering only; leave it to `nofail` | Retry, bounded | D486 |
 

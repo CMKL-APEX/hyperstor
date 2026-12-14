@@ -1534,6 +1534,16 @@ tests = [
     "cluster::hsfs_fuse_commits_in_time_and_keeps_caches_while_unchanged",
 ]
 
+[[milestone.item]]
+what = "hsfs through each distribution's mount(8): mount -t fuse.hsfs, fstab lines by hand, with mount -a, through systemd and at boot, on Ubuntu 26.04, Fedora 45 and Debian 13 with its backports kernel (its own kernel refused); mount.fuse.hsfs retries while the cluster starts (VMs, HS_VM=1)"
+spec = ["29-hsfs.md §32.11", "D361", "D484", "D486", "G64", "I574"]
+status = "done"
+tests = [
+    "hyperstor_fuse::tests::retry_is_seconds_up_to_an_hour",
+    "hyperstor_fuse::tests::only_what_can_pass_is_retried",
+    "vm_mount::hsfs_mounts_through_each_distributions_mount_and_fstab",
+]
+
 [[milestone]]
 id = "HS15"
 title = "Tenancy: quotas and fair share between tenants"

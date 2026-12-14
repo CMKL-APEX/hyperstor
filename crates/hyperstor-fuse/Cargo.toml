@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 hyperstor-client = { path = "../hyperstor-client" }
 hyperstor-fsmeta = { path = "../hyperstor-fsmeta" }
+hyperstor-proto = { path = "../hyperstor-proto" }
 hyperstor-reactor = { path = "../hyperstor-reactor" }
 io-uring.workspace = true
 libc.workspace = true
