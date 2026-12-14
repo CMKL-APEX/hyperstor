@@ -57,9 +57,12 @@ up (it is wanted by `remote-fs.target`), but not after Hyperstor's own
 services: on a host that runs the map service or the metadata server,
 the helper may start before they serve. It keeps trying for `retry=`
 seconds, so the line still mounts. `nofail` lets the host boot when the
-cluster can't be reached for longer. Checked on Ubuntu 26.04 and
-Fedora 45; Debian 13's kernel, 6.12, has no FUSE over io_uring, so its
-mounts are refused.
+cluster can't be reached for longer. Checked on Ubuntu 26.04,
+Fedora 45, and Debian 13 with its backports kernel. Debian 13's own
+kernel, 6.12, has no FUSE over io_uring, so its mounts are refused:
+install the kernel from `trixie-backports`
+(`apt install -t trixie-backports linux-image-cloud-amd64`, or
+`linux-image-amd64`) and reboot.
 
 **What other hosts see.** Writes go to the storage nodes as they are
 made. The file's size and modification time are committed at `close`,

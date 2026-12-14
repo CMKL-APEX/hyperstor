@@ -51,3 +51,31 @@ fetch debian-13-genericcloud-amd64.raw "$d/debian-13-genericcloud-amd64.raw" "$d
 f=https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images
 fetch Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2 \
     "$f/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2" "$f/Fedora-Cloud-45-1.4-x86_64-CHECKSUM"
+
+# Debian 13 with its newest backports cloud kernel (debian-bpo): the
+# packages of linux-image-cloud-amd64 in trixie-backports, each checked
+# against the archive's index, in debian-13-backports-kernel/.
+b=https://deb.debian.org/debian
+index=$(curl -sSLf "$b/dists/trixie-backports/main/binary-amd64/Packages.xz" | xz -d)
+field() { # package, field
+    awk -v p="$1" -v f="$2:" '$0 == "Package: " p { x = 1 } x && $1 == f { print $2; exit } /^$/ { x = 0 }' <<<"$index"
+}
+ver=$(field linux-image-cloud-amd64 Version)
+release=$(awk '$0 == "Package: linux-image-cloud-amd64" { x = 1 }
+    x && /^Depends:/ { if (match($0, /linux-image-[0-9][^ ,]*-cloud-amd64/)) print substr($0, RSTART + 12, RLENGTH - 12); exit }' <<<"$index")
+[ -n "$ver" ] && [ -n "$release" ] || { echo "no cloud kernel in trixie-backports" >&2; exit 1; }
+mkdir -p debian-13-backports-kernel
+rm -f debian-13-backports-kernel/*.deb.part
+for p in linux-image linux-binary linux-base linux-modules; do
+    name=$p-$release
+    file=$(field "$name" Filename)
+    [ -n "$file" ] || { echo "$name: not in trixie-backports" >&2; exit 1; }
+    (cd debian-13-backports-kernel && fetch "$(basename "$file")" "$b/$file" "$(field "$name" SHA256)")
+done
+# The kernel pre-depends on a newer linux-base than Debian 13's.
+file=$(field linux-base Filename)
+base=$(basename "$file")
+(cd debian-13-backports-kernel && fetch "$base" "$b/$file" "$(field linux-base SHA256)")
+# Older ones fetched before: only these stay.
+find debian-13-backports-kernel -name '*.deb' ! -name "*$release*" ! -name "$base" -delete
+echo "debian-13-backports-kernel: $release ($ver)"

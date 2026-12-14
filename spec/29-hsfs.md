@@ -453,8 +453,9 @@ Part of HS14, in stages. N0 (22-nfs.md §26.10) needs H0–H2.
   `remote-fs.target`), and the line at boot, once the helper waits for
   the cluster's services starting beside it (D486). On Debian 13
   (6.12, util-linux 2.41.5) `mount` runs the helper, which refuses: the
-  kernel has no FUSE over io_uring. Debian's backports kernels are
-  unchecked. The test is `vm_mount`, with `HS_VM=1`.
+  kernel has no FUSE over io_uring. With trixie-backports' cloud kernel
+  (7.3.4, `CONFIG_FUSE_IO_URING=y`, 2026-12-14), Debian 13 passes all
+  of the above. The test is `vm_mount`, with `HS_VM=1`.
 - **G66. What interception catches** (D369). With `libhsfs-preload.so`:
   Python (CPython's `open`, NumPy, PyTorch's `DataLoader` workers after
   `fork`), `dd`, `cp`, `tar`, a Go binary and a statically linked one.

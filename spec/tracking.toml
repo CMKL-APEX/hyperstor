@@ -1535,7 +1535,7 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "hsfs through each distribution's mount(8): mount -t fuse.hsfs, fstab lines by hand, with mount -a, through systemd and at boot, on Ubuntu 26.04 and Fedora 45 (Debian 13's kernel refused); mount.fuse.hsfs retries while the cluster starts (VMs, HS_VM=1)"
+what = "hsfs through each distribution's mount(8): mount -t fuse.hsfs, fstab lines by hand, with mount -a, through systemd and at boot, on Ubuntu 26.04, Fedora 45 and Debian 13 with its backports kernel (its own kernel refused); mount.fuse.hsfs retries while the cluster starts (VMs, HS_VM=1)"
 spec = ["29-hsfs.md §32.11", "D361", "D484", "D486", "G64", "I574"]
 status = "done"
 tests = [

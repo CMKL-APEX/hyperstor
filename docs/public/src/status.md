@@ -236,7 +236,7 @@ covered by tests that run on every change.
 | hsfs H2d, part 1: FUSE requests served from a mount: the kernel's protocol both ways, every namespace, attribute, open, read, write, directory and extended-attribute opcode, opens of one inode sharing its size, callers passed to the server's permission checks | Done |
 | hsfs H2d, part 2: the kernel's side: /dev/fuse and FUSE over io_uring queues on the reactor, mount(2), mount.fuse.hsfs and hsfs mount, FUSE over io_uring turned on by the installer and the helper | Done |
 | hsfs H2d, part 3: sizes committed after F5's time limit, and the page cache kept across opens while the data version is unchanged (keep_cache) | Done |
-| hsfs through each distribution's mount(8): mount -t fuse.hsfs, fstab lines by hand, with mount -a, through systemd and at boot, on Ubuntu 26.04 and Fedora 45 (Debian 13's kernel refused); mount.fuse.hsfs retries while the cluster starts (VMs, HS_VM=1) | Done |
+| hsfs through each distribution's mount(8): mount -t fuse.hsfs, fstab lines by hand, with mount -a, through systemd and at boot, on Ubuntu 26.04, Fedora 45 and Debian 13 with its backports kernel (its own kernel refused); mount.fuse.hsfs retries while the cluster starts (VMs, HS_VM=1) | Done |
 
 ## HS15: Tenancy: quotas and fair share between tenants
 

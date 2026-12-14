@@ -6,13 +6,15 @@
 //! `mount -a`, through systemd's unit for that line, and, after a reboot,
 //! at boot, while the cluster's own services start beside it. A kernel
 //! without FUSE over io_uring (Debian 13's 6.12) has its mounts refused by
-//! the helper, naming why.
+//! the helper, naming why; Debian 13 with its backports kernel mounts.
 //!
 //! Needs `HS_VM=1`, `/dev/kvm` (directly, or through `sudo -n`), the
 //! images, Cloud Hypervisor and its firmware in `HS_VM_IMAGES` (default
 //! `~/.cache/hyperstor-test/vm`; `scripts/vm-images.sh` fetches them),
 //! `qemu-img`, mtools (`mformat`, `mcopy`) and `strip`. `HS_VM_DISTROS`
-//! picks some of `ubuntu,debian,fedora`. Each guest takes 4 CPUs and
+//! picks some of `ubuntu,debian,debian-bpo,fedora`; `debian-bpo` is
+//! Debian 13 with the newest cloud kernel of trixie-backports, installed
+//! from a disk of its own before the checks. Each guest takes 4 CPUs and
 //! 4 GiB, all at once; each boot a few minutes.
 
 use hyperstor_test::{Scratch, bin_dir};
@@ -48,6 +50,27 @@ fail() {
 }
 seed=$(dirname "$0")
 say "os $(. /etc/os-release; echo "$ID $VERSION_ID") kernel $(uname -r)"
+# A kernel to install first (debian-bpo): then this script again, from a
+# unit, once the guest runs it.
+if [ -e /dev/disk/by-label/HSKERNEL ] && [ ! -e /var/lib/hs-kernel ]; then
+  mkdir -p /hs-kernel && mount -o ro LABEL=HSKERNEL /hs-kernel
+  # The kernel pre-depends on linux-base: it goes in first.
+  { dpkg -i /hs-kernel/linux-base_*.deb && dpkg -i /hs-kernel/*.deb; } > /tmp/kernel.log 2>&1 || { sed 's/^/HS log /' /tmp/kernel.log > /dev/ttyS0; fail "kernel install"; }
+  touch /var/lib/hs-kernel
+  cat > /etc/systemd/system/g64-first.service <<UNIT
+[Unit]
+After=multi-user.target
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -c "mkdir -p /hs-seed && mount -o ro LABEL=CIDATA /hs-seed && bash /hs-seed/first.sh"
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl enable g64-first.service 2> /dev/null
+  say "kernel installed $(ls /hs-kernel | tr '\n' ' ')"
+  reboot; exit 0
+fi
+systemctl disable g64-first.service 2> /dev/null
 say "mount $(mount --version | head -1)"
 mkdir -p /opt/hs && cp "$seed"/bin/* /opt/hs/ && chmod 755 /opt/hs/*
 if ! /opt/hs/hyperstor-install install --all-in-one --fsmeta --nodes 3 --size-gib 1 > /tmp/install.log 2>&1; then
@@ -134,28 +157,40 @@ runcmd:
   - [bash, -c, "mkdir -p /hs-seed && mount -o ro LABEL=CIDATA /hs-seed && bash /hs-seed/first.sh"]
 "#;
 
-/// A distribution, and whether its kernel has FUSE over io_uring.
+/// A distribution, whether its kernel has FUSE over io_uring, and a
+/// directory of kernel packages to install first.
 struct Distro {
     name: &'static str,
     image: &'static str,
     uring: bool,
+    kernel: Option<&'static str>,
 }
 
-const DISTROS: [Distro; 3] = [
+const DISTROS: [Distro; 4] = [
     Distro {
         name: "ubuntu",
         image: "ubuntu-26.04-server-cloudimg-amd64.img",
         uring: true,
+        kernel: None,
     },
     Distro {
         name: "debian",
         image: "debian-13-genericcloud-amd64.raw",
         uring: false,
+        kernel: None,
+    },
+    // Debian 13 with the newest cloud kernel of trixie-backports.
+    Distro {
+        name: "debian-bpo",
+        image: "debian-13-genericcloud-amd64.raw",
+        uring: true,
+        kernel: Some("debian-13-backports-kernel"),
     },
     Distro {
         name: "fedora",
         image: "Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2",
         uring: true,
+        kernel: None,
     },
 ];
 
@@ -236,7 +271,7 @@ fn seed(scratch: &Scratch) -> PathBuf {
 }
 
 /// Cloud Hypervisor, with /dev/kvm directly or through `sudo -n`.
-fn hypervisor(images: &Path, disk: &Path, seed: &Path) -> Command {
+fn hypervisor(images: &Path, disk: &Path, seed: &Path, kernel: Option<&Path>) -> Command {
     let direct = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -258,6 +293,7 @@ fn hypervisor(images: &Path, disk: &Path, seed: &Path) -> Command {
             "path={},readonly=on,image_type=raw",
             seed.display()
         ))
+        .args(kernel.map(|k| format!("path={},readonly=on,image_type=raw", k.display())))
         .args(["--cpus", "boot=4", "--memory", "size=4G"])
         .args(["--serial", "tty", "--console", "off"]);
     c
@@ -338,13 +374,54 @@ fn check(d: &Distro, images: &Path, seed: &Path, scratch: &Scratch) {
         .arg(images.join(d.image))
         .arg(&disk));
     run(Command::new("truncate").args(["-s", "12G"]).arg(&disk));
-    let first = boot(d.name, hypervisor(images, &disk, seed));
+    // Kernel packages on a disk of their own, labelled HSKERNEL.
+    let kernel = d.kernel.map(|k| {
+        let debs: Vec<PathBuf> = std::fs::read_dir(images.join(k))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "deb"))
+            .collect();
+        assert!(
+            !debs.is_empty(),
+            "{k}: no packages: run scripts/vm-images.sh"
+        );
+        let bytes: u64 = debs.iter().map(|p| p.metadata().unwrap().len()).sum();
+        let img = scratch.path(&format!("{}-kernel.img", d.name));
+        let sectors = (bytes + (64 << 20)) / 512;
+        run(Command::new("mformat").arg("-i").arg(&img).args([
+            "-C",
+            "-F",
+            "-v",
+            "HSKERNEL",
+            "-T",
+            &sectors.to_string(),
+            "::",
+        ]));
+        run(Command::new("mcopy")
+            .arg("-i")
+            .arg(&img)
+            .args(&debs)
+            .arg("::"));
+        img
+    });
+    let first = boot(d.name, hypervisor(images, &disk, seed, kernel.as_deref()));
     assert!(
         !first.iter().any(|l| l.starts_with("HS FAIL")),
         "{}: {}",
         d.name,
         first.join("\n")
     );
+    if d.kernel.is_some() {
+        has(&first, d.name, "HS kernel installed");
+        // The checks ran on the kernel installed.
+        let os: Vec<&String> = first.iter().filter(|l| l.starts_with("HS os ")).collect();
+        assert!(
+            os.len() == 2 && os[0] != os[1],
+            "{}: the guest didn't boot another kernel\n{}",
+            d.name,
+            first.join("\n")
+        );
+    }
     has(&first, d.name, "HS helper /usr/local/bin/hyperstor-fuse");
     let fs = first
         .iter()
@@ -369,7 +446,7 @@ fn check(d: &Distro, images: &Path, seed: &Path, scratch: &Scratch) {
     has(&first, d.name, "HS wanted-by remote-fs.target");
     // At boot, the line mounts though the map service and the metadata
     // server start beside it: the helper waits for them (D486).
-    let second = boot(d.name, hypervisor(images, &disk, seed));
+    let second = boot(d.name, hypervisor(images, &disk, seed, kernel.as_deref()));
     has(&second, d.name, "HS boot mounted");
     let id = fs.strip_prefix("fs-").unwrap();
     has(&second, d.name, &format!("HS boot read g64 {id}"));
@@ -394,18 +471,20 @@ fn hsfs_mounts_through_each_distributions_mount_and_fstab() {
         .unwrap_or_else(|| {
             PathBuf::from(std::env::var("HOME").unwrap()).join(".cache/hyperstor-test/vm")
         });
-    let picked = std::env::var("HS_VM_DISTROS").unwrap_or_else(|_| "ubuntu,debian,fedora".into());
+    let picked =
+        std::env::var("HS_VM_DISTROS").unwrap_or_else(|_| "ubuntu,debian,debian-bpo,fedora".into());
     let distros: Vec<&Distro> = DISTROS
         .iter()
         .filter(|d| picked.split(',').any(|p| p == d.name))
         .collect();
     assert!(
         !distros.is_empty(),
-        "HS_VM_DISTROS={picked}: none of ubuntu, debian, fedora"
+        "HS_VM_DISTROS={picked}: none of ubuntu, debian, debian-bpo, fedora"
     );
     for f in ["cloud-hypervisor", "CLOUDHV.fd"]
         .into_iter()
         .chain(distros.iter().map(|d| d.image))
+        .chain(distros.iter().filter_map(|d| d.kernel))
     {
         assert!(
             images.join(f).exists(),
