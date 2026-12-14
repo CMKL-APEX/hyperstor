@@ -1,0 +1,22 @@
+[package]
+name = "hyperstor-fuse"
+description = "hyperstor-fuse: hsfs mounted through FUSE over io_uring"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "hyperstor-fuse"
+path = "src/main.rs"
+
+[dependencies]
+hyperstor-client = { path = "../hyperstor-client" }
+hyperstor-fsmeta = { path = "../hyperstor-fsmeta" }
+hyperstor-proto = { path = "../hyperstor-proto" }
+hyperstor-reactor = { path = "../hyperstor-reactor" }
+io-uring.workspace = true
+libc.workspace = true
+
+[lints]
+workspace = true

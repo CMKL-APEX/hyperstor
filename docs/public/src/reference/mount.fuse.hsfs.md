@@ -1,0 +1,74 @@
+# mount.fuse.hsfs
+
+Mounts an hsfs filesystem through FUSE over io_uring. The installer puts
+it at `/sbin/mount.fuse.hsfs`, a link to `/usr/local/bin/hyperstor-fuse`,
+so `mount -t fuse.hsfs` and `/etc/fstab` lines run it. `hsfs mount`
+runs it too, and finds the filesystem by its name. Run with no
+arguments, it prints the usage line, on standard error, with status 2.
+
+```text
+usage: mount.fuse.hsfs FILESYSTEM MOUNTPOINT [-o OPTIONS] [-f]
+```
+
+`FILESYSTEM` is the filesystem's id, as `hsfs list` shows it (32
+hexadecimal digits, with or without `fs-` before them). It returns once
+the mount serves, and serves it in the background until it is unmounted
+(`umount MOUNTPOINT`); `-f` serves in the foreground.
+
+**Needs:**
+
+- Root. Every mount is for every user of the host (`allow_other`), and
+  the metadata server checks each call's permissions with the caller's
+  user and groups, so files and directories are reached as their
+  modes and owners allow.
+- FUSE over io_uring, in Linux 6.14 and later. The installer turns it on
+  at every boot (`/etc/modprobe.d/hyperstor-fuse.conf`) and at once;
+  `mount.fuse.hsfs` turns it on if it is off. A kernel without it mounts
+  no hsfs.
+- A metadata server in the cluster (`hyperstor-install --fsmeta`, or a
+  host joined with an `fsmeta` token).
+
+Options (`-o`, separated by commas), after those of
+`/etc/hyperstor/hsfs.conf`, which the installer writes with the map
+service's addresses and the host's certificates:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `meta=ADDR[+ADDR...]` | `hsfs.conf`'s | The map service's members |
+| `identity=DIR` | `hsfs.conf`'s | The host's certificate there, for clusters whose data path authenticates |
+| `host=NAME` | the hostname | The host's name, as realms bind hosts |
+| `ro`, `rw` | `rw` | Read-only: writes are refused (`EROFS`) |
+| `depth=N` | 2 | Requests each CPU's queue holds at once (1–64) |
+| `retry=SECONDS` | 60 | How long to keep trying while the map service or a metadata server can't be reached, as at boot, while they start (0–3600; `0` tries once). A refusal, such as no such filesystem, fails at once |
+
+`defaults`, `auto`, `noauto`, `_netdev`, `nofail`, `x-*`, `comment=`,
+the access-time options, `suid`, `dev`, `exec`, `async` and `sync` are
+accepted and ignored. Every mount is `nosuid` and `nodev`.
+
+```sh
+hsfs mount acme/ml/home /home/shared
+mount -t fuse.hsfs fs-0f3c… /mnt/scratch -o ro
+# /etc/fstab
+fs-0f3c…  /home/shared  fuse.hsfs  _netdev,nofail  0  0
+```
+
+**At boot.** `_netdev` has systemd mount the line after the network is
+up (it is wanted by `remote-fs.target`), but not after Hyperstor's own
+services: on a host that runs the map service or the metadata server,
+the helper may start before they serve. It keeps trying for `retry=`
+seconds, so the line still mounts. `nofail` lets the host boot when the
+cluster can't be reached for longer. Checked on Ubuntu 26.04,
+Fedora 45, and Debian 13 with its backports kernel. Debian 13's own
+kernel, 6.12, has no FUSE over io_uring, so its mounts are refused:
+install the kernel from `trixie-backports`
+(`apt install -t trixie-backports linux-image-cloud-amd64`, or
+`linux-image-amd64`) and reboot.
+
+**What other hosts see.** Writes go to the storage nodes as they are
+made. The file's size and modification time are committed at `close`,
+`fsync`, or at most 5 seconds after a write not yet committed, while the
+file stays open. A file closed on one host is seen whole by an open on
+another that follows the close (close-to-open). Between opens, a host
+keeps a file's data in its page cache for as long as nothing has been
+committed to the file since, and its attributes and names for up to a
+second.

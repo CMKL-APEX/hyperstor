@@ -1942,7 +1942,7 @@ pub fn dataset_properties_text(r: &pb::GetDatasetPropertiesResponse) -> String {
 }
 
 /// `hsfs`'s usage line (29-hsfs.md §32.4, D361).
-pub const HSFS_USAGE: &str = "usage: hsfs [--api ADDR] [--tls DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] list [-t volume|filesystem|bucket] [TENANT[/PROJECT]] | get all|PROPERTY[,PROPERTY...] DATASET | set PROPERTY=VALUE... DATASET | inherit PROPERTY... DATASET | create [-o pool=P] [-o chunk=B] [-o stripe=N] TENANT/PROJECT/NAME | destroy DATASET";
+pub const HSFS_USAGE: &str = "usage: hsfs [--api ADDR] [--tls DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] list [-t volume|filesystem|bucket] [TENANT[/PROJECT]] | get all|PROPERTY[,PROPERTY...] DATASET | set PROPERTY=VALUE... DATASET | inherit PROPERTY... DATASET | create [-o pool=P] [-o chunk=B] [-o stripe=N] TENANT/PROJECT/NAME | destroy DATASET | mount [-o OPTION[,OPTION...]] FILESYSTEM MOUNTPOINT";
 
 /// Options of `hsfs` that take a value, passed to `hsctl` as they
 /// are.
@@ -1969,8 +1969,20 @@ pub fn hsfs_args(argv: &[String]) -> Result<Vec<String>, String> {
     // the output's format.
     let mut made = Vec::new();
     let mut it = argv.iter();
+    // `mount`'s `-o`: as mount(8)'s, any but `json` and `yaml`.
+    let mut mount_opts = Vec::new();
+    let mounting = argv.iter().any(|a| a == "mount");
     while let Some(a) = it.next() {
-        if a == "-o" && it.as_slice().first().is_some_and(|v| v.contains('=')) {
+        if mounting
+            && a == "-o"
+            && it
+                .as_slice()
+                .first()
+                .is_some_and(|v| !matches!(v.as_str(), "json" | "yaml"))
+        {
+            let v = it.next().expect("looked at");
+            mount_opts.extend(v.split(',').filter(|o| !o.is_empty()).map(String::from));
+        } else if a == "-o" && it.as_slice().first().is_some_and(|v| v.contains('=')) {
             let v = it.next().expect("looked at");
             made.extend(["--property".to_string(), v.clone()]);
         } else if HSFS_VALUED.contains(&a.as_str()) {
@@ -1998,6 +2010,9 @@ pub fn hsfs_args(argv: &[String]) -> Result<Vec<String>, String> {
     }
     if !made.is_empty() && verb != "create" {
         return Err("-o NAME=VALUE is for create".into());
+    }
+    if !mount_opts.is_empty() && verb != "mount" {
+        return Err("mount options are for mount".into());
     }
     out.extend(["dataset".to_string(), verb.to_string()]);
     let props = |p: &[&str], out: &mut Vec<String>| {
@@ -2031,7 +2046,14 @@ pub fn hsfs_args(argv: &[String]) -> Result<Vec<String>, String> {
             out.extend(made);
         }
         ("destroy", [dataset]) => out.extend(["--dataset".to_string(), dataset.to_string()]),
-        ("list" | "get" | "set" | "inherit" | "create" | "destroy", _) => {
+        ("mount", [fs, dir]) => {
+            out.extend(["--dataset".to_string(), fs.to_string()]);
+            out.extend(["--mountpoint".to_string(), dir.to_string()]);
+            for o in mount_opts {
+                out.extend(["--mount-option".to_string(), o]);
+            }
+        }
+        ("list" | "get" | "set" | "inherit" | "create" | "destroy" | "mount", _) => {
             return Err(format!("wrong arguments for `hsfs {verb}`"));
         }
         _ => return Err(format!("no such command: {verb}")),
@@ -2966,10 +2988,16 @@ mod tests {
             ok("destroy acme/ml/home"),
             "dataset destroy --dataset acme/ml/home"
         );
+        assert_eq!(
+            ok("mount -o ro,meta=127.0.0.1:7000 -o json acme/ml/home /mnt/h"),
+            "-o json dataset mount --dataset acme/ml/home --mountpoint /mnt/h \
+             --mount-option ro --mount-option meta=127.0.0.1:7000"
+        );
         for bad in [
             "",
             "destroy",
             "destroy a b",
+            "mount acme/ml/home",
             "list -o pool=1",
             "create -t filesystem acme/ml/home",
             "get acme",

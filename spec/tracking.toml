@@ -1109,7 +1109,7 @@ tests = [
 
 [[milestone.item]]
 what = "Transports per network in the map (`tcp`, `roce`, `ib`), RDMA to a peer when both have it on a common network, TCP otherwise"
-spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "I525", "I571"]
+spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "I525", "I575"]
 status = "partial"
 tests = [
     "hyperstor_map::network_tests::a_networks_transports_say_which_sessions_may_move_to_rdma",
@@ -1123,7 +1123,7 @@ tests = [
 
 [[milestone.item]]
 what = "A traffic class per network set on every queue pair: DSCP and PFC priority on RoCE, a service level on InfiniBand"
-spec = ["13-protocol.md §13.2", "D31", "I526", "I572"]
+spec = ["13-protocol.md §13.2", "D31", "I526", "I576"]
 status = "partial"
 tests = [
     "hyperstor_rpc::transport::tests::a_sessions_queue_pairs_carry_its_networks_service_level",
@@ -1508,6 +1508,45 @@ spec = ["29-hsfs.md §32.4", "00-filesystem.md F5", "00-filesystem.md F11", "D48
 status = "done"
 tests = [
     "cluster::hsfs_mounts_read_and_write_files_through_their_sessions",
+]
+
+[[milestone.item]]
+what = "hsfs H2d, part 1: FUSE requests served from a mount: the kernel's protocol both ways, every namespace, attribute, open, read, write, directory and extended-attribute opcode, opens of one inode sharing its size, callers passed to the server's permission checks"
+spec = ["29-hsfs.md §32.4", "29-hsfs.md §32.10", "00-filesystem.md F6", "00-filesystem.md F8", "D470", "D485", "I571"]
+status = "done"
+tests = [
+    "hyperstor_fuse::abi::tests::structures_have_the_kernels_sizes",
+    "hyperstor_fuse::abi::tests::structures_read_back_what_was_written",
+    "cluster::hsfs_fuse_requests_match_a_model",
+]
+
+[[milestone.item]]
+what = "hsfs H2d, part 2: the kernel's side: /dev/fuse and FUSE over io_uring queues on the reactor, mount(2), mount.fuse.hsfs and hsfs mount, FUSE over io_uring turned on by the installer and the helper"
+spec = ["29-hsfs.md §32.10", "00-filesystem.md FG2", "D361", "D470", "D484", "D485", "G64", "I572"]
+status = "done"
+tests = [
+    "hyperstor_fuse::sys::tests::ring_commands_carry_the_request_and_the_buffers",
+    "hyperstor_fuse::sys::tests::possible_cpus_are_counted",
+    "cluster::hsfs_mounts_through_fuse_over_io_uring",
+    "fuse::filesystems_mount_by_name",
+]
+
+[[milestone.item]]
+what = "hsfs H2d, part 3: sizes committed after F5's time limit, and the page cache kept across opens while the data version is unchanged (keep_cache)"
+spec = ["00-filesystem.md F5", "00-filesystem.md F6", "00-filesystem.md F10", "I573"]
+status = "done"
+tests = [
+    "cluster::hsfs_fuse_commits_in_time_and_keeps_caches_while_unchanged",
+]
+
+[[milestone.item]]
+what = "hsfs through each distribution's mount(8): mount -t fuse.hsfs, fstab lines by hand, with mount -a, through systemd and at boot, on Ubuntu 26.04, Fedora 45 and Debian 13 with its backports kernel (its own kernel refused); mount.fuse.hsfs retries while the cluster starts (VMs, HS_VM=1)"
+spec = ["29-hsfs.md §32.11", "D361", "D484", "D486", "G64", "I574"]
+status = "done"
+tests = [
+    "hyperstor_fuse::tests::retry_is_seconds_up_to_an_hour",
+    "hyperstor_fuse::tests::only_what_can_pass_is_retried",
+    "vm_mount::hsfs_mounts_through_each_distributions_mount_and_fstab",
 ]
 
 [[milestone]]

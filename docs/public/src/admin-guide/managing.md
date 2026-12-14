@@ -667,6 +667,7 @@ hsfs get all acme/ml/train-disk     # each value and where it comes from
 hsfs inherit pool acme/ml           # back to the tenant's
 hsfs create acme/ml/home            # a filesystem, its layout inherited
 hsfs destroy acme/ml/home           # only while it holds nothing
+hsfs mount acme/ml/home /home/shared  # as root, for every user of the host
 ```
 
 - **Filesystems** are made with `hsfs create` (`hsctl dataset create`)
@@ -681,7 +682,9 @@ hsfs destroy acme/ml/home           # only while it holds nothing
   metadata on storage nodes, while mounts reach their files' data with
   the capabilities their metadata server gives them. `hsfs destroy`
   deletes one only while it holds nothing (`filesystem_not_empty`).
-  Mounting them comes with the metadata servers and the mount.
+  `hsfs mount` mounts one on a host, as root, for all its users:
+  [mount.fuse.hsfs](../reference/mount.fuse.hsfs.md) has what it needs
+  (FUSE over io_uring, Linux 6.14 and later) and its options.
 
 - **Names** are unique in a project: a volume, clone, copy or bucket may
   not take a name another dataset of its project has

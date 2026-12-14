@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 REFERENCE = ROOT / "docs" / "public" / "src" / "reference"
-BINARIES = ["hyperstor-meta", "hyperstord", "hyperstor-bench", "hsctl", "hsfs", "hyperstor-install", "hyperstor-mgmt", "hyperstor-ublk", "hyperstor-authd", "hyperstor-vhost", "hyperstor-smart", "hyperstor-s3", "hyperstor-fsmeta"]
+BINARIES = ["hyperstor-meta", "hyperstord", "hyperstor-bench", "hsctl", "hsfs", "hyperstor-install", "hyperstor-mgmt", "hyperstor-ublk", "hyperstor-authd", "hyperstor-vhost", "hyperstor-smart", "hyperstor-s3", "hyperstor-fsmeta", "mount.fuse.hsfs"]
 OPTION = re.compile(r"--[a-z][a-z-]*")
 
 bin_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "target" / "release"
@@ -28,7 +28,8 @@ for name in BINARIES:
         errors.append(f"{page.relative_to(ROOT)}: missing")
         continue
     # hsfs is hsctl run by that name (D361): installed as a link.
-    exe = bin_dir / ("hsctl" if name == "hsfs" else name)
+    # mount.fuse.hsfs is hyperstor-fuse by its installed link's name.
+    exe = bin_dir / {"hsfs": "hsctl", "mount.fuse.hsfs": "hyperstor-fuse"}.get(name, name)
     run = subprocess.run([name], executable=exe, capture_output=True, text=True, timeout=10)
     usage = [l for l in run.stderr.splitlines() if l.startswith("usage:")]
     if run.returncode != 2 or len(usage) != 1:

@@ -7,11 +7,9 @@ They keep no state of their own: every filesystem's metadata and every
 client's session are in the cluster, so a client moves to another
 server when one fails, without remounting.
 
-> **New, not yet installed.** The servers, their protocol and their
-> place in the cluster map are built (see the [status](../status.md)).
-> The installer doesn't set them up yet, nor issue `fsmeta` join tokens,
-> and nothing mounts a filesystem through them yet: the FUSE mount is a
-> later stage.
+> **New.** Hosts mount filesystems through them with
+> [mount.fuse.hsfs](mount.fuse.hsfs.md) (see the [status](../status.md)
+> for what is built).
 
 ```text
 usage: hyperstor-fsmeta --meta ADDR[,ADDR...] (--identity DIR --api ADDR[,ADDR...] | --id NAME) [--listen ADDR] [--advertise ADDR] [--reactors N]

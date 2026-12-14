@@ -69,9 +69,9 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   control traffic stays on TCP (D206). A caller asks, and a storage
   node agrees, only where the map lists `ib` or `roce` for the network
   of the address the caller dialled (§13.2; 26-networks.md §29.3, I525,
-  I571); the queue pairs then send in that network's traffic class
+  I575); the queue pairs then send in that network's traffic class
   (D31): its service level on InfiniBand (I526), its DSCP value and
-  PFC priority on RoCE (I572).
+  PFC priority on RoCE (I576).
 - **Large payloads on a moved session** (version 15, D13, I524). Between
   peers of version 15 a chunk's first eight bytes also say how many of
   the peer's named buffers this end has read, and, in a frame's first
@@ -132,7 +132,7 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   storage nodes with Ethernet-only compute nodes. A network is on one
   fabric: it lists `ib` or `roce`, not both. On RoCE each end uses the
   RoCE v2 entry of its port's GID table that holds its address on the
-  network, and reaches its peer by the GID the peer sent (I571).
+  network, and reaches its peer by the GID the peer sent (I575).
 - **Connection setup.** Every connection starts with the authenticated
   TCP session of D25 (over IPoIB on an InfiniBand-only fabric). The two
   sides exchange queue pair numbers, GIDs and receive-buffer credits over

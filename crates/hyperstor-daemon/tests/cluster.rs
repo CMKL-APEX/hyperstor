@@ -14986,6 +14986,1546 @@ fn hsfs_mounts_read_and_write_files_through_their_sessions() {
     .unwrap();
 }
 
+/// One FUSE request to `fs`, as the kernel sends it over `/dev/fuse`: one
+/// buffer after the header, cut as io_uring would deliver it.
+async fn fuse_call(
+    fs: &hyperstor_fuse::FuseFs,
+    opcode: u32,
+    node: u64,
+    who: (u32, u32),
+    arg: Vec<u8>,
+    payload: Vec<u8>,
+) -> hyperstor_fuse::Reply {
+    use hyperstor_fuse::abi;
+    let mut buf = arg;
+    buf.extend_from_slice(&payload);
+    let h = abi::InHeader {
+        len: (abi::IN_HEADER + buf.len()) as u32,
+        opcode,
+        unique: 1,
+        nodeid: node,
+        uid: who.0,
+        gid: who.1,
+        pid: 0,
+        total_extlen: 0,
+    };
+    let (a, p) = abi::split(opcode, &buf);
+    fs.handle(&h, a, p).await
+}
+
+fn fuse_enc(f: impl FnOnce(&mut hyperstor_fuse::abi::Writer)) -> Vec<u8> {
+    let mut w = hyperstor_fuse::abi::Writer::default();
+    f(&mut w);
+    w.0
+}
+
+fn fuse_z(parts: &[&[u8]]) -> Vec<u8> {
+    let mut v = Vec::new();
+    for p in parts {
+        v.extend_from_slice(p);
+        v.push(0);
+    }
+    v
+}
+
+fn fuse_data(r: hyperstor_fuse::Reply) -> Vec<u8> {
+    match r {
+        hyperstor_fuse::Reply::Data(d) => d,
+        r => panic!("{r:?}"),
+    }
+}
+
+fn fuse_entry(r: hyperstor_fuse::Reply) -> (u64, hyperstor_fuse::abi::FuseAttr) {
+    let e = hyperstor_fuse::abi::EntryOut::decode(&fuse_data(r)).expect("an entry");
+    (e.nodeid, e.attr)
+}
+
+/// A file's, directory's or other inode's state in [`FuseModel`].
+#[derive(Debug, Clone)]
+struct FuseNode {
+    kind: hyperstor_fsmeta::Kind,
+    perm: u32,
+    uid: u32,
+    data: Vec<u8>,
+    target: Vec<u8>,
+    xattrs: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+    parent: u64,
+}
+
+/// What a mount should show, as POSIX and close-to-open say (F6).
+struct FuseModel {
+    nodes: std::collections::BTreeMap<u64, FuseNode>,
+    names: std::collections::BTreeMap<u64, std::collections::BTreeMap<Vec<u8>, u64>>,
+    /// Opens: handle, inode, for writing.
+    opens: Vec<(u64, u64, bool)>,
+    gone: Vec<u64>,
+    /// Files unlinked while no open held them: orphans until the
+    /// server's sweep reclaims them (F11).
+    swept: Vec<u64>,
+}
+
+impl FuseModel {
+    fn nlink(&self, ino: u64) -> u32 {
+        if self.nodes[&ino].kind == hyperstor_fsmeta::Kind::Dir {
+            let subdirs = self.names[&ino]
+                .values()
+                .filter(|c| self.nodes[c].kind == hyperstor_fsmeta::Kind::Dir)
+                .count();
+            return 2 + subdirs as u32;
+        }
+        self.names
+            .values()
+            .flat_map(|d| d.values())
+            .filter(|c| **c == ino)
+            .count() as u32
+    }
+
+    /// After a non-directory lost a name, or an open closed: gone once
+    /// nothing names or holds it open. A file's last close reclaims it at
+    /// once; one unlinked while not open waits for the sweep.
+    fn settle(&mut self, ino: u64, closed: bool) {
+        if self.nodes.contains_key(&ino)
+            && self.nlink(ino) == 0
+            && !self.opens.iter().any(|o| o.1 == ino)
+        {
+            let n = self.nodes.remove(&ino).unwrap();
+            if n.kind == hyperstor_fsmeta::Kind::File && !closed {
+                self.swept.push(ino);
+            } else {
+                self.gone.push(ino);
+            }
+        }
+    }
+
+    fn named(&self, f: impl Fn(&FuseNode) -> bool) -> Vec<(u64, Vec<u8>, u64)> {
+        self.names
+            .iter()
+            .flat_map(|(d, m)| m.iter().map(move |(n, i)| (*d, n.clone(), *i)))
+            .filter(|(_, _, i)| f(&self.nodes[i]))
+            .collect()
+    }
+
+    fn may(&self, who: (u32, u32), ino: u64, bits: u32) -> bool {
+        let n = &self.nodes[&ino];
+        if who.0 == 0 {
+            return true;
+        }
+        let shift = if n.uid == who.0 { 6 } else { 0 };
+        (n.perm >> shift) & bits == bits
+    }
+}
+
+/// Reads all of `ino` through a mount: opened, read in pieces, released.
+async fn fuse_read_all(fs: &hyperstor_fuse::FuseFs, ino: u64, upto: u64) -> Vec<u8> {
+    use hyperstor_fuse::abi::{self, op};
+    let o = fuse_call(
+        fs,
+        op::OPEN,
+        ino,
+        (0, 0),
+        fuse_enc(|w| abi::OpenIn { flags: 0 }.encode(w)),
+        vec![],
+    )
+    .await;
+    let fh = abi::OpenOut::decode(&fuse_data(o)).unwrap().fh;
+    let mut all = Vec::new();
+    loop {
+        let r = abi::IoIn {
+            fh,
+            offset: all.len() as u64,
+            size: 128 << 10,
+            flags: 0,
+        };
+        let got = fuse_data(
+            fuse_call(fs, op::READ, ino, (0, 0), fuse_enc(|w| r.encode(w)), vec![]).await,
+        );
+        if got.is_empty() || all.len() as u64 > upto {
+            break;
+        }
+        all.extend_from_slice(&got);
+    }
+    let rel = fuse_enc(|w| {
+        w.u64(fh).zeros(16);
+    });
+    fuse_data(fuse_call(fs, op::RELEASE, ino, (0, 0), rel, vec![]).await);
+    all
+}
+
+/// A directory's entries through a mount, `readdir` by `readdir` with
+/// answers of `size` bytes: name, inode, type and offset.
+async fn fuse_list(
+    fs: &hyperstor_fuse::FuseFs,
+    dir: u64,
+    size: u32,
+    from: u64,
+) -> Vec<hyperstor_fuse::abi::Dirent> {
+    use hyperstor_fuse::abi::{self, op};
+    let o = fuse_call(
+        fs,
+        op::OPENDIR,
+        dir,
+        (0, 0),
+        fuse_enc(|w| abi::OpenIn { flags: 0 }.encode(w)),
+        vec![],
+    )
+    .await;
+    let fh = abi::OpenOut::decode(&fuse_data(o)).unwrap().fh;
+    let mut all: Vec<abi::Dirent> = Vec::new();
+    let mut offset = from;
+    loop {
+        let r = abi::IoIn {
+            fh,
+            offset,
+            size,
+            flags: 0,
+        };
+        let got = fuse_data(
+            fuse_call(
+                fs,
+                op::READDIR,
+                dir,
+                (0, 0),
+                fuse_enc(|w| r.encode(w)),
+                vec![],
+            )
+            .await,
+        );
+        let page = abi::Dirent::decode_all(&got).expect("dirents");
+        let Some(last) = page.last() else { break };
+        offset = last.off;
+        all.extend(page);
+    }
+    let rel = fuse_enc(|w| {
+        w.u64(fh).zeros(16);
+    });
+    fuse_data(fuse_call(fs, op::RELEASEDIR, dir, (0, 0), rel, vec![]).await);
+    all
+}
+
+/// FUSE requests, as the kernel sends them, served by `hyperstor-fuse`
+/// from a mount, at random against a model (H2d): names made, renamed,
+/// linked and removed; files created and opened by root and a user, with
+/// the metadata server's permission checks (D485); writes, reads and
+/// truncates through several opens of one file, which see each other's
+/// writes before they commit; directories listed a page at a time and
+/// sought back into; extended attributes; and close-to-open (F6) through
+/// a second mount on another host.
+#[test]
+fn hsfs_fuse_requests_match_a_model() {
+    use hyperstor_fsmeta::client::Mount;
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::{Creds, Fs, Kind, ROOT};
+    use hyperstor_fuse::abi::{self, op};
+    use hyperstor_fuse::{FuseFs, Reply};
+    use hyperstor_kv::Store;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+    const STORE: u64 = 25;
+    const FS: u128 = 0xf5;
+    const ROOTW: (u32, u32) = (0, 0);
+    const USER: (u32, u32) = (1000, 1000);
+    const NAMES: [&[u8]; 5] = [b"a", b"b", b"c", b"d", b"e"];
+    const ENOENT: i32 = 2;
+    const EACCES: i32 = 13;
+    const EEXIST: i32 = 17;
+    const ERANGE: i32 = 34;
+    const ENOTEMPTY: i32 = 39;
+    const ENODATA: i32 = 61;
+    let c = Cluster::start(4, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    let mut o = Options::new("fs-fuse", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+    o.store = STORE;
+    o.ttl = Duration::from_secs(30);
+    o.heartbeat = Duration::from_millis(200);
+    o.sweep = Duration::from_millis(300);
+    std::thread::spawn(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            Fs::make(&s, &hsfs_info(FS, "fuse"), POOL, &Creds::root(), 0o755)
+                .await
+                .unwrap();
+            let _server = Server::start(o).unwrap();
+            let host = async |name: &str| {
+                let cl = Client::connect(meta, 6).await.unwrap();
+                cl.set_host(name);
+                let until = Instant::now() + Duration::from_secs(20);
+                while cl.map().fsmeta.is_empty() {
+                    assert!(Instant::now() < until);
+                    hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+                    cl.refresh_map().await.unwrap();
+                }
+                let m = Rc::new(Mount::mount(cl, FS, false).await.unwrap());
+                // F5's time limit short: its commits come between the
+                // steps' writes, truncates and flushes.
+                let opts = hyperstor_fuse::Options {
+                    proc_groups: false,
+                    commit_after: Duration::from_millis(30),
+                    ..Default::default()
+                };
+                FuseFs::new(m, opts)
+            };
+            let (a, b) = (host("host-1").await, host("host-2").await);
+            let mut m = FuseModel {
+                nodes: Default::default(),
+                names: Default::default(),
+                opens: Vec::new(),
+                gone: Vec::new(),
+                swept: Vec::new(),
+            };
+            m.nodes.insert(
+                ROOT,
+                FuseNode {
+                    kind: Kind::Dir,
+                    perm: 0o755,
+                    uid: 0,
+                    data: Vec::new(),
+                    target: Vec::new(),
+                    xattrs: Default::default(),
+                    parent: ROOT,
+                },
+            );
+            m.names.insert(ROOT, Default::default());
+            // A truncate past writes not yet committed keeps them: they
+            // commit first (D483 keeps only what the committed size covers).
+            {
+                let arg = fuse_enc(|w| {
+                    abi::MakeIn {
+                        flags: 2,
+                        mode: 0o100644,
+                        ..Default::default()
+                    }
+                    .encode(op::CREATE, w)
+                });
+                let d =
+                    fuse_data(fuse_call(&a, op::CREATE, ROOT, ROOTW, arg, fuse_z(&[b"t"])).await);
+                let ino = abi::EntryOut::decode(&d).unwrap().nodeid;
+                let fh = abi::OpenOut::decode(&d[abi::EntryOut::SIZE..]).unwrap().fh;
+                let data = pattern(7, 10_000);
+                let io = |offset: u64, size: u32| {
+                    fuse_enc(|w| {
+                        abi::IoIn {
+                            fh,
+                            offset,
+                            size,
+                            flags: 0,
+                        }
+                        .encode(w)
+                    })
+                };
+                fuse_data(fuse_call(&a, op::WRITE, ino, ROOTW, io(0, 10_000), data.clone()).await);
+                let grow = abi::SetattrIn {
+                    valid: abi::fattr::SIZE,
+                    size: 20_000,
+                    ..Default::default()
+                };
+                fuse_data(
+                    fuse_call(
+                        &a,
+                        op::SETATTR,
+                        ino,
+                        ROOTW,
+                        fuse_enc(|w| grow.encode(w)),
+                        vec![],
+                    )
+                    .await,
+                );
+                let got =
+                    fuse_data(fuse_call(&a, op::READ, ino, ROOTW, io(0, 30_000), vec![]).await);
+                let mut want = data;
+                want.resize(20_000, 0);
+                assert!(got == want, "a truncate cut writes not yet committed");
+                let rel = fuse_enc(|w| {
+                    w.u64(fh).zeros(16);
+                });
+                fuse_data(fuse_call(&a, op::RELEASE, ino, ROOTW, rel, vec![]).await);
+                fuse_data(fuse_call(&a, op::UNLINK, ROOT, ROOTW, vec![], fuse_z(&[b"t"])).await);
+            }
+            let mut rng = SmallRng::seed_from_u64(0x5d);
+            let mut counts = std::collections::BTreeMap::<&str, u32>::new();
+            let fh_arg = |fh: u64| {
+                fuse_enc(|w| {
+                    w.u64(fh).zeros(16);
+                })
+            };
+            for step in 0..400u64 {
+                let dirs: Vec<u64> = m.names.keys().copied().collect();
+                let dir = dirs[rng.random_range(0..dirs.len())];
+                let name = NAMES[rng.random_range(0..NAMES.len())];
+                let there = m.names[&dir].get(name).copied();
+                let pick = rng.random_range(0..100);
+                let what = match pick {
+                    0..8 => {
+                        let perm = [0o755, 0o777][rng.random_range(0..2)];
+                        let arg = fuse_enc(|w| {
+                            abi::MakeIn {
+                                mode: 0o040000 | perm,
+                                ..Default::default()
+                            }
+                            .encode(op::MKDIR, w)
+                        });
+                        let r = fuse_call(&a, op::MKDIR, dir, ROOTW, arg, fuse_z(&[name])).await;
+                        if there.is_some() {
+                            assert_eq!(r, Reply::Error(EEXIST), "step {step}");
+                        } else {
+                            let (ino, at) = fuse_entry(r);
+                            assert_eq!(at.mode, 0o040000 | perm);
+                            m.nodes.insert(
+                                ino,
+                                FuseNode {
+                                    kind: Kind::Dir,
+                                    perm,
+                                    uid: 0,
+                                    data: Vec::new(),
+                                    target: Vec::new(),
+                                    xattrs: Default::default(),
+                                    parent: dir,
+                                },
+                            );
+                            m.names.insert(ino, Default::default());
+                            m.names.get_mut(&dir).unwrap().insert(name.to_vec(), ino);
+                        }
+                        "mkdir"
+                    }
+                    8..20 => {
+                        let who = if there.is_some() || rng.random_range(0..2) == 0 {
+                            ROOTW
+                        } else {
+                            USER
+                        };
+                        let perm = [0o644, 0o600, 0o666][rng.random_range(0..3)];
+                        let flags = 2 | if there.is_some() { 0o200 } else { 0 };
+                        let arg = fuse_enc(|w| {
+                            abi::MakeIn {
+                                flags,
+                                mode: 0o100000 | perm,
+                                ..Default::default()
+                            }
+                            .encode(op::CREATE, w)
+                        });
+                        let r = fuse_call(&a, op::CREATE, dir, who, arg, fuse_z(&[name])).await;
+                        if there.is_some() {
+                            assert_eq!(r, Reply::Error(EEXIST), "step {step}");
+                        } else if !m.may(who, dir, 0o3) {
+                            assert_eq!(r, Reply::Error(EACCES), "step {step}");
+                        } else {
+                            let d = fuse_data(r);
+                            let e = abi::EntryOut::decode(&d).unwrap();
+                            let fh = abi::OpenOut::decode(&d[abi::EntryOut::SIZE..]).unwrap().fh;
+                            assert_eq!(
+                                (e.attr.mode, e.attr.uid, e.attr.size),
+                                (0o100000 | perm, who.0, 0)
+                            );
+                            m.nodes.insert(
+                                e.nodeid,
+                                FuseNode {
+                                    kind: Kind::File,
+                                    perm,
+                                    uid: who.0,
+                                    data: Vec::new(),
+                                    target: Vec::new(),
+                                    xattrs: Default::default(),
+                                    parent: dir,
+                                },
+                            );
+                            m.names
+                                .get_mut(&dir)
+                                .unwrap()
+                                .insert(name.to_vec(), e.nodeid);
+                            m.opens.push((fh, e.nodeid, true));
+                        }
+                        "create"
+                    }
+                    20..26 => {
+                        let files = m.named(|n| n.kind == Kind::File);
+                        let Some((_, _, ino)) =
+                            files.get(rng.random_range(0..files.len().max(1))).cloned()
+                        else {
+                            continue;
+                        };
+                        let who = [ROOTW, USER][rng.random_range(0..2)];
+                        let write = rng.random_range(0..2) == 0;
+                        let flags = if write { 2 } else { 0 };
+                        let arg = fuse_enc(|w| abi::OpenIn { flags }.encode(w));
+                        let r = fuse_call(&a, op::OPEN, ino, who, arg, vec![]).await;
+                        let bits = if write { 0o6 } else { 0o4 };
+                        if m.may(who, ino, bits) {
+                            let fh = abi::OpenOut::decode(&fuse_data(r)).unwrap().fh;
+                            m.opens.push((fh, ino, write));
+                        } else {
+                            assert_eq!(r, Reply::Error(EACCES), "step {step}");
+                        }
+                        "open"
+                    }
+                    26..40 => {
+                        let w: Vec<_> = m.opens.iter().filter(|o| o.2).copied().collect();
+                        let Some((fh, ino, _)) =
+                            w.get(rng.random_range(0..w.len().max(1))).copied()
+                        else {
+                            continue;
+                        };
+                        let off = rng.random_range(0..256u64 << 10);
+                        let len = rng.random_range(1..=64usize << 10);
+                        let data = pattern(step, len);
+                        let arg = fuse_enc(|w| {
+                            abi::IoIn {
+                                fh,
+                                offset: off,
+                                size: len as u32,
+                                flags: 0,
+                            }
+                            .encode(w)
+                        });
+                        let r = fuse_data(
+                            fuse_call(&a, op::WRITE, ino, ROOTW, arg, data.clone()).await,
+                        );
+                        assert_eq!(abi::first_u32(&r), Some(len as u32));
+                        let v = &mut m.nodes.get_mut(&ino).unwrap().data;
+                        if v.len() < off as usize + len {
+                            v.resize(off as usize + len, 0);
+                        }
+                        v[off as usize..off as usize + len].copy_from_slice(&data);
+                        "write"
+                    }
+                    40..50 => {
+                        let Some((fh, ino, _)) = m
+                            .opens
+                            .get(rng.random_range(0..m.opens.len().max(1)))
+                            .copied()
+                        else {
+                            continue;
+                        };
+                        let off = rng.random_range(0..300u64 << 10);
+                        let len = rng.random_range(1..=128u32 << 10);
+                        let arg = fuse_enc(|w| {
+                            abi::IoIn {
+                                fh,
+                                offset: off,
+                                size: len,
+                                flags: 0,
+                            }
+                            .encode(w)
+                        });
+                        let got = fuse_data(fuse_call(&a, op::READ, ino, ROOTW, arg, vec![]).await);
+                        let v = &m.nodes[&ino].data;
+                        let end = (off as usize + len as usize).min(v.len());
+                        let want = v.get(off as usize..end).unwrap_or(&[]);
+                        assert!(got == want, "step {step}: read {off}+{len} of {}", v.len());
+                        "read"
+                    }
+                    50..56 => {
+                        let mut held: Vec<u64> = m.opens.iter().map(|o| o.1).collect();
+                        held.extend(m.named(|_| true).into_iter().map(|n| n.2));
+                        let ino = held
+                            .get(rng.random_range(0..held.len().max(1)))
+                            .copied()
+                            .unwrap_or(ROOT);
+                        let arg = fuse_enc(|w| abi::GetattrIn::default().encode(w));
+                        let at = abi::AttrOut::decode(&fuse_data(
+                            fuse_call(&a, op::GETATTR, ino, ROOTW, arg, vec![]).await,
+                        ))
+                        .unwrap()
+                        .attr;
+                        let n = &m.nodes[&ino];
+                        assert_eq!(at.ino, ino);
+                        assert_eq!(at.mode & 0o170000, n.kind.mode_bits(), "step {step}");
+                        if n.kind == Kind::Symlink {
+                            let r = fuse_call(&a, op::READLINK, ino, ROOTW, vec![], vec![]).await;
+                            assert_eq!(fuse_data(r), n.target, "step {step}");
+                        } else {
+                            assert_eq!(at.mode & 0o7777, n.perm, "step {step}");
+                        }
+                        if n.kind == Kind::File {
+                            assert_eq!(at.size, n.data.len() as u64, "step {step}: size of {ino}");
+                        }
+                        assert_eq!(
+                            (at.nlink, at.uid),
+                            (m.nlink(ino), n.uid),
+                            "step {step}: {ino}"
+                        );
+                        // Removed inodes are found by no one.
+                        if let Some(&g) = m.gone.last() {
+                            let arg = fuse_enc(|w| abi::GetattrIn::default().encode(w));
+                            let r = fuse_call(&a, op::GETATTR, g, ROOTW, arg, vec![]).await;
+                            assert_eq!(r, Reply::Error(ENOENT), "step {step}: gone {g}");
+                        }
+                        "getattr"
+                    }
+                    56..60 => {
+                        let Some((fh, ino, _)) = m
+                            .opens
+                            .get(rng.random_range(0..m.opens.len().max(1)))
+                            .copied()
+                        else {
+                            continue;
+                        };
+                        let op_ = [op::FLUSH, op::FSYNC][rng.random_range(0..2)];
+                        fuse_data(fuse_call(&a, op_, ino, ROOTW, fh_arg(fh), vec![]).await);
+                        "flush"
+                    }
+                    60..64 => {
+                        if m.opens.is_empty() {
+                            continue;
+                        }
+                        let (fh, ino, _) = m.opens.remove(rng.random_range(0..m.opens.len()));
+                        fuse_data(fuse_call(&a, op::RELEASE, ino, ROOTW, fh_arg(fh), vec![]).await);
+                        m.settle(ino, true);
+                        "release"
+                    }
+                    64..69 => {
+                        let files = m.named(|n| n.kind == Kind::File);
+                        let Some((_, _, ino)) =
+                            files.get(rng.random_range(0..files.len().max(1))).cloned()
+                        else {
+                            continue;
+                        };
+                        let to = rng.random_range(0..300u64 << 10);
+                        let fh = m
+                            .opens
+                            .iter()
+                            .find(|o| o.1 == ino && rng.random_range(0..2) == 0)
+                            .map(|o| o.0);
+                        let s = abi::SetattrIn {
+                            valid: abi::fattr::SIZE | fh.map_or(0, |_| abi::fattr::FH),
+                            fh: fh.unwrap_or(0),
+                            size: to,
+                            ..Default::default()
+                        };
+                        let r = fuse_call(
+                            &a,
+                            op::SETATTR,
+                            ino,
+                            ROOTW,
+                            fuse_enc(|w| s.encode(w)),
+                            vec![],
+                        )
+                        .await;
+                        let at = abi::AttrOut::decode(&fuse_data(r)).unwrap().attr;
+                        assert_eq!(at.size, to, "step {step}");
+                        m.nodes.get_mut(&ino).unwrap().data.resize(to as usize, 0);
+                        "truncate"
+                    }
+                    69..72 => {
+                        let all = m.named(|n| n.kind != Kind::Symlink);
+                        let Some((_, _, ino)) =
+                            all.get(rng.random_range(0..all.len().max(1))).cloned()
+                        else {
+                            continue;
+                        };
+                        let perms: &[u32] = if m.nodes[&ino].kind == Kind::Dir {
+                            &[0o755, 0o777]
+                        } else {
+                            &[0o600, 0o644, 0o666]
+                        };
+                        let perm = perms[rng.random_range(0..perms.len())];
+                        let s = abi::SetattrIn {
+                            valid: abi::fattr::MODE,
+                            mode: perm,
+                            ..Default::default()
+                        };
+                        let r = fuse_call(
+                            &a,
+                            op::SETATTR,
+                            ino,
+                            ROOTW,
+                            fuse_enc(|w| s.encode(w)),
+                            vec![],
+                        )
+                        .await;
+                        let at = abi::AttrOut::decode(&fuse_data(r)).unwrap().attr;
+                        assert_eq!(at.mode & 0o7777, perm);
+                        m.nodes.get_mut(&ino).unwrap().perm = perm;
+                        "chmod"
+                    }
+                    72..76 => {
+                        let all = m.named(|n| n.kind != Kind::Dir);
+                        let Some((d, n, ino)) =
+                            all.get(rng.random_range(0..all.len().max(1))).cloned()
+                        else {
+                            continue;
+                        };
+                        fuse_data(fuse_call(&a, op::UNLINK, d, ROOTW, vec![], fuse_z(&[&n])).await);
+                        m.names.get_mut(&d).unwrap().remove(&n);
+                        m.settle(ino, false);
+                        "unlink"
+                    }
+                    76..79 => {
+                        let all = m.named(|n| n.kind == Kind::Dir);
+                        let Some((d, n, ino)) =
+                            all.get(rng.random_range(0..all.len().max(1))).cloned()
+                        else {
+                            continue;
+                        };
+                        let r = fuse_call(&a, op::RMDIR, d, ROOTW, vec![], fuse_z(&[&n])).await;
+                        if m.names[&ino].is_empty() {
+                            fuse_data(r);
+                            m.names.get_mut(&d).unwrap().remove(&n);
+                            m.names.remove(&ino);
+                            m.nodes.remove(&ino);
+                            m.gone.push(ino);
+                        } else {
+                            assert_eq!(r, Reply::Error(ENOTEMPTY), "step {step}");
+                        }
+                        "rmdir"
+                    }
+                    79..83 => {
+                        let all = m.named(|n| n.kind != Kind::Dir);
+                        let Some((sd, sn, si)) =
+                            all.get(rng.random_range(0..all.len().max(1))).cloned()
+                        else {
+                            continue;
+                        };
+                        if there.is_some_and(|t| m.nodes[&t].kind == Kind::Dir) {
+                            continue;
+                        }
+                        let no_replace = rng.random_range(0..3) == 0;
+                        let opcode = if no_replace { op::RENAME2 } else { op::RENAME };
+                        let ri = abi::RenameIn {
+                            newdir: dir,
+                            flags: if no_replace { abi::RENAME_NOREPLACE } else { 0 },
+                        };
+                        let arg = fuse_enc(|w| ri.encode(opcode, w));
+                        let r = fuse_call(&a, opcode, sd, ROOTW, arg, fuse_z(&[&sn, name])).await;
+                        match there {
+                            Some(_) if no_replace => {
+                                assert_eq!(r, Reply::Error(EEXIST), "step {step}")
+                            }
+                            Some(t) if t == si => {
+                                fuse_data(r);
+                            }
+                            _ => {
+                                fuse_data(r);
+                                m.names.get_mut(&sd).unwrap().remove(&sn);
+                                m.names.get_mut(&dir).unwrap().insert(name.to_vec(), si);
+                                m.nodes.get_mut(&si).unwrap().parent = dir;
+                                if let Some(t) = there {
+                                    m.settle(t, false);
+                                }
+                            }
+                        }
+                        "rename"
+                    }
+                    83..85 => {
+                        let target = format!("../t{step}").into_bytes();
+                        let r = fuse_call(
+                            &a,
+                            op::SYMLINK,
+                            dir,
+                            ROOTW,
+                            vec![],
+                            fuse_z(&[name, &target]),
+                        )
+                        .await;
+                        if there.is_some() {
+                            assert_eq!(r, Reply::Error(EEXIST), "step {step}");
+                        } else {
+                            let (ino, at) = fuse_entry(r);
+                            assert_eq!(at.mode & 0o170000, 0o120000);
+                            let got = fuse_data(
+                                fuse_call(&a, op::READLINK, ino, ROOTW, vec![], vec![]).await,
+                            );
+                            assert_eq!(got, target);
+                            m.nodes.insert(
+                                ino,
+                                FuseNode {
+                                    kind: Kind::Symlink,
+                                    perm: 0o777,
+                                    uid: 0,
+                                    data: Vec::new(),
+                                    target,
+                                    xattrs: Default::default(),
+                                    parent: dir,
+                                },
+                            );
+                            m.names.get_mut(&dir).unwrap().insert(name.to_vec(), ino);
+                        }
+                        "symlink"
+                    }
+                    85..87 => {
+                        let files = m.named(|n| n.kind == Kind::File);
+                        let Some((_, _, ino)) =
+                            files.get(rng.random_range(0..files.len().max(1))).cloned()
+                        else {
+                            continue;
+                        };
+                        let arg = fuse_enc(|w| {
+                            w.u64(ino);
+                        });
+                        let r = fuse_call(&a, op::LINK, dir, ROOTW, arg, fuse_z(&[name])).await;
+                        if there.is_some() {
+                            assert_eq!(r, Reply::Error(EEXIST), "step {step}");
+                        } else {
+                            let (i, at) = fuse_entry(r);
+                            assert_eq!(i, ino);
+                            m.names.get_mut(&dir).unwrap().insert(name.to_vec(), ino);
+                            assert_eq!(at.nlink, m.nlink(ino));
+                        }
+                        "link"
+                    }
+                    87..91 => {
+                        let size = rng.random_range(64..512u32);
+                        let got = fuse_list(&a, dir, size, 0).await;
+                        let n = &m.nodes[&dir];
+                        assert_eq!(got[0].name, b".");
+                        assert_eq!((got[1].name.as_slice(), got[1].ino), (&b".."[..], n.parent));
+                        let mut have: Vec<_> = got[2..]
+                            .iter()
+                            .map(|e| (e.name.clone(), e.ino, e.typ))
+                            .collect();
+                        have.sort();
+                        let want: Vec<_> = m.names[&dir]
+                            .iter()
+                            .map(|(k, i)| (k.clone(), *i, m.nodes[i].kind.mode_bits() >> 12))
+                            .collect();
+                        assert_eq!(have, want, "step {step}: dir {dir}");
+                        // Sought back: the rest from an entry's offset.
+                        if got.len() > 3 {
+                            let again = fuse_list(&a, dir, size, got[2].off).await;
+                            assert_eq!(again, got[3..].to_vec(), "step {step}");
+                        }
+                        "readdir"
+                    }
+                    91..94 => {
+                        let mut all: Vec<u64> =
+                            m.named(|_| true).into_iter().map(|n| n.2).collect();
+                        all.push(ROOT);
+                        let ino = all[rng.random_range(0..all.len())];
+                        let key = b"user.k".to_vec();
+                        let val = format!("v{step}").into_bytes();
+                        let had = m.nodes[&ino].xattrs.contains_key(&key);
+                        let flags = if had {
+                            abi::XATTR_REPLACE
+                        } else {
+                            abi::XATTR_CREATE
+                        };
+                        let arg = fuse_enc(|w| {
+                            abi::SetxattrIn {
+                                size: val.len() as u32,
+                                flags,
+                            }
+                            .encode(w)
+                        });
+                        let mut pl = fuse_z(&[&key]);
+                        pl.extend_from_slice(&val);
+                        fuse_data(fuse_call(&a, op::SETXATTR, ino, ROOTW, arg, pl).await);
+                        m.nodes
+                            .get_mut(&ino)
+                            .unwrap()
+                            .xattrs
+                            .insert(key.clone(), val.clone());
+                        let get = |size: u32| {
+                            fuse_enc(|w| {
+                                w.u32(size).zeros(4);
+                            })
+                        };
+                        let probe = fuse_data(
+                            fuse_call(&a, op::GETXATTR, ino, ROOTW, get(0), fuse_z(&[&key])).await,
+                        );
+                        assert_eq!(abi::first_u32(&probe), Some(val.len() as u32));
+                        let r =
+                            fuse_call(&a, op::GETXATTR, ino, ROOTW, get(1), fuse_z(&[&key])).await;
+                        assert_eq!(r, Reply::Error(ERANGE));
+                        let r =
+                            fuse_call(&a, op::GETXATTR, ino, ROOTW, get(64), fuse_z(&[&key])).await;
+                        assert_eq!(fuse_data(r), val);
+                        let names = fuse_data(
+                            fuse_call(&a, op::LISTXATTR, ino, ROOTW, get(256), vec![]).await,
+                        );
+                        assert_eq!(names, fuse_z(&[&key]));
+                        if rng.random_range(0..2) == 0 {
+                            fuse_data(
+                                fuse_call(&a, op::REMOVEXATTR, ino, ROOTW, vec![], fuse_z(&[&key]))
+                                    .await,
+                            );
+                            m.nodes.get_mut(&ino).unwrap().xattrs.remove(&key);
+                            let r =
+                                fuse_call(&a, op::GETXATTR, ino, ROOTW, get(64), fuse_z(&[&key]))
+                                    .await;
+                            assert_eq!(r, Reply::Error(ENODATA));
+                        }
+                        "xattr"
+                    }
+                    94..96 => {
+                        // The user's own caller reaches the server's checks.
+                        let mask = [2u32, 4][rng.random_range(0..2)];
+                        let arg = fuse_enc(|w| {
+                            w.u32(mask).zeros(4);
+                        });
+                        let r = fuse_call(&a, op::ACCESS, dir, USER, arg, vec![]).await;
+                        if m.may(USER, dir, mask) {
+                            fuse_data(r);
+                        } else {
+                            assert_eq!(r, Reply::Error(EACCES), "step {step}");
+                        }
+                        let st = abi::StatfsOut::decode(&fuse_data(
+                            fuse_call(&a, op::STATFS, ROOT, USER, vec![], vec![]).await,
+                        ))
+                        .unwrap();
+                        assert_eq!(st.namelen, 255);
+                        "access"
+                    }
+                    96..98 => {
+                        let files = m.named(|n| n.kind == Kind::File);
+                        let Some((_, _, ino)) =
+                            files.get(rng.random_range(0..files.len().max(1))).cloned()
+                        else {
+                            continue;
+                        };
+                        // Close-to-open: once its opens here flushed, an
+                        // open on another host reads it all.
+                        for (fh, _, _) in m.opens.iter().filter(|o| o.1 == ino) {
+                            fuse_data(
+                                fuse_call(&a, op::FLUSH, ino, ROOTW, fh_arg(*fh), vec![]).await,
+                            );
+                        }
+                        let want = &m.nodes[&ino].data;
+                        let got = fuse_read_all(&b, ino, want.len() as u64).await;
+                        assert!(
+                            got == *want,
+                            "step {step}: {} bytes, {} read on host-2",
+                            want.len(),
+                            got.len()
+                        );
+                        "elsewhere"
+                    }
+                    _ => {
+                        let arg = fuse_enc(|w| {
+                            abi::MakeIn {
+                                mode: 0o010000 | 0o644,
+                                ..Default::default()
+                            }
+                            .encode(op::MKNOD, w)
+                        });
+                        let r = fuse_call(&a, op::MKNOD, dir, ROOTW, arg, fuse_z(&[name])).await;
+                        if there.is_some() {
+                            assert_eq!(r, Reply::Error(EEXIST), "step {step}");
+                        } else {
+                            let (ino, at) = fuse_entry(r);
+                            assert_eq!(at.mode, 0o010644);
+                            m.nodes.insert(
+                                ino,
+                                FuseNode {
+                                    kind: Kind::Fifo,
+                                    perm: 0o644,
+                                    uid: 0,
+                                    data: Vec::new(),
+                                    target: Vec::new(),
+                                    xattrs: Default::default(),
+                                    parent: dir,
+                                },
+                            );
+                            m.names.get_mut(&dir).unwrap().insert(name.to_vec(), ino);
+                        }
+                        "mknod"
+                    }
+                };
+                *counts.entry(what).or_default() += 1;
+            }
+            for (fh, ino, _) in std::mem::take(&mut m.opens) {
+                fuse_data(fuse_call(&a, op::RELEASE, ino, ROOTW, fh_arg(fh), vec![]).await);
+                m.settle(ino, true);
+            }
+            assert_eq!(a.handles(), 0);
+            for (_, _, ino) in m.named(|n| n.kind == Kind::File) {
+                let want = &m.nodes[&ino].data;
+                assert!(fuse_read_all(&b, ino, want.len() as u64).await == *want);
+            }
+            for g in &m.gone {
+                let arg = fuse_enc(|w| abi::GetattrIn::default().encode(w));
+                let r = fuse_call(&b, op::GETATTR, *g, ROOTW, arg, vec![]).await;
+                assert_eq!(r, Reply::Error(ENOENT), "gone {g}");
+            }
+            // Orphans no open held go at the server's sweep.
+            for g in &m.swept {
+                let until = Instant::now() + Duration::from_secs(20);
+                loop {
+                    let arg = fuse_enc(|w| abi::GetattrIn::default().encode(w));
+                    match fuse_call(&b, op::GETATTR, *g, ROOTW, arg, vec![]).await {
+                        Reply::Error(ENOENT) => break,
+                        r => {
+                            let at = abi::AttrOut::decode(&fuse_data(r)).unwrap().attr;
+                            assert_eq!(at.nlink, 0, "orphan {g}");
+                        }
+                    }
+                    assert!(Instant::now() < until, "orphan {g} never swept");
+                    hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+            assert_eq!(b.handles(), 0);
+            for (k, n) in [
+                ("write", 20),
+                ("read", 20),
+                ("readdir", 5),
+                ("truncate", 5),
+                ("rename", 3),
+                ("elsewhere", 3),
+                ("release", 3),
+            ] {
+                assert!(counts.get(k).copied().unwrap_or(0) >= n, "{counts:?}");
+            }
+        });
+    })
+    .join()
+    .unwrap();
+}
+
+/// H2d part 3 through two hosts' mounts: an open's writes are committed
+/// once F5's time limit passes, with no flush or close, and again after
+/// later writes; an open keeps the kernel's page cache only while nothing
+/// was committed to the file since this mount's last open of it (F10),
+/// and otherwise first tells the kernel its attributes are stale.
+#[test]
+fn hsfs_fuse_commits_in_time_and_keeps_caches_while_unchanged() {
+    use hyperstor_fsmeta::client::Mount;
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::{Creds, Fs, ROOT};
+    use hyperstor_fuse::FuseFs;
+    use hyperstor_fuse::abi::{self, op};
+    use hyperstor_kv::Store;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+    const STORE: u64 = 27;
+    const FS: u128 = 0xf7;
+    const ROOTW: (u32, u32) = (0, 0);
+    const LIMIT: Duration = Duration::from_millis(300);
+    let c = Cluster::start(4, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    let mut o = Options::new("fs-cache", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+    o.store = STORE;
+    o.ttl = Duration::from_secs(30);
+    o.heartbeat = Duration::from_millis(200);
+    o.sweep = Duration::from_millis(300);
+    std::thread::spawn(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            Fs::make(&s, &hsfs_info(FS, "cache"), POOL, &Creds::root(), 0o755)
+                .await
+                .unwrap();
+            let _server = Server::start(o).unwrap();
+            let host = async |name: &str| {
+                let cl = Client::connect(meta, 6).await.unwrap();
+                cl.set_host(name);
+                let until = Instant::now() + Duration::from_secs(20);
+                while cl.map().fsmeta.is_empty() {
+                    assert!(Instant::now() < until);
+                    hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+                    cl.refresh_map().await.unwrap();
+                }
+                let m = Rc::new(Mount::mount(cl, FS, false).await.unwrap());
+                let opts = hyperstor_fuse::Options {
+                    proc_groups: false,
+                    commit_after: LIMIT,
+                    ..Default::default()
+                };
+                FuseFs::new(m, opts)
+            };
+            let (a, b) = (host("host-1").await, host("host-2").await);
+            let io = |fh: u64, offset: u64, size: u32| {
+                fuse_enc(|w| {
+                    abi::IoIn {
+                        fh,
+                        offset,
+                        size,
+                        flags: 0,
+                    }
+                    .encode(w)
+                })
+            };
+            let rel = |fh: u64| {
+                fuse_enc(|w| {
+                    w.u64(fh).zeros(16);
+                })
+            };
+            // An open: its handle and open_flags.
+            let open = async |fs: &FuseFs, ino: u64, flags: u32| {
+                let arg = fuse_enc(|w| abi::OpenIn { flags }.encode(w));
+                let o = abi::OpenOut::decode(&fuse_data(
+                    fuse_call(fs, op::OPEN, ino, ROOTW, arg, vec![]).await,
+                ))
+                .unwrap();
+                (o.fh, o.open_flags)
+            };
+            let size_on = async |fs: &FuseFs, ino: u64| {
+                let arg = fuse_enc(|w| abi::GetattrIn::default().encode(w));
+                let d = fuse_data(fuse_call(fs, op::GETATTR, ino, ROOTW, arg, vec![]).await);
+                abi::AttrOut::decode(&d).unwrap().attr.size
+            };
+
+            // F5: committed in time, without a flush.
+            let arg = fuse_enc(|w| {
+                abi::MakeIn {
+                    flags: 2,
+                    mode: 0o100644,
+                    ..Default::default()
+                }
+                .encode(op::CREATE, w)
+            });
+            let d = fuse_data(fuse_call(&a, op::CREATE, ROOT, ROOTW, arg, fuse_z(&[b"f"])).await);
+            let ino = abi::EntryOut::decode(&d).unwrap().nodeid;
+            let fh = abi::OpenOut::decode(&d[abi::EntryOut::SIZE..]).unwrap().fh;
+            assert!(
+                a.take_notes().is_empty(),
+                "a create's entry carries its attributes"
+            );
+            let first = pattern(1, 4096);
+            fuse_data(fuse_call(&a, op::WRITE, ino, ROOTW, io(fh, 0, 4096), first).await);
+            assert_eq!(size_on(&b, ino).await, 0, "committed before its time");
+            hyperstor_reactor::time::sleep(LIMIT * 2).await;
+            assert_eq!(size_on(&b, ino).await, 4096, "not committed in time");
+            // Written again: the limit runs again.
+            let more = pattern(2, 8192);
+            fuse_data(fuse_call(&a, op::WRITE, ino, ROOTW, io(fh, 4096, 8192), more).await);
+            assert_eq!(size_on(&b, ino).await, 4096);
+            hyperstor_reactor::time::sleep(LIMIT * 2).await;
+            assert_eq!(
+                size_on(&b, ino).await,
+                12288,
+                "later writes not committed in time"
+            );
+            fuse_data(fuse_call(&a, op::RELEASE, ino, ROOTW, rel(fh), vec![]).await);
+
+            // F10: commits since the create: the cache goes, and the
+            // kernel hears its attributes are stale.
+            let (fh, flags) = open(&a, ino, 0).await;
+            assert_eq!(flags & abi::FOPEN_KEEP_CACHE, 0);
+            assert_eq!(a.take_notes(), vec![abi::inval_attr(ino)]);
+            fuse_data(fuse_call(&a, op::RELEASE, ino, ROOTW, rel(fh), vec![]).await);
+            // Nothing since: kept, nothing said.
+            let (fh, flags) = open(&a, ino, 0).await;
+            assert_eq!(flags & abi::FOPEN_KEEP_CACHE, abi::FOPEN_KEEP_CACHE);
+            assert!(a.take_notes().is_empty());
+            fuse_data(fuse_call(&a, op::RELEASE, ino, ROOTW, rel(fh), vec![]).await);
+            // Another host writes over it without growing it, and closes.
+            let (bfh, _) = open(&b, ino, 2).await;
+            let over = pattern(3, 4096);
+            fuse_data(fuse_call(&b, op::WRITE, ino, ROOTW, io(bfh, 0, 4096), over.clone()).await);
+            fuse_data(fuse_call(&b, op::RELEASE, ino, ROOTW, rel(bfh), vec![]).await);
+            let (fh, flags) = open(&a, ino, 0).await;
+            assert_eq!(
+                flags & abi::FOPEN_KEEP_CACHE,
+                0,
+                "another host's commit kept"
+            );
+            assert_eq!(a.take_notes(), vec![abi::inval_attr(ino)]);
+            let got = fuse_data(fuse_call(&a, op::READ, ino, ROOTW, io(fh, 0, 4096), vec![]).await);
+            assert!(got == over, "close-to-open");
+            fuse_data(fuse_call(&a, op::RELEASE, ino, ROOTW, rel(fh), vec![]).await);
+            // The kernel let go of the inode: nothing of it is cached.
+            assert_eq!(
+                open(&a, ino, 0).await.1 & abi::FOPEN_KEEP_CACHE,
+                abi::FOPEN_KEEP_CACHE
+            );
+            let forget = fuse_enc(|w| {
+                w.u64(1);
+            });
+            fuse_call(&a, op::FORGET, ino, ROOTW, forget, vec![]).await;
+            assert_eq!(open(&a, ino, 0).await.1 & abi::FOPEN_KEEP_CACHE, 0);
+            assert_eq!(
+                open(&a, ino, 0).await.1 & abi::FOPEN_KEEP_CACHE,
+                abi::FOPEN_KEEP_CACHE
+            );
+            // Another host's truncate: a new data version.
+            let cut = abi::SetattrIn {
+                valid: abi::fattr::SIZE,
+                size: 100,
+                ..Default::default()
+            };
+            fuse_data(
+                fuse_call(
+                    &b,
+                    op::SETATTR,
+                    ino,
+                    ROOTW,
+                    fuse_enc(|w| cut.encode(w)),
+                    vec![],
+                )
+                .await,
+            );
+            assert_eq!(
+                open(&a, ino, 0).await.1 & abi::FOPEN_KEEP_CACHE,
+                0,
+                "a truncate kept"
+            );
+
+            // A commit with writes made while it is on its way (as the
+            // time limit's runs beside them): those stay to be committed.
+            let f = Rc::new(
+                a.mount()
+                    .open(&Creds::root(), ino, true, true)
+                    .await
+                    .unwrap(),
+            );
+            for round in 0..40u64 {
+                let end = 8192 + (round + 1) * 4096;
+                let g = f.clone();
+                let commit = hyperstor_reactor::spawn(async move { g.sync().await });
+                f.write(end - 4096, &pattern(round, 4096)).await.unwrap();
+                commit.await.unwrap();
+                assert!(
+                    f.pending() || size_on(&b, ino).await >= end,
+                    "round {round}: a write during a commit was taken as committed"
+                );
+            }
+            f.close().await.unwrap();
+            assert_eq!(size_on(&b, ino).await, 8192 + 40 * 4096);
+        })
+    })
+    .join()
+    .unwrap();
+}
+
+/// A FUSE mount made by `hyperstor-fuse` through `sudo` (root, D485), run
+/// only with `HS_FUSE=1`: it needs FUSE over io_uring in the kernel
+/// (D470, D484), which CI's runners lack. Unmounted when dropped.
+struct FuseMount {
+    dir: std::path::PathBuf,
+    _tmp: tempfile::TempDir,
+}
+
+impl FuseMount {
+    fn new(fs: u128, meta: SocketAddr, host: &str) -> FuseMount {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("mnt");
+        std::fs::create_dir(&dir).unwrap();
+        let bin =
+            std::path::Path::new(&std::env::var("HS_BIN_DIR").unwrap_or("target/release".into()))
+                .join("hyperstor-fuse");
+        let out = std::process::Command::new("sudo")
+            .arg("-n")
+            .arg(&bin)
+            .arg(format!("fs-{fs:032x}"))
+            .arg(&dir)
+            .arg("-o")
+            .arg(format!("meta={meta},host={host}"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "mounting: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        FuseMount { dir, _tmp: tmp }
+    }
+}
+
+impl Drop for FuseMount {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("sudo")
+            .args(["-n", "umount", "-l"])
+            .arg(&self.dir)
+            .status();
+        // Its process ends its session before it exits: waited for, so
+        // the cluster outlives it.
+        let dir = self.dir.to_string_lossy().into_owned();
+        let serving = || {
+            std::fs::read_dir("/proc").unwrap().flatten().any(|e| {
+                std::fs::read(e.path().join("cmdline"))
+                    .is_ok_and(|c| String::from_utf8_lossy(&c).contains(&dir))
+            })
+        };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while serving() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+/// hsfs mounted by `hyperstor-fuse` (H2d), served over FUSE over io_uring
+/// (D470): files written whole and at offsets through several opens, read,
+/// truncated, renamed and removed, directories made, listed and removed,
+/// through the kernel at random against a model; then all of it read
+/// through a second mount on another host.
+#[test]
+fn hsfs_mounts_through_fuse_over_io_uring() {
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::{Creds, Fs};
+    use hyperstor_kv::Store;
+    use std::time::Duration;
+    if std::env::var("HS_FUSE").as_deref() != Ok("1") {
+        eprintln!("skipped: set HS_FUSE=1 (needs sudo and FUSE over io_uring)");
+        return;
+    }
+    const STORE: u64 = 26;
+    const FS: u128 = 0xf6;
+    let c = Cluster::start(4, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    let mut o = Options::new("fs-mount", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+    o.store = STORE;
+    o.ttl = Duration::from_secs(30);
+    o.heartbeat = Duration::from_millis(200);
+    o.sweep = Duration::from_millis(300);
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            Fs::make(&s, &hsfs_info(FS, "mounted"), POOL, &Creds::root(), 0o777)
+                .await
+                .unwrap();
+            let _server = Server::start(o).unwrap();
+            // Served until the test is done with the mount.
+            while rx.try_recv().is_err() {
+                hyperstor_reactor::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    });
+    // The server registers in the map before a mount finds it.
+    std::thread::sleep(Duration::from_secs(1));
+    let m = FuseMount::new(FS, meta, "host-1");
+    let d = m.dir.clone();
+    // At random against a model, through the kernel: whole files written,
+    // written at offsets through several open files at once, read back
+    // whole and in ranges, truncated, renamed, linked and removed, and
+    // directories made, listed and removed.
+    use std::collections::BTreeMap;
+    use std::io::{Seek, Write};
+    use std::os::unix::fs::FileExt;
+    let mut rng = SmallRng::seed_from_u64(0xf05e);
+    // Paths (relative) to contents; directories; open files by path.
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut dirs: Vec<String> = vec![String::new()];
+    let mut open: Vec<(String, std::fs::File)> = Vec::new();
+    let names = ["a", "b", "c", "d"];
+    let put = |v: &mut Vec<u8>, off: usize, data: &[u8]| {
+        if v.len() < off + data.len() {
+            v.resize(off + data.len(), 0);
+        }
+        v[off..off + data.len()].copy_from_slice(data);
+    };
+    let mut counts = BTreeMap::<&str, u32>::new();
+    for step in 0..200u64 {
+        let dir = dirs[rng.random_range(0..dirs.len())].clone();
+        let path = if dir.is_empty() {
+            names[rng.random_range(0..names.len())].to_string()
+        } else {
+            format!("{dir}/{}", names[rng.random_range(0..names.len())])
+        };
+        let is_dir = dirs.contains(&path);
+        let held = open
+            .iter()
+            .any(|o| o.0 == path || o.0.starts_with(&format!("{path}/")));
+        let file = files
+            .keys()
+            .nth(rng.random_range(0..files.len().max(1)))
+            .cloned();
+        let what = match rng.random_range(0..100) {
+            0..15 if !is_dir => {
+                let data = pattern(step, rng.random_range(0..300_000));
+                std::fs::write(d.join(&path), &data).unwrap();
+                // Truncated by the open: the opens held see it too.
+                files.insert(path.clone(), data);
+                "write"
+            }
+            15..25 => {
+                if open.len() >= 4 {
+                    continue;
+                }
+                let Some(f) = file else { continue };
+                let h = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(d.join(&f))
+                    .unwrap();
+                open.push((f, h));
+                "open"
+            }
+            25..40 => {
+                if open.is_empty() {
+                    continue;
+                }
+                let i = rng.random_range(0..open.len());
+                let off = rng.random_range(0..400_000usize);
+                let data = pattern(step, rng.random_range(1..100_000));
+                open[i].1.write_all_at(&data, off as u64).unwrap();
+                put(files.get_mut(&open[i].0).unwrap(), off, &data);
+                "pwrite"
+            }
+            40..55 => {
+                let Some(f) = file else { continue };
+                // Through an open file if one is held, else a new one.
+                let want = &files[&f];
+                let off = rng.random_range(0..want.len() + 10);
+                let len = rng.random_range(1..200_000);
+                let mut buf = vec![0u8; len];
+                let n = match open.iter().find(|o| o.0 == f) {
+                    Some((_, h)) => h.read_at(&mut buf, off as u64).unwrap(),
+                    None => std::fs::File::open(d.join(&f))
+                        .unwrap()
+                        .read_at(&mut buf, off as u64)
+                        .unwrap(),
+                };
+                let end = (off + len).min(want.len()).max(off);
+                assert!(
+                    buf[..n] == want[off.min(want.len())..end],
+                    "step {step}: {f} {off}+{len} of {}: {n} read",
+                    want.len()
+                );
+                "read"
+            }
+            55..62 => {
+                let Some(f) = file else { continue };
+                let to = rng.random_range(0..400_000u64);
+                match open.iter_mut().find(|o| o.0 == f) {
+                    Some((_, h)) => h.set_len(to).unwrap(),
+                    None => std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(d.join(&f))
+                        .unwrap()
+                        .set_len(to)
+                        .unwrap(),
+                }
+                files.get_mut(&f).unwrap().resize(to as usize, 0);
+                assert_eq!(
+                    std::fs::metadata(d.join(&f)).unwrap().len(),
+                    to,
+                    "step {step}"
+                );
+                "truncate"
+            }
+            62..68 => {
+                if open.is_empty() {
+                    continue;
+                }
+                let (f, mut h) = open.remove(rng.random_range(0..open.len()));
+                h.flush().unwrap();
+                h.sync_all().unwrap();
+                let len = h.seek(std::io::SeekFrom::End(0)).unwrap();
+                assert_eq!(len, files[&f].len() as u64, "step {step}: {f}");
+                "close"
+            }
+            68..76 if !is_dir && !held => {
+                let Some(f) = file else { continue };
+                if f == path || open.iter().any(|o| o.0 == f) {
+                    continue;
+                }
+                std::fs::rename(d.join(&f), d.join(&path)).unwrap();
+                let v = files.remove(&f).unwrap();
+                files.insert(path.clone(), v);
+                "rename"
+            }
+            76..82 if !held => {
+                let Some(f) = file else { continue };
+                if open.iter().any(|o| o.0 == f) {
+                    continue;
+                }
+                std::fs::remove_file(d.join(&f)).unwrap();
+                files.remove(&f);
+                "unlink"
+            }
+            82..88 if !files.contains_key(&path) && !is_dir && dirs.len() < 6 => {
+                std::fs::create_dir(d.join(&path)).unwrap();
+                dirs.push(path.clone());
+                "mkdir"
+            }
+            88..92 if is_dir && !held => {
+                let empty = !files.keys().any(|f| f.starts_with(&format!("{path}/")))
+                    && !dirs.iter().any(|x| x.starts_with(&format!("{path}/")));
+                let r = std::fs::remove_dir(d.join(&path));
+                if empty {
+                    r.unwrap();
+                    dirs.retain(|x| *x != path);
+                } else {
+                    assert_eq!(r.unwrap_err().raw_os_error(), Some(39), "step {step}");
+                }
+                "rmdir"
+            }
+            92..100 => {
+                let mut have: Vec<String> = std::fs::read_dir(d.join(&dir))
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect();
+                have.sort();
+                let under = |p: &String| {
+                    let rest = if dir.is_empty() {
+                        Some(p.as_str())
+                    } else {
+                        p.strip_prefix(&format!("{dir}/"))
+                    };
+                    rest.filter(|r| !r.is_empty() && !r.contains('/'))
+                        .map(String::from)
+                };
+                let mut want: Vec<String> =
+                    files.keys().chain(dirs.iter()).filter_map(under).collect();
+                want.sort();
+                assert_eq!(have, want, "step {step}: /{dir}");
+                "readdir"
+            }
+            _ => continue,
+        };
+        *counts.entry(what).or_default() += 1;
+    }
+    for (_, mut h) in open.drain(..) {
+        h.flush().unwrap();
+    }
+    for (f, want) in &files {
+        assert!(std::fs::read(d.join(f)).unwrap() == *want, "{f}");
+    }
+    // Another host sees it all.
+    let m2 = FuseMount::new(FS, meta, "host-2");
+    for (f, want) in &files {
+        assert!(
+            std::fs::read(m2.dir.join(f)).unwrap() == *want,
+            "{f} on host-2"
+        );
+    }
+    // Close-to-open (F6, F10) through both kernels' caches, at once: a
+    // file read on host-2, then written over in place on host-1, then
+    // made longer, is read whole on host-2 as soon as each is closed.
+    let (p1, p2) = (d.join("shared"), m2.dir.join("shared"));
+    std::fs::write(&p1, pattern(10, 50_000)).unwrap();
+    assert!(std::fs::read(&p2).unwrap() == pattern(10, 50_000));
+    let over = pattern(11, 50_000);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&p1)
+        .unwrap()
+        .write_all_at(&over, 0)
+        .unwrap();
+    assert!(std::fs::read(&p2).unwrap() == over, "written over in place");
+    let mut longer = over.clone();
+    longer.extend(pattern(12, 30_000));
+    // Its attributes fresh on host-2, none marked stale (a read marks the
+    // access time): only the open can tell it the file grew.
+    assert_eq!(std::fs::metadata(&p2).unwrap().len(), 50_000);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&p1)
+        .unwrap()
+        .write_all(&longer[50_000..])
+        .unwrap();
+    // Its size as soon as it is opened, before any read past the old one.
+    let len = std::fs::File::open(&p2).unwrap().metadata().unwrap().len();
+    assert_eq!(len, 80_000, "an open on host-2 kept the size it had cached");
+    assert!(std::fs::read(&p2).unwrap() == longer, "made longer");
+    // F5: written on host-1 and held open, its size reaches host-2 within
+    // the time limit and the attributes' second.
+    let held = std::fs::OpenOptions::new().append(true).open(&p1).unwrap();
+    (&held).write_all(&pattern(13, 10_000)).unwrap();
+    std::thread::sleep(Duration::from_millis(6500));
+    assert_eq!(
+        std::fs::metadata(&p2).unwrap().len(),
+        90_000,
+        "not committed in time"
+    );
+    drop(held);
+    for k in [
+        "write", "pwrite", "read", "truncate", "rename", "readdir", "close",
+    ] {
+        assert!(counts.get(k).copied().unwrap_or(0) >= 3, "{counts:?}");
+    }
+    drop(m2);
+    drop(m);
+    let _ = tx.send(());
+    server.join().unwrap();
+}
+
 /// D483 through a metadata server: a writer raises the file's mark
 /// before writing in a later segment; a truncate answers once writes
 /// under the older data version are refused and the chunks past the new

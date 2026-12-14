@@ -208,6 +208,49 @@ links goes at its last close, or at the sweep: its data cut from byte 0
 under a new data version, fenced to the mark, then its inode removed
 (F11).
 
+**FUSE requests (H2d, I571).** `hyperstor-fuse` serves the kernel's
+FUSE requests (protocol 7.45) from a mount: each opcode becomes the
+metadata server's operation, or a read or write of an open file. Node
+ids are hsfs's inode numbers, the root 1 in both, so there is no table
+and `forget` keeps nothing. Each request carries its caller to the
+server, which checks the mode bits (D485). The opens of one inode on a
+mount share its size: the committed one, or the furthest of their writes
+not yet committed, so a getattr between a write and its commit doesn't
+shrink the kernel's file and one open reads another's writes. A truncate
+commits those writes first. `flush`, at every `close(2)`, commits what
+its open wrote (F6). A directory reads `.` and `..`, then its entries a
+page at a time; an offset maps back to the server's cursor, and one from
+before the cursors kept is reached by reading from the start again.
+Attributes and names are cached for 1 s (F10).
+
+**The mount (H2d, I572).** `mount.fuse.hsfs` (`hyperstor-fuse`, by its
+installed link's name) takes a filesystem's id, mounts `/dev/fuse` as
+`fuse.hsfs` with `allow_other` (D485), answers `INIT` offering FUSE over
+io_uring, and refuses a kernel that doesn't offer it (D470). It then
+registers each possible CPU's queue on a ring of 128-byte entries of its
+own, beside the reactor's, and serves every request from the reactor's
+thread; `/dev/fuse` carries only what the kernel still sends there
+(`forget`, `interrupt`). It returns once the mount serves, from a
+process that goes on in the background. Its defaults are
+`/etc/hyperstor/hsfs.conf`'s, which the installer writes (the map
+service's addresses and the host's certificates); the installer also
+turns FUSE over io_uring on at once and at every boot (D484), and the
+helper turns it on when it is off. `hsfs mount NAME PATH` finds the id
+by name through the cluster API and runs the helper.
+
+**Commits in time and caches kept (H2d, I573).** An open's writes are
+committed at most 5 s after the first one not yet committed, while the
+file stays open (F5), besides at `flush`, `fsync` and close. A commit
+keeps pending any writes made while it was on its way. An open keeps
+the kernel's page cache of its file (`keep_cache`, F10) when the file's
+data version, size, mtime and ctime are those of this mount's last open
+of it. Writes don't move the data version, only truncates do, but every
+commit moves the ctime, so an unchanged ctime means no host committed
+since. Otherwise the cache is dropped, and the kernel is first told its
+attributes of the file are stale (`FUSE_NOTIFY_INVAL_INODE`), so an
+`fstat` right after the open sees what was closed elsewhere (F6). A
+`forget` ends what the mount remembers of an inode.
+
 **Capabilities and installation (I567).** A metadata server fetches
 the sealing keys from the cluster API with its `fsmeta` certificate,
 as storage nodes do (D370), and seals each mount a capability for its
@@ -400,8 +443,19 @@ Part of HS14, in stages. N0 (22-nfs.md §26.10) needs H0–H2.
   Ubuntu 24.04, 26.04 and 27.04 (I466, 2026-11-28). On Ubuntu 24.04,
   `mount -t fuse.hsfs` and fstab lines reach `mount.fuse.hsfs` as
   `SOURCE TARGET -o OPTIONS`, `_netdev` and `nofail` included; a name
-  starting with `-` needs `--source` or fstab (I466). Still to check: an
-  actual mount through the helper (H2) and `mount` on Debian and Fedora.
+  starting with `-` needs `--source` or fstab (I466). The helper mounts
+  and serves on Ubuntu 26.04's 7.0 kernel, run directly and through
+  `hsfs mount` (I572). **Checked in VMs of each distribution's cloud
+  image with Hyperstor installed (2026-12-13, I574):** on Ubuntu 26.04
+  (7.0, util-linux 2.41.3) and Fedora 45 (7.2, util-linux 2.42.4),
+  `mount -t fuse.hsfs`, an fstab line mounted by its mount point, with
+  `mount -a` and through systemd's unit (`_netdev` makes it wanted by
+  `remote-fs.target`), and the line at boot, once the helper waits for
+  the cluster's services starting beside it (D486). On Debian 13
+  (6.12, util-linux 2.41.5) `mount` runs the helper, which refuses: the
+  kernel has no FUSE over io_uring. With trixie-backports' cloud kernel
+  (7.3.4, `CONFIG_FUSE_IO_URING=y`, 2026-12-14), Debian 13 passes all
+  of the above. The test is `vm_mount`, with `HS_VM=1`.
 - **G66. What interception catches** (D369). With `libhsfs-preload.so`:
   Python (CPython's `open`, NumPy, PyTorch's `DataLoader` workers after
   `fork`), `dd`, `cp`, `tar`, a Go binary and a statically linked one.
