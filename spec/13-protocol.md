@@ -67,9 +67,11 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   that stays encrypted isn't moved: a queue pair's bytes aren't
   encrypted (D405). The map service answers `Error` and never asks:
   control traffic stays on TCP (D206). A caller asks, and a storage
-  node agrees, only where the map lists `ib` for the network of the
-  address the caller dialled (§13.2; 26-networks.md §29.3, I525); the
-  queue pairs then send at that network's service level (D31, I526).
+  node agrees, only where the map lists `ib` or `roce` for the network
+  of the address the caller dialled (§13.2; 26-networks.md §29.3, I525,
+  I575); the queue pairs then send in that network's traffic class
+  (D31): its service level on InfiniBand (I526), its DSCP value and
+  PFC priority on RoCE (I576).
 - **Large payloads on a moved session** (version 15, D13, I524). Between
   peers of version 15 a chunk's first eight bytes also say how many of
   the peer's named buffers this end has read, and, in a frame's first
@@ -127,7 +129,10 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   (RoCEv2, with GID index and traffic class) or `ib` (with GID, LID and
   partition key). A sender uses RDMA to a peer when both have it on a
   common network and TCP otherwise, so a cluster can mix InfiniBand
-  storage nodes with Ethernet-only compute nodes.
+  storage nodes with Ethernet-only compute nodes. A network is on one
+  fabric: it lists `ib` or `roce`, not both. On RoCE each end uses the
+  RoCE v2 entry of its port's GID table that holds its address on the
+  network, and reaches its peer by the GID the peer sent (I575).
 - **Connection setup.** Every connection starts with the authenticated
   TCP session of D25 (over IPoIB on an InfiniBand-only fabric). The two
   sides exchange queue pair numbers, GIDs and receive-buffer credits over

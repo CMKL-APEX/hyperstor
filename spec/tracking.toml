@@ -1109,10 +1109,13 @@ tests = [
 
 [[milestone.item]]
 what = "Transports per network in the map (`tcp`, `roce`, `ib`), RDMA to a peer when both have it on a common network, TCP otherwise"
-spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "I525"]
+spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "I525", "I575"]
 status = "partial"
 tests = [
     "hyperstor_map::network_tests::a_networks_transports_say_which_sessions_may_move_to_rdma",
+    "hyperstor_map::network_tests::a_network_that_lists_roce_moves_its_sessions_there",
+    "hyperstor_rpc::verbs::tests::a_roce_address_is_found_by_its_v2_gid",
+    "hyperstor_rpc::transport::tests::a_queue_pair_reaches_its_peer_as_its_fabric_has_it",
     "hyperstor_map::network_tests::a_networks_transports_and_service_level_are_checked",
     "hyperstor_meta::tests::a_network_change_keeps_what_it_doesnt_name_of_its_transports",
     "rdma::sessions_follow_their_networks_transports_in_the_map",
@@ -1120,10 +1123,12 @@ tests = [
 
 [[milestone.item]]
 what = "A traffic class per network set on every queue pair: DSCP and PFC priority on RoCE, a service level on InfiniBand"
-spec = ["13-protocol.md §13.2", "D31", "I526"]
+spec = ["13-protocol.md §13.2", "D31", "I526", "I576"]
 status = "partial"
 tests = [
     "hyperstor_rpc::transport::tests::a_sessions_queue_pairs_carry_its_networks_service_level",
+    "hyperstor_rpc::transport::tests::a_roce_sessions_queue_pairs_carry_its_networks_dscp_and_priority",
+    "hyperstor_map::network_tests::a_roce_networks_dscp_and_pfc_priority_are_its_sessions_class",
 ]
 
 [[milestone.item]]

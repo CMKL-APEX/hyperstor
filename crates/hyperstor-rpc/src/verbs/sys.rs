@@ -32,6 +32,7 @@ pub const IBV_ACCESS_MW_BIND: c_int = 1 << 4;
 pub const IBV_MW_TYPE_2: c_int = 2;
 pub const IBV_PORT_ACTIVE: c_uint = 4;
 pub const IBV_LINK_LAYER_INFINIBAND: u8 = 1;
+pub const IBV_LINK_LAYER_ETHERNET: u8 = 2;
 pub const IBV_QPT_RC: c_uint = 2;
 pub const IBV_QPS_INIT: c_uint = 1;
 pub const IBV_QPS_RTR: c_uint = 2;

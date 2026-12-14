@@ -1066,16 +1066,23 @@ message Network {
   // How a port is recognised as on it: "subnet IP/LEN" or "ib PREFIX".
   string matches = 4;
   // What may carry its data sessions (13-protocol.md §13.2): "tcp", or
-  // "tcp,ib" for InfiniBand queue pairs where both ends have a port on
-  // it. Absent (or empty) in a request: the network's transports as they
-  // are, "tcp" for a new one, so a change of its other fields leaves
-  // them alone.
+  // "tcp,ib" for InfiniBand queue pairs, or "tcp,roce" for RoCE ones,
+  // where both ends have a port on it. Absent (or empty) in a request:
+  // the network's transports as they are, "tcp" for a new one, so a
+  // change of its other fields leaves them alone.
   optional string transports = 5;
   // Its traffic class on InfiniBand (D31): the service level, 0 to 15,
   // of its sessions on queue pairs. Only with "ib" in transports. Absent
   // in a request: the network's level as it is, 0 for a new one or one
   // whose transports become "tcp".
   optional uint32 service_level = 6 [json_name = "service_level"];
+  // Its traffic class on RoCE (D31): the DSCP value, 0 to 63, its
+  // sessions' queue pairs send with, and the PFC priority, 0 to 7, they
+  // send in. Only with "roce" in transports. Absent in a request: as
+  // the network has them, 0 for a new one or one whose transports stop
+  // listing "roce".
+  optional uint32 dscp = 7;
+  optional uint32 pfc_priority = 8 [json_name = "pfc_priority"];
 }
 
 message SetEndpointsRequest {

@@ -117,7 +117,7 @@ impl Link {
     pub fn name(&self) -> &'static str {
         match self {
             Link::Tcp(_) => "tcp",
-            Link::Verbs(_) => "ib",
+            Link::Verbs(v) => v.fabric().name(),
         }
     }
 }
@@ -226,9 +226,10 @@ mod tests {
         assert_eq!((h.req, msg, &p[..]), (9, Msg::Pong, &b"pong"[..]));
     }
 
-    /// Two ends of a session moved to queue pairs on this host's
-    /// InfiniBand port, each reaching the other through the port itself.
-    /// None on a host without one.
+    /// Two ends of a session moved to queue pairs on this host's port
+    /// (`verbs::any_device`: an Ethernet one only where it is named),
+    /// each reaching the other through the port itself. None on a host
+    /// without one.
     async fn verbs_pair() -> Option<(Link, Link)> {
         crate::verbs::any_device()?;
         Some(
@@ -240,7 +241,7 @@ mod tests {
 
     /// The same, or None where a side lets no more sessions in.
     async fn verbs_pair_or_none() -> Option<(Link, Link)> {
-        verbs_pair_in(crate::verbs::Class::default()).await
+        verbs_pair_in(crate::verbs::any_class()).await
     }
 
     /// The same, in the class `class` of a network.
@@ -261,7 +262,7 @@ mod tests {
         Some((Link::Verbs(a), Link::Verbs(b)))
     }
 
-    const NO_PORT: &str = "skipped: no InfiniBand port that is up on this host";
+    const NO_PORT: &str = "skipped: no InfiniBand port that is up on this host, and no Ethernet port with RoCE that HS_TEST_RDMA_DEVICE names";
 
     use crate::verbs::{self, BULK, MAX_DESCS, probe};
     use std::time::Duration;
@@ -912,7 +913,7 @@ mod tests {
             let near = Rc::new(TcpStream::connect(addr).await.unwrap());
             let _far = far.await;
             for n in 0..2 * verbs::MAX_SESSIONS {
-                let made = verbs::prepare(&near, false, true, verbs::Class::default());
+                let made = verbs::prepare(&near, false, true, verbs::any_class());
                 assert!(made.is_some(), "refused move {n}: no queue pair made");
                 drop(made);
             }
@@ -951,12 +952,7 @@ mod tests {
             let (near, _far) = idle_connection().await;
             let mut waiting = Vec::new();
             for k in 0..2 * verbs::MAX_SESSIONS {
-                waiting.extend(verbs::prepare(
-                    &near,
-                    k % 2 == 0,
-                    true,
-                    verbs::Class::default(),
-                ));
+                waiting.extend(verbs::prepare(&near, k % 2 == 0, true, verbs::any_class()));
             }
             assert_eq!(waiting.len(), verbs::MAX_SESSIONS);
             assert_eq!(probe::pending(dev), verbs::MAX_SESSIONS);
@@ -992,7 +988,7 @@ mod tests {
             verbs::use_device(Some((&name, port)));
             settled(dev).await;
             let (near, _far) = idle_connection().await;
-            let class = verbs::Class::default();
+            let class = verbs::any_class();
             let has = probe::set_reads(dev, 8).expect("the device");
             assert!(has >= 16, "the port's device lets a queue pair have {has}");
             assert!(verbs::prepare(&near, false, true, class).is_none());
@@ -1056,9 +1052,12 @@ mod tests {
             let Some((name, _)) = verbs::any_device() else {
                 return eprintln!("{NO_PORT}");
             };
+            if verbs::any_class().fabric() != verbs::Fabric::Ib {
+                return eprintln!("skipped: the port that is up on this host is not InfiniBand's");
+            }
             for level in [0, 3, verbs::MAX_SERVICE_LEVEL] {
                 let before = probe::faults(&name);
-                let class = verbs::Class {
+                let class = verbs::Class::Ib {
                     service_level: level,
                 };
                 let (a, b) = verbs_pair_in(class).await.expect("a queue pair");
@@ -1077,10 +1076,125 @@ mod tests {
                 }
                 assert_eq!(probe::faults(&name), before, "level {level}");
             }
-            let none = verbs::Class {
+            let none = verbs::Class::Ib {
                 service_level: verbs::MAX_SERVICE_LEVEL + 1,
             };
             assert!(verbs_pair_in(none).await.is_none());
+        });
+    }
+
+    /// A RoCE session's queue pairs send in its network's traffic class
+    /// (D31): the device says so of both ends, the DSCP value in the
+    /// upper six bits of the traffic class, and frames small and of
+    /// many chunks, and a payload moved by RDMA reads, get through in
+    /// it. A DSCP value or a priority a packet can't carry leaves the
+    /// session on TCP.
+    #[test]
+    fn a_roce_sessions_queue_pairs_carry_its_networks_dscp_and_priority() {
+        block_on(async {
+            let _port = probe::PORT.lock();
+            let Some((name, _)) = verbs::any_device() else {
+                return eprintln!("{NO_PORT}");
+            };
+            if verbs::any_class().fabric() != verbs::Fabric::Roce {
+                return eprintln!("skipped: the port that is up on this host is not RoCE's");
+            }
+            // The kernel's RoCE in software keeps no priority of a
+            // queue pair: it has no queues by priority to send in.
+            let keeps_priority = !name.starts_with("rxe");
+            for (dscp, priority) in [(0, 0), (26, 3), (verbs::MAX_DSCP, verbs::MAX_PRIORITY)] {
+                let before = probe::faults(&name);
+                let class = verbs::Class::Roce { dscp, priority };
+                let (a, b) = verbs_pair_in(class).await.expect("a queue pair");
+                for end in [&a, &b] {
+                    assert_eq!(verbs_of(end).traffic_class(), dscp << 2, "DSCP {dscp}");
+                    if keeps_priority {
+                        assert_eq!(verbs_of(end).service_level(), priority);
+                    }
+                }
+                let (tx, rx) = channel::<Frame>();
+                let w = a.clone();
+                spawn(async move { w.write_from(rx).await });
+                let sizes = [0, 100, 40_000, 3 * BULK + 5];
+                for (i, n) in sizes.into_iter().enumerate() {
+                    let payload = bytes(dscp as u64 * 16 + i as u64, n);
+                    tx.send(Frame::new(i as u64, &Msg::Ping, &payload)).unwrap();
+                    let (h, msg, got) = b.read_frame().await.unwrap();
+                    assert_eq!((h.req, msg), (i as u64, Msg::Ping));
+                    assert!(got == payload, "DSCP {dscp}, {n} bytes");
+                }
+                assert_eq!(probe::faults(&name), before, "DSCP {dscp}");
+            }
+            for (dscp, priority) in [(verbs::MAX_DSCP + 1, 0), (0, verbs::MAX_PRIORITY + 1)] {
+                let none = verbs::Class::Roce { dscp, priority };
+                assert!(verbs_pair_in(none).await.is_none());
+            }
+        });
+    }
+
+    /// A queue pair reaches its peer as its fabric has it (the verbs
+    /// module's note): on RoCE by the GID the peer told, from the RoCE
+    /// v2 entry of its own port's table that it told the peer; on
+    /// InfiniBand by LID, with no GID. The transport is named as the
+    /// map lists it. A class of the other fabric leaves the session on
+    /// TCP and takes nothing.
+    #[test]
+    fn a_queue_pair_reaches_its_peer_as_its_fabric_has_it() {
+        block_on(async {
+            let _port = probe::PORT.lock();
+            let Some((name, port)) = verbs::any_device() else {
+                return eprintln!("{NO_PORT}");
+            };
+            let dev = (&name[..], port);
+            verbs::set_enabled(true);
+            verbs::use_device(Some(dev));
+            let class = verbs::any_class();
+            let roce = class.fabric() == verbs::Fabric::Roce;
+            let l = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = l.local_addr().unwrap();
+            let far = spawn(async move { l.accept().await.unwrap().0 });
+            let near = Rc::new(TcpStream::connect(addr).await.unwrap());
+            let far = Rc::new(far.await);
+            let other = match roce {
+                true => verbs::Class::default(),
+                false => verbs::Class::on(verbs::Fabric::Roce),
+            };
+            let before = probe::pending(dev);
+            assert!(verbs::prepare(&near, false, true, other).is_none());
+            assert!(verbs::prepare(&far, true, true, other).is_none());
+            assert_eq!(probe::pending(dev), before);
+            let (a, mine) = verbs::prepare(&near, false, true, class).unwrap();
+            let (b, theirs) = verbs::prepare(&far, true, true, class).unwrap();
+            let a = verbs::connect(a, &theirs).unwrap();
+            let b = verbs::connect(b, &mine).unwrap();
+            for (end, own, peer) in [(&a, mine, theirs), (&b, theirs, mine)] {
+                let (by_gid, from, to) = end.route();
+                assert_eq!(by_gid, roce);
+                if roce {
+                    assert_eq!(to, peer.gid);
+                    assert!(own.gid != 0 && own.lid == 0);
+                    assert_eq!(probe::gid_at(dev, from), Some(own.gid));
+                    assert_eq!(probe::gid_kind(dev, from), "RoCE v2");
+                } else {
+                    assert!(own.lid != 0);
+                }
+            }
+            let (a, b) = (Link::Verbs(a), Link::Verbs(b));
+            assert_eq!(a.name(), if roce { "roce" } else { "ib" });
+            // Frames small and of many chunks, and payloads moved by
+            // RDMA reads, get through.
+            let before = probe::faults(&name);
+            let (tx, rx) = channel::<Frame>();
+            let w = a.clone();
+            spawn(async move { w.write_from(rx).await });
+            for (i, n) in [0, 100, 40_000, 3 * BULK + 5].into_iter().enumerate() {
+                let payload = bytes(77 + i as u64, n);
+                tx.send(Frame::new(i as u64, &Msg::Ping, &payload)).unwrap();
+                let (h, msg, got) = b.read_frame().await.unwrap();
+                assert_eq!((h.req, msg), (i as u64, Msg::Ping));
+                assert!(got == payload, "{n} bytes");
+            }
+            assert_eq!(probe::faults(&name), before);
         });
     }
 
@@ -1091,7 +1205,7 @@ mod tests {
             let Some((a, b)) = verbs_pair().await else {
                 return eprintln!("{NO_PORT}");
             };
-            assert_eq!(a.name(), "ib");
+            assert_eq!(a.name(), verbs::any_class().fabric().name());
             // More frames than the window at once, and payloads of many
             // chunks: the sender waits for credits and goes on.
             carries_frames_in_order(a, b).await;

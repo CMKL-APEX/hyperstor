@@ -185,7 +185,36 @@ of TCP over IPoIB:
   one, and without `CAP_IPC_LOCK`, logs each registration that failed
   and copies those payloads as without a region. `hyperstor_rdma_copied_total` on
   a node counts the payloads that still went through a copy.
-- RoCE isn't supported yet.
+- On Ethernet, see [RDMA on Ethernet (RoCE)](#rdma-on-ethernet-roce).
+
+#### RDMA on Ethernet (RoCE)
+
+A data network on Ethernet can carry them by RDMA too, on RoCE v2:
+
+- List `roce` where an InfiniBand network lists `ib`: `transports
+  tcp,roce` on the `network` line, or `--transports tcp,roce` with
+  `hsctl network set`. The network is matched by a subnet, and it lists
+  `ib` or `roce`, not both. Upgrade every storage node, client and map
+  service member first, as for `ib`.
+- Two ends use it when both have an RDMA device on the Ethernet port
+  that has their address on that network, and `libibverbs` installed.
+  The port's GID table must hold a RoCE v2 entry for the address; the
+  kernel adds one when the address is set (`ibv_devinfo -v` lists the
+  entries). An end without one stays on TCP.
+- Sessions that stay encrypted, changes on a running cluster, the
+  counters and the payload region are as on InfiniBand. There is no
+  service level.
+- `--dscp N` (0 to 63) and `--pfc-priority N` (0 to 7) put storage in a
+  traffic class of its own: every packet of its queue pairs carries the
+  DSCP value and is sent in that priority (`dscp N pfc-priority N` on
+  the `network` line). Use the ones the fabric keeps lossless for
+  storage, by priority flow control or ECN, and set both: a port takes
+  a packet's priority from one or the other, by its trust setting.
+  Both are 0 unless set, which is the port's default class.
+- Give both ends' ports the same MTU: each end sends packets as large
+  as its own port takes.
+- So far this has run on the kernel's RoCE in software (`rdma_rxe`)
+  only, not on RoCE NICs.
 
 Nodes ping each other on every endpoint. When a port fails, its
 endpoints are marked down (`hsctl nodes --json` shows `down`),
