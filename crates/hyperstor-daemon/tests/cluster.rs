@@ -15258,8 +15258,11 @@ fn hsfs_fuse_requests_match_a_model() {
                     cl.refresh_map().await.unwrap();
                 }
                 let m = Rc::new(Mount::mount(cl, FS, false).await.unwrap());
+                // F5's time limit short: its commits come between the
+                // steps' writes, truncates and flushes.
                 let opts = hyperstor_fuse::Options {
                     proc_groups: false,
+                    commit_after: Duration::from_millis(30),
                     ..Default::default()
                 };
                 FuseFs::new(m, opts)
@@ -15968,6 +15971,214 @@ fn hsfs_fuse_requests_match_a_model() {
     .unwrap();
 }
 
+/// H2d part 3 through two hosts' mounts: an open's writes are committed
+/// once F5's time limit passes, with no flush or close, and again after
+/// later writes; an open keeps the kernel's page cache only while nothing
+/// was committed to the file since this mount's last open of it (F10),
+/// and otherwise first tells the kernel its attributes are stale.
+#[test]
+fn hsfs_fuse_commits_in_time_and_keeps_caches_while_unchanged() {
+    use hyperstor_fsmeta::client::Mount;
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::{Creds, Fs, ROOT};
+    use hyperstor_fuse::FuseFs;
+    use hyperstor_fuse::abi::{self, op};
+    use hyperstor_kv::Store;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+    const STORE: u64 = 27;
+    const FS: u128 = 0xf7;
+    const ROOTW: (u32, u32) = (0, 0);
+    const LIMIT: Duration = Duration::from_millis(300);
+    let c = Cluster::start(4, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    let mut o = Options::new("fs-cache", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+    o.store = STORE;
+    o.ttl = Duration::from_secs(30);
+    o.heartbeat = Duration::from_millis(200);
+    o.sweep = Duration::from_millis(300);
+    std::thread::spawn(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            Fs::make(&s, &hsfs_info(FS, "cache"), POOL, &Creds::root(), 0o755)
+                .await
+                .unwrap();
+            let _server = Server::start(o).unwrap();
+            let host = async |name: &str| {
+                let cl = Client::connect(meta, 6).await.unwrap();
+                cl.set_host(name);
+                let until = Instant::now() + Duration::from_secs(20);
+                while cl.map().fsmeta.is_empty() {
+                    assert!(Instant::now() < until);
+                    hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+                    cl.refresh_map().await.unwrap();
+                }
+                let m = Rc::new(Mount::mount(cl, FS, false).await.unwrap());
+                let opts = hyperstor_fuse::Options {
+                    proc_groups: false,
+                    commit_after: LIMIT,
+                    ..Default::default()
+                };
+                FuseFs::new(m, opts)
+            };
+            let (a, b) = (host("host-1").await, host("host-2").await);
+            let io = |fh: u64, offset: u64, size: u32| {
+                fuse_enc(|w| {
+                    abi::IoIn {
+                        fh,
+                        offset,
+                        size,
+                        flags: 0,
+                    }
+                    .encode(w)
+                })
+            };
+            let rel = |fh: u64| {
+                fuse_enc(|w| {
+                    w.u64(fh).zeros(16);
+                })
+            };
+            // An open: its handle and open_flags.
+            let open = async |fs: &FuseFs, ino: u64, flags: u32| {
+                let arg = fuse_enc(|w| abi::OpenIn { flags }.encode(w));
+                let o = abi::OpenOut::decode(&fuse_data(
+                    fuse_call(fs, op::OPEN, ino, ROOTW, arg, vec![]).await,
+                ))
+                .unwrap();
+                (o.fh, o.open_flags)
+            };
+            let size_on = async |fs: &FuseFs, ino: u64| {
+                let arg = fuse_enc(|w| abi::GetattrIn::default().encode(w));
+                let d = fuse_data(fuse_call(fs, op::GETATTR, ino, ROOTW, arg, vec![]).await);
+                abi::AttrOut::decode(&d).unwrap().attr.size
+            };
+
+            // F5: committed in time, without a flush.
+            let arg = fuse_enc(|w| {
+                abi::MakeIn {
+                    flags: 2,
+                    mode: 0o100644,
+                    ..Default::default()
+                }
+                .encode(op::CREATE, w)
+            });
+            let d = fuse_data(fuse_call(&a, op::CREATE, ROOT, ROOTW, arg, fuse_z(&[b"f"])).await);
+            let ino = abi::EntryOut::decode(&d).unwrap().nodeid;
+            let fh = abi::OpenOut::decode(&d[abi::EntryOut::SIZE..]).unwrap().fh;
+            assert!(
+                a.take_notes().is_empty(),
+                "a create's entry carries its attributes"
+            );
+            let first = pattern(1, 4096);
+            fuse_data(fuse_call(&a, op::WRITE, ino, ROOTW, io(fh, 0, 4096), first).await);
+            assert_eq!(size_on(&b, ino).await, 0, "committed before its time");
+            hyperstor_reactor::time::sleep(LIMIT * 2).await;
+            assert_eq!(size_on(&b, ino).await, 4096, "not committed in time");
+            // Written again: the limit runs again.
+            let more = pattern(2, 8192);
+            fuse_data(fuse_call(&a, op::WRITE, ino, ROOTW, io(fh, 4096, 8192), more).await);
+            assert_eq!(size_on(&b, ino).await, 4096);
+            hyperstor_reactor::time::sleep(LIMIT * 2).await;
+            assert_eq!(
+                size_on(&b, ino).await,
+                12288,
+                "later writes not committed in time"
+            );
+            fuse_data(fuse_call(&a, op::RELEASE, ino, ROOTW, rel(fh), vec![]).await);
+
+            // F10: commits since the create: the cache goes, and the
+            // kernel hears its attributes are stale.
+            let (fh, flags) = open(&a, ino, 0).await;
+            assert_eq!(flags & abi::FOPEN_KEEP_CACHE, 0);
+            assert_eq!(a.take_notes(), vec![abi::inval_attr(ino)]);
+            fuse_data(fuse_call(&a, op::RELEASE, ino, ROOTW, rel(fh), vec![]).await);
+            // Nothing since: kept, nothing said.
+            let (fh, flags) = open(&a, ino, 0).await;
+            assert_eq!(flags & abi::FOPEN_KEEP_CACHE, abi::FOPEN_KEEP_CACHE);
+            assert!(a.take_notes().is_empty());
+            fuse_data(fuse_call(&a, op::RELEASE, ino, ROOTW, rel(fh), vec![]).await);
+            // Another host writes over it without growing it, and closes.
+            let (bfh, _) = open(&b, ino, 2).await;
+            let over = pattern(3, 4096);
+            fuse_data(fuse_call(&b, op::WRITE, ino, ROOTW, io(bfh, 0, 4096), over.clone()).await);
+            fuse_data(fuse_call(&b, op::RELEASE, ino, ROOTW, rel(bfh), vec![]).await);
+            let (fh, flags) = open(&a, ino, 0).await;
+            assert_eq!(
+                flags & abi::FOPEN_KEEP_CACHE,
+                0,
+                "another host's commit kept"
+            );
+            assert_eq!(a.take_notes(), vec![abi::inval_attr(ino)]);
+            let got = fuse_data(fuse_call(&a, op::READ, ino, ROOTW, io(fh, 0, 4096), vec![]).await);
+            assert!(got == over, "close-to-open");
+            fuse_data(fuse_call(&a, op::RELEASE, ino, ROOTW, rel(fh), vec![]).await);
+            // The kernel let go of the inode: nothing of it is cached.
+            assert_eq!(
+                open(&a, ino, 0).await.1 & abi::FOPEN_KEEP_CACHE,
+                abi::FOPEN_KEEP_CACHE
+            );
+            let forget = fuse_enc(|w| {
+                w.u64(1);
+            });
+            fuse_call(&a, op::FORGET, ino, ROOTW, forget, vec![]).await;
+            assert_eq!(open(&a, ino, 0).await.1 & abi::FOPEN_KEEP_CACHE, 0);
+            assert_eq!(
+                open(&a, ino, 0).await.1 & abi::FOPEN_KEEP_CACHE,
+                abi::FOPEN_KEEP_CACHE
+            );
+            // Another host's truncate: a new data version.
+            let cut = abi::SetattrIn {
+                valid: abi::fattr::SIZE,
+                size: 100,
+                ..Default::default()
+            };
+            fuse_data(
+                fuse_call(
+                    &b,
+                    op::SETATTR,
+                    ino,
+                    ROOTW,
+                    fuse_enc(|w| cut.encode(w)),
+                    vec![],
+                )
+                .await,
+            );
+            assert_eq!(
+                open(&a, ino, 0).await.1 & abi::FOPEN_KEEP_CACHE,
+                0,
+                "a truncate kept"
+            );
+
+            // A commit with writes made while it is on its way (as the
+            // time limit's runs beside them): those stay to be committed.
+            let f = Rc::new(
+                a.mount()
+                    .open(&Creds::root(), ino, true, true)
+                    .await
+                    .unwrap(),
+            );
+            for round in 0..40u64 {
+                let end = 8192 + (round + 1) * 4096;
+                let g = f.clone();
+                let commit = hyperstor_reactor::spawn(async move { g.sync().await });
+                f.write(end - 4096, &pattern(round, 4096)).await.unwrap();
+                commit.await.unwrap();
+                assert!(
+                    f.pending() || size_on(&b, ino).await >= end,
+                    "round {round}: a write during a commit was taken as committed"
+                );
+            }
+            f.close().await.unwrap();
+            assert_eq!(size_on(&b, ino).await, 8192 + 40 * 4096);
+        })
+    })
+    .join()
+    .unwrap();
+}
+
 /// A FUSE mount made by `hyperstor-fuse` through `sudo` (root, D485), run
 /// only with `HS_FUSE=1`: it needs FUSE over io_uring in the kernel
 /// (D470, D484), which CI's runners lack. Unmounted when dropped.
@@ -16256,8 +16467,7 @@ fn hsfs_mounts_through_fuse_over_io_uring() {
     for (f, want) in &files {
         assert!(std::fs::read(d.join(f)).unwrap() == *want, "{f}");
     }
-    // Another host sees it all once the attributes cached there time out
-    // (1 s, F10): close-to-open within that time is part 3's.
+    // Another host sees it all.
     let m2 = FuseMount::new(FS, meta, "host-2");
     for (f, want) in &files {
         assert!(
@@ -16265,6 +16475,46 @@ fn hsfs_mounts_through_fuse_over_io_uring() {
             "{f} on host-2"
         );
     }
+    // Close-to-open (F6, F10) through both kernels' caches, at once: a
+    // file read on host-2, then written over in place on host-1, then
+    // made longer, is read whole on host-2 as soon as each is closed.
+    let (p1, p2) = (d.join("shared"), m2.dir.join("shared"));
+    std::fs::write(&p1, pattern(10, 50_000)).unwrap();
+    assert!(std::fs::read(&p2).unwrap() == pattern(10, 50_000));
+    let over = pattern(11, 50_000);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&p1)
+        .unwrap()
+        .write_all_at(&over, 0)
+        .unwrap();
+    assert!(std::fs::read(&p2).unwrap() == over, "written over in place");
+    let mut longer = over.clone();
+    longer.extend(pattern(12, 30_000));
+    // Its attributes fresh on host-2, none marked stale (a read marks the
+    // access time): only the open can tell it the file grew.
+    assert_eq!(std::fs::metadata(&p2).unwrap().len(), 50_000);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&p1)
+        .unwrap()
+        .write_all(&longer[50_000..])
+        .unwrap();
+    // Its size as soon as it is opened, before any read past the old one.
+    let len = std::fs::File::open(&p2).unwrap().metadata().unwrap().len();
+    assert_eq!(len, 80_000, "an open on host-2 kept the size it had cached");
+    assert!(std::fs::read(&p2).unwrap() == longer, "made longer");
+    // F5: written on host-1 and held open, its size reaches host-2 within
+    // the time limit and the attributes' second.
+    let held = std::fs::OpenOptions::new().append(true).open(&p1).unwrap();
+    (&held).write_all(&pattern(13, 10_000)).unwrap();
+    std::thread::sleep(Duration::from_millis(6500));
+    assert_eq!(
+        std::fs::metadata(&p2).unwrap().len(),
+        90_000,
+        "not committed in time"
+    );
+    drop(held);
     for k in [
         "write", "pwrite", "read", "truncate", "rename", "readdir", "close",
     ] {

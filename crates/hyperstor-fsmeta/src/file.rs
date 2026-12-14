@@ -206,7 +206,8 @@ impl OpenFile {
     pub async fn sync(&self) -> Result<Attr, Errno> {
         self.check()?;
         let ino = self.ino;
-        let a = match self.written.get() {
+        let committing = self.written.get();
+        let a = match committing {
             Some(written) => attr(
                 self.mount
                     .call(&self.creds, Op::Commit { ino, written })
@@ -214,7 +215,12 @@ impl OpenFile {
             )?,
             None => attr(self.mount.call(&self.creds, Op::Getattr { ino }).await)?,
         };
-        self.written.set(None);
+        // Writes made while the commit was on its way (its time limit's,
+        // F5, runs beside them) stay to be committed: each moves the
+        // record on, its mtime at least.
+        if self.written.get() == committing {
+            self.written.set(None);
+        }
         self.learn(a.clone());
         Ok(a)
     }

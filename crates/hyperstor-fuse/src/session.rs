@@ -209,6 +209,8 @@ pub async fn serve(
 ) -> Result<(), String> {
     let fd = dev.as_raw_fd();
     init(fd, &cfg).await?;
+    // Notifications go on /dev/fuse, the queues having none (F10).
+    fs.notify_to(fd);
     let queues = sys::possible_cpus().map_err(|e| format!("CPUs: {e}"))?;
     let n = queues * cfg.depth;
     let ring = IoUring::<squeue::Entry128, cqueue::Entry>::builder()

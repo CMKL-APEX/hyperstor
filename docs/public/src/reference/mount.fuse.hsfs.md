@@ -51,7 +51,11 @@ mount -t fuse.hsfs fs-0f3c… /mnt/scratch -o ro
 fs-0f3c…  /home/shared  fuse.hsfs  _netdev  0  0
 ```
 
-> **Not yet:** a file changed on one host is seen on another once the
-> attributes cached there expire, within a second, not yet as soon as
-> it is closed and opened again. Writes reach the storage nodes at a
-> `close`, `fsync` or `flush`, or once 1 MiB has gathered.
+**What other hosts see.** Writes go to the storage nodes as they are
+made. The file's size and modification time are committed at `close`,
+`fsync`, or at most 5 seconds after a write not yet committed, while the
+file stays open. A file closed on one host is seen whole by an open on
+another that follows the close (close-to-open). Between opens, a host
+keeps a file's data in its page cache for as long as nothing has been
+committed to the file since, and its attributes and names for up to a
+second.
