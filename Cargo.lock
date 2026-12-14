@@ -1135,8 +1135,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-auth"
-version = "0.2.4"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.4#1ad47cb3670fc72112f2954b706e651196367ef6"
+version = "0.2.5"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.5#5bf7d247892a2f16b501c4cc80dc88ffe91d7fcf"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -1155,8 +1155,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-authd"
-version = "0.2.4"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.4#1ad47cb3670fc72112f2954b706e651196367ef6"
+version = "0.2.5"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.5#5bf7d247892a2f16b501c4cc80dc88ffe91d7fcf"
 dependencies = [
  "libc",
  "libloading",
@@ -1171,8 +1171,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-ops"
-version = "0.2.4"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.4#1ad47cb3670fc72112f2954b706e651196367ef6"
+version = "0.2.5"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.5#5bf7d247892a2f16b501c4cc80dc88ffe91d7fcf"
 dependencies = [
  "glidex-raftstore",
  "redb",
@@ -1183,8 +1183,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-raftstore"
-version = "0.2.4"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.4#1ad47cb3670fc72112f2954b706e651196367ef6"
+version = "0.2.5"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.5#5bf7d247892a2f16b501c4cc80dc88ffe91d7fcf"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1203,8 +1203,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-tls"
-version = "0.2.4"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.4#1ad47cb3670fc72112f2954b706e651196367ef6"
+version = "0.2.5"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.5#5bf7d247892a2f16b501c4cc80dc88ffe91d7fcf"
 dependencies = [
  "arc-swap",
  "http",
@@ -1229,8 +1229,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-topology"
-version = "0.2.4"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.4#1ad47cb3670fc72112f2954b706e651196367ef6"
+version = "0.2.5"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.5#5bf7d247892a2f16b501c4cc80dc88ffe91d7fcf"
 dependencies = [
  "nix 0.32.0",
  "serde",
@@ -1238,8 +1238,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-trust"
-version = "0.2.4"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.4#1ad47cb3670fc72112f2954b706e651196367ef6"
+version = "0.2.5"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.2.5#5bf7d247892a2f16b501c4cc80dc88ffe91d7fcf"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -1317,9 +1317,9 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "http"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0"
+checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
 dependencies = [
  "bytes",
  "itoa",
@@ -2689,9 +2689,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -3043,9 +3043,9 @@ dependencies = [
 
 [[package]]
 name = "redb"
-version = "5.0.0"
+version = "5.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11175cc688ba1b9d3cec4fe582fd82cb97e2a82e28ccc8101b7b8030a8003280"
+checksum = "ef6032b210f6fbd634cb44e40f960d25b7b48f93f7e6a7d4b4e30692f5c7717c"
 dependencies = [
  "libc",
 ]
@@ -3225,9 +3225,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -3390,9 +3390,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -3400,18 +3400,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3480,9 +3480,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.1"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -3738,7 +3738,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
