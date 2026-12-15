@@ -2288,3 +2288,7 @@ FUSE over io_uring, with the `fuse` module's `enable_uring` off.
 | 426 | (2026-12-15) Whether to build zero detection at the primary (34-dedup.md §37.4 A) now, before the pilot's measurements: now (recommended), or after them | Now | D491 |
 | 427 | (2026-12-15) Whether dedup may span tenants, given the side channel: no, one tenant at most (proposed); or by explicit grant | A tenant by default; wider by an explicit grant or for tenants of one realm that turns it on | D492 |
 | 428 | (2026-12-15) After A, which next on the pilot's numbers (tenant 31% at 64K, LZ4 0.58–0.68): E first (recommended), D first, both E then D, or neither | D first | D493 |
+| 429 | (2026-12-15) How a shared content unit is freed: a sweep with no counts (recommended), counts with intents, or counts repaired by a sweep; asked again which suits high-performance storage | Sweep, no counts | D494 |
+| 430 | (2026-12-15) Which data the dedup pass turns into references: cold data (recommended), snapshots only, or everything | Cold data | D495 |
+| 431 | (2026-12-15) Dedup unit: 64 KiB (recommended; 31% on the pilot), 16 KiB (38%) or 4 KiB (44%) | 64 KiB | D496 |
+| 432 | (2026-12-15) Who is charged for a shared unit: logical usage with savings shown apart (recommended), split among referrers, or the first holder | Logical, savings shown apart | D497 |
