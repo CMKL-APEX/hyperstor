@@ -21,8 +21,10 @@
 //!   `sample` slice, scaled up. Identical units fall in the same slice, so
 //!   a very common unit (zeros, a fill pattern) adds one distinct content
 //!   whether it is kept or not, and never swings the unit count, which
-//!   sampling the units by content would (I582). Memory is a `sample`th
-//!   of a full table.
+//!   sampling the units by content would (I582). The identity sample
+//!   gates only the unit counts: every unit goes to the content slice,
+//!   whose sets count a unit seen through several clones once (I584).
+//!   Memory is a `sample`th of a full table.
 //! - **Scopes.** Duplicates are counted within a volume's branch, within
 //!   a tenant, within a PG (what a dedup local to a device's PG could
 //!   find) and across the cluster.
@@ -154,7 +156,11 @@ impl Estimate {
                 // Counted: a unit of the volume's own branch as read; one
                 // read through a parent once, by its physical identity
                 // (where it lives and what each block is read from),
-                // sampled by that identity.
+                // sampled by that identity. The identity sample gates only
+                // the counts: every unit still goes to the content slice
+                // below, whose sets count a unit seen twice once. Gating
+                // both sampled shared units twice and undercounted their
+                // distinct contents by `sample` (I584).
                 let shared = o.lineage_shared || srcs.iter().flatten().any(|s| s.0 != o.branch);
                 let weight = if shared {
                     let mut id = Vec::with_capacity(32 + srcs.len() * 12);
@@ -167,10 +173,11 @@ impl Estimate {
                         id.extend_from_slice(&e.to_le_bytes());
                     }
                     let id = fingerprint(&id);
-                    if (id as u64) & mask != 0 || !grain.seen.insert(id) {
-                        continue;
+                    if (id as u64) & mask == 0 && grain.seen.insert(id) {
+                        self.sample
+                    } else {
+                        0
                     }
-                    self.sample
                 } else {
                     1
                 };
@@ -184,9 +191,12 @@ impl Estimate {
                 if (fp as u64) & mask != 0 {
                     continue;
                 }
+                let new = !grain.distinct.contains_key(&fp);
                 let n = grain.distinct.entry(fp).or_insert(0);
-                *n += 1;
-                if *n == 1 {
+                if weight > 0 {
+                    *n += 1;
+                }
+                if new {
                     grain.lz4_bytes += lz4_flex::compress(bytes).len().min(bytes.len()) as u64;
                 }
                 // The branch that holds the unit: the first block's source.
@@ -412,6 +422,29 @@ mod tests {
             assert!((s.saved_cluster - 0.5).abs() < 0.05, "kept {kept}: {s:?}");
             assert!((s.saved_branch - 0.5).abs() < 0.05, "kept {kept}: {s:?}");
         }
+    }
+
+    /// Unique data in a lineage shared by clones saves nothing, sampled
+    /// or not: a unit left out of the count by its identity sample still
+    /// counts toward the distinct contents (the pilot's second run, whose
+    /// clones' units went through both samples and showed 92% saved).
+    #[test]
+    fn unique_data_in_a_shared_lineage_saves_nothing_when_sampled() {
+        let mut e = Estimate::new(8);
+        let n = 8192;
+        let o = |branch| Owner {
+            lineage_shared: true,
+            ..owner(4, branch, 1)
+        };
+        // The parent's own unique blocks, then a clone reading them all
+        // through it: still n units, n distinct contents.
+        e.add(&o(0), 0, &blocks(41, n), &own(0, n));
+        e.add(&o(1), 0, &blocks(41, n), &own(0, n));
+        let s = &e.summaries()[0];
+        assert!((s.units as f64 / n as f64 - 1.0).abs() < 0.1, "{s:?}");
+        assert!(s.saved_cluster < 0.1, "{s:?}");
+        assert!(s.saved_branch < 0.1, "{s:?}");
+        assert!(s.saved_pg < 0.1, "{s:?}");
     }
 
     #[test]
