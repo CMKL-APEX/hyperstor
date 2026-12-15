@@ -1068,6 +1068,7 @@ async fn run_fs_op(
                 uid,
                 gid,
                 groups: Vec::new(),
+                checked: false,
             };
             let fs = Fs::make(&store, &info, index_pool, &owner, mode)
                 .await

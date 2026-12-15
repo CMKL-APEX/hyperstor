@@ -127,6 +127,18 @@ it matters (one host against many).
 | GPU-direct | `libhyperstor-gpu` (F9) |
 | Hosts that can't run our daemon | pNFS (the `nfs` property) |
 
+**virtio-fs for VMs (H2e, D487–D489).** `hyperstor-vhost` mounts a
+filesystem for each VM that `fs_attach` names, a mount of its own with
+its own socket, session and capability, read-only if asked; two VMs
+that share a filesystem are two mounts (D487). The guest's FUSE
+requests come on virtio-fs's rings and are served as the FUSE mount
+serves its own (H2d), with the guest's uids and gids as they are
+(D489). A restart of the service keeps the mounts: its next start
+mounts them again, and a file handle carries its open's mode, so the
+guest's open files are opened again from it (D488). No DAX window and
+no notification queue: Cloud Hypervisor offers neither, and Linux's
+driver has no notification queue.
+
 The preloaded library is a fast path, never the only one: what it
 doesn't catch falls through to the mount, and both go through the same
 client core's rules (§32.5), so a process with it and one without see
@@ -473,3 +485,13 @@ Part of HS14, in stages. N0 (22-nfs.md §26.10) needs H0–H2.
   99th percentile. If one directory stops growing early, consider the
   assertion D471 didn't take (a key or range read unchanged, without
   writing it).
+- **G78. hsfs in VMs over virtio-fs** (H2e, D487–D490). That guests
+  mount `hyperstor-vhost`'s filesystems with `mount -t virtiofs` and an
+  fstab line; a file written in one VM reads the same, with its size
+  right after the open, in another (close-to-open without a
+  notification queue); a read-only mount refuses writes; a file held
+  open keeps taking writes across a restart of the service; and what a
+  guest user gets through a supplementary group. **Checked on Ubuntu
+  26.04 (7.0) under Cloud Hypervisor v55 (2026-12-14, I579):** all of
+  the above; the supplementary group was refused by the metadata
+  server until D490. The test is `vm_virtiofs`, with `HS_VM=1`.

@@ -13,7 +13,15 @@
 //! {"id": 7, "op": "promote", "args": {"volume": "…"}}
 //! {"id": 8, "op": "undelegate", "args": {"volume": "…", "delegate": "…"}}
 //! {"id": 9, "op": "attach", "args": {"volume": "…", "for": {"uid": 994, "gid": 984}}}
+//! {"id": 10, "op": "fs_attach", "args": {"filesystem": "<32 hex digits>", "name": "vm1-data", "readonly": false, "for": {…}}}
+//! {"id": 11, "op": "fs_detach", "args": {"name": "vm1-data", "force": false}}
 //! ```
+//!
+//! A filesystem is attached as a mount of its own for one VM (virtio-fs,
+//! H2e; D487): `fs_attach` names it, and its socket is
+//! `<dir>/fs-<name>.sock`, its virtio-fs tag the name. Two VMs that mount
+//! one filesystem are two attaches under two names. `list` gives them in
+//! `filesystems`.
 //!
 //! A volume's socket is for the user who attached it (D355): its group is
 //! theirs, and only they, root and the service connect. Root attaching
@@ -47,14 +55,16 @@ pub use serde_json::Value;
 /// while a hypervisor is connected (D256); 3 adds `delegate`,
 /// `undelegate`, `promote` and `attach` as a delegate, for live
 /// migration (D352); 4 gives each socket to the user who attached it and
-/// adds `for` to `attach` (D355).
-pub const PROTOCOL: u64 = 4;
+/// adds `for` to `attach` (D355); 5 adds `fs_attach` and `fs_detach`, and
+/// `filesystems` to `list` (H2e, D487).
+pub const PROTOCOL: u64 = 5;
 
 /// What `hello` lists besides the version: `live_migration`, dirty-page
 /// logging (#397) and delegate handover (D350–D352); `standby_hold`, a
 /// standby delegate holds the guest's writes until its promotion instead
-/// of failing them (D381), so that glidex can refuse a target too old to.
-pub const FEATURES: &[&str] = &["live_migration", "standby_hold"];
+/// of failing them (D381), so that glidex can refuse a target too old to;
+/// `virtio_fs`, filesystems attached to VMs (H2e).
+pub const FEATURES: &[&str] = &["live_migration", "standby_hold", "virtio_fs"];
 
 /// How to take a volume's lease (06-metadata.md §9; D79 for glidex's use of
 /// `preempt`).
@@ -110,6 +120,34 @@ pub enum Request {
         force: bool,
     },
     List,
+    /// Mounts `filesystem` for one VM as `name` (D487): its socket and
+    /// virtio-fs tag.
+    FsAttach {
+        filesystem: u128,
+        name: String,
+        readonly: bool,
+        /// As for `Attach` (D355).
+        user: Option<(u32, u32)>,
+    },
+    FsDetach {
+        name: String,
+        /// Detach even while a hypervisor is connected (D256).
+        force: bool,
+    },
+}
+
+/// The longest name of a filesystem's mount: its virtio-fs tag.
+pub const FS_NAME_MAX: usize = crate::vfs::TAG_MAX;
+
+/// Whether `name` may name a filesystem's mount: 1 to [`FS_NAME_MAX`]
+/// letters, digits, `.`, `_` and `-`, not starting with `.`: it is a
+/// file's name and a guest's mount tag.
+pub fn fs_name_ok(name: &str) -> bool {
+    (1..=FS_NAME_MAX).contains(&name.len())
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// The longest serial a disk may have (the virtio-blk id).
@@ -147,8 +185,62 @@ pub fn parse(line: &[u8]) -> Result<(u64, Request), String> {
             Some(d) => Err(format!("delegate {d}: up to 16 hexadecimal digits")),
         }
     };
+    let force = || match args.get("force") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(f) => Err(format!("force {f}: true or false")),
+    };
+    let fs_name = || -> Result<String, String> {
+        let n = args
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("no \"name\"")?;
+        if !fs_name_ok(n) {
+            return Err(format!(
+                "name {n:?}: 1 to {FS_NAME_MAX} letters, digits, '.', '_' or '-', not starting with '.'"
+            ));
+        }
+        Ok(n.to_string())
+    };
+    let user = || -> Result<Option<(u32, u32)>, String> {
+        let id = |v: &Value, what: &str| {
+            v.get(what)
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| format!("for: no \"{what}\" (a number)"))
+        };
+        match args.get("for") {
+            None | Some(Value::Null) => Ok(None),
+            Some(f) => Ok(Some((id(f, "uid")?, id(f, "gid")?))),
+        }
+    };
     let req = match op {
         "hello" => Request::Hello,
+        "fs_attach" => {
+            let s = args
+                .get("filesystem")
+                .and_then(Value::as_str)
+                .ok_or("no \"filesystem\"")?;
+            let filesystem = (s.len() == 32)
+                .then(|| u128::from_str_radix(s, 16).ok())
+                .flatten()
+                .ok_or_else(|| format!("filesystem {s:?}: 32 hexadecimal digits"))?;
+            let readonly = match args.get("readonly") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(r) => return Err(format!("readonly {r}: true or false")),
+            };
+            Request::FsAttach {
+                filesystem,
+                name: fs_name()?,
+                readonly,
+                user: user()?,
+            }
+        }
+        "fs_detach" => Request::FsDetach {
+            name: fs_name()?,
+            force: force()?,
+        },
         "delegate" => Request::Delegate { volume: volume()? },
         "undelegate" => Request::Undelegate {
             volume: volume()?,
@@ -158,11 +250,7 @@ pub fn parse(line: &[u8]) -> Result<(u64, Request), String> {
         "list" => Request::List,
         "detach" => Request::Detach {
             volume: volume()?,
-            force: match args.get("force") {
-                None | Some(Value::Null) => false,
-                Some(Value::Bool(b)) => *b,
-                Some(f) => return Err(format!("force {f}: true or false")),
-            },
+            force: force()?,
         },
         "attach" => {
             let serial = args
@@ -196,16 +284,7 @@ pub fn parse(line: &[u8]) -> Result<(u64, Request), String> {
                 Some(Value::Bool(b)) => *b,
                 Some(p) => return Err(format!("poll {p}: true or false")),
             };
-            let id = |v: &Value, what: &str| {
-                v.get(what)
-                    .and_then(Value::as_u64)
-                    .and_then(|n| u32::try_from(n).ok())
-                    .ok_or_else(|| format!("for: no \"{what}\" (a number)"))
-            };
-            let user = match args.get("for") {
-                None | Some(Value::Null) => None,
-                Some(f) => Some((id(f, "uid")?, id(f, "gid")?)),
-            };
+            let user = user()?;
             Request::Attach {
                 volume: volume()?,
                 serial,
@@ -218,7 +297,7 @@ pub fn parse(line: &[u8]) -> Result<(u64, Request), String> {
         }
         o => {
             return Err(format!(
-                "op {o:?}: hello, attach, detach, list, delegate, undelegate or promote"
+                "op {o:?}: hello, attach, detach, list, delegate, undelegate, promote, fs_attach or fs_detach"
             ));
         }
     };
@@ -275,6 +354,38 @@ pub fn attached(socket: &Path, size: u64) -> Value {
     json!({"socket": socket.display().to_string(), "size": size})
 }
 
+/// What `fs_attach` answers: the socket, and the tag the guest mounts.
+pub fn fs_attached(socket: &Path, name: &str) -> Value {
+    json!({"socket": socket.display().to_string(), "tag": name})
+}
+
+/// A filesystem's mount, as `list` gives it.
+pub struct ListedFs {
+    pub name: String,
+    pub filesystem: u128,
+    pub socket: PathBuf,
+    pub readonly: bool,
+    pub connected: bool,
+    /// The reactor that serves it.
+    pub reactor: usize,
+    /// Opens of files and directories it holds now; None while it is
+    /// being mounted again after a restart (D488).
+    pub opens: Option<usize>,
+}
+
+fn listed_fs(f: ListedFs) -> Value {
+    json!({
+        "name": f.name,
+        "filesystem": format!("{:032x}", f.filesystem),
+        "socket": f.socket.display().to_string(),
+        "readonly": f.readonly,
+        "connected": f.connected,
+        "reactor": f.reactor,
+        "opens": f.opens,
+        "mounting": f.opens.is_none(),
+    })
+}
+
 pub fn detached() -> Value {
     json!({})
 }
@@ -316,7 +427,7 @@ pub struct Held {
     pub cause: String,
 }
 
-pub fn list(disks: Vec<Listed>) -> Value {
+pub fn list(disks: Vec<Listed>, filesystems: Vec<ListedFs>) -> Value {
     let disks: Vec<Value> = disks
         .into_iter()
         .map(|d| {
@@ -339,7 +450,8 @@ pub fn list(disks: Vec<Listed>) -> Value {
             })
         })
         .collect();
-    json!({ "disks": disks })
+    let filesystems: Vec<Value> = filesystems.into_iter().map(listed_fs).collect();
+    json!({ "disks": disks, "filesystems": filesystems })
 }
 
 /// The code a failed attach answers with.
@@ -451,7 +563,8 @@ mod tests {
         );
         let h = hello(None).to_string();
         assert!(
-            h.contains(r#""protocol":4"#)
+            h.contains(r#""protocol":5"#)
+                && h.contains("virtio_fs")
                 && h.contains("live_migration")
                 && h.contains("standby_hold"),
             "{h}"
@@ -496,6 +609,49 @@ mod tests {
             br#"{"op": "attach", "args": {"volume": "1", "delegate": 5}}"#,
         ] {
             assert!(parse(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+        // Filesystems (H2e, D487).
+        let fs = "0123456789abcdef0123456789abcdef";
+        let (_, r) = parse(
+            format!(r#"{{"op": "fs_attach", "args": {{"filesystem": "{fs}", "name": "vm1_data-2.x", "readonly": true, "for": {{"uid": 994, "gid": 984}}}}}}"#)
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            r,
+            Request::FsAttach {
+                filesystem: 0x0123456789abcdef0123456789abcdef,
+                name: "vm1_data-2.x".into(),
+                readonly: true,
+                user: Some((994, 984)),
+            }
+        );
+        assert_eq!(
+            parse(br#"{"op": "fs_detach", "args": {"name": "a", "force": true}}"#)
+                .unwrap()
+                .1,
+            Request::FsDetach {
+                name: "a".into(),
+                force: true
+            }
+        );
+        let long = "n".repeat(FS_NAME_MAX + 1);
+        for bad in [
+            r#"{"op": "fs_attach", "args": {"name": "a"}}"#.to_string(),
+            r#"{"op": "fs_attach", "args": {"filesystem": "12", "name": "a"}}"#.to_string(),
+            format!(r#"{{"op": "fs_attach", "args": {{"filesystem": "{fs}"}}}}"#),
+            format!(r#"{{"op": "fs_attach", "args": {{"filesystem": "{fs}", "name": "../x"}}}}"#),
+            format!(
+                r#"{{"op": "fs_attach", "args": {{"filesystem": "{fs}", "name": ".hidden"}}}}"#
+            ),
+            format!(r#"{{"op": "fs_attach", "args": {{"filesystem": "{fs}", "name": "{long}"}}}}"#),
+            format!(
+                r#"{{"op": "fs_attach", "args": {{"filesystem": "{fs}", "name": "a", "readonly": 1}}}}"#
+            ),
+            r#"{"op": "fs_detach", "args": {}}"#.to_string(),
+            r#"{"op": "fs_detach", "args": {"name": "a b"}}"#.to_string(),
+        ] {
+            assert!(parse(bad.as_bytes()).is_err(), "{bad}");
         }
         let e = Reply::error(3, "held", "x").line();
         assert!(e.contains(r#""code":"held""#), "{e}");

@@ -34,9 +34,11 @@ pub const READDIR_MAX: u32 = 1024;
 /// One operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
-    /// Begins a session on the filesystem (F7), read-only or not.
+    /// Begins a session on the filesystem (F7), read-only or not, and for
+    /// a VM's kernel that checks permissions itself or not (D490).
     Mount {
         readonly: bool,
+        checked: bool,
     },
     /// Keeps the session live for another time-to-live.
     Renew,
@@ -323,7 +325,7 @@ impl Request {
                 e.u32(*g);
             });
         match &self.op {
-            Op::Mount { readonly } => e.u16(1).bool(*readonly),
+            Op::Mount { readonly, checked } => e.u16(1).bool(*readonly).bool(*checked),
             Op::Renew => e.u16(2),
             Op::Unmount => e.u16(3),
             Op::Getattr { ino } => e.u16(4).u64(*ino),
@@ -454,11 +456,18 @@ impl Request {
                 value: groups.len() as u64,
             });
         }
-        let creds = Creds { uid, gid, groups };
+        let creds = Creds {
+            uid,
+            gid,
+            groups,
+            checked: false,
+        };
         let name = |d: &mut Dec| d.bytes().map(<[u8]>::to_vec);
         let op = match d.u16()? {
             1 => Op::Mount {
                 readonly: d.bool()?,
+                // Absent from clients before D490.
+                checked: d.remaining() > 0 && d.bool()?,
             },
             2 => Op::Renew,
             3 => Op::Unmount,
@@ -742,7 +751,14 @@ mod tests {
             mtime: Time { sec: 5, nsec: 6 },
         };
         vec![
-            Op::Mount { readonly: true },
+            Op::Mount {
+                readonly: true,
+                checked: false,
+            },
+            Op::Mount {
+                readonly: false,
+                checked: true,
+            },
             Op::Renew,
             Op::Unmount,
             Op::Getattr { ino: 7 },
@@ -866,6 +882,7 @@ mod tests {
                     uid: 1000,
                     gid: 100,
                     groups: vec![4, 27],
+                    checked: false,
                 },
                 op,
             };

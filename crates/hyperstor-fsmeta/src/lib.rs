@@ -611,7 +611,7 @@ impl<'s> Fs<'s> {
                 }
                 Kind::Fifo | Kind::Socket => {}
             }
-            if kind != Kind::Dir && !c.is_root() && !c.in_group(a.gid) {
+            if kind != Kind::Dir && !c.privileged() && !c.in_group(a.gid) {
                 a.perm &= !S_ISGID;
             }
             let subdir = kind == Kind::Dir;
@@ -878,23 +878,23 @@ impl<'s> Fs<'s> {
         self.run(async |x| {
             let mut w = Work::default();
             let mut a = w.get(self, x, ino).await?;
-            let owner = c.is_root() || c.owns(&a);
+            let owner = c.privileged() || c.owns(&a);
             if let Some(m) = s.mode {
                 if !owner {
                     return Err(Errno::Perm.into());
                 }
                 a.perm = m & MODE_BITS;
-                if !c.is_root() && !c.in_group(a.gid) {
+                if !c.privileged() && !c.in_group(a.gid) {
                     a.perm &= !S_ISGID;
                 }
             }
             let new_uid = s.uid.filter(|u| *u != a.uid);
             let new_gid = s.gid.filter(|g| *g != a.gid);
-            if new_uid.is_some() && !c.is_root() {
+            if new_uid.is_some() && !c.privileged() {
                 return Err(Errno::Perm.into());
             }
             if let Some(g) = new_gid
-                && !c.is_root()
+                && !c.privileged()
                 && !(c.owns(&a) && c.in_group(g))
             {
                 return Err(Errno::Perm.into());
@@ -985,13 +985,13 @@ impl<'s> Fs<'s> {
             return Ok(check(c, a, if write { W } else { R })?);
         }
         if name.starts_with(b"trusted.") {
-            return match c.is_root() {
+            return match c.privileged() {
                 true => Ok(()),
                 false => Err(Errno::Perm.into()),
             };
         }
         if name.starts_with(b"security.") {
-            return match !write || c.is_root() || c.owns(a) {
+            return match !write || c.privileged() || c.owns(a) {
                 true => Ok(()),
                 false => Err(Errno::Perm.into()),
             };
@@ -1016,7 +1016,7 @@ impl<'s> Fs<'s> {
         for (column, _) in x.row(&self.table, &inode(ino)).await? {
             if column.first() == Some(&XATTR) {
                 let name = column[1..].to_vec();
-                if c.is_root() || !name.starts_with(b"trusted.") {
+                if c.privileged() || !name.starts_with(b"trusted.") {
                     names.push(name);
                 }
             }

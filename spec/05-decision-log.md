@@ -2281,4 +2281,7 @@ FUSE over io_uring, with the `fuse` module's `enable_uring` off.
 | 419 | (2026-12-13) FUSE over io_uring ships off and D470 allows no other path: Hyperstor turns it on, the installer for boots and the mount helper at once (recommended); the operator does, told by the error; revisit D470 and read `/dev/fuse` when it is off | Hyperstor turns it on | D484 |
 | 420 | (2026-12-13) Who mounts: root only, `allow_other`, permissions checked at the server with each request's caller (recommended); users too, through `fusermount3` | Root only | D485 |
 | 421 | (2026-12-13) An fstab line tried before the cluster serves (G64): the helper retries for a bounded time, `retry=` (recommended); document systemd ordering only; leave it to `nofail` | Retry, bounded | D486 |
-
+| 422 | (2026-12-14) How glidex attaches a filesystem to a VM (H2e): a mount and a socket per VM, named by glidex (recommended); one mount and socket per filesystem on a host, shared by its VMs | A mount per VM | D487 |
+| 423 | (2026-12-14) What a virtio-fs mount does when `hyperstor-vhost` restarts: keeps serving, handles opened again from what they carry (recommended); ends, and the guest remounts | Keeps serving | D488 |
+| 424 | (2026-12-14) Whose ids reach the metadata server from a guest: the guest's as they are (recommended); root squashed unless allowed | As they are | D489 |
+| 425 | (2026-12-14) A guest user refused where only a supplementary group lets them in, found by G78 (FUSE requests carry only the main uid and gid): the server trusts the guest kernel's check for mounts made for VMs, ids still owning what is made (recommended); keep the server's check, and document that only the main group counts in VMs | Trust the guest's check | D490 |
