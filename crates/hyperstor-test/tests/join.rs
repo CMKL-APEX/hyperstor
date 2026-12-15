@@ -732,29 +732,25 @@ fn map_service_members_join_the_first() {
         assert!(r.code == 3 && r.has("(not_leader)"), "{}", r.out);
         r.has("the leader is").then_some(())
     });
-    // Through a follower the token is refused, and not burnt (only the
-    // leader writes tokens, D82); through the leader it joins.
+    // Through a follower: it refuses, naming the leader's API, without
+    // burning the token (only the leader writes tokens, D82), and the
+    // installer joins through the leader with it.
     let t_host = s.path("store");
     let r = join_storage(
-        &s.path("store-via-follower"),
-        &s.path("store-data-f"),
-        &apis[follower],
-        &t,
-        base + 10,
-        1,
-        base + 11,
-    );
-    assert!(r.code == 1 && r.has("(not_leader)"), "{}", r.out);
-    join_storage(
         &t_host,
         &s.path("store-data"),
-        &apis[leader],
+        &apis[follower],
         &t,
         base + 10,
         1,
         base + 11,
     )
     .ok();
+    assert!(
+        r.has(&format!("Joining through the leader at {}", apis[leader])),
+        "{}",
+        r.out
+    );
     let t = t_host;
     let env = std::fs::read_to_string(t.join("etc/hyperstor/node-0.env")).unwrap();
     let maps: Vec<String> = (0..3)
@@ -1138,11 +1134,15 @@ fn a_storage_host_is_promoted_and_a_member_demoted() {
         })
     };
     let (lead, t) = leader_token("node");
+    // Through a member that wasn't the leader: it refuses, naming the
+    // leader's API, and the join goes there (as the promotion's, through
+    // the same address, does later).
+    let follower = apis.iter().find(|a| **a != lead).unwrap().clone();
     let host = s.path("store");
     join_storage(
         &host,
         &s.path("store-data"),
-        &lead,
+        &follower,
         &t,
         node_port(3),
         1,
