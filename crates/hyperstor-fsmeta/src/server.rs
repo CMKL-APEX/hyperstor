@@ -62,6 +62,10 @@ const ORPHANS_PER_SWEEP: usize = 256;
 const CUT_TRIES: u32 = 4;
 /// Truncates fenced again per filesystem per sweep (D483).
 const CUTS_PER_SWEEP: usize = 64;
+/// The stack of each reactor thread. A request's futures, from a
+/// session's begin through a kv read to its RPC, outgrow the 2 MiB
+/// default of a spawned thread in a debug build.
+const REACTOR_STACK: usize = 8 << 20;
 
 /// How a server runs.
 #[derive(Clone)]
@@ -138,48 +142,54 @@ impl Server {
             let (ready, up) = std::sync::mpsc::channel();
             let o = o.clone();
             let stop = stop.clone();
-            threads.push(std::thread::spawn(move || {
-                hyperstor_reactor::block_on(async move {
-                    let id = hyperstor_client::random_u64() | 1;
-                    let client = match Client::connect_members_with(
-                        o.meta.clone(),
-                        id,
-                        instance,
-                        o.identity.clone(),
-                    )
-                    .await
-                    {
-                        Ok(c) => c,
-                        Err(e) => {
-                            let _ = ready.send(Err(format!("map service: {e}")));
-                            return;
+            let thread = std::thread::Builder::new()
+                .name(format!("fsmeta-{n}"))
+                .stack_size(REACTOR_STACK)
+                .spawn(move || {
+                    hyperstor_reactor::block_on(async move {
+                        let id = hyperstor_client::random_u64() | 1;
+                        let client = match Client::connect_members_with(
+                            o.meta.clone(),
+                            id,
+                            instance,
+                            o.identity.clone(),
+                        )
+                        .await
+                        {
+                            Ok(c) => c,
+                            Err(e) => {
+                                let _ = ready.send(Err(format!("map service: {e}")));
+                                return;
+                            }
+                        };
+                        if let Some(i) = &o.identity {
+                            client.set_identity(i.clone());
                         }
-                    };
-                    if let Some(i) = &o.identity {
-                        client.set_identity(i.clone());
-                    }
-                    let _ = ready.send(Ok(()));
-                    // For the life of the thread: filesystems borrow it.
-                    let store: &'static Store = Box::leak(Box::new(Store::open(client, o.store)));
-                    let local = Rc::new(Local {
-                        store,
-                        fss: RefCell::default(),
-                        sessions: RefCell::default(),
-                        o: o.clone(),
-                        addr,
-                    });
-                    if n == 0 {
-                        spawn(heartbeats(local.clone(), stop.clone()));
-                        spawn(sweeps(local.clone(), stop.clone()));
-                    } else {
-                        spawn(follow_map(local.clone(), stop.clone()));
-                    }
-                    let mut rx = rx;
-                    while let Some(s) = rx.recv().await {
-                        spawn(serve_conn(local.clone(), TcpStream::from_std(s)));
-                    }
+                        let _ = ready.send(Ok(()));
+                        // For the life of the thread: filesystems borrow it.
+                        let store: &'static Store =
+                            Box::leak(Box::new(Store::open(client, o.store)));
+                        let local = Rc::new(Local {
+                            store,
+                            fss: RefCell::default(),
+                            sessions: RefCell::default(),
+                            o: o.clone(),
+                            addr,
+                        });
+                        if n == 0 {
+                            spawn(heartbeats(local.clone(), stop.clone()));
+                            spawn(sweeps(local.clone(), stop.clone()));
+                        } else {
+                            spawn(follow_map(local.clone(), stop.clone()));
+                        }
+                        let mut rx = rx;
+                        while let Some(s) = rx.recv().await {
+                            spawn(serve_conn(local.clone(), TcpStream::from_std(s)));
+                        }
+                    })
                 })
-            }));
+                .map_err(|e| e.to_string())?;
+            threads.push(thread);
             up.recv()
                 .map_err(|_| "a reactor thread stopped".to_string())??;
             to.push(tx);

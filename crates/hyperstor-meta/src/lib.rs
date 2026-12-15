@@ -316,15 +316,21 @@ pub type Upgraded = (u64, Vec<u32>, Vec<u32>);
 /// of its kind, trust or match leaves its transports alone.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Carriage {
-    /// `tcp` or `tcp,ib`; None: as it is, `tcp` for a new network.
+    /// `tcp`, `tcp,roce` or `tcp,ib`; None: as it is, `tcp` for a new
+    /// network.
     pub transports: Option<String>,
     /// The InfiniBand service level; None: as it is, 0 for a new network
     /// or one whose transports become `tcp`.
     pub service_level: Option<u32>,
+    /// The DSCP value on RoCE; None: as it is, 0 for a new network or
+    /// one whose transports stop listing `roce`.
+    pub dscp: Option<u32>,
+    /// The PFC priority on RoCE; None: as the DSCP value.
+    pub priority: Option<u32>,
 }
 
 impl Carriage {
-    /// `def` with its transports and service level: those named, else
+    /// `def` with its transports and traffic class: those named, else
     /// `was`'s (the network as the map has it, if it does).
     pub fn onto(
         &self,
@@ -341,7 +347,18 @@ impl Carriage {
             None if transports.ib() => was.map_or(0, |w| u32::from(w.service_level)),
             None => 0,
         };
-        def.carried_by(transports.names(), level)
+        // A DSCP value and a priority are only for one that lists roce.
+        let kept = |named: Option<u32>, had: fn(&hyperstor_map::NetworkDef) -> u8| match named {
+            Some(v) => v,
+            None if transports.roce() => was.map_or(0, |w| u32::from(had(w))),
+            None => 0,
+        };
+        let (dscp, priority) = (
+            kept(self.dscp, |w| w.dscp),
+            kept(self.priority, |w| w.priority),
+        );
+        def.carried_by(transports.names(), level)?
+            .in_class(dscp, priority)
     }
 }
 
@@ -6781,8 +6798,9 @@ mod tests {
     use hyperstor_placement::Domain;
 
     /// A change of a network that names neither its transports nor its
-    /// service level keeps them (13-protocol.md §13.2): the web UI sends
-    /// neither, and `hsctl network set` only those given.
+    /// traffic class (a service level, or a DSCP value and a priority)
+    /// keeps them (13-protocol.md §13.2): the web UI sends neither, and
+    /// `hsctl network set` only those given.
     #[test]
     fn a_network_change_keeps_what_it_doesnt_name_of_its_transports() {
         use hyperstor_map::{NetworkDef, Transports};
@@ -6792,6 +6810,7 @@ mod tests {
         let named = |t: Option<&str>, l: Option<u32>| Carriage {
             transports: t.map(str::to_string),
             service_level: l,
+            ..Carriage::default()
         };
         // A new network: tcp, level 0.
         let new = keep.onto(def(), None).unwrap();
@@ -6812,6 +6831,42 @@ mod tests {
         assert!(named(Some("tcp"), Some(3)).onto(def(), Some(&ib3)).is_err());
         assert!(named(None, Some(16)).onto(def(), Some(&ib3)).is_err());
         assert!(named(None, Some(3)).onto(def(), None).is_err());
+        // The same of a RoCE network's DSCP value and priority: kept
+        // when unnamed, each changed alone, gone with `roce`.
+        let roce = def()
+            .carried_by("tcp,roce", 0)
+            .and_then(|d| d.in_class(26, 3))
+            .unwrap();
+        let class = |d: Option<u32>, p: Option<u32>| Carriage {
+            dscp: d,
+            priority: p,
+            ..Carriage::default()
+        };
+        let of = |n: &NetworkDef| (n.transports, n.dscp, n.priority);
+        let kept = keep.onto(def(), Some(&roce)).unwrap();
+        assert_eq!(of(&kept), (Transports::TCP_ROCE, 26, 3));
+        let d8 = class(Some(8), None).onto(def(), Some(&roce)).unwrap();
+        assert_eq!(of(&d8), (Transports::TCP_ROCE, 8, 3));
+        let p1 = class(None, Some(1)).onto(def(), Some(&roce)).unwrap();
+        assert_eq!(of(&p1), (Transports::TCP_ROCE, 26, 1));
+        let tcp = named(Some("tcp"), None).onto(def(), Some(&roce)).unwrap();
+        assert_eq!(of(&tcp), (Transports::TCP, 0, 0));
+        // To the other fabric: its own class starts at nothing.
+        let ib = named(Some("tcp,ib"), None)
+            .onto(def(), Some(&roce))
+            .unwrap();
+        assert_eq!((of(&ib), ib.service_level), ((Transports::TCP_IB, 0, 0), 0));
+        let back = named(Some("tcp,roce"), None)
+            .onto(def(), Some(&ib3))
+            .unwrap();
+        assert_eq!(
+            (of(&back), back.service_level),
+            ((Transports::TCP_ROCE, 0, 0), 0)
+        );
+        assert!(class(Some(64), None).onto(def(), Some(&roce)).is_err());
+        assert!(class(None, Some(8)).onto(def(), Some(&roce)).is_err());
+        assert!(class(Some(26), None).onto(def(), Some(&ib3)).is_err());
+        assert!(class(Some(26), None).onto(def(), None).is_err());
     }
 
     /// D229: a PG asked to scrub isn't asked again for a while, unless deep

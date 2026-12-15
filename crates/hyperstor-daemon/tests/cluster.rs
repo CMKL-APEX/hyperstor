@@ -125,6 +125,18 @@ thread_local! {
     static SPACE_EVERY: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
 }
 
+/// `std::thread::spawn` with a 16 MiB stack, for a test whose whole run
+/// is one future on the thread: more than the 2 MiB default holds in a
+/// debug build.
+fn spawn_big<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> std::thread::JoinHandle<T> {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(f)
+        .unwrap()
+}
+
 /// A node's listener, on a port held for the cluster's lifetime: a
 /// bound socket that never listens keeps the port while the node is
 /// stopped (#276). Another bind, or an outgoing connection's ephemeral
@@ -2197,6 +2209,76 @@ fn a_flapping_node_leads_none_of_its_pgs() {
     c.stop();
 }
 
+/// I577: the index pages a node reads in its own calls are counted by
+/// what it was doing, none as `other`: opening the device as `open`, and
+/// what a peer's restart asks of it (the PG listings behind its digests
+/// and holds, backfill's) as walks, read many at a time where pages are
+/// missed.
+#[test]
+fn index_reads_at_start_and_a_peers_restart_are_labelled() {
+    TREE_FORMAT.with(|f| f.set(true));
+    INDEX_CACHE.with(|c| c.set(256 << 10));
+    let mut c = Cluster::start_with(
+        3,
+        1,
+        LEASE,
+        DOWN_AFTER,
+        std::time::Duration::ZERO,
+        std::time::Duration::from_millis(200),
+    );
+    let meta = c.meta_addr;
+    with_client(meta, 5, move |cl| async move {
+        for i in 0..4000u64 {
+            cl.write(POOL, 1, i * CHUNK as u64, vec![(i % 251) as u8; 4096])
+                .await
+                .unwrap();
+        }
+        wait_backfilled(&cl).await;
+    });
+    c.kill(0);
+    c.restart(0);
+    with_client(meta, 6, move |cl| async move {
+        wait_all_up(&cl).await;
+        wait_backfilled(&cl).await;
+    });
+    let m = c.nodes[0].as_ref().unwrap().metrics[0].1.clone();
+    use std::sync::atomic::Ordering::Relaxed;
+    // `IndexPath::ALL`'s order: client, background, commit, walk, leaves,
+    // usage, open, strays.
+    // Counted once the device is open, before it serves.
+    let began = std::time::Instant::now();
+    while m.index_sync_reads[6].load(Relaxed) == 0 {
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(30),
+            "opening read the index"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let walks = |m: &hyperstor_daemon::metrics::ShardMetrics| {
+        m.index_sync_reads[3].load(Relaxed) + m.index_ring_reads.load(Relaxed)
+    };
+    let before = walks(&m);
+    // A peer goes and comes back: node 0 answers its catching up.
+    c.kill(1);
+    with_client(meta, 7, move |cl| async move {
+        wait_map(&cl, "node 1 down", |m| !m.nodes[&1].up).await;
+    });
+    c.restart(1);
+    with_client(meta, 8, move |cl| async move {
+        wait_all_up(&cl).await;
+        wait_backfilled(&cl).await;
+    });
+    assert!(walks(&m) > before, "the peer's restart walked node 0's PGs");
+    // The gauges work out `other` once a second.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert_eq!(
+        m.index_sync_reads_other.load(Relaxed),
+        0,
+        "nothing unlabelled"
+    );
+    c.stop();
+}
+
 /// #571 R2 (D462, D464): with an index cache far smaller than the index,
 /// a node started again sizes its leaves and walks its PGs reading the
 /// pages it misses many at a time, outside its own calls: the leaf gauges
@@ -3625,7 +3707,7 @@ fn kv_transactions_are_snapshot_isolated_in_one_range() {
         commit: Option<u64>,
     }
 
-    std::thread::spawn(move || {
+    spawn_big(move || {
         block_on(async move {
             let a = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
             let t = a
@@ -6767,7 +6849,7 @@ where
     F: FnOnce(std::rc::Rc<Client>) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = T>,
 {
-    std::thread::spawn(move || {
+    spawn_big(move || {
         block_on(async move {
             let cl = Client::connect(meta, id).await.unwrap();
             f(cl).await
@@ -10229,7 +10311,7 @@ fn s3_objects_match_a_model() {
     );
     let meta = c.meta_addr;
     let (to_main, from_client) = std::sync::mpsc::channel::<usize>();
-    let client = std::thread::spawn(move || {
+    let client = spawn_big(move || {
         block_on(async move {
             let cfg = Config {
                 inline: INLINE,
@@ -13073,7 +13155,7 @@ fn hsfs_metadata_follows_posix_rules() {
     fn e<T>(n: Errno) -> Result<T, FsError> {
         Err(FsError::Errno(n))
     }
-    std::thread::spawn(move || {
+    spawn_big(move || {
         block_on(async move {
             let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
             let root = Creds::root();
@@ -13585,7 +13667,7 @@ fn hsfs_sessions_keep_open_files_and_end() {
     fn e<T>(n: Errno) -> Result<T, FsError> {
         Err(FsError::Errno(n))
     }
-    std::thread::spawn(move || {
+    spawn_big(move || {
         block_on(async move {
             let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
             let root = Creds::root();
@@ -13999,7 +14081,7 @@ fn hsfs_metadata_matches_a_model() {
     };
     let c = Cluster::start(4, 1);
     let meta = c.meta_addr;
-    std::thread::spawn(move || {
+    spawn_big(move || {
         block_on(async move {
             for seed in seeds {
                 hsfs_model_run(meta, seed).await;
@@ -15242,7 +15324,7 @@ fn hsfs_fuse_requests_match_a_model() {
     o.ttl = Duration::from_secs(30);
     o.heartbeat = Duration::from_millis(200);
     o.sweep = Duration::from_millis(300);
-    std::thread::spawn(move || {
+    spawn_big(move || {
         block_on(async move {
             let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
             Fs::make(&s, &hsfs_info(FS, "fuse"), POOL, &Creds::root(), 0o755)

@@ -25,7 +25,7 @@ hyperstor-reactor = { path = "../hyperstor-reactor" }
 # (D370): tokio never runs on a reactor (D3).
 hyperstor-api = { path = "../hyperstor-api", features = ["client", "sealing"] }
 hyperstor-pki = { path = "../hyperstor-pki" }
-connectrpc = { version = "=0.9.1", default-features = false, features = ["json", "client", "client-tls"] }
+connectrpc = { version = "=0.10.0", default-features = false, features = ["json", "client", "client-tls"] }
 http = "1"
 tokio = { version = "1", features = ["rt", "net", "time"] }
 
@@ -44,6 +44,8 @@ crc32c.workspace = true
 tempfile = "3"
 # Holds a stopped test node's port for its restart (#276).
 socket2 = "0.6"
+# A server that records the certificate a sealing fetch presents.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 
 [lints]
 workspace = true

@@ -492,6 +492,6 @@ Part of HS14, in stages. N0 (22-nfs.md §26.10) needs H0–H2.
   notification queue); a read-only mount refuses writes; a file held
   open keeps taking writes across a restart of the service; and what a
   guest user gets through a supplementary group. **Checked on Ubuntu
-  26.04 (7.0) under Cloud Hypervisor v55 (2026-12-14, I575):** all of
+  26.04 (7.0) under Cloud Hypervisor v55 (2026-12-14, I578):** all of
   the above; the supplementary group was refused by the metadata
   server until D490. The test is `vm_virtiofs`, with `HS_VM=1`.

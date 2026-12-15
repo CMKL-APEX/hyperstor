@@ -6,7 +6,7 @@
 use hyperstor_client::Client;
 use hyperstor_daemon::*;
 use hyperstor_engine::MemDev;
-use hyperstor_meta::{ClusterMap, NetworkDef, replicated_pool};
+use hyperstor_meta::{ClusterMap, NetworkDef, Rdma, Transports, replicated_pool};
 use hyperstor_reactor::{block_on, spawn};
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
@@ -150,6 +150,18 @@ impl Rig {
     }
 }
 
+/// What a network on the port the tests use (`verbs::any_device`)
+/// lists so that its sessions move, and what the map then says of an
+/// address there: `ib` on an InfiniBand port, `roce` on an Ethernet one.
+pub fn moving() -> (Transports, Rdma) {
+    match hyperstor_rpc::verbs::any_class() {
+        hyperstor_rpc::verbs::Class::Roce { dscp, priority } => {
+            (Transports::TCP_ROCE, Rdma::Roce { dscp, priority })
+        }
+        _ => (Transports::TCP_IB, Rdma::Ib { service_level: 0 }),
+    }
+}
+
 /// A client of the cluster, once every node is up and holds a map as
 /// new as the client's, in which `ip`'s sessions move to queue pairs or
 /// don't, as `rdma` says.
@@ -157,7 +169,7 @@ pub async fn client(
     meta_addr: SocketAddr,
     nodes: &[Arc<metrics::ShardMetrics>],
     ip: IpAddr,
-    rdma: Option<u8>,
+    rdma: Option<Rdma>,
 ) -> Rc<Client> {
     let cl = Client::connect(meta_addr, 7).await.unwrap();
     let t = Instant::now();
