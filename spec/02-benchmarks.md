@@ -4052,3 +4052,31 @@ QD1 1,194/1,204/1,198 and 1,451/1,460/1,469; layered QD4
    path; we read it as a difference between builds.
 5. Not measured: NVMe devices, three copies, reads answered by another
    copy after a timeout, memory.
+
+## 2026-12-15: Fingerprint and compression costs per 4 KiB, for dedup (34-dedup.md §37.7, I578)
+
+- **Host:** prism2, AMD EPYC 7742 (Zen 2, SHA-NI), one core, while
+  other sessions' builds ran (load average about 4 of 256 CPUs).
+- **Command:** `taskset -c 200 hyperstor-bench fingerprint $(find
+  /usr/lib/x86_64-linux-gnu /usr/bin /usr/share/doc -type f -size +16k |
+  head -4000)`. The hashes run over 256 MiB of incompressible data, out
+  of cache; lz4 also over the first 512 MiB of the files.
+- **Crates:** crc32c 0.6, xxhash-rust 0.8 (xxh3), blake3 1, aws-lc-rs 1
+  (SHA-256), lz4_flex 0.11.
+
+| Per 4 KiB | Time | Rate |
+|---|---|---|
+| CRC32C | 318 ns | 12.9 GB/s |
+| xxh3-128 | 326 ns | 12.6 GB/s |
+| BLAKE3 | 1,802 ns | 2.3 GB/s |
+| SHA-256 (aws-lc, SHA-NI) | 2,529 ns | 1.6 GB/s |
+| lz4 compress, random data | 894 ns | 4.6 GB/s |
+| lz4 compress, the files | 6,896 ns | 0.59 GB/s |
+
+1. On the files, lz4 per 4 KiB block leaves 53% of the input; 0.5% of
+   their blocks are zeros. Binaries and libraries are a stand-in for a
+   VM's root file system, not a measurement of the pilot's disks.
+2. A strong hash per 4 KiB is about 2% of a 4 KiB write at QD1 over
+   RDMA (p50 85–88 µs, 2026-12-07 above); compressing it about 8%.
+3. A scratch run of the same code an hour earlier gave the same numbers
+   within 7%.

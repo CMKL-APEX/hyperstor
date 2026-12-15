@@ -3,6 +3,7 @@
 //! ```text
 //! hyperstor-bench engine <file> [size_gib]   engine on an O_DIRECT file (io_uring)
 //! hyperstor-bench raw <file> [size_gib]      the same I/O patterns without the engine
+//! hyperstor-bench fingerprint [FILE...]     hash and lz4 costs per 4 KiB (34-dedup.md)
 //! hyperstor-bench commit <file> [size_gib]   commit rounds: fdatasync against RWF_DSYNC
 //! hyperstor-bench mem                        engine on memory: CPU cost only
 //! hyperstor-bench crc                        CRC32C throughput
@@ -12,6 +13,7 @@
 //! don't allocate filesystem blocks.
 
 mod cpus;
+mod fingerprint;
 mod kvcount;
 mod layout;
 mod open;
@@ -2652,6 +2654,11 @@ fn main() {
             // hyperstor-bench slotted: what inner nodes ready for the
             // Bε-tree cost a lookup (point 378)
             versions::slotted_suite();
+        }
+        Some("fingerprint") => {
+            // hyperstor-bench fingerprint [FILE...]: hash and lz4 costs
+            // per 4 KiB block, and lz4's ratio on the files (34-dedup.md)
+            fingerprint::suite(&args[2..]);
         }
         Some("kvcount") => {
             // hyperstor-bench kvcount PATH: key-value entries per PG on a
