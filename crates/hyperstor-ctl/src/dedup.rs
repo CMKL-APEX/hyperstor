@@ -11,10 +11,17 @@
 //!   already. A unit's physical identity is its lineage, its place and
 //!   the (branch, epoch) each of its blocks is read from, so a parent's
 //!   unit read by ten clones counts once.
-//! - **Sampling by content.** Only units whose fingerprint falls in a
-//!   1-in-`sample` slice are kept. Identical units fall in the same slice,
-//!   so the share of duplicates among the kept ones estimates the whole
-//!   (as ZFS's and Ceph's dedup estimators do), with memory a `sample`th
+//! - **Units counted exactly; distinct content sampled.** Every unit is
+//!   counted, zero or not: a unit of a volume alone in its lineage, read
+//!   from its own branch, is stored once, so it is counted as read; in a
+//!   lineage with clones, or read through a clone parent, a unit may be
+//!   read again by another volume, so those are counted once each, by
+//!   their physical identity, sampled 1 in `sample` by that identity.
+//!   Distinct contents are counted only for fingerprints in a 1-in-
+//!   `sample` slice, scaled up. Identical units fall in the same slice, so
+//!   a very common unit (zeros, a fill pattern) adds one distinct content
+//!   whether it is kept or not, and never swings the unit count, which
+//!   sampling the units by content would (I582). Memory is a `sample`th
 //!   of a full table.
 //! - **Scopes.** Duplicates are counted within a volume's branch, within
 //!   a tenant, within a PG (what a dedup local to a device's PG could
@@ -40,17 +47,22 @@ pub struct Owner {
     pub pool: u32,
     pub pg_count: u32,
     pub chunk_size: u32,
+    /// Whether another volume scanned is of the same lineage (a clone or
+    /// its parent): their units may be the same physical ones, so each is
+    /// counted once by its identity.
+    pub lineage_shared: bool,
 }
 
 #[derive(Default)]
 struct Grain {
-    /// Kept (sampled) non-zero physical units.
+    /// Non-zero physical units, estimated (exact for own branches').
     units: u64,
-    /// Kept zero units: all zeros, some blocks held.
+    /// Zero units: all zeros, some blocks held; estimated likewise.
     zero_units: u64,
-    /// Physical identities already counted (kept units only).
+    /// Physical identities counted of units read through a clone
+    /// parent (those sampled by identity).
     seen: HashSet<u128>,
-    /// Kept fingerprints and how often each was seen.
+    /// Kept fingerprints (sampled by content) and how often each was seen.
     distinct: HashMap<u128, u32>,
     /// (fingerprint, scope) pairs, per scope.
     by_branch: HashSet<(u128, u128)>,
@@ -86,7 +98,7 @@ pub struct Summary {
     pub saved_tenant: f64,
     pub saved_pg: f64,
     pub saved_cluster: f64,
-    /// Kept units, unscaled: the estimate's sample size.
+    /// Distinct contents kept, unscaled: the estimate's sample size.
     pub kept: u64,
     /// Units seen twice or more, among the distinct kept ones.
     pub repeated: u64,
@@ -136,31 +148,42 @@ impl Estimate {
                 }
                 let at = u * g * BLOCK;
                 let bytes = &data[at..at + srcs.len() * BLOCK];
+                let block = first + (u * g) as u64;
+                let zero = bytes.iter().all(|&b| b == 0);
+                let grain = &mut self.grains[gi];
+                // Counted: a unit of the volume's own branch as read; one
+                // read through a parent once, by its physical identity
+                // (where it lives and what each block is read from),
+                // sampled by that identity.
+                let shared = o.lineage_shared || srcs.iter().flatten().any(|s| s.0 != o.branch);
+                let weight = if shared {
+                    let mut id = Vec::with_capacity(32 + srcs.len() * 12);
+                    id.extend_from_slice(&o.pool.to_le_bytes());
+                    id.extend_from_slice(&o.lineage.to_le_bytes());
+                    id.extend_from_slice(&block.to_le_bytes());
+                    for s in srcs {
+                        let (b, e) = s.unwrap_or((u32::MAX, u64::MAX));
+                        id.extend_from_slice(&b.to_le_bytes());
+                        id.extend_from_slice(&e.to_le_bytes());
+                    }
+                    let id = fingerprint(&id);
+                    if (id as u64) & mask != 0 || !grain.seen.insert(id) {
+                        continue;
+                    }
+                    self.sample
+                } else {
+                    1
+                };
+                if zero {
+                    grain.zero_units += weight;
+                    continue;
+                }
+                grain.units += weight;
+                // Distinct contents, by a slice of fingerprints.
                 let fp = fingerprint(bytes);
                 if (fp as u64) & mask != 0 {
                     continue;
                 }
-                let block = first + (u * g) as u64;
-                let grain = &mut self.grains[gi];
-                // The unit's physical identity: where it lives and what
-                // each block is read from.
-                let mut id = Vec::with_capacity(32 + srcs.len() * 12);
-                id.extend_from_slice(&o.pool.to_le_bytes());
-                id.extend_from_slice(&o.lineage.to_le_bytes());
-                id.extend_from_slice(&block.to_le_bytes());
-                for s in srcs {
-                    let (b, e) = s.unwrap_or((u32::MAX, u64::MAX));
-                    id.extend_from_slice(&b.to_le_bytes());
-                    id.extend_from_slice(&e.to_le_bytes());
-                }
-                if !grain.seen.insert(fingerprint(&id)) {
-                    continue;
-                }
-                if bytes.iter().all(|&b| b == 0) {
-                    grain.zero_units += 1;
-                    continue;
-                }
-                grain.units += 1;
                 let n = grain.distinct.entry(fp).or_insert(0);
                 *n += 1;
                 if *n == 1 {
@@ -186,23 +209,25 @@ impl Estimate {
             .iter()
             .zip(&self.grains)
             .map(|(&g, gr)| {
+                // Distinct contents in a scope, scaled from the slice, over
+                // every unit; a small sample may overshoot: never below 0.
                 let saved = |distinct: usize| {
                     if gr.units == 0 {
                         0.0
                     } else {
-                        1.0 - distinct as f64 / gr.units as f64
+                        (1.0 - (distinct as u64 * self.sample) as f64 / gr.units as f64).max(0.0)
                     }
                 };
                 let in_bytes = gr.distinct.len() as u64 * g as u64 * BLOCK as u64;
                 Summary {
                     grain_bytes: g as u64 * BLOCK as u64,
-                    units: gr.units * self.sample,
-                    zero_units: gr.zero_units * self.sample,
+                    units: gr.units,
+                    zero_units: gr.zero_units,
                     saved_branch: saved(gr.by_branch.len()),
                     saved_tenant: saved(gr.by_tenant.len()),
                     saved_pg: saved(gr.by_pg.len()),
                     saved_cluster: saved(gr.distinct.len()),
-                    kept: gr.units,
+                    kept: gr.distinct.len() as u64,
                     repeated: gr.distinct.values().filter(|&&n| n > 1).count() as u64,
                     lz4_ratio: if in_bytes == 0 {
                         1.0
@@ -245,10 +270,10 @@ impl Estimate {
             ));
         }
         out.push_str(
-            "\nUNITS, ZERO: physical units that aren't, and are, all zeros \
-             (estimated from the sample).\n\
+            "\nUNITS, ZERO: physical units that aren't, and are, all zeros.\n\
              BRANCH..CLUSTER: the share of UNITS a dedup in that scope removes.\n\
-             LZ4: compressed size over input for distinct units.\n",
+             LZ4: compressed size over input for distinct units.\n\
+             SAMPLED: distinct contents kept, from which BRANCH..CLUSTER and LZ4 are scaled.\n",
         );
         out
     }
@@ -266,6 +291,7 @@ mod tests {
             pool: 1,
             pg_count: 64,
             chunk_size: 4 << 20,
+            lineage_shared: false,
         }
     }
 
@@ -315,13 +341,17 @@ mod tests {
         let d = blocks(1, 16);
         // The parent, branch 0; two clones (branches 1, 2) read the same
         // blocks through it, and one writes zeros over 4 of its own.
-        e.add(&owner(9, 0, 1), 0, &d, &own(0, 16));
-        e.add(&owner(9, 1, 1), 0, &d, &own(0, 16));
+        let o = |branch| Owner {
+            lineage_shared: true,
+            ..owner(9, branch, 1)
+        };
+        e.add(&o(0), 0, &d, &own(0, 16));
+        e.add(&o(1), 0, &d, &own(0, 16));
         let mut z = d.clone();
         z[..4 * BLOCK].fill(0);
         let mut src = own(0, 16);
         src[..4].fill(Some((2, 3)));
-        e.add(&owner(9, 2, 1), 0, &z, &src);
+        e.add(&o(2), 0, &z, &src);
         assert_eq!(e.own_blocks, 16 + 4);
         assert_eq!(e.parent_blocks, 16 + 12);
         let s = &e.summaries()[0];
@@ -343,11 +373,45 @@ mod tests {
         e.add(&owner(2, 0, 1), 0, &d, &own(0, n));
         e.add(&owner(3, 0, 1), 0, &vec![0; n * BLOCK], &vec![None; n]);
         let s = &e.summaries()[0];
-        assert_eq!(s.zero_units, 0);
-        // About 2 * 4096; the sample is near 1024 units.
-        assert!((7000..9400).contains(&s.units), "{s:?}");
-        assert!((s.saved_cluster - 0.5).abs() < 1e-9, "{s:?}");
-        assert_eq!(s.saved_pg, s.saved_pg.clamp(0.0, 0.5));
+        assert_eq!((s.units, s.zero_units), (2 * 4096, 0));
+        // About 512 distinct contents kept, of 4096.
+        assert!((400..640).contains(&s.kept), "{s:?}");
+        assert!((s.saved_cluster - 0.5).abs() < 0.06, "{s:?}");
+        assert_eq!(s.saved_pg, s.saved_pg.clamp(0.0, 0.56));
+    }
+
+    /// A block filled with one byte, whose fingerprint is, or isn't, in
+    /// the slice kept at `sample`.
+    fn fill_block(sample: u64, kept: bool) -> Vec<u8> {
+        (1..=255u8)
+            .map(|v| vec![v; BLOCK])
+            .find(|b| ((fingerprint(b) as u64) & (sample - 1) == 0) == kept)
+            .unwrap()
+    }
+
+    /// Zeros and a very common unit are counted exactly whether their
+    /// fingerprint is kept or not: the estimate doesn't swing by their
+    /// whole count (the pilot's first run, I582).
+    #[test]
+    fn zeros_and_a_common_unit_are_counted_whether_sampled_or_not() {
+        let mut e = Estimate::new(256);
+        let n = 300;
+        e.add(&owner(1, 0, 1), 0, &vec![0; n * BLOCK], &own(0, n));
+        let s = e.summaries();
+        assert_eq!((s[0].units, s[0].zero_units), (0, 300));
+        assert_eq!(s[1].zero_units, 75);
+        for kept in [false, true] {
+            let mut e = Estimate::new(16);
+            // 8192 copies of one block and 8192 distinct others: about
+            // half the units go.
+            let hot = fill_block(16, kept).repeat(8192);
+            e.add(&owner(1, 0, 1), 0, &hot, &own(0, 8192));
+            e.add(&owner(2, 0, 1), 0, &blocks(9, 8192), &own(0, 8192));
+            let s = &e.summaries()[0];
+            assert_eq!(s.units, 16384, "{s:?}");
+            assert!((s.saved_cluster - 0.5).abs() < 0.05, "kept {kept}: {s:?}");
+            assert!((s.saved_branch - 0.5).abs() < 0.05, "kept {kept}: {s:?}");
+        }
     }
 
     #[test]

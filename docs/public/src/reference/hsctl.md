@@ -168,7 +168,7 @@ usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt U
 | `--json` | off | Print the API's answer as JSON, the form `curl` gets; the same as `-o json`. `-o yaml` prints it as YAML |
 | `--offset O` | 0 | `write-volume`, `read-volume`: where in the volume, in bytes (a multiple of 4096; K, M, G suffixes). `pg objects`: rows to skip |
 | `--sparse` | off | `write-volume`: skip blocks of zeros |
-| `--sample N` | 256 | `dedup-estimate`: keep one unit in `N` (a power of two), chosen by content so copies are kept together; 1 keeps all, using about 200 bytes per unit |
+| `--sample N` | 256 | `dedup-estimate`: every unit is counted; distinct contents are tallied for one fingerprint in `N` (a power of two), so copies stay together, and scaled up; 1 tallies all, using about 200 bytes per distinct unit |
 | `--rate MIB` | 200 | `dedup-estimate`: read at most `MIB` MiB/s |
 | `--usage` | off | `pg-grid`: each PG's data too (the map service's leader answers) |
 | `--heat read\|write` | | `pg-grid`: instead of states, a digit per PG for its reads or writes per second over the last 5 s, `1` least to `9` most, `.` none; with `--pg N`, that PG's top volumes too (the leader answers) |

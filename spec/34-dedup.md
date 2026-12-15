@@ -241,8 +241,18 @@ about 2%; a table lookup that misses to the device adds a device read
 | Size of work | Small: one PR | Medium, per front end | Large | Largest: a milestone in stages | Large |
 | Risk | Low | Low | Medium: counts in the engine | High: counts across PGs, crash and split cases | Medium |
 
-**Pilot measurements: pending.** To run on one pilot host, with an
-administrator's identity, by the session that runs the pilot:
+**Pilot measurements: first run 2026-12-15, flawed; a second run is
+pending** (02-benchmarks.md, 2026-12-15). The first run (26 volumes,
+1.13 TiB read, sample 1 in 256) sampled units by content, so zeros and
+any very common unit counted in full or not at all (I582): ZERO read 0
+and the percentages are biased. Its distinct-content counts and LZ4
+stand. Bounded with the exact block counts, the 4K row gives about
+38–44% within a branch, 43–49% within a tenant, 5–14% within a PG and
+52–57% across the cluster, and LZ4 0.68 (0.58 at 64K): far more than
+clones and holes leave, and more within single volumes than expected.
+The second run, with the fixed tool, gives ZERO and tighter shares. To
+run on one pilot host, with an administrator's identity, by the session
+that runs the pilot:
 
 ```
 hsctl dedup-estimate --rate 100 > dedup-estimate.txt
