@@ -1819,7 +1819,9 @@ impl Meta {
     /// Keeps this member's extra map addresses `more` (D457) in `db`, the
     /// replicated store, under its primary address `primary`: written by a
     /// thread of its own each time it takes the lead (a write waits for
-    /// the group). Followers read the leader's from there to redirect.
+    /// the group), and again while the store refuses it
+    /// ([`member_maps::keep`]). Followers read the leader's from there to
+    /// redirect.
     pub fn keep_map_addresses(
         &self,
         db: std::sync::Arc<store::Db>,
@@ -1831,11 +1833,12 @@ impl Meta {
         std::thread::Builder::new()
             .name("member-maps".into())
             .spawn(move || {
-                for () in rx {
-                    if let Err(e) = member_maps::set(&w, primary, &more) {
-                        eprintln!("hyperstor-meta: map addresses not recorded: {e}");
-                    }
-                }
+                member_maps::keep(
+                    rx,
+                    member_maps::RECORD_FOR,
+                    member_maps::RECORD_PAUSE,
+                    || member_maps::set(&w, primary, &more),
+                )
             })
             .expect("member maps thread");
         *self.map_addrs.borrow_mut() = Some(MapAddrs { db, record });
