@@ -16,6 +16,9 @@ hyperstor-client = { path = "../hyperstor-client" }
 hyperstor-reactor = { path = "../hyperstor-reactor" }
 connectrpc = { version = "=0.10.0", default-features = false, features = ["json", "client", "client-tls"] }
 hyperstor-pki = { path = "../hyperstor-pki" }
+# `dedup-estimate`: PGs as chunks are placed, and lz4 for compression (34-dedup.md §37.6).
+hyperstor-placement = { path = "../hyperstor-placement" }
+lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
 buffa = { version = "=0.9.2", features = ["json"] }
 http = "1"
 http-body = "1"

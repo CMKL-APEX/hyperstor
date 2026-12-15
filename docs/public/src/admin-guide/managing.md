@@ -510,6 +510,21 @@ shrinks it); a client that has it attached sees the new size once it
 attaches again. `write-volume` and `read-volume` copy a file into or
 out of a detached volume, such as a disk image.
 
+`hsctl dedup-estimate` estimates how much space deduplication and
+compression would save on the cluster's volumes. It reads them without
+attaching them and changes nothing, at up to `--rate` MiB/s (200 by
+default), and prints only counts and percentages:
+
+```text
+hsctl dedup-estimate --rate 100
+```
+
+The `TENANT` and `CLUSTER` columns are the share of data a dedup within
+one tenant, or across all of them, would remove; `ZERO` counts units of
+zeros written as data; `LZ4` is the compressed size over the original.
+Blocks clones share with their parents are counted once, since they are
+stored once already.
+
 Deleting a volume or a snapshot moves it to [the trash](#the-trash).
 
 ### Space
