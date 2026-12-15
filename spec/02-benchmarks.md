@@ -4080,3 +4080,30 @@ QD1 1,194/1,204/1,198 and 1,451/1,460/1,469; layered QD4
    RDMA (p50 85–88 µs, 2026-12-07 above); compressing it about 8%.
 3. A scratch run of the same code an hour earlier gave the same numbers
    within 7%.
+
+## 2026-12-15: Dedup estimate on the pilot, first run (34-dedup.md §37.7, I580, I582)
+
+`hsctl dedup-estimate --rate 50`, built from a013c40f, run on one pilot
+host by the session that runs the pilot, with the owner's go: 26 Active
+volumes, 1,184,936 MiB read in 23,699 s (6 h 35 min), exit 0. Blocks of
+the volumes' own branches 254,682,915; read through clone parents
+8,864,206. Sample 1 in 256.
+
+| Unit | Units (est.) | Zero | Branch | Tenant | PG | Cluster | LZ4 | Sampled |
+|---|---|---|---|---|---|---|---|---|
+| 4K | 238,501,888 | 0 | 38.0% | 43.1% | 4.5% | 52.5% | 0.68 | 931,648 |
+| 16K | 60,330,240 | 0 | 33.3% | 37.8% | 2.7% | 47.3% | 0.63 | 235,665 |
+| 64K | 15,301,120 | 0 | 26.9% | 31.1% | 1.2% | 40.4% | 0.58 | 59,770 |
+
+1. **Flawed: units were sampled by content** (I582). All-zero units of
+   a size share one fingerprint, which wasn't in the kept slice at any
+   size, so ZERO reads 0 and zeros left UNITS too; any very common
+   unit counted likewise in full or not at all. The kept distinct
+   contents (SAMPLED × the share left) and LZ4 are unbiased.
+2. **Bounds.** Distinct contents at 4K, scaled: 113 M across the
+   cluster, 136 M per tenant, 148 M per branch. Non-zero units lie
+   between the estimate above (238.5 M) and the blocks read
+   (254.7 M + 8.9 M), so the 4K savings lie within about 52–57%
+   (cluster), 43–49% (tenant), 38–44% (branch) and 5–14% (PG).
+3. A second run with the fixed tool (exact unit counts) is pending.
+

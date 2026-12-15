@@ -5384,6 +5384,10 @@ async fn dedup_estimate(meta: Vec<std::net::SocketAddr>, a: &Args, networks: Vec
     if only.is_some() && vols.is_empty() {
         return fail("--id: no such volume".into());
     }
+    let mut in_lineage: std::collections::HashMap<u128, u32> = std::collections::HashMap::new();
+    for v in &vols {
+        *in_lineage.entry(v.lineage).or_default() += 1;
+    }
     let mut est = Estimate::new(a.sample.unwrap_or(256) as u64);
     let rate = a.rate.unwrap_or(200) as f64 * 1048576.0;
     let started = Instant::now();
@@ -5399,6 +5403,7 @@ async fn dedup_estimate(meta: Vec<std::net::SocketAddr>, a: &Args, networks: Vec
             pool: v.pool,
             pg_count: info.pg_count,
             chunk_size: info.chunk_size,
+            lineage_shared: in_lineage[&v.lineage] > 1,
         };
         let layers = v.layers();
         est.volumes += 1;
