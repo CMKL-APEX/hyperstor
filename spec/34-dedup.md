@@ -6,7 +6,8 @@ design documents (see [README.md](README.md)).
 **Status: proposed, for the owner's review. A (zeros) is decided and
 built (D491, I581). The measuring tool (`hsctl dedup-estimate`, §37.6,
 I580) is built; the pilot's numbers are pending (§37.7), measured with
-the owner's go on 2026-12-15. Cross-tenant scope (§37.9) is open.**
+the owner's go on 2026-12-15. Scope is decided (D492): a tenant, or
+wider by an explicit grant.**
 It looks at where duplicate data comes from on a hyperstor cluster,
 what already avoids storing it twice, four ways to go further, what each
 would cost, and how to measure the gain before building any of them.
@@ -170,7 +171,7 @@ length; reads decompress at the primary.
 
 | Choice | Proposed | Why |
 |---|---|---|
-| Scope | One tenant | §37.3: dedup across tenants leaks what others hold. The tool measures both, so the cost of the rule is known. |
+| Scope | One tenant by default; wider only by an explicit grant (D492) | §37.3: dedup across tenants leaks what others hold, so only tenants who agreed to share a dedup domain may: a realm that turns it on for its tenants (D248), or tenants granted to each other. The tool's TENANT and CLUSTER columns bound what a grant can add. |
 | Unit | 64 KiB, aligned | A table entry per 4 KiB unit is about 8 GiB per TiB of unique data (32 B an entry), past the whole index's 1.17 GiB/TiB; per 64 KiB it is 0.5 GiB/TiB. The tool measures what each unit size finds. |
 | Hash | BLAKE3, 256 bits, no byte compare | 1.8 µs per 4 KiB on one Zen 2 core, faster than SHA-256 with SHA-NI (2.5 µs). A collision is not a practical concern at 256 bits; a byte compare would need a read of the other unit. xxh3 (0.3 µs) needs the compare. |
 | When | After the write | Keeps the write path's latency; inline dedup adds a table lookup that misses to the device when the table doesn't fit in memory. |
@@ -274,7 +275,9 @@ rests on them:
 ### 37.9 For the owner
 
 1. Is dedup across tenants ever wanted (one operator's own tenants, a
-   realm), given the side channel? Proposed: no; a tenant at most.
+   realm), given the side channel? Answered (2026-12-15, D492): a
+   tenant by default; across tenants only with an explicit grant, or
+   for tenants of one realm that turns it on.
 2. Should A (zeros) be built now, before the pilot's numbers?
    Answered: yes (2026-12-15, D491).
 3. The pilot measurement reads every volume once, at up to 100 MiB/s,
