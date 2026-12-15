@@ -1551,7 +1551,7 @@ tests = [
 
 [[milestone.item]]
 what = "hsfs H2e: filesystems served to VMs over virtio-fs by hyperstor-vhost: a mount per VM attached through the control socket (fs_attach, fs_detach, list), the guest's FUSE requests on its rings, its ids as they are and its kernel's permission checks trusted, mounts kept across restarts with the guest's open files opened again"
-spec = ["29-hsfs.md §32.4", "29-hsfs.md §32.10", "11-frontends.md §11.1", "D487", "D488", "D489", "D490", "I578"]
+spec = ["29-hsfs.md §32.4", "29-hsfs.md §32.10", "11-frontends.md §11.1", "D487", "D488", "D489", "D490", "I579"]
 status = "done"
 tests = [
     "hyperstor_fuse::virtio::tests::init_takes_what_the_guest_offers_but_io_uring",

@@ -10,6 +10,8 @@ use crate::store::{self, Db, Origin, Table};
 use glidex_raftstore::store::{StoreError, definition};
 use redb::ReadableTable as _;
 use std::net::SocketAddr;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 const ROW: &str = "member-map/";
 
@@ -62,6 +64,45 @@ pub fn set(db: &Db, primary: SocketAddr, more: &[SocketAddr]) -> Result<(), Stri
     .map_err(|e| e.to_string())
 }
 
+/// How long a member that took the lead keeps trying to record its row.
+pub const RECORD_FOR: Duration = Duration::from_secs(30);
+/// The pause between those tries.
+pub const RECORD_PAUSE: Duration = Duration::from_millis(100);
+
+/// Runs `set` each time `rx` says this member took the lead, and again
+/// every `pause` while it fails, for up to `for_` from the latest lead;
+/// returns when `rx` closes. Just after `Leading::Me` the store can still
+/// refuse the leader's write as not the leader's (#643), and nothing else
+/// writes the row until the next term, so followers would redirect to the
+/// leader's primary address all term. A failure is logged once, when it
+/// gives up.
+pub fn keep(
+    rx: Receiver<()>,
+    for_: Duration,
+    pause: Duration,
+    mut set: impl FnMut() -> Result<(), String>,
+) {
+    let mut open = true;
+    while open && rx.recv().is_ok() {
+        let mut since = Instant::now();
+        loop {
+            match set() {
+                Ok(()) => break,
+                Err(e) if since.elapsed() >= for_ => {
+                    eprintln!("hyperstor-meta: map addresses not recorded: {e}");
+                    break;
+                }
+                Err(_) if open => match rx.recv_timeout(pause) {
+                    Ok(()) => since = Instant::now(),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => open = false,
+                },
+                Err(_) => std::thread::sleep(pause),
+            }
+        }
+    }
+}
+
 /// Of the leader's addresses (`primary` first, then `more`), the one on
 /// a network of `map` that also holds `local`, the address the caller
 /// reached this member at; the primary when none is.
@@ -86,6 +127,38 @@ pub fn pick(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #643: a new leader's first write can be refused as not the
+    /// leader's; the row is written again until it takes, and given up on
+    /// only after the time allowed.
+    #[test]
+    fn a_refused_record_is_tried_again() {
+        let ms = Duration::from_millis;
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(()).unwrap();
+        drop(tx);
+        let mut tries = 0;
+        keep(rx, Duration::from_secs(10), ms(1), || {
+            tries += 1;
+            if tries < 4 {
+                Err("not the leader".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(tries, 4, "tried until it took, then stopped");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(()).unwrap();
+        drop(tx);
+        let (mut tries, t) = (0, Instant::now());
+        keep(rx, ms(50), ms(5), || {
+            tries += 1;
+            Err("not the leader".into())
+        });
+        assert!(t.elapsed() >= ms(50), "for the time allowed");
+        assert!(tries > 1, "{tries}");
+    }
 
     #[test]
     fn rows_are_kept_and_removed() {

@@ -117,7 +117,7 @@ vhost-user-blk for VMs, the NVMe-oF target, the host read cache, and later front
   `hyperstor-install` passes (I358); disks attached with `poll`, their
   queues polled while busy and for `--poll-us` after (D293, I359). Not
   yet: packed rings, zero copy and the config-change event.
-- **Filesystems too** (H2e; 29-hsfs.md §32.4, D487–D490, I578): the same
+- **Filesystems too** (H2e; 29-hsfs.md §32.4, D487–D490, I579): the same
   service serves hsfs filesystems over virtio-fs, on the same rings,
   memory, in-flight buffer and reactors. `fs_attach` on the control
   socket makes a mount of its own for one VM, with its socket
