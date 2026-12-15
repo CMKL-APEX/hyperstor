@@ -5,8 +5,9 @@ design documents (see [README.md](README.md)).
 
 **Status: proposed, for the owner's review. A (zeros) is decided and
 built (D491, I581). The measuring tool (`hsctl dedup-estimate`, §37.6,
-I580) is built; the pilot's numbers are pending (§37.7), measured with
-the owner's go on 2026-12-15. Scope is decided (D492): a tenant, or
+I580, I582, I584) is built; the pilot's numbers are in (§37.7, two
+runs on 2026-12-15 with the owner's go). D comes next, before E
+(D493); its detailed design is open. Scope is decided (D492): a tenant, or
 wider by an explicit grant.**
 It looks at where duplicate data comes from on a hyperstor cluster,
 what already avoids storing it twice, four ways to go further, what each
@@ -242,25 +243,27 @@ about 2%; a table lookup that misses to the device adds a device read
 | Size of work | Small: one PR | Medium, per front end | Large | Largest: a milestone in stages | Large |
 | Risk | Low | Low | Medium: counts in the engine | High: counts across PGs, crash and split cases | Medium |
 
-**Pilot measurements: first run 2026-12-15, flawed; a second run is
-pending** (02-benchmarks.md, 2026-12-15). The first run (26 volumes,
-1.13 TiB read, sample 1 in 256) sampled units by content, so zeros and
-any very common unit counted in full or not at all (I582): ZERO read 0
-and the percentages are biased. Its distinct-content counts and LZ4
-stand. Bounded with the exact block counts, the 4K row gives about
-38–44% within a branch, 43–49% within a tenant, 5–14% within a PG and
-52–57% across the cluster, and LZ4 0.68 (0.58 at 64K): far more than
-clones and holes leave, and more within single volumes than expected.
-The second run, with the fixed tool, gives ZERO and tighter shares. To
-run on one pilot host, with an administrator's identity, by the session
-that runs the pilot:
+**Pilot measurements: two runs 2026-12-15, each flawed in a different
+part; combined, they give the estimate** (02-benchmarks.md,
+2026-12-15). The second run, with I582's tool, sampled units of
+lineages with clones twice and undercounted their distinct contents
+about 256 times, so every scope read about 90% saved (I584). Its unit
+counts are right: 17.5 M zero units beside 240.7 M non-zero ones at 4K
+(6.8%). The first run's distinct contents are right. Together, at 4K:
+38.6% saved within a branch, 43.6% within a tenant, 5.4% within a PG,
+52.9% across the cluster; at 64K 26.9%, 31.1%, 1.2% and 40.4%. LZ4
+0.68 at 4K, 0.58 at 64K. The volumes are VM disks, most cloned from
+images; clones' shared blocks and zeros are already left out of these
+shares. A third run with I584's tool would confirm them. To run on one
+pilot host, with an administrator's identity, by the session that runs
+the pilot:
 
 ```
 hsctl dedup-estimate --rate 100 > dedup-estimate.txt
 ```
 
-The rows go here when they come back. The choice between the options
-rests on them:
+The choice between the options rests on these rules, each with what
+the pilot shows:
 - **ZERO** above a few percent: build A.
 - **TENANT at 64K** minus what clones and zeros already cover, under
   about 10%: dedup isn't worth D's cost; stop at A, and B where copies
@@ -268,17 +271,27 @@ rests on them:
 - **LZ4** well under 1.0 on the pilot's data: compression (E) is likely
   worth more than dedup, and deserves its own design.
 
+On the pilot: ZERO is 6.8% (A is built); TENANT at 64K is 31%, three
+times the bar, with clones and zeros already left out; LZ4 is 0.58–0.68.
+Both D and E pass their bars, and PG at 1–5% confirms C finds almost
+nothing. The duplication within single branches (27–39%) is more than
+expected of VM disks and is worth a look before D is designed: it may
+be guest-level copies (package caches, container layers) that a
+guest's own tools would remove.
+
 ### 37.8 Recommendation
 
 1. **Build A now** (done: D491, I581). It is small, changes no
    format, and its gain is known from the tool.
 2. **Run the tool on the pilot** and record the numbers in §37.7 and in
    02-benchmarks.md.
-3. **Decide D against E on those numbers**, not before. VM disks cloned
-   from images, which the pilot holds, are the case clones already
-   cover; D pays off on write-once data copied by clients, which S3 and
-   `hsfs` pools will hold. A second measurement once those pools hold
-   real data is worth more than one now.
+3. **Decide D against E on those numbers**, not before. Decided
+   (2026-12-15, D493): D first; this document recommended E. The pilot's
+   VM disks hold more duplicates than clones cover (31% within a
+   tenant at 64K), so D isn't only for S3 and `hsfs` pools; but E
+   saves a similar share (LZ4 0.58 at 64K) on every unit, needs no
+   counts across PGs and leaves D415 alone. Measure again once S3 and
+   `hsfs` pools hold real data.
 4. **Leave C.** It reopens D415 for a scope that finds almost nothing,
    because placement scatters copies across PGs.
 
@@ -293,3 +306,5 @@ rests on them:
 3. The pilot measurement reads every volume once, at up to 100 MiB/s,
    with an administrator's identity. Answered: run it once now
    (2026-12-15; run at 50 MiB/s).
+4. D or E after A? Answered (2026-12-15, D493): D first, on the
+   pilot's numbers (§37.7).

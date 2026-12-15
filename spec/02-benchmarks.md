@@ -4105,5 +4105,40 @@ the volumes' own branches 254,682,915; read through clone parents
    between the estimate above (238.5 M) and the blocks read
    (254.7 M + 8.9 M), so the 4K savings lie within about 52–57%
    (cluster), 43–49% (tenant), 38–44% (branch) and 5–14% (PG).
-3. A second run with the fixed tool (exact unit counts) is pending.
+3. A second run with the fixed tool (exact unit counts) follows.
+
+## 2026-12-15: Dedup estimate on the pilot, second run (34-dedup.md §37.7, I582, I584)
+
+`hsctl dedup-estimate --rate 100`, built from 403200a3, on the same
+pilot host by the session that runs the pilot, with the owner's go:
+the same 26 volumes, 1,199,612 MiB read in 11,996 s (3 h 20 min),
+exit 0. Blocks of the volumes' own branches 258,434,078; read through
+clone parents 8,863,839. Sample 1 in 256.
+
+| Unit | Units (est.) | Zero | Branch | Tenant | PG | Cluster | LZ4 | Sampled |
+|---|---|---|---|---|---|---|---|---|
+| 4K | 240,667,099 | 17,546,351 | 92.5% | 92.5% | 89.4% | 92.6% | 0.68 | 69,590 |
+| 16K | 60,656,436 | 4,186,134 | 92.0% | 92.0% | 89.4% | 92.0% | 0.63 | 18,871 |
+| 64K | 15,306,650 | 1,028,897 | 91.4% | 91.4% | 88.8% | 91.4% | 0.58 | 5,116 |
+
+1. **Flawed: shared units were sampled twice** (I584). Units of
+   lineages with clones reached the content slice only when their
+   identity was sampled too, so their distinct contents were
+   undercounted about 256 times. The percentages are wrong; the
+   session that runs the pilot flagged them against the first run.
+   UNITS and ZERO are right: zeros are 6.8% of the 4K units, 6.3% of
+   the 64K ones.
+2. **Combined with the first run.** The first run's distinct contents
+   were sampled by content only, so they are unbiased; over this run's
+   unit counts (the volumes grew 1.2% between the runs) they give:
+
+   | Unit | Branch | Tenant | PG | Cluster |
+   |---|---|---|---|---|
+   | 4K | 38.6% | 43.6% | 5.4% | 52.9% |
+   | 16K | 33.7% | 38.1% | 3.2% | 47.6% |
+   | 64K | 26.9% | 31.1% | 1.2% | 40.4% |
+
+   The first run's unit estimate was within 1% of this run's count, so
+   its shares stand nearly as they were. A third run with I584's tool
+   would confirm them.
 
