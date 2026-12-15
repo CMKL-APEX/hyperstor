@@ -1847,6 +1847,7 @@ dependencies = [
  "glidex-tls",
  "glidex-trust",
  "hyperstor-api",
+ "hyperstor-fuse",
  "hyperstor-pki",
  "jsonwebtoken",
  "libc",
@@ -1875,6 +1876,8 @@ name = "hyperstor-vhost"
 version = "0.1.0"
 dependencies = [
  "hyperstor-client",
+ "hyperstor-fsmeta",
+ "hyperstor-fuse",
  "hyperstor-proto",
  "hyperstor-reactor",
  "libc",

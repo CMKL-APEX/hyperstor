@@ -2,25 +2,29 @@
 
 Serves volumes to virtual machines on this node over vhost-user-blk: the
 hypervisor (Cloud Hypervisor or QEMU) connects to a socket per volume,
-and the guest sees a virtio disk. One service runs per compute node and
-serves every VM on it. glidex attaches and detaches volumes through its
-control socket; operators can do the same with `ctl`.
+and the guest sees a virtio disk. It serves hsfs filesystems to them
+too, over virtio-fs (see [Filesystems](#filesystems)). One service runs
+per compute node and serves every VM on it. glidex attaches and detaches
+volumes and filesystems through its control socket; operators can do
+the same with `ctl`.
 
 ```text
-usage: hyperstor-vhost serve --meta ADDR[,ADDR...] [--dir DIR] [--allow-uid UID]... [--group GID] [--queues N] [--hold-full SECS] [--hold-outage SECS] [--hold-standby SECS] [--networks NAME[,NAME...]] [--host NAME] [--identity DIR] [--cpus LIST] [--poll-us N] | ctl [--dir DIR] hello | list | attach ID [--serial S] [--take-over | --preempt | --delegate D] [--holder NAME] [--poll] [--for USER] | detach ID [--force] | delegate ID | undelegate ID D | promote ID
+usage: hyperstor-vhost serve --meta ADDR[,ADDR...] [--dir DIR] [--allow-uid UID]... [--group GID] [--queues N] [--hold-full SECS] [--hold-outage SECS] [--hold-standby SECS] [--networks NAME[,NAME...]] [--host NAME] [--identity DIR] [--cpus LIST] [--poll-us N] | ctl [--dir DIR] hello | list | attach ID [--serial S] [--take-over | --preempt | --delegate D] [--holder NAME] [--poll] [--for USER] | detach ID [--force] | delegate ID | undelegate ID D | promote ID | fs-attach FILESYSTEM NAME [--readonly] [--for USER] | fs-detach NAME [--force]
 ```
 
 | Command | Does |
 |---|---|
 | `serve` | Runs the service until SIGINT or SIGTERM. Its volumes stay attached for its next start (see [Restarts](#restarts)) |
 | `ctl hello` | Checks the service answers, and its protocol version |
-| `ctl list` | The volumes attached here: socket, size, whether a hypervisor is connected, whether the volume was taken elsewhere (`lost`), the reactor serving it with that reactor's NUMA node (`reactor`, `node`), whether it is polled (`poll`), and the guest's requests held now (`held`, 0 for none) with what they wait for (`held_for`: `outage` or `space`), for how long (`held_secs`) and the error the latest try met (`held_cause`) |
+| `ctl list` | The filesystems attached here (`filesystems`: name, filesystem, socket, `readonly`, `connected`, the reactor, the files and directories its guest holds open, and `mounting` while a restart mounts it again), and the volumes (`disks`): socket, size, whether a hypervisor is connected, whether the volume was taken elsewhere (`lost`), the reactor serving it with that reactor's NUMA node (`reactor`, `node`), whether it is polled (`poll`), and the guest's requests held now (`held`, 0 for none) with what they wait for (`held_for`: `outage` or `space`), for how long (`held_secs`) and the error the latest try met (`held_cause`) |
 | `ctl attach ID` | Takes the volume's read-write lease and opens its socket; prints the socket's path |
 | `ctl detach ID` | Removes the socket and gives the lease up; refused (`busy`) while a hypervisor stays connected for 2 s, unless `--force` |
 | `ctl delegate ID` | On a live migration's source: adds a delegate to the lease of the volume attached here, and prints its identity (see [Live migration](#live-migration)) |
 | `ctl attach ID --delegate D` | On the target: attaches the volume as delegate `D`, standing by; `--holder NAME` labels the lease once promoted |
 | `ctl promote ID` | On the target, at the switch: makes the delegate attached here the volume's holder |
 | `ctl undelegate ID D` | On the source of a cancelled migration: removes delegate `D` and fences it |
+| `ctl fs-attach FILESYSTEM NAME` | Mounts the filesystem (its 32-digit id) for one VM as `NAME`, and opens its socket, `fs-NAME.sock`; prints the socket's path and the tag the guest mounts, `NAME` (see [Filesystems](#filesystems)) |
+| `ctl fs-detach NAME` | Removes the socket and unmounts; refused (`busy`) while a hypervisor stays connected for 2 s, unless `--force` |
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -43,8 +47,9 @@ usage: hyperstor-vhost serve --meta ADDR[,ADDR...] [--dir DIR] [--allow-uid UID]
 | `--delegate D` | | `attach`: attach as delegate `D` of the holder's lease, standing by, a live migration's target (see [Live migration](#live-migration)); not with `--take-over` or `--preempt` |
 | `--holder NAME` | | `attach`: who asks, for the lease's label, `vhost:NAME`; glidex gives its node's name |
 | `--poll` | off | `attach`: poll the disk's queues while it is busy, for latency-critical VMs. See [Polling](#polling) |
-| `--for USER` | | `attach`, as root: the user the volume's socket is for, one of `--allow-uid`'s. Without it, the socket is for whoever attaches |
-| `--force` | off | `detach`: detach even while a hypervisor is connected; the VM loses its disk |
+| `--for USER` | | `attach` and `fs-attach`, as root: the user the socket is for, one of `--allow-uid`'s. Without it, the socket is for whoever attaches |
+| `--readonly` | off | `fs-attach`: mount the filesystem read-only for this VM; its writes fail with `EROFS` |
+| `--force` | off | `detach`, `fs-detach`: detach even while a hypervisor is connected; the VM loses its disk or filesystem |
 
 Without `--take-over` or `--preempt`, `attach` is refused (`held`) while
 another client has the volume attached. Attaching a volume that is
@@ -108,8 +113,9 @@ one line:
 Errors are `{"id": N, "error": {"code": C, "message": M}}`, with codes
 `invalid`, `denied`, `held`, `not_found`, `not_attached`, `busy`,
 `unavailable` and `internal`. `hello` answers the protocol version
-(4), its features (`live_migration`; `standby_hold`, a migration's
-target holds the guest's writes until it is promoted) and `identity`: the name in the
+(5), its features (`live_migration`; `standby_hold`, a migration's
+target holds the guest's writes until it is promoted; `virtio_fs`,
+filesystems) and `identity`: the name in the
 certificate it shows storage nodes (`hyperstor://<cluster>/host/<name>`),
 or `null` when it runs without `--identity`. An `attach` may name who asks, `"holder": "<name>"` (up
 to 58 printable characters; glidex gives its node's name): the lease is
@@ -117,6 +123,57 @@ labelled `vhost:<name>` (`vhost` without one). A `held` error names the
 label of whoever holds the volume, `"holder"`: `vhost:<name>` for
 another node's service, `hsctl` for a tool. `"poll": true`
 polls the disk (see [Polling](#polling)); it is kept across restarts.
+
+## Filesystems
+
+An hsfs filesystem reaches a VM over virtio-fs: the service mounts it
+and serves the guest's FUSE requests on the VM's own socket, so the
+guest runs nothing of Hyperstor's and never reaches the storage network
+or the metadata servers. Each attach is a mount of its own for one VM,
+named by whoever attaches it: two VMs that share a filesystem are two
+attaches under two names, each with its own socket, read-only or not.
+
+```sh
+fs=$(hsfs create acme/ml/home | grep -oE '[0-9a-f]{32}' | head -1)
+sudo hyperstor-vhost ctl fs-attach "$fs" vm1-home --for "$USER"
+cloud-hypervisor --memory size=2G,shared=on \
+  --fs tag=vm1-home,socket=/run/hyperstor/vhost/fs-vm1-home.sock,num_queues=1 ...
+# In the guest:
+mount -t virtiofs vm1-home /mnt
+```
+
+| Request | Arguments | Answer |
+|---|---|---|
+| `fs_attach` | `filesystem` (32 hex digits), `name`, `readonly` (false), `for` (as `attach`) | `{"socket": "…/fs-<name>.sock", "tag": "<name>"}` |
+| `fs_detach` | `name`, `force` (false) | `{}` |
+
+- **The name** is 1 to 36 letters, digits, `.`, `_` and `-`, not
+  starting with `.`: it is the socket's name and the guest's mount tag.
+  Its socket's path must fit Unix's 107 bytes with `--dir`. Attaching a
+  name again with the same filesystem, mode and user answers its socket;
+  with another filesystem or mode it is refused (`invalid`), and for
+  another user `denied`. A filesystem that isn't there is `not_found`;
+  one this host may not mount, `denied`; no metadata server answering,
+  `unavailable`.
+- **Queues:** a high-priority queue and `--queues` request queues
+  (`num_queues` in Cloud Hypervisor). The memory must be shared, as for
+  disks. There is no DAX window and no notification queue.
+- **Who:** the guest's uids and gids reach the metadata server as they
+  are, root's too: the guest is its tenant's, and the filesystem's
+  capability is what keeps tenants apart. The guest's kernel checks
+  permissions, with its users' supplementary groups, and the server
+  doesn't check them again, since those groups don't reach it; the
+  request's uid and gid own what it makes.
+- **Caching** is a FUSE mount's: attributes and names for 1 s, a file's
+  pages kept across opens while nothing changed it elsewhere, writes
+  committed at close, `fsync` and within 5 s.
+- **Restarts:** the state file names each mount, and the next start
+  mounts it again on the same socket; the hypervisor reconnects. The
+  guest's open files carry on: a handle the old process gave is opened
+  again from what it carries. A stop first commits what the guests
+  wrote; a crash loses what was written in the last 5 s and not yet
+  committed, as any client's crash does. `list` shows `"mounting": true`
+  until the mount is back.
 
 ## NUMA nodes
 
@@ -134,7 +191,8 @@ memory isn't bound to one node starts on the reactor serving the fewest
 disks; once the pages its I/O uses show which node its memory is on,
 its disk moves, once, to that node's reactor (a pause of a few
 milliseconds while requests in flight finish). `ctl list` shows where
-each disk runs.
+each disk runs. A filesystem's mount goes on the reactor serving the
+fewest disks and mounts, and stays there.
 
 ## Polling
 

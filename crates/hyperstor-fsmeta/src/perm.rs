@@ -15,6 +15,12 @@ pub struct Creds {
     pub uid: u32,
     pub gid: u32,
     pub groups: Vec<u32>,
+    /// Its kernel checked the call already: a session mounted for a VM
+    /// over virtio-fs, whose guest checks permissions with groups the
+    /// request doesn't carry (04-decisions.md D490). Set by the server
+    /// from the session, never sent: nothing is refused for permissions,
+    /// and the ids still own what it makes.
+    pub checked: bool,
 }
 
 impl Creds {
@@ -27,11 +33,18 @@ impl Creds {
             uid,
             gid,
             groups: Vec::new(),
+            checked: false,
         }
     }
 
     pub fn is_root(&self) -> bool {
         self.uid == 0
+    }
+
+    /// Whether it may do what only root may: root, or a call its kernel
+    /// checked (D490).
+    pub fn privileged(&self) -> bool {
+        self.uid == 0 || self.checked
     }
 
     pub fn in_group(&self, gid: u32) -> bool {
@@ -47,6 +60,9 @@ impl Creds {
 /// Root reads and writes anything, and executes anything with an execute
 /// bit set, or any directory.
 pub fn allowed(c: &Creds, a: &Attr, want: u16) -> bool {
+    if c.checked {
+        return true;
+    }
     if c.is_root() {
         return want & X == 0 || a.kind == Kind::Dir || a.perm & 0o111 != 0;
     }
@@ -70,7 +86,7 @@ pub fn check(c: &Creds, a: &Attr, want: u16) -> Result<(), Errno> {
 /// Whether `c` may remove or rename `victim` out of `dir`: a sticky
 /// directory lets only the owners of the entry or the directory do it.
 pub fn may_remove(c: &Creds, dir: &Attr, victim: &Attr) -> Result<(), Errno> {
-    if dir.perm & S_ISVTX == 0 || c.is_root() || c.owns(dir) || c.owns(victim) {
+    if dir.perm & S_ISVTX == 0 || c.privileged() || c.owns(dir) || c.owns(victim) {
         return Ok(());
     }
     Err(Errno::Perm)
@@ -93,6 +109,7 @@ mod tests {
             uid: 11,
             gid: 99,
             groups: vec![20],
+            checked: false,
         };
         let other = Creds::user(12, 30);
         assert!(allowed(&owner, &f, R | W));
@@ -108,6 +125,21 @@ mod tests {
         assert!(allowed(&Creds::root(), &file(0o001, 10, 20), X));
         let d = Attr::new(Kind::Dir, 0o000, 10, 20, Time::default());
         assert!(allowed(&Creds::root(), &d, R | W | X));
+    }
+
+    /// D490: a call a VM's kernel checked is refused nothing, yet its
+    /// ids are still its own, not root's.
+    #[test]
+    fn calls_a_guest_checked_pass() {
+        let guest = Creds {
+            checked: true,
+            ..Creds::user(2001, 2001)
+        };
+        assert!(allowed(&guest, &file(0o000, 10, 3000), R | W | X));
+        assert!(guest.privileged() && !guest.is_root() && !guest.owns(&file(0, 10, 0)));
+        let tmp = Attr::new(Kind::Dir, 0o1777, 0, 0, Time::default());
+        assert!(may_remove(&guest, &tmp, &file(0o644, 10, 10)).is_ok());
+        assert!(!Creds::user(2001, 2001).privileged());
     }
 
     #[test]

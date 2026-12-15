@@ -1,0 +1,168 @@
+//! Filesystems served to VMs over virtio-fs by `hyperstor-vhost` (H2e;
+//! 29-hsfs.md §32.4; 04-decisions.md D487–D489), with the test playing the
+//! hypervisor (`hyperstor_test::virtiofs`). No VM or root needed.
+
+use hyperstor_fuse::abi::op;
+use hyperstor_test::vhost::Service;
+use hyperstor_test::virtiofs::{FsGuest, with_filesystem};
+use hyperstor_test::*;
+use serde_json::json;
+use std::path::PathBuf;
+
+const ROOT: u64 = 1;
+const O_RDWR: u32 = 2;
+const EBADF: i32 = 9;
+const EROFS: i32 = 30;
+
+fn fs_attach(svc: &Service, fs: &str, name: &str, readonly: bool) -> serde_json::Value {
+    svc.ctl(json!({"id": 1, "op": "fs_attach", "args": {
+        "filesystem": fs, "name": name, "readonly": readonly}}))
+}
+
+fn socket(r: &serde_json::Value) -> PathBuf {
+    PathBuf::from(r["ok"]["socket"].as_str().unwrap_or_else(|| panic!("{r}")))
+}
+
+/// D487, D489: a filesystem attached for a VM through the control socket
+/// and served on its own socket: `INIT`, names, files written and read,
+/// directories; root and a user as the guest's callers, the user refused
+/// in root's directory. A second attach under another name is another
+/// mount of the same filesystem, read-only. `list` shows both; a detach is
+/// refused while a hypervisor is connected, unless forced.
+#[test]
+fn a_filesystem_is_served_over_virtio_fs() {
+    let (c, _server, fs) = with_filesystem("virtiofs");
+    let svc = Service::start(&c, "vfs", &[]);
+    let hello = svc.ctl(json!({"id": 1, "op": "hello"}));
+    assert_eq!(hello["ok"]["protocol"], 5, "{hello}");
+    assert!(hello["ok"]["features"].to_string().contains("virtio_fs"));
+    let r = fs_attach(&svc, &fs, "vm1-home", false);
+    let sock = socket(&r);
+    assert_eq!(r["ok"]["tag"], "vm1-home");
+    assert!(sock.ends_with("fs-vm1-home.sock"), "{}", sock.display());
+    // A retry answers the same; the name for another filesystem is refused.
+    assert_eq!(socket(&fs_attach(&svc, &fs, "vm1-home", false)), sock);
+    let other = "0".repeat(31) + "1";
+    let r = fs_attach(&svc, &other, "vm1-home", false);
+    assert_eq!(r["error"]["code"], "invalid", "{r}");
+    // A filesystem that isn't there.
+    let r = fs_attach(&svc, &other, "vm9", false);
+    assert_eq!(r["error"]["code"], "not_found", "{r}");
+
+    let mut g = FsGuest::connect(&sock);
+    let init = g.init();
+    assert_eq!(init.max_write, 1 << 20);
+    assert_eq!(g.getattr(ROOT).unwrap().mode & 0o170000, 0o040000);
+    let dir = g.mkdir(ROOT, "data").unwrap();
+    let (ino, fh) = g.create(dir, "notes", O_RDWR).unwrap();
+    let body: Vec<u8> = (0..3_000_000u32)
+        .map(|i| (i * 7 + i / 4096) as u8)
+        .collect();
+    for (k, part) in body.chunks(1 << 20).enumerate() {
+        g.write(ino, fh, (k << 20) as u64, part).unwrap();
+    }
+    g.on_handle(op::FLUSH, ino, fh).unwrap();
+    g.on_handle(op::RELEASE, ino, fh).unwrap();
+    let (found, attr) = g.lookup(dir, "notes").unwrap();
+    assert_eq!((found, attr.size), (ino, body.len() as u64));
+    let fh = g.open(ino, 0, false).unwrap();
+    let mut back = Vec::new();
+    while back.len() < body.len() {
+        back.extend(g.read(ino, fh, back.len() as u64, 1 << 20).unwrap());
+    }
+    assert!(back == body, "the file reads back");
+    g.on_handle(op::RELEASE, ino, fh).unwrap();
+    let dh = g.open(dir, 0, true).unwrap();
+    assert_eq!(g.readdir(dir, dh, 0).unwrap(), [".", "..", "notes"]);
+    g.on_handle(op::RELEASEDIR, dir, dh).unwrap();
+    g.forget(ino);
+    // The guest's users are as they are (D489), and its kernel checked
+    // the call (D490): the server lets one not root create in root's
+    // directory, and the file is theirs.
+    g.who = (1000, 1000);
+    let (mine, mfh) = g.create(dir, "mine", O_RDWR).unwrap();
+    let attr = g.getattr(mine).unwrap();
+    assert_eq!((attr.uid, attr.gid), (1000, 1000));
+    g.on_handle(op::RELEASE, mine, mfh).unwrap();
+    g.who = (0, 0);
+
+    // Another VM's mount of the same filesystem, read-only.
+    let ro = socket(&fs_attach(&svc, &fs, "vm2-home", true));
+    let mut g2 = FsGuest::connect(&ro);
+    g2.init();
+    let (ino2, _) = g2.lookup(ROOT, "data").unwrap();
+    let (n2, _) = g2.lookup(ino2, "notes").unwrap();
+    assert_eq!(n2, ino);
+    assert_eq!(g2.create(ino2, "more", O_RDWR).unwrap_err(), EROFS);
+    let listed = svc.ctl(json!({"id": 1, "op": "list"}));
+    let fss = listed["ok"]["filesystems"].as_array().unwrap();
+    assert_eq!(fss.len(), 2, "{listed}");
+    assert_eq!(fss[0]["name"], "vm1-home");
+    assert_eq!(fss[0]["filesystem"], fs.as_str());
+    assert_eq!(
+        (fss[0]["connected"].as_bool(), fss[1]["readonly"].as_bool()),
+        (Some(true), Some(true))
+    );
+    // Connected: refused unless forced (D256).
+    let r = svc.ctl(json!({"id": 1, "op": "fs_detach", "args": {"name": "vm2-home"}}));
+    assert_eq!(r["error"]["code"], "busy", "{r}");
+    let r =
+        svc.ctl(json!({"id": 1, "op": "fs_detach", "args": {"name": "vm2-home", "force": true}}));
+    assert!(r.get("ok").is_some(), "{r}");
+    assert!(!ro.exists());
+    drop(g2);
+    drop(g);
+    let r = svc.ctl(json!({"id": 1, "op": "fs_detach", "args": {"name": "vm1-home"}}));
+    assert!(r.get("ok").is_some(), "{r}");
+    let listed = svc.ctl(json!({"id": 1, "op": "list"}));
+    assert_eq!(listed["ok"]["filesystems"], json!([]), "{listed}");
+    let state = std::fs::read_to_string(svc.dir.join("state.json")).unwrap();
+    assert!(!state.contains("vm1-home"), "{state}");
+    svc.stop();
+}
+
+/// D488: a restart while a guest holds files open. The service commits
+/// what was written before it stops, mounts the filesystem again under the
+/// same socket, and the guest's open handles go on working on the new
+/// process: written to, read, flushed and closed. A handle of the new
+/// process's own that it never gave stays unknown.
+#[test]
+fn a_restart_keeps_a_guests_open_files() {
+    let (c, _server, fs) = with_filesystem("virtiofs-restart");
+    let mut svc = Service::start(&c, "vfs-r", &[]);
+    let sock = socket(&fs_attach(&svc, &fs, "vm1", false));
+    let mut g = FsGuest::connect(&sock);
+    g.init();
+    let (ino, fh) = g.create(ROOT, "log", O_RDWR).unwrap();
+    g.write(ino, fh, 0, b"before the restart\n").unwrap();
+    let dh = g.open(ROOT, 0, true).unwrap();
+    // Not flushed: the stop commits it.
+    svc.restart();
+    let state = std::fs::read_to_string(svc.dir.join("state.json")).unwrap();
+    assert!(
+        state.contains("\"vm1\"") && state.contains("\"epoch\":2"),
+        "{state}"
+    );
+    wait_for("the mount again", 30, || {
+        let l = svc.ctl(json!({"id": 1, "op": "list"}));
+        (l["ok"]["filesystems"][0]["mounting"] == false).then_some(())
+    });
+    drop(g);
+    let mut g = FsGuest::connect(&sock);
+    assert_eq!(g.getattr(ino).unwrap().size, 19, "committed at the stop");
+    g.write(ino, fh, 19, b"after it\n").unwrap();
+    assert_eq!(
+        g.read(ino, fh, 0, 4096).unwrap(),
+        b"before the restart\nafter it\n"
+    );
+    assert_eq!(g.readdir(ROOT, dh, 0).unwrap(), [".", "..", "log"]);
+    g.on_handle(op::FLUSH, ino, fh).unwrap();
+    g.on_handle(op::RELEASE, ino, fh).unwrap();
+    g.on_handle(op::RELEASEDIR, ROOT, dh).unwrap();
+    let mine = (2u64 << 48) | 12345;
+    assert_eq!(g.read(ino, mine, 0, 1).unwrap_err(), EBADF);
+    let l = svc.ctl(json!({"id": 1, "op": "list"}));
+    assert_eq!(l["ok"]["filesystems"][0]["opens"], 0, "{l}");
+    drop(g);
+    svc.stop();
+}

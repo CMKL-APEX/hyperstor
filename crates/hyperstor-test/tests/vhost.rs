@@ -32,7 +32,7 @@ fn a_volume_is_served_over_vhost_user_blk() {
     );
     let svc = Service::start(&c, "vhost-a", &[]);
     let hello = svc.ctl(serde_json::json!({"id": 9, "op": "hello"}));
-    assert_eq!(hello["ok"]["protocol"], 4);
+    assert_eq!(hello["ok"]["protocol"], 5);
     // Without a certificate it says so; with one, whose (glidex #665).
     assert!(
         hello["ok"].get("identity").is_some_and(|i| i.is_null()),
@@ -1312,10 +1312,10 @@ fn a_disk_is_handed_to_a_migrations_target() {
         s.ctl(serde_json::json!({"id": 9, "op": op, "args": args}))
     };
     let hello = ctl(&src, "hello", serde_json::json!({}));
-    assert_eq!(hello["ok"]["protocol"], 4, "{hello}");
+    assert_eq!(hello["ok"]["protocol"], 5, "{hello}");
     assert_eq!(
         hello["ok"]["features"],
-        serde_json::json!(["live_migration", "standby_hold"]),
+        serde_json::json!(["live_migration", "standby_hold", "virtio_fs"]),
         "{hello}"
     );
     let attached = ctl(

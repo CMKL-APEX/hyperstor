@@ -12,6 +12,8 @@ path = "src/main.rs"
 
 [dependencies]
 hyperstor-client = { path = "../hyperstor-client" }
+hyperstor-fsmeta = { path = "../hyperstor-fsmeta" }
+hyperstor-fuse = { path = "../hyperstor-fuse" }
 hyperstor-proto = { path = "../hyperstor-proto" }
 hyperstor-reactor = { path = "../hyperstor-reactor" }
 libc.workspace = true

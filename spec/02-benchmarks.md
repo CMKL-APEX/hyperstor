@@ -4053,7 +4053,7 @@ QD1 1,194/1,204/1,198 and 1,451/1,460/1,469; layered QD4
 5. Not measured: NVMe devices, three copies, reads answered by another
    copy after a timeout, memory.
 
-## 2026-12-15: Fingerprint and compression costs per 4 KiB, for dedup (34-dedup.md §37.7, I578)
+## 2026-12-15: Fingerprint and compression costs per 4 KiB, for dedup (34-dedup.md §37.7, I580)
 
 - **Host:** prism2, AMD EPYC 7742 (Zen 2, SHA-NI), one core, while
   other sessions' builds ran (load average about 4 of 256 CPUs).

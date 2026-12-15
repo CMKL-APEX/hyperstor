@@ -17,6 +17,11 @@
 //! requests use show where its memory is ([`Watch`]): its rings stop
 //! taking requests, those in flight finish, and it moves.
 //!
+//! A connection serves a disk or, for virtio-fs (H2e, [`crate::vfs`]), a
+//! filesystem's mount ([`Dev`]): the rings, memory, in-flight buffer and
+//! placement are the same; what a request does, the features and the
+//! configuration are the device's.
+//!
 //! For a live migration (D349), the frontend gives a dirty-page log
 //! ([`dirty`]) and turns `VHOST_F_LOG_ALL` on: every guest page a request
 //! writes and the used ring's pages are marked. A ring stopped by
@@ -88,6 +93,24 @@ pub struct Disk {
     /// What its held requests wait on, while any are held (#419): for
     /// `ctl list`, so a hold is seen without reading the log.
     pub hold_now: RefCell<Option<Hold>>,
+}
+
+/// What a connection's rings serve: a disk, or a filesystem's mount
+/// (virtio-fs, H2e).
+#[derive(Clone)]
+pub enum Dev {
+    Disk(Rc<Disk>),
+    Fs(Rc<crate::vfs::FsDev>),
+}
+
+impl Dev {
+    /// Its rings are polled while busy (D293); a filesystem's never.
+    fn poll(&self) -> bool {
+        match self {
+            Dev::Disk(d) => d.poll,
+            Dev::Fs(_) => false,
+        }
+    }
 }
 
 /// What a disk's held requests wait on (#419).
@@ -388,10 +411,13 @@ struct Vring {
     log_used: Option<u64>,
 }
 
-struct State {
+pub(crate) struct State {
     /// The disk's volume, which each reactor's [`Disk`] for it is found
-    /// by ([`local_disk`]).
+    /// by ([`local_disk`]); 0 for a filesystem's mount.
     volume: u128,
+    /// The filesystem's mount it serves, by its name (virtio-fs, H2e;
+    /// [`crate::vfs::local_fs`]); None for a disk.
+    fs: Option<String>,
     /// The volume's size as the connection began, for the guest's
     /// configuration.
     size: u64,
@@ -478,9 +504,9 @@ impl Watch {
 
 /// A connection's state, which moves with it to its disk's reactor; only
 /// one reactor uses it at a time.
-type Shared = Arc<Mutex<State>>;
+pub(crate) type Shared = Arc<Mutex<State>>;
 
-fn lock(s: &Shared) -> MutexGuard<'_, State> {
+pub(crate) fn lock(s: &Shared) -> MutexGuard<'_, State> {
     s.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -507,7 +533,7 @@ pub fn drop_disk(volume: u128) -> Option<Rc<Disk>> {
 }
 
 impl State {
-    fn new(volume: u128, size: u64, queues: u16) -> Self {
+    fn new(volume: u128, fs: Option<String>, size: u64, queues: u16) -> Self {
         let vrings = (0..queues)
             .map(|_| Vring {
                 queue: Queue::new(QUEUE_MAX).expect("a valid queue size"),
@@ -527,6 +553,7 @@ impl State {
             .collect();
         Self {
             volume,
+            fs,
             size,
             acked: 0,
             protocol: VhostUserProtocolFeatures::empty(),
@@ -541,6 +568,27 @@ impl State {
             watch: None,
             budget: Budget::new(crate::budget::CONNECTION_BYTES),
             log: None,
+        }
+    }
+
+    /// Bytes its requests may hold in buffers at once (I375).
+    pub(crate) fn budget(&self) -> &Budget {
+        &self.budget
+    }
+
+    /// What the connection serves, for the log.
+    fn what(&self) -> String {
+        match &self.fs {
+            Some(name) => format!("filesystem mount {name}"),
+            None => format!("volume {:032x}", self.volume),
+        }
+    }
+
+    /// The device its rings serve on this reactor, if it holds it.
+    fn dev(&self) -> Option<Dev> {
+        match &self.fs {
+            Some(name) => crate::vfs::local_fs(name).map(Dev::Fs),
+            None => local_disk(self.volume).map(Dev::Disk),
         }
     }
 
@@ -660,7 +708,7 @@ fn start(shared: &Shared, index: usize) {
             again = r.heads;
         }
     }
-    let volume = s.volume;
+    let what = s.what();
     let v = &mut s.vrings[index];
     if v.broken {
         return;
@@ -671,10 +719,10 @@ fn start(shared: &Shared, index: usize) {
         // more, forever (I497).
         v.broken = true;
         drop(s);
-        report_out_of_step(volume, index, avail, next);
+        report_out_of_step(&what, index, avail, next);
         return;
     }
-    let Some(disk) = local_disk(s.volume) else {
+    let Some(dev) = s.dev() else {
         return;
     };
     // Each completes, answered or given back empty.
@@ -690,7 +738,7 @@ fn start(shared: &Shared, index: usize) {
             Some(segs) => {
                 hyperstor_reactor::spawn(serve(
                     shared.clone(),
-                    disk.clone(),
+                    dev.clone(),
                     index,
                     generation,
                     mem.clone(),
@@ -703,7 +751,7 @@ fn start(shared: &Shared, index: usize) {
             None => complete(shared, index, generation, &mem, head, 0),
         }
     }
-    hyperstor_reactor::spawn(run(shared.clone(), disk, index, generation));
+    hyperstor_reactor::spawn(run(shared.clone(), dev, index, generation));
 }
 
 /// The readable and writable parts of the chain at `head` of the
@@ -757,13 +805,14 @@ fn chain_segments(
 }
 
 /// Serves ring `index` until it stops.
-async fn run(shared: Shared, disk: Rc<Disk>, index: usize, generation: u64) {
-    let _polling = disk.poll.then(Polling::new);
+async fn run(shared: Shared, dev: Dev, index: usize, generation: u64) {
+    let poll = dev.poll();
+    let _polling = poll.then(Polling::new);
     let window = poll_window();
     let mut last = Instant::now();
     // Chains made available before the first kick are served at once.
     loop {
-        let took = match drain(&shared, &disk, index, generation) {
+        let took = match drain(&shared, &dev, index, generation) {
             Drained::Stopped => return,
             Drained::Done(took) => took,
             Drained::More => {
@@ -773,7 +822,7 @@ async fn run(shared: Shared, disk: Rc<Disk>, index: usize, generation: u64) {
         };
         // D293: a polled ring looks again, its guest not notifying, while
         // requests are running and for a window after the last one.
-        if disk.poll {
+        if poll {
             if took || lock(&shared).running > 0 {
                 last = Instant::now();
             }
@@ -878,9 +927,9 @@ fn out_of_step(q: &Queue, mem: &GuestMemoryMmap) -> Option<(u16, u16)> {
     (avail.wrapping_sub(next) > q.size()).then_some((avail, next))
 }
 
-fn report_out_of_step(volume: u128, index: usize, avail: u16, next: u16) {
+fn report_out_of_step(what: &str, index: usize, avail: u16, next: u16) {
     eprintln!(
-        "hyperstor-vhost: volume {volume:032x}: ring {index} is out of step (available index \
+        "hyperstor-vhost: {what}: ring {index} is out of step (available index \
          {avail}, next to take {next}); it is stopped until the VM's front end sets it up \
          again (restart the VM)"
     );
@@ -900,7 +949,8 @@ enum Drained {
 /// Takes every available chain and starts a task for each (D293: a polled
 /// ring's guest is left not notifying). A ring whose available index is
 /// out of step is stopped (I497).
-fn drain(shared: &Shared, disk: &Rc<Disk>, index: usize, generation: u64) -> Drained {
+fn drain(shared: &Shared, dev: &Dev, index: usize, generation: u64) -> Drained {
+    let poll = dev.poll();
     let mut took = false;
     let mut rounds = 0;
     loop {
@@ -920,7 +970,7 @@ fn drain(shared: &Shared, disk: &Rc<Disk>, index: usize, generation: u64) -> Dra
         if v.generation != generation || v.stopping || v.broken {
             return Drained::Stopped;
         }
-        if event_idx || disk.poll {
+        if event_idx || poll {
             let _ = v.queue.disable_notification(&*mem);
         }
         let mut chains = Vec::new();
@@ -935,14 +985,14 @@ fn drain(shared: &Shared, disk: &Rc<Disk>, index: usize, generation: u64) -> Dra
             && let Some((avail, next)) = out_of_step(&v.queue, &mem)
         {
             v.broken = true;
-            let volume = s.volume;
+            let what = s.what();
             drop(s);
-            report_out_of_step(volume, index, avail, next);
+            report_out_of_step(&what, index, avail, next);
             return Drained::Stopped;
         }
         // With EVENT_IDX, chains added while notifications were off are
         // seen here: go round again.
-        let more = event_idx && !disk.poll && v.queue.enable_notification(&*mem).unwrap_or(false);
+        let more = event_idx && !poll && v.queue.enable_notification(&*mem).unwrap_or(false);
         let taken: Vec<(u16, Segments)> = chains
             .iter()
             .map(|c| (c.head_index(), Segments::of(c)))
@@ -951,7 +1001,7 @@ fn drain(shared: &Shared, disk: &Rc<Disk>, index: usize, generation: u64) -> Dra
         s.vrings[index].taken += taken.len();
         // Notifications turned off and on write the used ring's
         // `avail_event`.
-        if event_idx || disk.poll {
+        if event_idx || poll {
             s.log_used(index);
         }
         took |= !taken.is_empty();
@@ -964,7 +1014,7 @@ fn drain(shared: &Shared, disk: &Rc<Disk>, index: usize, generation: u64) -> Dra
         for (head, segs) in taken {
             hyperstor_reactor::spawn(serve(
                 shared.clone(),
-                disk.clone(),
+                dev.clone(),
                 index,
                 generation,
                 mem.clone(),
@@ -982,9 +1032,9 @@ fn drain(shared: &Shared, disk: &Rc<Disk>, index: usize, generation: u64) -> Dra
 }
 
 /// A chain's readable and writable parts, as (guest address, length).
-struct Segments {
-    readable: Vec<(GuestAddress, u32)>,
-    writable: Vec<(GuestAddress, u32)>,
+pub(crate) struct Segments {
+    pub(crate) readable: Vec<(GuestAddress, u32)>,
+    pub(crate) writable: Vec<(GuestAddress, u32)>,
 }
 
 impl Segments {
@@ -1003,13 +1053,13 @@ impl Segments {
         s
     }
 
-    fn total(segs: &[(GuestAddress, u32)]) -> u64 {
+    pub(crate) fn total(segs: &[(GuestAddress, u32)]) -> u64 {
         segs.iter().map(|s| s.1 as u64).sum()
     }
 }
 
 /// Reads `len` bytes from `at` into the stream of `segs`.
-fn read_stream(
+pub(crate) fn read_stream(
     mem: &GuestMemoryMmap,
     segs: &[(GuestAddress, u32)],
     mut at: u64,
@@ -1037,7 +1087,7 @@ fn read_stream(
 
 /// Writes `data` at `at` of the stream of `segs`, marking the pages
 /// written in the connection's dirty-page log while it has one on (D349).
-fn write_stream(
+pub(crate) fn write_stream(
     shared: &Shared,
     mem: &GuestMemoryMmap,
     segs: &[(GuestAddress, u32)],
@@ -1073,7 +1123,7 @@ fn write_stream(
 /// Does one request (the chain at `head`) and completes it.
 async fn serve(
     shared: Shared,
-    disk: Rc<Disk>,
+    dev: Dev,
     index: usize,
     generation: u64,
     mem: Mem,
@@ -1081,6 +1131,13 @@ async fn serve(
     segs: Segments,
 ) {
     let mem = &*mem;
+    let disk = match dev {
+        Dev::Disk(d) => d,
+        Dev::Fs(fs) => {
+            let used = crate::vfs::serve(&shared, &fs, mem, &segs).await;
+            return complete(&shared, index, generation, mem, head, used);
+        }
+    };
     let readable_len = Segments::total(&segs.readable);
     let writable_len = Segments::total(&segs.writable);
     let size = disk.volume.volume().size;
@@ -1250,7 +1307,7 @@ async fn zero_ranges(
 /// Puts the chain on the used ring, and signals the guest if it wants to
 /// know. A chain of a ring that has stopped since is dropped: the
 /// frontend has taken the ring back.
-fn complete(
+pub(crate) fn complete(
     shared: &Shared,
     index: usize,
     generation: u64,
@@ -1317,7 +1374,11 @@ impl VhostUserBackendReqHandlerMut for Handler {
     }
 
     fn get_features(&mut self) -> VResult<u64> {
-        Ok(blk::features()
+        let device = match self.shared().fs {
+            Some(_) => crate::vfs::features(),
+            None => blk::features(),
+        };
+        Ok(device
             | VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits()
             | VhostUserVirtioFeatures::LOG_ALL.bits())
     }
@@ -1348,14 +1409,16 @@ impl VhostUserBackendReqHandlerMut for Handler {
         let mem = GuestMemoryMmap::from_regions(regions).map_err(|_| VError::InvalidParam)?;
         let mut s = self.shared();
         // The first table places the connection (D292): by the policy of
-        // the guest's largest region, as this process maps it (G59).
+        // the guest's largest region, as this process maps it (G59). A
+        // filesystem's mount stays where it was placed: its opens are its
+        // reactor's.
         if !s.placed {
             let largest = mem.iter().max_by_key(|r| r.len());
             let policy = largest
                 .and_then(|r| crate::numa::policy_at(r.as_ptr() as usize).ok())
                 .unwrap_or(crate::numa::Policy::Any);
             // Not bound to one node: placed again by its pages.
-            if policy.node().is_none() {
+            if policy.node().is_none() && s.fs.is_none() {
                 s.watch = Some(Watch {
                     node: None,
                     pages: Default::default(),
@@ -1491,7 +1554,10 @@ impl VhostUserBackendReqHandlerMut for Handler {
         _flags: VhostUserConfigFlags,
     ) -> VResult<Vec<u8>> {
         let s = self.shared();
-        let c = blk::config(s.size, s.vrings.len() as u16);
+        let c = match &s.fs {
+            Some(name) => crate::vfs::config(name, s.vrings.len() as u16),
+            None => blk::config(s.size, s.vrings.len() as u16),
+        };
         let (o, n) = (offset as usize, size as usize);
         if o.checked_add(n).is_none_or(|e| e > c.len()) {
             return Err(VError::InvalidParam);
@@ -1632,7 +1698,24 @@ pub struct Moving {
 /// `queues` queues) until it disconnects, the protocol fails, or its
 /// memory table comes and it is to be placed.
 pub async fn serve_connection(volume: u128, size: u64, queues: u16, stream: UnixStream) -> Ended {
-    let shared: Shared = Arc::new(Mutex::new(State::new(volume, size, queues)));
+    serve_device(volume, None, size, queues, stream).await
+}
+
+/// Serves one frontend connected to filesystem mount `name`'s socket
+/// (virtio-fs, H2e), with `queues` queues: the high-priority one, then
+/// the requests'.
+pub async fn serve_fs_connection(name: String, queues: u16, stream: UnixStream) -> Ended {
+    serve_device(0, Some(name), 0, queues, stream).await
+}
+
+async fn serve_device(
+    volume: u128,
+    fs: Option<String>,
+    size: u64,
+    queues: u16,
+    stream: UnixStream,
+) -> Ended {
+    let shared: Shared = Arc::new(Mutex::new(State::new(volume, fs, size, queues)));
     let handler = Arc::new(Mutex::new(Handler(shared.clone())));
     let req = BackendReqHandler::from_stream(stream, handler);
     run_connection(Moving { req, shared }).await
@@ -1763,8 +1846,8 @@ async fn finish_taken(shared: &Shared, index: usize) {
     while lock(shared).vrings[index].taken > 0 {
         if t.elapsed() > STOP_WAIT {
             eprintln!(
-                "hyperstor-vhost: volume {:032x}: ring {index} stopped with {} requests in flight after {} s",
-                lock(shared).volume,
+                "hyperstor-vhost: {}: ring {index} stopped with {} requests in flight after {} s",
+                lock(shared).what(),
                 lock(shared).vrings[index].taken,
                 STOP_WAIT.as_secs()
             );

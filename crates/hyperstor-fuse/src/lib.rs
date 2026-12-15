@@ -5,12 +5,14 @@
 //! requests from a mount of the metadata servers and storage nodes
 //! ([`hyperstor_fsmeta::client::Mount`]); [`session`] serves a mounted
 //! connection over FUSE over io_uring on the reactor, through [`sys`], the
-//! kernel's interfaces. `mount.fuse.hsfs` is the binary. The request handling is the
-//! same for virtio-fs (H2e, F8), which speaks the same protocol.
+//! kernel's interfaces. `mount.fuse.hsfs` is the binary. [`virtio`]
+//! serves the same requests as virtio-fs carries them, for
+//! `hyperstor-vhost` (H2e, F8).
 
 pub mod abi;
 pub mod fs;
 pub mod session;
 pub mod sys;
+pub mod virtio;
 
 pub use fs::{FuseFs, Options, Reply};

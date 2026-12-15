@@ -3,9 +3,10 @@
 Part of the hyperstor design. Section numbers are global across the
 design documents (see [README.md](README.md)).
 
-**Status: proposed, for the owner's review; nothing decided. The
-measuring tool (`hsctl dedup-estimate`, §37.6, I578) is built; the
-pilot's numbers are pending (§37.7).**
+**Status: proposed, for the owner's review. A (zeros) is decided and
+built (#646). The measuring tool (`hsctl dedup-estimate`, §37.6,
+I580) is built; the pilot's numbers are pending (§37.7), measured with
+the owner's go on 2026-12-15. Cross-tenant scope (§37.9) is open.**
 It looks at where duplicate data comes from on a hyperstor cluster,
 what already avoids storing it twice, four ways to go further, what each
 would cost, and how to measure the gain before building any of them.
@@ -31,7 +32,7 @@ would cost, and how to measure the gain before building any of them.
 | Clones (D21, D415) | A clone reads its parent's blocks through the parent's branch, in the same PG. A glidex VM disk is a clone of its image's snapshot, so every VM made from one image shares the image's blocks. | None at write; reads walk the chain. |
 | Snapshots (D10) | A snapshot keeps only the versions written after it. | None. |
 | Holes | Unwritten blocks take no space. | None. |
-| Zero ranges (D357, D358) | Write-zeroes and discard record a range that reads as zeros, without a block (the tree's zeros entry, #299). | None. |
+| Zero ranges (D357, D358) | Write-zeroes and discard drop the head's blocks, which then read as zeros; a block a snapshot or a clone's parent holds gets zeros written. The on-device index has a zeros entry (#299), not yet used by writes. | None. |
 
 What none of them do:
 - **Find zeros a client writes as data.** A guest that writes zeros
@@ -85,17 +86,22 @@ The other facts a design has to fit:
 #### A. Zero detection at the primary
 
 The primary already checks each block's CRC. A block whose CRC is the
-zero block's (the engine's `zero_block_crc()`) is compared with zeros and, if it is
-zeros, written as a zeros entry instead of a block, as D357 does for
-write-zeroes.
+zero block's is compared with zeros and, if it is zeros and no other
+version or branch of the chunk holds it, dropped from the head version
+instead of written, as D357 drops a write-zeroes' (decided; built in
+#646). A block of zeros a snapshot or a clone's parent holds is written,
+so it reads as zeros and not as theirs; with #299's zeros entry in the
+engine, it can take no space either.
 
-- **Saves:** the ZERO column of §37.6.
+- **Saves:** the ZERO column of §37.6, less the zeros written over
+  blocks snapshots or parents hold.
 - **Write path:** a CRC compare per block, and a 4 KiB compare only for
-  blocks whose CRC matches: under 0.1 µs a block (§37.7).
-- **Format:** none; the zeros entry exists (#299).
-- **Reads:** faster; a zeros entry needs no device read.
-- **Risk:** low. D358 (discard shows older data) does not apply: a
-  zeros entry reads as zeros, as the written block would.
+  blocks whose CRC matches: under 0.1 µs a block (§37.7). Decided in
+  the write path on the chunk as committed, with no lock on the chunk.
+- **Format:** none.
+- **Reads:** faster; a dropped block needs no device read.
+- **Risk:** low. D358 (discard shows older data) does not apply: only
+  blocks nothing else holds are dropped, and they read as zeros.
 
 #### B. Copies by reference
 
@@ -253,8 +259,8 @@ rests on them:
 
 ### 37.8 Recommendation
 
-1. **Build A now.** It is small, changes no format, and its gain is
-   known from the tool before it is merged.
+1. **Build A now** (done: #646). It is small, changes no
+   format, and its gain is known from the tool.
 2. **Run the tool on the pilot** and record the numbers in §37.7 and in
    02-benchmarks.md.
 3. **Decide D against E on those numbers**, not before. VM disks cloned
@@ -270,6 +276,7 @@ rests on them:
 1. Is dedup across tenants ever wanted (one operator's own tenants, a
    realm), given the side channel? Proposed: no; a tenant at most.
 2. Should A (zeros) be built now, before the pilot's numbers?
-   Proposed: yes.
+   Answered: yes (2026-12-15, #646).
 3. The pilot measurement reads every volume once, at up to 100 MiB/s,
-   with an administrator's identity. Proposed: run it once now.
+   with an administrator's identity. Answered: run it once now
+   (2026-12-15; run at 50 MiB/s).

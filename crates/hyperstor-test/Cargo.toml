@@ -8,6 +8,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# FUSE messages, for virtio-fs requests to hyperstor-vhost.
+hyperstor-fuse = { path = "../hyperstor-fuse" }
 hyperstor-pki = { path = "../hyperstor-pki" }
 # The cluster API, for calls no command makes (GetClusterKey's refusal).
 hyperstor-api = { path = "../hyperstor-api", features = ["client"] }
