@@ -1,4 +1,4 @@
-//! Advisory locks (00-filesystem.md F7; 04-decisions.md D493–D496): POSIX
+//! Advisory locks (00-filesystem.md F7; 04-decisions.md D498–D501): POSIX
 //! byte-range locks (`fcntl`) and whole-file `flock` locks, held by an
 //! owner in a session. One inode's locks are one value, read and written
 //! by each lock call in a transaction, so two calls on a file are

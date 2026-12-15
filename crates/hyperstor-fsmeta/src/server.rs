@@ -314,7 +314,7 @@ impl Local {
             .borrow()
             .get(&(fs_id, sid))
             // Another client's, cached before a resume moved it here
-            // (D494): read again.
+            // (D499): read again.
             .filter(|s| s.expires_ms >= now && s.client == who.instance)
             .cloned();
         let seen = match cached {
@@ -369,7 +369,7 @@ impl Local {
         s.keys().seal(&cap).unwrap_or_default()
     }
 
-    /// Resumes session `id` for `who` (D494): a session of the same host,
+    /// Resumes session `id` for `who` (D499): a session of the same host,
     /// mounted the same way and not ended, whose client is blocklisted
     /// first, so the process that held it can't write after its locks
     /// pass on. `ESTALE` otherwise: the caller mounts anew.

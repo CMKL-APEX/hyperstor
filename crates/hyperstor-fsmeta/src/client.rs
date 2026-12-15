@@ -188,7 +188,7 @@ impl Mount {
     ///
     /// With `resume` a session this host mounted before, by an earlier
     /// process: it resumes it, its locks and opens kept, or is refused
-    /// (`ESTALE`) once it ended (D494).
+    /// (`ESTALE`) once it ended (D499).
     pub async fn mount_with(
         client: Rc<Client>,
         fs: u128,

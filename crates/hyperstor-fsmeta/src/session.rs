@@ -190,7 +190,7 @@ impl<'s> Fs<'s> {
     }
 
     /// Moves session `id` from client `from` to client `to`, live for
-    /// `ttl` from now (D494): a mount resumed by the next process of the
+    /// `ttl` from now (D499): a mount resumed by the next process of the
     /// host that made it, its locks and opens kept. `from` must already
     /// be blocklisted. `ESTALE` once the session ended, or if another
     /// client took it meanwhile.

@@ -17388,7 +17388,7 @@ fn hsfs_virtio_handles_outlive_their_process() {
     .unwrap();
 }
 
-/// F7, D493–D496: advisory locks between two hosts' mounts, as their
+/// F7, D498–D501: advisory locks between two hosts' mounts, as their
 /// kernels ask for them. Byte-range locks conflict across hosts and
 /// `flock` locks apart from them; a test names the holder's range and
 /// type; a blocked `SETLKW` is granted once the holder's close lets go,
@@ -17644,7 +17644,7 @@ fn hsfs_locks_are_held_across_hosts() {
             assert_eq!(ask(&a, op::INTERRUPT, 0, int, &[]).await, Reply::None);
             assert_eq!(waiting.await, Reply::Error(EINTR));
 
-            // A's next process resumes A's session (D494): its locks stay,
+            // A's next process resumes A's session (D499): its locks stay,
             // and the old process's client can't use the session.
             let a_session = a.mount().session();
             let a2 = Mount::mount_with(client(8, "host-a").await, FS, false, false, a_session)

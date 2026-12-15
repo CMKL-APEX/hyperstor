@@ -142,7 +142,7 @@ pub struct FsState {
     /// next takes the one after.
     pub epoch: u16,
     /// Its session at the metadata servers, which the next process
-    /// resumes, its locks and opens kept (D494); 0 for none.
+    /// resumes, its locks and opens kept (D499); 0 for none.
     pub session: u64,
 }
 
@@ -258,7 +258,7 @@ impl State {
                 ),
             };
             let epoch = u16::try_from(num("epoch")?).map_err(|e| format!("epoch: {e}"))?;
-            // Absent in state written before D494.
+            // Absent in state written before D499.
             let session = match &f["session"] {
                 serde_json::Value::Null => 0,
                 v => v
@@ -300,7 +300,7 @@ struct ServedFs {
     owner: Owner,
     /// The number in its file handles (D488).
     epoch: u16,
-    /// Its session (D494), once mounted.
+    /// Its session (D499), once mounted.
     session: Rc<Cell<u64>>,
     /// The reactor its mount is on; it stays there.
     home: usize,
@@ -1722,7 +1722,7 @@ impl Service {
     /// Mounts `filesystem` on reactor `home` as `name`, through that
     /// reactor's client, its file handles numbered `epoch` (D488).
     /// With `resume`, the session an earlier process had: resumed, with
-    /// the guest's locks and opens (D494), or, once it ended, a new one.
+    /// the guest's locks and opens (D499), or, once it ended, a new one.
     /// The session it mounted with.
     async fn mount_fs(
         &self,
@@ -1829,7 +1829,7 @@ impl Service {
                 readonly: f.readonly,
                 owner: f.owner,
                 epoch: f.epoch,
-                // The last process's until this one's mount says (D494),
+                // The last process's until this one's mount says (D499),
                 // so a restart meanwhile still resumes it.
                 session: Rc::new(Cell::new(f.session)),
                 home,

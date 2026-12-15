@@ -167,7 +167,7 @@ fn a_restart_keeps_a_guests_open_files() {
     svc.stop();
 }
 
-/// F7, D493, D494: locks between two VMs' mounts of one filesystem, kept
+/// F7, D498, D499: locks between two VMs' mounts of one filesystem, kept
 /// across a restart of the service, which resumes each mount's session.
 #[test]
 fn locks_hold_between_vms_and_across_a_restart() {
@@ -211,7 +211,7 @@ fn locks_hold_between_vms_and_across_a_restart() {
     });
     drop((g1, g2));
     let (mut g1, mut g2) = (FsGuest::connect(&s1), FsGuest::connect(&s2));
-    // Both kinds kept (D494).
+    // Both kinds kept (D499).
     let r = g2.lock(op::SETLK, ino, f2, 9, abi::F_RDLCK, (10, 20), false);
     assert_eq!(r.unwrap_err(), EAGAIN);
     let r = g2.lock(op::SETLK, ino, f2, 8, abi::F_RDLCK, all, true);

@@ -404,7 +404,7 @@ fn guests_mount_hsfs_over_virtio_fs() {
     // second as soon as it opens the file again.
     has(&b, &nb, "HS b read2 8 one two");
     // G79: A's locks hold B off; B's blocked lock is granted at A's close,
-    // a second after B tried, within the longest wait (D493).
+    // a second after B tried, within the longest wait (D498).
     has(&b, &nb, "HS b flock busy");
     has(&b, &nb, "HS b lockf busy");
     let waited: f64 = b

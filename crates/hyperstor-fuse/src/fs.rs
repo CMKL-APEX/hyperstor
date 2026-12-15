@@ -46,7 +46,7 @@ const ERANGE: i32 = 34;
 const EOPNOTSUPP: i32 = 95;
 const EINTR: i32 = 4;
 /// A blocked lock's first and longest waits before it tries again
-/// (D493): another host's unlock is seen within the longest.
+/// (D498): another host's unlock is seen within the longest.
 const LOCK_WAIT_FIRST: Duration = Duration::from_millis(5);
 const LOCK_WAIT_MOST: Duration = Duration::from_millis(500);
 /// `access`'s `R_OK`.
@@ -123,7 +123,7 @@ impl From<Errno> for Reply {
     }
 }
 
-/// A blocked `SETLKW`, by its request's `unique` (D493): woken by an
+/// A blocked `SETLKW`, by its request's `unique` (D498): woken by an
 /// unlock of its file here, or cancelled by the kernel's `INTERRUPT`.
 struct Waiter {
     ino: u64,
@@ -179,7 +179,7 @@ pub struct FuseFs {
     /// they are kept in `notes`.
     dev: Cell<Option<std::os::fd::RawFd>>,
     notes: RefCell<Vec<Vec<u8>>>,
-    /// Blocked lock requests (D493).
+    /// Blocked lock requests (D498).
     waiters: RefCell<HashMap<u64, Waiter>>,
     /// The `(inode, owner, flock)` this mount's session may hold locks
     /// for (F7): a close or release lets go of them, and others' cost no
@@ -268,7 +268,7 @@ impl FuseFs {
     }
 
     /// Learns the locks its session holds: a mount that resumed an
-    /// earlier process's session (D494), so its closes let go of them.
+    /// earlier process's session (D499), so its closes let go of them.
     pub async fn load_held(&self) -> Result<(), Errno> {
         match self.call(&Creds::root(), Op::HeldLocks).await? {
             Answer::Locks(ls) => {
@@ -333,7 +333,7 @@ impl FuseFs {
 
     /// `SETLK` and `SETLKW`: one call, or (`wait`) calls until no other
     /// owner's lock conflicts, the kernel interrupts it, or the session
-    /// ends (D493).
+    /// ends (D498).
     async fn set_lock(&self, h: &abi::InHeader, l: &abi::LkIn, wait: bool) -> Result<Reply, Errno> {
         let r = self.lock_request(l)?;
         let ino = h.nodeid;

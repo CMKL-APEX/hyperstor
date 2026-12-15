@@ -41,7 +41,7 @@ pub enum Op {
         readonly: bool,
         checked: bool,
         /// A session of this host's to resume, 0 for a new one: its locks
-        /// and opens carry on, its old client blocklisted first (D494).
+        /// and opens carry on, its old client blocklisted first (D499).
         resume: u64,
     },
     /// Keeps the session live for another time-to-live.
@@ -173,7 +173,7 @@ pub enum Op {
         owner: u64,
         flock: bool,
     },
-    /// The locks the session holds (D494: what a resumed mount had).
+    /// The locks the session holds (D499: what a resumed mount had).
     HeldLocks,
 }
 
@@ -587,7 +587,7 @@ impl Request {
         let op = match d.u16()? {
             1 => Op::Mount {
                 readonly: d.bool()?,
-                // Absent from clients before D490, and D494.
+                // Absent from clients before D490, and D499.
                 checked: d.remaining() > 0 && d.bool()?,
                 resume: if d.remaining() > 0 { d.u64()? } else { 0 },
             },

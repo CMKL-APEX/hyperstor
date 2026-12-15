@@ -463,7 +463,7 @@ fn check(d: &Distro, images: &Path, seed: &Path, scratch: &Scratch) {
     has(&first, d.name, "HS locks b busy");
     has(&first, d.name, "HS locks b after the holder's exit");
     // A signal ends a waiter's wait: the kernel passes INTERRUPT on
-    // (D493), unlike virtio-fs (D497). `timeout` signals it after 3 s.
+    // (D498), unlike virtio-fs (D502). `timeout` signals it after 3 s.
     for w in ["interrupted", "killed"] {
         let ms: u64 = first
             .iter()
