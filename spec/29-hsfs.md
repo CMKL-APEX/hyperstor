@@ -319,6 +319,33 @@ reach it. `readdir` goes in hash order, with an opaque cursor.
 No byte-range leases. Strict coherence of cached data between clients
 stays out of scope (00-filesystem.md §1).
 
+**Advisory locks (F7, D498–D501).** Mounts ask their kernels for lock
+requests (`FUSE_POSIX_LOCKS`, `FUSE_FLOCK_LOCKS`), so locks hold across
+hosts and VMs, not only within one kernel.
+
+- A file's locks are one value in its row (`l`), each with its owner:
+  a session and the owner the kernel names. A session's files with
+  locks are indexed (`m`).
+- `fcntl` byte ranges and `flock` locks don't see each other, as on
+  Linux. An owner's `fcntl` locks merge and split.
+- Each lock, unlock and test is a transaction at the metadata server
+  (D501); a conflict answers `EAGAIN`.
+- A blocked lock is retried by the client, from 5 ms up to 500 ms, and
+  woken at once by an unlock on the same mount (D498). The kernel's
+  `INTERRUPT` ends the wait with `EINTR`. No deadlock detection (D500).
+- A process's close of a file lets go of its `fcntl` locks of it, and
+  an open's release of its `flock` lock: the mount calls only for owners
+  it may hold locks for.
+- A session's end lets go of its locks: an unmount, or the sweep of an
+  expired session after its client is blocklisted (D24).
+- `hyperstor-vhost` resumes each mount's session after a restart, so a
+  guest's locks carry on (D499).
+- In a VM, a process waiting for a lock can't be interrupted or killed
+  until the lock is free (D502, G79): Linux's virtio-fs driver doesn't
+  send `INTERRUPT`.
+- A test (`F_GETLK`) names the holder's process only to its own mount:
+  another host's process is none here.
+
 ### 32.6 Trust: sealed dataset capabilities (D363)
 
 **The gap.** Tenancy isolates by capability at attach time: a volume
@@ -495,3 +522,17 @@ Part of HS14, in stages. N0 (22-nfs.md §26.10) needs H0–H2.
   26.04 (7.0) under Cloud Hypervisor v55 (2026-12-14, I579):** all of
   the above; the supplementary group was refused by the metadata
   server until D490. The test is `vm_virtiofs`, with `HS_VM=1`.
+- **G79. Advisory locks in guests and on FUSE mounts** (F7, D498,
+  D502). That `flock` and `fcntl` locks taken in one VM, or through one
+  of a host's FUSE mounts, hold off another's; that a process blocked
+  in `F_SETLKW` is woken when the holder closes the file; and what a
+  signal does to it. **Checked (2026-12-15, I585):** in two Ubuntu
+  26.04 guests under Cloud Hypervisor v55, locks hold across VMs and a
+  waiter got the lock 1.2 s after it tried, the holder closing 1 s in;
+  but a waiter killed after 3 s stayed until the holder let go at
+  20 s: Linux's virtio-fs driver doesn't send `INTERRUPT` (D502).
+  Through two FUSE mounts on Ubuntu 26.04, Fedora 45 and Debian 13
+  (backports kernel), locks hold across sessions, `SIGINT` and
+  `SIGKILL` end a waiter at once, and the holder's exit hands the lock
+  on within 0.2 to 1 s. The tests are `vm_virtiofs` and `vm_mount`,
+  with `HS_VM=1`.

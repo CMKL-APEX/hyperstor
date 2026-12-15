@@ -25,8 +25,9 @@
 use crate::attr::Attr;
 use crate::data::FileData;
 use crate::errno;
+use crate::lock::Owner;
 use crate::wire::{Answer, Op, READDIR_MAX, Request, encode_answer};
-use crate::{Errno, Fs, FsError, ROOT, Result, now_ms};
+use crate::{Errno, Fs, FsError, ROOT, Result, Session, now_ms};
 use hyperstor_api::sealing::Sealing;
 use hyperstor_client::Client;
 use hyperstor_client::rpc::{self, Frame, TlsIdentity};
@@ -312,7 +313,9 @@ impl Local {
             .sessions
             .borrow()
             .get(&(fs_id, sid))
-            .filter(|s| s.expires_ms >= now)
+            // Another client's, cached before a resume moved it here
+            // (D499): read again.
+            .filter(|s| s.expires_ms >= now && s.client == who.instance)
             .cloned();
         let seen = match cached {
             Some(s) => s,
@@ -366,24 +369,69 @@ impl Local {
         s.keys().seal(&cap).unwrap_or_default()
     }
 
+    /// Resumes session `id` for `who` (D499): a session of the same host,
+    /// mounted the same way and not ended, whose client is blocklisted
+    /// first, so the process that held it can't write after its locks
+    /// pass on. `ESTALE` otherwise: the caller mounts anew.
+    async fn resume(
+        &self,
+        fs: &Fs<'static>,
+        id: u64,
+        who: &Caller,
+        readonly: bool,
+        checked: bool,
+    ) -> Result<Session> {
+        let s = match fs.session(id).await? {
+            Some(s)
+                if !s.ended
+                    && s.host == who.host
+                    && s.readonly == readonly
+                    && s.checked == checked =>
+            {
+                s
+            }
+            _ => return Err(Errno::Stale.into()),
+        };
+        if s.client != who.instance && s.client != 0 {
+            self.client().blocklist(&[s.client]).await.map_err(|e| {
+                eprintln!(
+                    "hyperstor-fsmeta: resuming session {id:x}: blocklisting client {:x}: {e}",
+                    s.client
+                );
+                FsError::from(Errno::Io)
+            })?;
+        }
+        fs.rebind_session(id, s.client, who.instance, self.o.ttl)
+            .await
+    }
+
     /// Answers one call.
     async fn call(&self, r: Request, who: &Caller) -> Result<Answer> {
         let fs = self.fs(r.fs).await?;
-        if let Op::Mount { readonly, checked } = r.op {
+        if let Op::Mount {
+            readonly,
+            checked,
+            resume,
+        } = r.op
+        {
             let map = self.map();
             let info = fs.info();
             // F12: the host's realms (D251, D259).
             if !map.host_may_attach(&who.host, map.volume_tenant(info.tenant, info.project)) {
                 return Err(Errno::Acces.into());
             }
-            let s = loop {
-                let sid = hyperstor_client::random_u64().max(1);
-                match fs
-                    .begin_session(sid, who.instance, &who.host, readonly, checked, self.o.ttl)
-                    .await
-                {
-                    Err(FsError::Errno(Errno::Exist)) => continue,
-                    r => break r?,
+            let s = if resume != 0 {
+                self.resume(&fs, resume, who, readonly, checked).await?
+            } else {
+                loop {
+                    let sid = hyperstor_client::random_u64().max(1);
+                    match fs
+                        .begin_session(sid, who.instance, &who.host, readonly, checked, self.o.ttl)
+                        .await
+                    {
+                        Err(FsError::Errno(Errno::Exist)) => continue,
+                        r => break r?,
+                    }
                 }
             };
             self.sessions.borrow_mut().insert(
@@ -520,6 +568,20 @@ impl Local {
                 let a = fs.raise_mark(sid, ino, end).await?;
                 Answer::Attr(self.settled(&fs, ino, a).await?)
             }
+            Op::TestLock { ino, lock } => Answer::Lock(fs.test_lock(sid, ino, &lock).await?),
+            Op::SetLock { ino, lock } => {
+                fs.set_lock(sid, ino, &lock).await?;
+                Answer::Done
+            }
+            Op::Unlock { ino, owner, flock } => {
+                let owner = Owner {
+                    session: sid,
+                    owner,
+                };
+                fs.unlock_owner(ino, owner, flock).await?;
+                Answer::Done
+            }
+            Op::HeldLocks => Answer::Locks(fs.held_locks(sid).await?),
             Op::Getxattr { ino, name } => Answer::Bytes(fs.getxattr(c, ino, &name).await?),
             Op::Listxattr { ino } => Answer::Names(fs.listxattr(c, ino).await?),
             Op::Setxattr {

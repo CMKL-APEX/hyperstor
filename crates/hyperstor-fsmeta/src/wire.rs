@@ -20,6 +20,7 @@
 use crate::attr::{Attr, Kind, Time};
 use crate::errno::{Errno, Result as FsResult};
 use crate::info::FsInfo;
+use crate::lock::{Lock, Owner, Want};
 use crate::perm::Creds;
 use crate::session::Written;
 use crate::{DirEntry, RenameFlags, SetAttr, SetTime, XattrSet};
@@ -39,6 +40,9 @@ pub enum Op {
     Mount {
         readonly: bool,
         checked: bool,
+        /// A session of this host's to resume, 0 for a new one: its locks
+        /// and opens carry on, its old client blocklisted first (D499).
+        resume: u64,
     },
     /// Keeps the session live for another time-to-live.
     Renew,
@@ -150,7 +154,31 @@ pub enum Op {
         ino: u64,
         end: u64,
     },
+    /// The lock another owner holds that `lock` conflicts with
+    /// (`F_GETLK`, F7). The owner's session is the request's.
+    TestLock {
+        ino: u64,
+        lock: LockRequest,
+    },
+    /// Takes or lets go of a lock (`F_SETLK`, `flock`): `EAGAIN` while
+    /// another owner's conflicts.
+    SetLock {
+        ino: u64,
+        lock: LockRequest,
+    },
+    /// Lets go of every lock of an owner on a file, of one kind: at a
+    /// process's close of it (`fcntl`) or an open's release (`flock`).
+    Unlock {
+        ino: u64,
+        owner: u64,
+        flock: bool,
+    },
+    /// The locks the session holds (D499: what a resumed mount had).
+    HeldLocks,
 }
+
+/// A lock call's own part; its session is the request's.
+pub type LockRequest = crate::lock::Request;
 
 impl Op {
     /// Whether it changes the filesystem: what a read-only session is
@@ -201,6 +229,10 @@ impl Op {
             Op::Commit { .. } => "commit",
             Op::Close { .. } => "close",
             Op::Mark { .. } => "mark",
+            Op::TestLock { .. } => "test_lock",
+            Op::SetLock { .. } => "set_lock",
+            Op::Unlock { .. } => "unlock",
+            Op::HeldLocks => "held_locks",
         }
     }
 }
@@ -242,6 +274,79 @@ pub enum Answer {
     Entries(Vec<DirEntry>, bool),
     Bytes(Vec<u8>),
     Names(Vec<Vec<u8>>),
+    /// A conflicting lock, or none.
+    Lock(Option<Lock>),
+    /// Locks, by file.
+    Locks(Vec<(u64, Lock)>),
+}
+
+fn want_code(w: Want) -> u8 {
+    match w {
+        Want::Read => 0,
+        Want::Write => 1,
+        Want::Unlock => 2,
+    }
+}
+
+fn get_want(d: &mut Dec) -> Result<Want, DecodeError> {
+    Ok(match d.u8()? {
+        0 => Want::Read,
+        1 => Want::Write,
+        2 => Want::Unlock,
+        v => {
+            return Err(DecodeError::Invalid {
+                field: "lock type",
+                value: v as u64,
+            });
+        }
+    })
+}
+
+fn lock_request(e: &mut Enc, l: &LockRequest) {
+    e.u64(l.owner.owner)
+        .bool(l.flock)
+        .u8(want_code(l.want))
+        .u64(l.start)
+        .u64(l.end)
+        .u32(l.pid);
+}
+
+fn get_lock_request(d: &mut Dec, session: u64) -> Result<LockRequest, DecodeError> {
+    Ok(LockRequest {
+        owner: Owner {
+            session,
+            owner: d.u64()?,
+        },
+        flock: d.bool()?,
+        want: get_want(d)?,
+        start: d.u64()?,
+        end: d.u64()?,
+        pid: d.u32()?,
+    })
+}
+
+fn lock(e: &mut Enc, l: &Lock) {
+    e.u64(l.owner.session)
+        .u64(l.owner.owner)
+        .bool(l.flock)
+        .bool(l.write)
+        .u64(l.start)
+        .u64(l.end)
+        .u32(l.pid);
+}
+
+fn get_lock(d: &mut Dec) -> Result<Lock, DecodeError> {
+    Ok(Lock {
+        owner: Owner {
+            session: d.u64()?,
+            owner: d.u64()?,
+        },
+        flock: d.bool()?,
+        write: d.bool()?,
+        start: d.u64()?,
+        end: d.u64()?,
+        pid: d.u32()?,
+    })
 }
 
 fn kind_of(b: u8) -> Result<Kind, DecodeError> {
@@ -325,7 +430,11 @@ impl Request {
                 e.u32(*g);
             });
         match &self.op {
-            Op::Mount { readonly, checked } => e.u16(1).bool(*readonly).bool(*checked),
+            Op::Mount {
+                readonly,
+                checked,
+                resume,
+            } => e.u16(1).bool(*readonly).bool(*checked).u64(*resume),
             Op::Renew => e.u16(2),
             Op::Unmount => e.u16(3),
             Op::Getattr { ino } => e.u16(4).u64(*ino),
@@ -415,6 +524,18 @@ impl Request {
                 &mut e
             }
             Op::Mark { ino, end } => e.u16(25).u64(*ino).u64(*end),
+            Op::TestLock { ino, lock } => {
+                e.u16(26).u64(*ino);
+                lock_request(&mut e, lock);
+                &mut e
+            }
+            Op::SetLock { ino, lock } => {
+                e.u16(27).u64(*ino);
+                lock_request(&mut e, lock);
+                &mut e
+            }
+            Op::Unlock { ino, owner, flock } => e.u16(28).u64(*ino).u64(*owner).bool(*flock),
+            Op::HeldLocks => e.u16(29),
             Op::Close {
                 ino,
                 writing,
@@ -466,8 +587,9 @@ impl Request {
         let op = match d.u16()? {
             1 => Op::Mount {
                 readonly: d.bool()?,
-                // Absent from clients before D490.
+                // Absent from clients before D490, and D499.
                 checked: d.remaining() > 0 && d.bool()?,
+                resume: if d.remaining() > 0 { d.u64()? } else { 0 },
             },
             2 => Op::Renew,
             3 => Op::Unmount,
@@ -598,6 +720,20 @@ impl Request {
                 ino: d.u64()?,
                 end: d.u64()?,
             },
+            26 => Op::TestLock {
+                ino: d.u64()?,
+                lock: get_lock_request(&mut d, session)?,
+            },
+            27 => Op::SetLock {
+                ino: d.u64()?,
+                lock: get_lock_request(&mut d, session)?,
+            },
+            28 => Op::Unlock {
+                ino: d.u64()?,
+                owner: d.u64()?,
+                flock: d.bool()?,
+            },
+            29 => Op::HeldLocks,
             v => {
                 return Err(DecodeError::Invalid {
                     field: "metadata operation",
@@ -669,6 +805,16 @@ pub fn encode_answer(a: &FsResult<Answer>) -> Vec<u8> {
         Answer::Names(n) => e.u8(8).seq(n, |e, n| {
             e.bytes(n);
         }),
+        Answer::Lock(None) => e.u8(9).bool(false),
+        Answer::Lock(Some(l)) => {
+            e.u8(9).bool(true);
+            lock(&mut e, l);
+            &mut e
+        }
+        Answer::Locks(ls) => e.u8(10).seq(ls, |e, (ino, l)| {
+            e.u64(*ino);
+            lock(e, l);
+        }),
     };
     e.into_vec()
 }
@@ -727,6 +873,11 @@ pub fn decode_answer(b: &[u8]) -> Result<std::result::Result<Answer, Errno>, Dec
         }
         7 => Answer::Bytes(d.bytes()?.to_vec()),
         8 => Answer::Names(d.seq(4, |d| Ok(d.bytes()?.to_vec()))?),
+        9 => Answer::Lock(match d.bool()? {
+            true => Some(get_lock(&mut d)?),
+            false => None,
+        }),
+        10 => Answer::Locks(d.seq(46, |d| Ok((d.u64()?, get_lock(d)?)))?),
         v => {
             return Err(DecodeError::Invalid {
                 field: "metadata answer",
@@ -754,10 +905,12 @@ mod tests {
             Op::Mount {
                 readonly: true,
                 checked: false,
+                resume: 0,
             },
             Op::Mount {
                 readonly: false,
                 checked: true,
+                resume: 0x5e55,
             },
             Op::Renew,
             Op::Unmount,
@@ -869,6 +1022,40 @@ mod tests {
                 ino: 4,
                 end: 1 << 40,
             },
+            Op::TestLock {
+                ino: 4,
+                lock: LockRequest {
+                    owner: Owner {
+                        session: 77,
+                        owner: 3,
+                    },
+                    flock: false,
+                    want: Want::Write,
+                    start: 10,
+                    end: crate::lock::EOF,
+                    pid: 42,
+                },
+            },
+            Op::SetLock {
+                ino: 4,
+                lock: LockRequest {
+                    owner: Owner {
+                        session: 77,
+                        owner: 3,
+                    },
+                    flock: true,
+                    want: Want::Unlock,
+                    start: 0,
+                    end: crate::lock::EOF,
+                    pid: 0,
+                },
+            },
+            Op::Unlock {
+                ino: 4,
+                owner: 3,
+                flock: true,
+            },
+            Op::HeldLocks,
         ]
     }
 
@@ -948,6 +1135,32 @@ mod tests {
             ),
             Answer::Bytes(b"target".to_vec()),
             Answer::Names(vec![b"user.a".to_vec(), b"user.b".to_vec()]),
+            Answer::Lock(None),
+            Answer::Lock(Some(Lock {
+                owner: Owner {
+                    session: 5,
+                    owner: 6,
+                },
+                flock: false,
+                write: true,
+                start: 0,
+                end: 99,
+                pid: 0,
+            })),
+            Answer::Locks(vec![(
+                9,
+                Lock {
+                    owner: Owner {
+                        session: 5,
+                        owner: 6,
+                    },
+                    flock: true,
+                    write: false,
+                    start: 0,
+                    end: crate::lock::EOF,
+                    pid: 31,
+                },
+            )]),
         ];
         for a in answers {
             assert_eq!(

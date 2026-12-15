@@ -141,6 +141,9 @@ pub struct FsState {
     /// The number the process serving it put in its file handles: the
     /// next takes the one after.
     pub epoch: u16,
+    /// Its session at the metadata servers, which the next process
+    /// resumes, its locks and opens kept (D499); 0 for none.
+    pub session: u64,
 }
 
 /// The epoch after `e`, never 0 (which names none, D488).
@@ -179,6 +182,7 @@ impl State {
                     "uid": f.owner.uid,
                     "gid": f.owner.gid,
                     "epoch": f.epoch,
+                    "session": format!("{:016x}", f.session),
                 })
             })
             .collect();
@@ -254,12 +258,21 @@ impl State {
                 ),
             };
             let epoch = u16::try_from(num("epoch")?).map_err(|e| format!("epoch: {e}"))?;
+            // Absent in state written before D499.
+            let session = match &f["session"] {
+                serde_json::Value::Null => 0,
+                v => v
+                    .as_str()
+                    .and_then(|v| u64::from_str_radix(v, 16).ok())
+                    .ok_or_else(|| format!("filesystem mount {name}: session"))?,
+            };
             filesystems.push(FsState {
                 name,
                 filesystem,
                 readonly: f["readonly"].as_bool().unwrap_or(false),
                 owner: Owner { uid, gid },
                 epoch,
+                session,
             });
         }
         Ok(State {
@@ -287,6 +300,8 @@ struct ServedFs {
     owner: Owner,
     /// The number in its file handles (D488).
     epoch: u16,
+    /// Its session (D499), once mounted.
+    session: Rc<Cell<u64>>,
     /// The reactor its mount is on; it stays there.
     home: usize,
     /// Mounted: false while a restart is still mounting it again, its
@@ -1142,6 +1157,7 @@ impl Service {
                     readonly: f.readonly,
                     owner: f.owner,
                     epoch: f.epoch,
+                    session: f.session.get(),
                 })
                 .collect(),
         };
@@ -1670,7 +1686,8 @@ impl Service {
         }
         let home = self.least_loaded();
         let epoch = 1;
-        self.mount_fs(home, &name, filesystem, readonly, epoch)
+        let session = self
+            .mount_fs(home, &name, filesystem, readonly, epoch, 0)
             .await?;
         let listener = match bind_shared(&socket, 0o660, owner.gid) {
             Ok(l) => l,
@@ -1685,6 +1702,7 @@ impl Service {
             readonly,
             owner,
             epoch,
+            session,
         };
         if let Err(e) = self.serve_fs(f, home, listener, true) {
             self.unmount_fs(home, &name).await;
@@ -1703,6 +1721,9 @@ impl Service {
 
     /// Mounts `filesystem` on reactor `home` as `name`, through that
     /// reactor's client, its file handles numbered `epoch` (D488).
+    /// With `resume`, the session an earlier process had: resumed, with
+    /// the guest's locks and opens (D499), or, once it ended, a new one.
+    /// The session it mounted with.
     async fn mount_fs(
         &self,
         home: usize,
@@ -1710,7 +1731,8 @@ impl Service {
         filesystem: u128,
         readonly: bool,
         epoch: u16,
-    ) -> Result<(), (&'static str, String)> {
+        resume: u64,
+    ) -> Result<u64, (&'static str, String)> {
         let spec = self.reactors.spec();
         let name = name.to_string();
         self.reactors
@@ -1718,10 +1740,20 @@ impl Service {
                 let client = reactors::client(&spec)
                     .await
                     .map_err(|e| ("unavailable", e))?;
-                let m =
-                    hyperstor_fsmeta::client::Mount::mount_with(client, filesystem, readonly, true)
-                        .await
-                        .map_err(|e| mount_refused(filesystem, &e))?;
+                use hyperstor_fsmeta::client::{Mount, MountError};
+                let m = match Mount::mount_with(client.clone(), filesystem, readonly, true, resume)
+                    .await
+                {
+                    Err(MountError::Refused(hyperstor_fsmeta::Errno::Stale)) if resume != 0 => {
+                        eprintln!(
+                            "hyperstor-vhost: filesystem mount {name}: session {resume:x} ended; mounted with a new one, without the guest's locks"
+                        );
+                        Mount::mount_with(client, filesystem, readonly, true, 0).await
+                    }
+                    m => m,
+                }
+                .map_err(|e| mount_refused(filesystem, &e))?;
+                let session = m.session();
                 let m = Rc::new(m);
                 hyperstor_reactor::spawn(m.clone().keep_alive());
                 let opts = hyperstor_fuse::Options {
@@ -1733,8 +1765,15 @@ impl Service {
                     ..Default::default()
                 };
                 let ffs = Rc::new(hyperstor_fuse::FuseFs::new(m, opts));
+                if session == resume
+                    && let Err(e) = ffs.load_held().await
+                {
+                    // Its closes then don't let go of the locks it had;
+                    // its session's end does.
+                    eprintln!("hyperstor-vhost: filesystem mount {name}: its locks: {e:?}");
+                }
                 vfs::hold_fs(&name, Rc::new(vfs::FsDev { ffs, filesystem }));
-                Ok(())
+                Ok(session)
             })
             .await
             .unwrap_or_else(|| Err(("internal", "its reactor stopped".into())))
@@ -1790,6 +1829,9 @@ impl Service {
                 readonly: f.readonly,
                 owner: f.owner,
                 epoch: f.epoch,
+                // The last process's until this one's mount says (D499),
+                // so a restart meanwhile still resumes it.
+                session: Rc::new(Cell::new(f.session)),
                 home,
                 mounted,
                 socket,
@@ -1817,8 +1859,8 @@ impl Service {
             }
         };
         let home = self.least_loaded();
-        let (name, filesystem, readonly, epoch) =
-            (f.name.clone(), f.filesystem, f.readonly, f.epoch);
+        let (name, filesystem, readonly, epoch, resume) =
+            (f.name.clone(), f.filesystem, f.readonly, f.epoch, f.session);
         if let Err(e) = self.serve_fs(f, home, listener, false) {
             eprintln!("hyperstor-vhost: filesystem mount {name}: dropped: {e}");
             return;
@@ -1828,8 +1870,11 @@ impl Service {
             let until = std::time::Instant::now() + svc.opts.hold_outage;
             let mut tries = 0u32;
             let r = loop {
-                match svc.mount_fs(home, &name, filesystem, readonly, epoch).await {
-                    Ok(()) => break Ok(()),
+                match svc
+                    .mount_fs(home, &name, filesystem, readonly, epoch, resume)
+                    .await
+                {
+                    Ok(session) => break Ok(session),
                     Err(("unavailable", e)) if std::time::Instant::now() < until => {
                         tries += 1;
                         if tries == 1 || tries.is_multiple_of(60) {
@@ -1850,14 +1895,15 @@ impl Service {
                 .filesystems
                 .borrow()
                 .get(&name)
-                .map(|f| f.mounted.clone());
+                .map(|f| (f.mounted.clone(), f.session.clone()));
             match (r, served) {
-                (Ok(()), Some(m)) => {
+                (Ok(session), Some((m, s))) => {
+                    s.set(session);
                     m.set(true);
                     eprintln!("hyperstor-vhost: filesystem mount {name}: mounted again");
                 }
                 // Detached while it mounted.
-                (Ok(()), None) => svc.unmount_fs(home, &name).await,
+                (Ok(_), None) => svc.unmount_fs(home, &name).await,
                 (Err(e), _) => {
                     eprintln!("hyperstor-vhost: filesystem mount {name}: dropped: {e}");
                     let _ = svc.fs_detach(&name, true).await;
@@ -2099,6 +2145,7 @@ mod tests {
                         gid: Some(984),
                     },
                     epoch: 7,
+                    session: u64::MAX,
                 },
                 FsState {
                     name: "vm2.ro".into(),
@@ -2106,6 +2153,7 @@ mod tests {
                     readonly: true,
                     owner: Owner { uid: 0, gid: None },
                     epoch: u16::MAX,
+                    session: 0,
                 },
             ],
         };

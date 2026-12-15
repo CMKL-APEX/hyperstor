@@ -172,8 +172,16 @@ mount -t virtiofs vm1-home /mnt
   guest's open files carry on: a handle the old process gave is opened
   again from what it carries. A stop first commits what the guests
   wrote; a crash loses what was written in the last 5 s and not yet
-  committed, as any client's crash does. `list` shows `"mounting": true`
-  until the mount is back.
+  committed, as any client's crash does. The next start resumes each
+  mount's session, so the guest's `flock` and `fcntl` locks are kept;
+  the old process can't write once it does. If the session expired
+  meanwhile, the mount gets a new one and the guest's locks are gone.
+  `list` shows `"mounting": true` until the mount is back.
+- **Locks** hold between VMs and hosts, as on a FUSE mount
+  ([`mount.fuse.hsfs`](mount.fuse.hsfs.md)), with one difference: in a
+  VM, a process waiting for a lock can't be interrupted, not even
+  killed, until the lock is free or its holder's session ends. Linux's
+  virtio-fs driver doesn't pass signals on to waiting requests.
 
 ## NUMA nodes
 

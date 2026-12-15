@@ -256,7 +256,11 @@ impl FsGuest {
             major: 7,
             minor: 41,
             max_readahead: 128 << 10,
-            flags: abi::init::ASYNC_READ | abi::init::BIG_WRITES | abi::init::MAX_PAGES,
+            flags: abi::init::ASYNC_READ
+                | abi::init::BIG_WRITES
+                | abi::init::MAX_PAGES
+                | abi::init::POSIX_LOCKS
+                | abi::init::FLOCK_LOCKS,
         }
         .encode(&mut w);
         let (e, body) = self.call(op::INIT, 0, &w.0, &[], 64);
@@ -377,6 +381,63 @@ impl FsGuest {
         let mut r = abi::Reader::new(&body);
         r.skip(16);
         Ok(abi::FuseAttr::decode(&mut r))
+    }
+
+    /// `GETLK`, `SETLK` or `SETLKW` (by `opcode`) of `start..=end` for
+    /// `owner` through handle `fh`: `flock`'s if `flock`. `GETLK`'s answer
+    /// is the lock found, of type `F_UNLCK` if none.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lock(
+        &mut self,
+        opcode: u32,
+        ino: u64,
+        fh: u64,
+        owner: u64,
+        typ: u32,
+        (start, end): (u64, u64),
+        flock: bool,
+    ) -> Result<abi::FileLock, i32> {
+        let mut w = abi::Writer::default();
+        abi::LkIn {
+            fh,
+            owner,
+            lk: abi::FileLock {
+                start,
+                end,
+                typ,
+                pid: 4242,
+            },
+            lk_flags: if flock { abi::LK_FLOCK } else { 0 },
+        }
+        .encode(&mut w);
+        match self.call(opcode, ino, &w.0, &[], abi::FileLock::SIZE as u32) {
+            (0, b) if opcode == op::GETLK => Ok(abi::FileLock::decode(&b).unwrap()),
+            (0, _) => Ok(abi::FileLock::default()),
+            (e, _) => Err(e),
+        }
+    }
+
+    /// `flush` or `release` of handle `fh` by lock owner `owner`, with
+    /// `release_flags`.
+    pub fn close_as(
+        &mut self,
+        opcode: u32,
+        ino: u64,
+        fh: u64,
+        owner: u64,
+        release_flags: u32,
+    ) -> Result<(), i32> {
+        let mut w = abi::Writer::default();
+        abi::ReleaseIn {
+            fh,
+            release_flags,
+            lock_owner: owner,
+        }
+        .encode(&mut w);
+        match self.call(opcode, ino, &w.0, &[], 0) {
+            (0, _) => Ok(()),
+            (e, _) => Err(e),
+        }
     }
 
     /// `flush`, `fsync`, `release` or `releasedir` of handle `fh`.
