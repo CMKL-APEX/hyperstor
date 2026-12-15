@@ -37,7 +37,8 @@ fn row_4k(out: &str) -> (u64, u64, Vec<f64>, f64) {
 /// Two volumes holding the same 8 MiB, a third holding zeros and a clone
 /// of the first: across the cluster half the non-zero blocks go, none
 /// within a volume; the clone's blocks, read through its parent, count
-/// once; the zeros count apart; the volumes keep no lease.
+/// once; the zeros, dropped as written (D491), take no blocks to count;
+/// the volumes keep no lease.
 #[test]
 fn dedup_estimate_counts_copies_across_volumes_once_per_clone_lineage() {
     let c = Cluster::all_in_one("dedupest", 3);
@@ -83,7 +84,8 @@ fn dedup_estimate_counts_copies_across_volumes_once_per_clone_lineage() {
     assert!(r.has("volumes 4,"), "{}", r.out);
     assert!(r.has("read through clone parents 2048"), "{}", r.out);
     let (units, zero, saved, lz4) = row_4k(&r.out);
-    assert_eq!((units, zero), (4096, 1024), "{}", r.out);
+    // z's zeros were dropped as written (D491): holes, not zero units.
+    assert_eq!((units, zero), (4096, 0), "{}", r.out);
     // Branch, tenant, PG, cluster.
     assert_eq!(saved[0], 0.0, "{}", r.out);
     assert_eq!(saved[1], 50.0, "{}", r.out);
