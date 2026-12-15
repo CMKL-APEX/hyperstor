@@ -1631,6 +1631,98 @@ fn zero_range_effects(
     Ok(out)
 }
 
+/// The CRC32C of a 4 KiB block of zeros.
+fn zero_block_crc() -> u32 {
+    static CRC: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CRC.get_or_init(|| hyperstor_proto::block_crcs(&[0u8; 4096])[0])
+}
+
+/// Which of a checksummed write's whole blocks are zeros, or `None` if
+/// none is: a block is when its CRC is the zero block's and every byte is
+/// zero (34-dedup.md §37.4 A). The CRCs came with the data and were
+/// checked, so a block whose CRC differs needs no look at its bytes.
+fn zero_blocks(data: &[u8], crcs: &[u32]) -> Option<Vec<bool>> {
+    let z = zero_block_crc();
+    if !crcs.contains(&z) {
+        return None;
+    }
+    let zeros: Vec<bool> = data
+        .chunks(4096)
+        .zip(crcs)
+        .map(|(b, c)| *c == z && b.len() == 4096 && b.iter().all(|x| *x == 0))
+        .collect();
+    zeros.contains(&true).then_some(zeros)
+}
+
+/// What a primary does instead of a client's write to the volume chunk
+/// version `okey` that holds blocks of zeros (34-dedup.md §37.4 A), as
+/// `sh` holds the chunk now, or `None` to write it as it came: a block of
+/// zeros no other version or branch of the chunk holds is dropped from
+/// the version rather than written, as D357 drops a write-zeroes', and
+/// reads as zeros; one another holds is written, so it reads as zeros
+/// and not as theirs; other blocks are written. A drop where the version
+/// doesn't exist (and the list hasn't made it) needs nothing, so the list
+/// may be empty. With the list, how many blocks it drops.
+fn zero_write_effects(
+    sh: &hyperstor_engine::Shard,
+    okey: &ObjKey,
+    off: u64,
+    data: &[u8],
+    crcs: &[u32],
+    zeros: &[bool],
+) -> Option<(Vec<WireOp>, u64)> {
+    const B: u64 = hyperstor_engine::BLOCK as u64;
+    if okey.ns != Namespace::Vol || okey.name.len() < CHUNK_NAME_LEN || !off.is_multiple_of(B) {
+        return None;
+    }
+    let first = off / B;
+    // Blocks of zeros another object holds are written like the rest.
+    let mut drop = zeros.to_vec();
+    let mut i = 0;
+    while i < drop.len() {
+        if !drop[i] {
+            i += 1;
+            continue;
+        }
+        let run = drop[i..].iter().take_while(|z| **z).count();
+        for (lb, n) in sh.held_elsewhere(okey, CHUNK_NAME_LEN, first + i as u64, run as u64) {
+            let at = (lb - first) as usize;
+            drop[at..at + n as usize].fill(false);
+        }
+        i += run;
+    }
+    let dropped = drop.iter().filter(|d| **d).count() as u64;
+    if dropped == 0 {
+        return None;
+    }
+    let mut made = sh.stat(okey).is_some();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < drop.len() {
+        let d = drop[i];
+        let n = drop[i..].iter().take_while(|x| **x == d).count();
+        let at = first + i as u64;
+        if d {
+            if made {
+                out.push(WireOp::Zero {
+                    off: at * B,
+                    len: n as u64 * B,
+                });
+            }
+        } else {
+            let end = ((i + n) * B as usize).min(data.len());
+            out.push(WireOp::WriteCrcs {
+                off: at * B,
+                data: data[i * B as usize..end].to_vec(),
+                crcs: crcs[i..i + n].to_vec(),
+            });
+            made = true;
+        }
+        i += n;
+    }
+    Some((out, dropped))
+}
+
 /// The engine operation of an operation list's effect (assertions have
 /// none: the primary decides them, as it does ranges to zero).
 fn engine_op(key: &ObjKey, op: WireOp) -> Option<Op> {
@@ -3905,6 +3997,7 @@ impl ShardState {
         // commit is done, so a write that passed the older one is in the
         // engine before the fence cuts, and every later one is refused
         // (D483).
+        let is_file = file.is_some();
         if let Some(f) = file {
             let known = self
                 .fences
@@ -3937,6 +4030,28 @@ impl ShardState {
                 ));
             }
         }
+        // A volume's blocks of zeros are dropped rather than written
+        // (34-dedup.md §37.4 A), decided on the chunk as committed, with
+        // no wait from here to the queueing. An earlier write to the same
+        // blocks was answered once committed, so it is seen; the chunk's
+        // other versions and branches change only by lists queued in
+        // order before this one, or after.
+        let decided = if is_file {
+            None
+        } else {
+            zero_blocks(&data, &crcs).and_then(|z| {
+                zero_write_effects(&self.shard.borrow(), &okey, off, &data, &crcs, &z)
+            })
+        };
+        if let Some((_, dropped)) = &decided {
+            metrics::ShardMetrics::add(&self.metrics.write_zero_blocks, *dropped);
+        }
+        let decided = decided.map(|(e, _)| e);
+        if decided.as_ref().is_some_and(|e| e.is_empty()) {
+            // Nothing to drop: the version doesn't hold the blocks.
+            self.metrics.write_latency.observe(arrived.elapsed());
+            return send(Msg::WriteOk { revision: 0 });
+        }
         // Counted until answered, so a fence waits for it.
         *self
             .pg_inflight
@@ -3949,18 +4064,41 @@ impl ShardState {
             *s += 1;
             *s
         };
-        let repl = Msg::Repl {
-            to,
-            seq,
-            key: key.clone(),
-            off,
-            crcs: crcs.clone(),
+        // A write as it came, or the list decided for its zeros, which a
+        // replica from before D279 gets as plain writes.
+        let (repl, lists) = match &decided {
+            None => (
+                Msg::Repl {
+                    to,
+                    seq,
+                    key: key.clone(),
+                    off,
+                    crcs: crcs.clone(),
+                },
+                None,
+            ),
+            Some(e) => {
+                let plain: Vec<_> = e.iter().cloned().map(WireOp::without_crcs).collect();
+                (
+                    Msg::ReplExec {
+                        to,
+                        seq,
+                        key: key.clone(),
+                    },
+                    Some((IoBuf::from(encode_ops(e)), IoBuf::from(encode_ops(&plain)))),
+                )
+            }
+        };
+        let body_for = |c: &Conn| match &lists {
+            None => &data,
+            Some((_, plain)) if c.version() < hyperstor_proto::WRITE_CRCS_VERSION => plain,
+            Some((body, _)) => body,
         };
         // One payload for every replica's frame and the engine, sent and
         // written from where it arrived when large (HS5b, I343).
         let remote: Vec<_> = conns
             .iter()
-            .map(|(d, c)| (*d, c.start_shared(&repl, &data)))
+            .map(|(d, c)| (*d, c.start_shared(&repl, body_for(c))))
             .collect();
         let deadline = std::time::Instant::now() + REPL_TIMEOUT;
         let filling: Vec<_> = fills
@@ -3971,19 +4109,20 @@ impl ShardState {
                     .borrow_mut()
                     .entry((to.pool, to.pg, *d))
                     .or_default() += 1;
-                (*d, c.start_shared(&repl, &data))
+                (*d, c.start_shared(&repl, body_for(c)))
             })
             .collect();
         spans.mark();
-        let local = self.enqueue(OpList {
-            key: okey,
-            ops: vec![Op::Write {
+        let ops = match decided {
+            None => vec![Op::Write {
                 off,
                 data,
                 // Checked against the data above (I306).
                 crcs: Some(crcs),
             }],
-        });
+            Some(e) => e.into_iter().filter_map(|o| engine_op(&okey, o)).collect(),
+        };
+        let local = self.enqueue(OpList { key: okey, ops });
         let me = self.clone();
         let (pool, pgn) = (to.pool, to.pg);
         spawn(async move {
@@ -9433,6 +9572,36 @@ async fn push_all(conn: &Conn, parts: Vec<(Msg, Vec<u8>)>) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// A write's blocks of zeros are those whose CRC is the zero block's
+    /// and whose bytes are zeros; a short last block never is.
+    #[test]
+    fn zero_blocks_are_found_by_crc_then_bytes() {
+        let mut data = vec![0u8; 4 * 4096];
+        data[4096] = 1;
+        let crcs = hyperstor_proto::block_crcs(&data);
+        assert_eq!(
+            crate::zero_blocks(&data, &crcs),
+            Some(vec![true, false, true, true])
+        );
+        // A block that claims the zero CRC but isn't zeros (checked
+        // CRCs make this impossible, but bytes decide).
+        let mut lying = crcs.clone();
+        lying[1] = crate::zero_block_crc();
+        assert_eq!(
+            crate::zero_blocks(&data, &lying),
+            Some(vec![true, false, true, true])
+        );
+        assert_eq!(
+            crate::zero_blocks(&[1u8; 4096], &hyperstor_proto::block_crcs(&[1u8; 4096])),
+            None
+        );
+        let short = vec![0u8; 100];
+        assert_eq!(
+            crate::zero_blocks(&short, &hyperstor_proto::block_crcs(&short)),
+            None
+        );
+    }
     #[test]
     fn failed_handshakes_are_logged_once_a_minute() {
         use std::time::{Duration, Instant};
