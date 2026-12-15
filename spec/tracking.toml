@@ -1593,6 +1593,17 @@ tests = [
     "hyperstor_fsmeta::perm::tests::calls_a_guest_checked_pass",
 ]
 
+[[milestone.item]]
+what = "hsfs advisory locks across hosts and VMs: fcntl byte ranges and flock kept by the metadata servers per session, waits retried by the client and ended by INTERRUPT, released at close, release and a session's end; hyperstor-vhost resumes a mount's session after a restart, keeping its locks"
+spec = ["00-filesystem.md F7", "29-hsfs.md §32.5", "D498", "D499", "D500", "D501", "D502", "I585"]
+status = "done"
+tests = [
+    "hyperstor_fsmeta::lock::tests::an_owners_locks_merge_and_split",
+    "hyperstor_fsmeta::lock::tests::locks_match_a_model",
+    "cluster::hsfs_locks_are_held_across_hosts",
+    "virtiofs::locks_hold_between_vms_and_across_a_restart",
+]
+
 [[milestone]]
 id = "HS15"
 title = "Tenancy: quotas and fair share between tenants"

@@ -243,6 +243,7 @@ covered by tests that run on every change.
 | hsfs H2d, part 3: sizes committed after F5's time limit, and the page cache kept across opens while the data version is unchanged (keep_cache) | Done |
 | hsfs through each distribution's mount(8): mount -t fuse.hsfs, fstab lines by hand, with mount -a, through systemd and at boot, on Ubuntu 26.04, Fedora 45 and Debian 13 with its backports kernel (its own kernel refused); mount.fuse.hsfs retries while the cluster starts (VMs, HS_VM=1) | Done |
 | hsfs H2e: filesystems served to VMs over virtio-fs by hyperstor-vhost: a mount per VM attached through the control socket (fs_attach, fs_detach, list), the guest's FUSE requests on its rings, its ids as they are and its kernel's permission checks trusted, mounts kept across restarts with the guest's open files opened again | Done |
+| hsfs advisory locks across hosts and VMs: fcntl byte ranges and flock kept by the metadata servers per session, waits retried by the client and ended by INTERRUPT, released at close, release and a session's end; hyperstor-vhost resumes a mount's session after a restart, keeping its locks | Done |
 
 ## HS15: Tenancy: quotas and fair share between tenants
 

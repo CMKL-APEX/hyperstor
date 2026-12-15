@@ -179,23 +179,32 @@ impl Mount {
     /// Mounts filesystem `fs` through `client`, whose instance and host
     /// the session is bound to.
     pub async fn mount(client: Rc<Client>, fs: u128, readonly: bool) -> Result<Mount, MountError> {
-        Mount::mount_with(client, fs, readonly, false).await
+        Mount::mount_with(client, fs, readonly, false, 0).await
     }
 
     /// As [`Mount::mount`], for a VM's kernel that checks permissions
     /// itself if `checked`: the server then refuses nothing for them,
     /// since the guest's users' other groups don't reach it (D490).
+    ///
+    /// With `resume` a session this host mounted before, by an earlier
+    /// process: it resumes it, its locks and opens kept, or is refused
+    /// (`ESTALE`) once it ended (D499).
     pub async fn mount_with(
         client: Rc<Client>,
         fs: u128,
         readonly: bool,
         checked: bool,
+        resume: u64,
     ) -> Result<Mount, MountError> {
         let req = Request {
             fs,
             session: 0,
             creds: Creds::root(),
-            op: Op::Mount { readonly, checked },
+            op: Op::Mount {
+                readonly,
+                checked,
+                resume,
+            },
         }
         .encode();
         let (at, answer) = call_any(&client, None, &req, FIND_FOR)

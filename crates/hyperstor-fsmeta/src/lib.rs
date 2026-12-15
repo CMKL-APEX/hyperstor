@@ -24,6 +24,7 @@ pub mod errno;
 pub mod file;
 pub mod info;
 pub mod keys;
+pub mod lock;
 pub mod perm;
 pub mod server;
 pub mod session;

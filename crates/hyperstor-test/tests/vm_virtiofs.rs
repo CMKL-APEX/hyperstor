@@ -54,6 +54,24 @@ say "owner $(stat -c '%u:%g' /mnt/hs/team/x 2>&1)"
 printf 'one\n' > /mnt/hs/c && touch /mnt/hs/step1
 wait_file /mnt/hs/b-read1
 printf 'two\n' >> /mnt/hs/c && touch /mnt/hs/step2
+# Locks (G79): held here while B tries, let go of by the close; then
+# one held for 20 s while B's waiter is killed.
+python3 - <<'PY'
+import fcntl, os, time
+fd = os.open("/mnt/hs/lockf", os.O_RDWR | os.O_CREAT, 0o644)
+fcntl.flock(fd, fcntl.LOCK_EX)
+fcntl.lockf(fd, fcntl.LOCK_EX, 10, 0)
+open("/mnt/hs/a-locked", "w").close()
+while not os.path.exists("/mnt/hs/b-tried"):
+    time.sleep(0.05)
+time.sleep(1)
+os.close(fd)
+fd = os.open("/mnt/hs/lockf2", os.O_RDWR | os.O_CREAT, 0o644)
+fcntl.lockf(fd, fcntl.LOCK_EX)
+open("/mnt/hs/a-locked2", "w").close()
+time.sleep(20)
+os.close(fd)
+PY
 wait_file /mnt/hs/b-done
 # Read-only, this VM's second mount.
 mkdir -p /mnt/ro && mount -t virtiofs vmaro /mnt/ro || fail "mount vmaro"
@@ -84,6 +102,33 @@ touch /mnt/hs/b-read1
 wait_file /mnt/hs/step2
 # The size right after the open, then the content.
 say "b read2 $(python3 -c 'import os; fd = os.open("/mnt/hs/c", os.O_RDONLY); print(os.fstat(fd).st_size, os.read(fd, 100).decode().replace(chr(10), " "))')"
+# Locks (G79): A's hold B off, then B waits for A's close.
+wait_file /mnt/hs/a-locked
+python3 - <<'PY'
+import fcntl, os, time
+tty = open("/dev/ttyS0", "w")
+def say(m):
+    tty.write("HS " + m + "\n")
+    tty.flush()
+def busy(f):
+    try:
+        f()
+        return "got"
+    except OSError:
+        return "busy"
+fd = os.open("/mnt/hs/lockf", os.O_RDWR)
+say("b flock " + busy(lambda: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)))
+say("b lockf " + busy(lambda: fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 10, 0)))
+open("/mnt/hs/b-tried", "w").close()
+t = time.time()
+fcntl.lockf(fd, fcntl.LOCK_EX, 10, 0)
+say("b waited %.1f" % (time.time() - t))
+os.close(fd)
+PY
+wait_file /mnt/hs/a-locked2
+t=$(date +%s%N)
+timeout -s KILL 3 python3 -c 'import fcntl, os; fcntl.lockf(os.open("/mnt/hs/lockf2", os.O_RDWR), fcntl.LOCK_EX)'
+say "b killed waiter gone after $(( ($(date +%s%N) - t) / 1000000 )) ms"
 touch /mnt/hs/b-done
 umount /mnt/hs && say "unmounted"
 say done
@@ -358,6 +403,19 @@ fn guests_mount_hsfs_over_virtio_fs() {
     // Close-to-open: B had the file's first line cached, and sees the
     // second as soon as it opens the file again.
     has(&b, &nb, "HS b read2 8 one two");
+    // G79: A's locks hold B off; B's blocked lock is granted at A's close,
+    // a second after B tried, within the longest wait (D498).
+    has(&b, &nb, "HS b flock busy");
+    has(&b, &nb, "HS b lockf busy");
+    let waited: f64 = b
+        .iter()
+        .find_map(|l| l.strip_prefix("HS b waited "))
+        .and_then(|w| w.parse().ok())
+        .unwrap_or_else(|| panic!("{nb}: no wait\n{}", b.join("\n")));
+    assert!((0.5..3.0).contains(&waited), "{nb}: waited {waited} s");
+    // What killing a guest's blocked waiter does: recorded, not asserted.
+    let killed = b.iter().find(|l| l.starts_with("HS b killed")).cloned();
+    eprintln!("G79: {killed:?}");
     // G78: what a supplementary group gets a guest's user.
     let group = a.iter().find(|l| l.starts_with("HS group write")).cloned();
     let owner = a.iter().find(|l| l.starts_with("HS owner")).cloned();

@@ -27,6 +27,7 @@
 use crate::abi::{self, op};
 use hyperstor_fsmeta::client::Mount;
 use hyperstor_fsmeta::file::OpenFile;
+use hyperstor_fsmeta::lock::{Owner, Request as LockRequest, Want};
 use hyperstor_fsmeta::wire::{Answer, Op, READDIR_MAX};
 use hyperstor_fsmeta::{
     Attr, Creds, DirEntry, Errno, Kind, RenameFlags, SetAttr, SetTime, Time, XattrSet,
@@ -43,6 +44,11 @@ const O_EXCL: u32 = 0o200;
 const S_IFMT: u32 = 0o170000;
 const ERANGE: i32 = 34;
 const EOPNOTSUPP: i32 = 95;
+const EINTR: i32 = 4;
+/// A blocked lock's first and longest waits before it tries again
+/// (D498): another host's unlock is seen within the longest.
+const LOCK_WAIT_FIRST: Duration = Duration::from_millis(5);
+const LOCK_WAIT_MOST: Duration = Duration::from_millis(500);
 /// `access`'s `R_OK`.
 const R_OK: u16 = 4;
 /// Cursors a directory's open keeps, for `seekdir` back into what it read
@@ -117,6 +123,14 @@ impl From<Errno> for Reply {
     }
 }
 
+/// A blocked `SETLKW`, by its request's `unique` (D498): woken by an
+/// unlock of its file here, or cancelled by the kernel's `INTERRUPT`.
+struct Waiter {
+    ino: u64,
+    wake: Option<hyperstor_reactor::chan::OneSender<()>>,
+    cancelled: bool,
+}
+
 /// An open directory: its parent, for `..`, and where to continue.
 struct Dir {
     ino: u64,
@@ -165,6 +179,12 @@ pub struct FuseFs {
     /// they are kept in `notes`.
     dev: Cell<Option<std::os::fd::RawFd>>,
     notes: RefCell<Vec<Vec<u8>>>,
+    /// Blocked lock requests (D498).
+    waiters: RefCell<HashMap<u64, Waiter>>,
+    /// The `(inode, owner, flock)` this mount's session may hold locks
+    /// for (F7): a close or release lets go of them, and others' cost no
+    /// call.
+    held: RefCell<HashSet<(u64, u64, bool)>>,
 }
 
 fn entry_of(a: Result<Answer, Errno>) -> Result<(u64, Attr), Errno> {
@@ -242,7 +262,175 @@ impl FuseFs {
             opened: RefCell::new(HashMap::new()),
             dev: Cell::new(None),
             notes: RefCell::new(Vec::new()),
+            waiters: RefCell::new(HashMap::new()),
+            held: RefCell::new(HashSet::new()),
         }
+    }
+
+    /// Learns the locks its session holds: a mount that resumed an
+    /// earlier process's session (D499), so its closes let go of them.
+    pub async fn load_held(&self) -> Result<(), Errno> {
+        match self.call(&Creds::root(), Op::HeldLocks).await? {
+            Answer::Locks(ls) => {
+                let mut held = self.held.borrow_mut();
+                for (ino, l) in ls {
+                    held.insert((ino, l.owner.owner, l.flock));
+                }
+                Ok(())
+            }
+            _ => Err(Errno::Io),
+        }
+    }
+
+    /// A lock call from the kernel's `fuse_lk_in`.
+    fn lock_request(&self, l: &abi::LkIn) -> Result<LockRequest, Errno> {
+        let want = match l.lk.typ {
+            abi::F_RDLCK => Want::Read,
+            abi::F_WRLCK => Want::Write,
+            abi::F_UNLCK => Want::Unlock,
+            _ => return Err(Errno::Inval),
+        };
+        if l.lk.start > l.lk.end {
+            return Err(Errno::Inval);
+        }
+        Ok(LockRequest {
+            owner: Owner {
+                session: self.mount.session(),
+                owner: l.owner,
+            },
+            flock: l.lk_flags & abi::LK_FLOCK != 0,
+            want,
+            start: l.lk.start,
+            end: l.lk.end,
+            pid: l.lk.pid,
+        })
+    }
+
+    /// `GETLK`: the lock that would conflict, else the type `F_UNLCK`.
+    async fn test_lock(&self, h: &abi::InHeader, l: &abi::LkIn) -> Result<Reply, Errno> {
+        let r = self.lock_request(l)?;
+        let o = Op::TestLock {
+            ino: h.nodeid,
+            lock: r,
+        };
+        let lk = match self.call(&Creds::root(), o).await? {
+            Answer::Lock(None) => abi::FileLock {
+                typ: abi::F_UNLCK,
+                ..l.lk
+            },
+            Answer::Lock(Some(c)) => abi::FileLock {
+                start: c.start,
+                end: c.end.min(abi::OFFSET_MAX),
+                typ: if c.write { abi::F_WRLCK } else { abi::F_RDLCK },
+                pid: c.pid,
+            },
+            _ => return Err(Errno::Io),
+        };
+        let mut w = abi::Writer::default();
+        lk.encode(&mut w);
+        Ok(Reply::Data(w.0))
+    }
+
+    /// `SETLK` and `SETLKW`: one call, or (`wait`) calls until no other
+    /// owner's lock conflicts, the kernel interrupts it, or the session
+    /// ends (D498).
+    async fn set_lock(&self, h: &abi::InHeader, l: &abi::LkIn, wait: bool) -> Result<Reply, Errno> {
+        let r = self.lock_request(l)?;
+        let ino = h.nodeid;
+        if wait {
+            // Before any await, so an INTERRUPT read after it finds it.
+            self.waiters.borrow_mut().insert(
+                h.unique,
+                Waiter {
+                    ino,
+                    wake: None,
+                    cancelled: false,
+                },
+            );
+        }
+        let mut pause = LOCK_WAIT_FIRST;
+        let r = loop {
+            let o = Op::SetLock { ino, lock: r };
+            match self.call(&Creds::root(), o).await {
+                Err(Errno::Again) if wait => {}
+                other => break other,
+            }
+            let (tx, rx) = hyperstor_reactor::chan::oneshot();
+            match self.waiters.borrow_mut().get_mut(&h.unique) {
+                Some(w) if !w.cancelled => w.wake = Some(tx),
+                _ => break Err(Errno::Again),
+            }
+            let _ = hyperstor_reactor::time::timeout(pause, rx.recv()).await;
+            pause = (pause * 2).min(LOCK_WAIT_MOST);
+            if self
+                .waiters
+                .borrow()
+                .get(&h.unique)
+                .is_none_or(|w| w.cancelled)
+            {
+                break Err(Errno::Again);
+            }
+        };
+        let cancelled = wait
+            && self
+                .waiters
+                .borrow_mut()
+                .remove(&h.unique)
+                .is_none_or(|w| w.cancelled);
+        match r {
+            Ok(_) => {
+                let key = (ino, l.owner, r_flock(l));
+                if l.lk.typ == abi::F_UNLCK {
+                    self.wake(ino);
+                } else {
+                    self.held.borrow_mut().insert(key);
+                }
+                Ok(Reply::Data(Vec::new()))
+            }
+            Err(Errno::Again) if cancelled => Ok(Reply::Error(EINTR)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Wakes the requests here waiting for a lock of `ino`: one of its
+    /// locks was let go of here.
+    fn wake(&self, ino: u64) {
+        for w in self.waiters.borrow_mut().values_mut() {
+            if w.ino == ino
+                && let Some(tx) = w.wake.take()
+            {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    /// Lets go of `owner`'s locks of `ino` of one kind, if this mount may
+    /// hold any: a close (`fcntl`'s) or a release (`flock`'s).
+    async fn unlock_owner(&self, ino: u64, owner: u64, flock: bool) -> Result<(), Errno> {
+        if !self.held.borrow().contains(&(ino, owner, flock)) {
+            return Ok(());
+        }
+        let o = Op::Unlock { ino, owner, flock };
+        self.call(&Creds::root(), o).await?;
+        self.held.borrow_mut().remove(&(ino, owner, flock));
+        self.wake(ino);
+        Ok(())
+    }
+
+    /// `INTERRUPT`: a blocked lock request is answered `EINTR`. Others
+    /// finish as they would.
+    fn interrupt(&self, arg: &[u8]) -> Reply {
+        let Some(unique) = abi::fh(arg) else {
+            return Reply::None;
+        };
+        let mut w = self.waiters.borrow_mut();
+        if let Some(w) = w.get_mut(&unique) {
+            w.cancelled = true;
+            if let Some(tx) = w.wake.take() {
+                let _ = tx.send(());
+            }
+        }
+        Reply::None
     }
 
     /// Writes notifications to the connection `dev` from now on.
@@ -507,7 +695,15 @@ impl FuseFs {
                 }
                 Reply::None
             }
-            op::INTERRUPT => Reply::None,
+            op::INTERRUPT => self.interrupt(arg),
+            op::GETLK => {
+                let l = abi::LkIn::decode(arg).ok_or_else(bad)?;
+                self.test_lock(h, &l).await?
+            }
+            op::SETLK | op::SETLKW => {
+                let l = abi::LkIn::decode(arg).ok_or_else(bad)?;
+                self.set_lock(h, &l, h.opcode == op::SETLKW).await?
+            }
             op::DESTROY => Reply::Data(Vec::new()),
             op::LOOKUP => {
                 let o = Op::Lookup {
@@ -634,12 +830,16 @@ impl FuseFs {
                 Reply::Data(w.0)
             }
             op::FLUSH => {
-                let f = self.open_file(abi::fh(arg).ok_or_else(bad)?, ino).await?;
+                let fl = abi::ReleaseIn::decode(arg).ok_or_else(bad)?;
+                let f = self.open_file(fl.fh, ino).await?;
                 // Close-to-open (F6): what this open wrote is seen by
                 // opens that follow its close.
                 if f.pending() {
                     f.sync().await?;
                 }
+                // A process's close of a file lets go of its fcntl locks
+                // of it (POSIX), whichever descriptor took them.
+                self.unlock_owner(ino, fl.lock_owner, false).await?;
                 Reply::Data(Vec::new())
             }
             op::FSYNC => {
@@ -648,7 +848,13 @@ impl FuseFs {
                 Reply::Data(Vec::new())
             }
             op::RELEASE => {
-                let fh = abi::fh(arg).ok_or_else(bad)?;
+                let rl = abi::ReleaseIn::decode(arg).ok_or_else(bad)?;
+                let fh = rl.fh;
+                if rl.release_flags & abi::RELEASE_FLOCK_UNLOCK != 0
+                    && let Err(e) = self.unlock_owner(ino, rl.lock_owner, true).await
+                {
+                    eprintln!("hyperstor-fuse: flock unlock of inode {ino}: {e:?}");
+                }
                 let f = self.files.borrow_mut().remove(&fh);
                 if let Some(f) = f {
                     // The kernel takes no answer to heart; the server's
@@ -971,4 +1177,9 @@ impl FuseFs {
             _ => Err(Errno::Io),
         }
     }
+}
+
+/// Whether a lock call is `flock`'s.
+fn r_flock(l: &abi::LkIn) -> bool {
+    l.lk_flags & abi::LK_FLOCK != 0
 }

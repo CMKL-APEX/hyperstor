@@ -149,7 +149,7 @@ impl<'s> Fs<'s> {
     }
 
     /// Session `id`, live at `now`, else `ESTALE`.
-    async fn live_session(&self, x: &Txn<'_>, id: u64, now: u64) -> Result<Session> {
+    pub(crate) async fn live_session(&self, x: &Txn<'_>, id: u64, now: u64) -> Result<Session> {
         match self.session_in(x, id).await? {
             Some(s) if s.live(now) => Ok(s),
             _ => Err(Errno::Stale.into()),
@@ -187,6 +187,33 @@ impl<'s> Fs<'s> {
         })
         .await?;
         Ok(s)
+    }
+
+    /// Moves session `id` from client `from` to client `to`, live for
+    /// `ttl` from now (D499): a mount resumed by the next process of the
+    /// host that made it, its locks and opens kept. `from` must already
+    /// be blocklisted. `ESTALE` once the session ended, or if another
+    /// client took it meanwhile.
+    pub async fn rebind_session(
+        &self,
+        id: u64,
+        from: u64,
+        to: u64,
+        ttl: Duration,
+    ) -> Result<Session> {
+        self.run(async |x| {
+            let Some(mut s) = self.session_in(x, id).await? else {
+                return Err(Errno::Stale.into());
+            };
+            if s.ended || (s.client != from && s.client != to) {
+                return Err(Errno::Stale.into());
+            }
+            s.client = to;
+            s.expires_ms = s.expires_ms.max(now_ms() + ttl.as_millis() as u64);
+            x.put(&self.table, &session(id), ATTR, &s.encode())?;
+            Ok(s)
+        })
+        .await
     }
 
     /// Session `id`, if there is one.
@@ -268,6 +295,10 @@ impl<'s> Fs<'s> {
     /// transaction: the files it had open, which its caller reclaims if
     /// they have no links ([`Fs::reclaim`]).
     pub async fn drop_session(&self, id: u64) -> Result<Vec<u64>> {
+        match self.session(id).await? {
+            Some(s) if s.ended => self.drop_session_locks(id).await?,
+            _ => {}
+        }
         let mut inodes = Vec::new();
         loop {
             let batch = self

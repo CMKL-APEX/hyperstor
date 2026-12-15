@@ -50,6 +50,9 @@ pub mod op {
     pub const READDIR: u32 = 28;
     pub const RELEASEDIR: u32 = 29;
     pub const FSYNCDIR: u32 = 30;
+    pub const GETLK: u32 = 31;
+    pub const SETLK: u32 = 32;
+    pub const SETLKW: u32 = 33;
     pub const ACCESS: u32 = 34;
     pub const CREATE: u32 = 35;
     pub const INTERRUPT: u32 = 36;
@@ -63,9 +66,11 @@ pub mod op {
 /// `fuse_init_in.flags` and `flags2` (as the high 32 bits).
 pub mod init {
     pub const ASYNC_READ: u64 = 1 << 0;
+    pub const POSIX_LOCKS: u64 = 1 << 1;
     pub const ATOMIC_O_TRUNC: u64 = 1 << 3;
     pub const BIG_WRITES: u64 = 1 << 5;
     pub const DONT_MASK: u64 = 1 << 6;
+    pub const FLOCK_LOCKS: u64 = 1 << 10;
     pub const AUTO_INVAL_DATA: u64 = 1 << 12;
     pub const PARALLEL_DIROPS: u64 = 1 << 18;
     pub const MAX_PAGES: u64 = 1 << 22;
@@ -287,6 +292,7 @@ pub fn header_size(opcode: u32) -> usize {
         op::RENAME2 => 16,
         op::RELEASE | op::RELEASEDIR | op::FLUSH | op::LSEEK => 24,
         op::FALLOCATE => 32,
+        op::GETLK | op::SETLK | op::SETLKW => 48,
         op::READ | op::WRITE | op::READDIR => 40,
         op::INIT => 64,
         op::SETATTR => 88,
@@ -652,6 +658,114 @@ impl IoIn {
             .zeros(12)
             .u32(self.flags)
             .zeros(4);
+    }
+}
+
+/// `fuse_lk_in.lk_flags`: a `flock` lock, not `fcntl`'s.
+pub const LK_FLOCK: u32 = 1;
+/// `fuse_release_in.release_flags`: let go of the open's `flock` lock.
+pub const RELEASE_FLOCK_UNLOCK: u32 = 1 << 1;
+/// `fuse_file_lock.type`, as Linux numbers them.
+pub const F_RDLCK: u32 = 0;
+pub const F_WRLCK: u32 = 1;
+pub const F_UNLCK: u32 = 2;
+/// The last offset the kernel's locks name: `OFFSET_MAX`.
+pub const OFFSET_MAX: u64 = i64::MAX as u64;
+
+/// `fuse_file_lock`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileLock {
+    pub start: u64,
+    pub end: u64,
+    pub typ: u32,
+    pub pid: u32,
+}
+
+impl FileLock {
+    pub const SIZE: usize = 24;
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.u64(self.start).u64(self.end).u32(self.typ).u32(self.pid);
+    }
+
+    pub fn decode(b: &[u8]) -> Option<FileLock> {
+        let mut r = Reader::new(b);
+        let l = FileLock {
+            start: r.u64(),
+            end: r.u64(),
+            typ: r.u32(),
+            pid: r.u32(),
+        };
+        r.ok().then_some(l)
+    }
+}
+
+/// `fuse_lk_in`: `GETLK`, `SETLK` and `SETLKW`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LkIn {
+    pub fh: u64,
+    pub owner: u64,
+    pub lk: FileLock,
+    pub lk_flags: u32,
+}
+
+impl LkIn {
+    pub fn decode(b: &[u8]) -> Option<LkIn> {
+        let mut r = Reader::new(b);
+        let fh = r.u64();
+        let owner = r.u64();
+        let lk = FileLock {
+            start: r.u64(),
+            end: r.u64(),
+            typ: r.u32(),
+            pid: r.u32(),
+        };
+        let lk_flags = r.u32();
+        r.skip(4);
+        r.ok().then_some(LkIn {
+            fh,
+            owner,
+            lk,
+            lk_flags,
+        })
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.u64(self.fh).u64(self.owner);
+        self.lk.encode(w);
+        w.u32(self.lk_flags).zeros(4);
+    }
+}
+
+/// `fuse_release_in` and `fuse_flush_in`: the open, the release's flags,
+/// and the lock owner whose locks go with it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReleaseIn {
+    pub fh: u64,
+    /// `release_flags` of a release; nothing in a flush.
+    pub release_flags: u32,
+    pub lock_owner: u64,
+}
+
+impl ReleaseIn {
+    pub fn decode(b: &[u8]) -> Option<ReleaseIn> {
+        let mut r = Reader::new(b);
+        let fh = r.u64();
+        r.skip(4); // flags, or unused
+        let release_flags = r.u32();
+        let lock_owner = r.u64();
+        r.ok().then_some(ReleaseIn {
+            fh,
+            release_flags,
+            lock_owner,
+        })
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.u64(self.fh)
+            .zeros(4)
+            .u32(self.release_flags)
+            .u64(self.lock_owner);
     }
 }
 

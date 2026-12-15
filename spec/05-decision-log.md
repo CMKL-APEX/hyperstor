@@ -2292,3 +2292,8 @@ FUSE over io_uring, with the `fuse` module's `enable_uring` off.
 | 430 | (2026-12-15) Which data the dedup pass turns into references: cold data (recommended), snapshots only, or everything | Cold data | D495 |
 | 431 | (2026-12-15) Dedup unit: 64 KiB (recommended; 31% on the pilot), 16 KiB (38%) or 4 KiB (44%) | 64 KiB | D496 |
 | 432 | (2026-12-15) Who is charged for a shared unit: logical usage with savings shown apart (recommended), split among referrers, or the first holder | Logical, savings shown apart | D497 |
+| 433 | (2026-12-15) How a blocked advisory lock waits (F7), the metadata servers keeping no state: the client retries with backoff, woken by its own unlocks, cancelled by a signal (recommended); the server keeps waiters and calls clients back | The client retries | D498 |
+| 434 | (2026-12-15) A VM's locks when `hyperstor-vhost` restarts: the next process resumes the mount's session, the old client blocklisted first (recommended); the locks are lost, unknown to the guest | Resume the session | D499 |
+| 435 | (2026-12-15) Deadlock detection for `fcntl` locks (`EDEADLK`): none for now, as NFS (recommended); detect, with a wait-for record per blocked lock | None for now | D500 |
+| 436 | (2026-12-15) What a lock costs: a metadata call each (recommended), measured before anything else; locks kept at the client and given back when another asks | A call each | D501 |
+| 437 | (2026-12-15) G79 found a guest process waiting for a lock can't be interrupted or killed (virtio-fs drops `INTERRUPT`): keep waiting locks and document it (recommended); refuse waiting locks in VMs, as virtiofsd does | Keep waiting locks | D502 |

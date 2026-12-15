@@ -106,6 +106,8 @@ async fn init(dev: RawFd, cfg: &Config) -> Result<(), String> {
     }
     use abi::init as f;
     let want = f::ASYNC_READ
+        | f::POSIX_LOCKS
+        | f::FLOCK_LOCKS
         | f::BIG_WRITES
         | f::PARALLEL_DIROPS
         | f::MAX_PAGES
