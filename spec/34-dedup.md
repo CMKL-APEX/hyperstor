@@ -6,8 +6,8 @@ design documents (see [README.md](README.md)).
 **Status: proposed, for the owner's review. A (zeros) is decided and
 built (D491, I581). The measuring tool (`hsctl dedup-estimate`, §37.6,
 I580, I582, I584) is built; the pilot's numbers are in (§37.7, two
-runs on 2026-12-15 with the owner's go). D against E is the owner's
-choice, open. Scope is decided (D492): a tenant, or
+runs on 2026-12-15 with the owner's go). D comes next, before E
+(D493); its detailed design is open. Scope is decided (D492): a tenant, or
 wider by an explicit grant.**
 It looks at where duplicate data comes from on a hyperstor cluster,
 what already avoids storing it twice, four ways to go further, what each
@@ -285,7 +285,8 @@ guest's own tools would remove.
    format, and its gain is known from the tool.
 2. **Run the tool on the pilot** and record the numbers in §37.7 and in
    02-benchmarks.md.
-3. **Decide D against E on those numbers**, not before. The pilot's
+3. **Decide D against E on those numbers**, not before. Decided
+   (2026-12-15, D493): D first; this document recommended E. The pilot's
    VM disks hold more duplicates than clones cover (31% within a
    tenant at 64K), so D isn't only for S3 and `hsfs` pools; but E
    saves a similar share (LZ4 0.58 at 64K) on every unit, needs no
@@ -305,3 +306,5 @@ guest's own tools would remove.
 3. The pilot measurement reads every volume once, at up to 100 MiB/s,
    with an administrator's identity. Answered: run it once now
    (2026-12-15; run at 50 MiB/s).
+4. D or E after A? Answered (2026-12-15, D493): D first, on the
+   pilot's numbers (§37.7).
