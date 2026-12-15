@@ -1575,7 +1575,7 @@ tests = [
 
 [[milestone.item]]
 what = "hsfs advisory locks across hosts and VMs: fcntl byte ranges and flock kept by the metadata servers per session, waits retried by the client and ended by INTERRUPT, released at close, release and a session's end; hyperstor-vhost resumes a mount's session after a restart, keeping its locks"
-spec = ["00-filesystem.md F7", "29-hsfs.md §32.5", "D493", "D494", "D495", "D496", "D497", "I583"]
+spec = ["00-filesystem.md F7", "29-hsfs.md §32.5", "D493", "D494", "D495", "D496", "D497", "I584"]
 status = "done"
 tests = [
     "hyperstor_fsmeta::lock::tests::an_owners_locks_merge_and_split",

@@ -526,7 +526,7 @@ Part of HS14, in stages. N0 (22-nfs.md §26.10) needs H0–H2.
   D497). That `flock` and `fcntl` locks taken in one VM, or through one
   of a host's FUSE mounts, hold off another's; that a process blocked
   in `F_SETLKW` is woken when the holder closes the file; and what a
-  signal does to it. **Checked (2026-12-15, I583):** in two Ubuntu
+  signal does to it. **Checked (2026-12-15, I584):** in two Ubuntu
   26.04 guests under Cloud Hypervisor v55, locks hold across VMs and a
   waiter got the lock 1.2 s after it tried, the holder closing 1 s in;
   but a waiter killed after 3 s stayed until the holder let go at

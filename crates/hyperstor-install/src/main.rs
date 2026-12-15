@@ -2723,13 +2723,8 @@ fn join(root: &Path, real: bool, s: &mut Settings, token: Option<&str>) -> Optio
         req.member_ips = vec![me.map.ip().to_string(), me.raft.ip().to_string()];
     }
     let tls = hyperstor_pki::pinned_client_config(pin).unwrap_or_else(|e| fail(&e));
-    let r = api_call(&s.join, tls, |c| async move {
-        hyperstor_api::TokenServiceClient::new(c.0, c.1)
-            .join(req)
-            .await
-            .map(|r| r.into_owned())
-    })
-    .unwrap_or_else(|e| fail(&format!("join through {}: {e}", s.join)));
+    let r = join_call(&s.join, tls, req)
+        .unwrap_or_else(|e| fail(&format!("join through {}: {e}", s.join)));
     let pki = "/etc/hyperstor/pki";
     let write = |name: &str, content: &str, mode: u32| {
         converge(
@@ -3669,13 +3664,8 @@ fn join_host(root: &Path, real: bool, s: &mut Settings, token: Option<&str>) {
         ..Default::default()
     };
     let tls = hyperstor_pki::pinned_client_config(pin).unwrap_or_else(|e| fail(&e));
-    let r = api_call(&s.join, tls, |c| async move {
-        hyperstor_api::TokenServiceClient::new(c.0, c.1)
-            .join(req)
-            .await
-            .map(|r| r.into_owned())
-    })
-    .unwrap_or_else(|e| fail(&format!("join through {}: {e}", s.join)));
+    let r = join_call(&s.join, tls, req)
+        .unwrap_or_else(|e| fail(&format!("join through {}: {e}", s.join)));
     match hyperstor_pki::identity_in(&r.certificate) {
         Some(i) if i.role == hyperstor_pki::Role::Host && i.id == name => {}
         Some(i) if i.role == hyperstor_pki::Role::Host => fail(&format!(
@@ -3740,13 +3730,8 @@ fn join_leaf(root: &Path, real: bool, s: &mut Settings, token: Option<&str>, kin
         ..Default::default()
     };
     let tls = hyperstor_pki::pinned_client_config(pin).unwrap_or_else(|e| fail(&e));
-    let r = api_call(&s.join, tls, |c| async move {
-        hyperstor_api::TokenServiceClient::new(c.0, c.1)
-            .join(req)
-            .await
-            .map(|r| r.into_owned())
-    })
-    .unwrap_or_else(|e| fail(&format!("join through {}: {e}", s.join)));
+    let r = join_call(&s.join, tls, req)
+        .unwrap_or_else(|e| fail(&format!("join through {}: {e}", s.join)));
     if hyperstor_pki::identity_in(&r.certificate).map(|i| i.role) != Some(role) {
         fail(&format!(
             "the token isn't an {kind} token: make one with hsctl token create --role {kind} --name N"
@@ -4079,6 +4064,58 @@ fn serve_mapped_endpoints(node: &mut NodePlan, status: &hyperstor_api::GetStatus
             node.networks.push(e.network.clone());
         }
     }
+}
+
+/// A join through `addr`, else through the leader a follower's refusal
+/// names: only the leader records a token's use (`not_leader`, "its API
+/// at ADDR"). Follows it twice at most, for a leader that keeps moving.
+/// A refusal that names no API (a leader that hasn't recorded its API
+/// yet, seconds after it took over) is asked again for up to 30 s: a
+/// follower's refusal leaves the token unused (D82).
+fn join_call(
+    addr: &str,
+    tls: hyperstor_pki::ClientConfig,
+    req: hyperstor_api::JoinRequest,
+) -> Result<hyperstor_api::JoinResponse, String> {
+    let mut at = addr.to_string();
+    let mut moves = 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let (tls, req) = (tls.clone(), req.clone());
+        let r = api_call(&at, tls, |c| async move {
+            hyperstor_api::TokenServiceClient::new(c.0, c.1)
+                .join(req)
+                .await
+                .map(|r| r.into_owned())
+        });
+        let e = match r {
+            Err(e) if e.contains("(not_leader)") => e,
+            r => return r,
+        };
+        match leader_api(&e) {
+            Some(l) if l != at && moves < 2 => {
+                eprintln!("Joining through the leader at {l}: {at} isn't it.");
+                (at, moves) = (l, moves + 1);
+            }
+            None if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            _ => return Err(e),
+        }
+    }
+}
+
+/// The leader's API address a `not_leader` refusal names, if it does.
+fn leader_api(text: &str) -> Option<String> {
+    let a = text
+        .split("its API at ")
+        .nth(1)?
+        .split_whitespace()
+        .next()?;
+    let a = a.trim_end_matches([')', '.', ',', ':']);
+    a.parse::<std::net::SocketAddr>()
+        .ok()
+        .map(|a| a.to_string())
 }
 
 /// One call to the cluster API at `addr` over TLS, on a small runtime.
@@ -6816,6 +6853,29 @@ mod tests {
         assert_eq!(
             add_device_answer("no such node 3", 3),
             AddDeviceAnswer::Refused
+        );
+    }
+
+    /// A join refused by a follower goes to the leader's API, which the
+    /// refusal names after its map address.
+    #[test]
+    fn a_join_follows_the_leaders_api() {
+        assert_eq!(
+            leader_api(
+                "this map service member isn't the leader; the leader is 127.0.0.1:9849, its API at 127.0.0.1:9848: tokens and revocations are written by the leader (not_leader)"
+            ),
+            Some("127.0.0.1:9848".into())
+        );
+        assert_eq!(
+            leader_api(
+                "this map service member isn't the leader; the leader is 127.0.0.1:9849: tokens and revocations are written by the leader (not_leader)"
+            ),
+            None,
+            "a member from before names no API"
+        );
+        assert_eq!(
+            leader_api("…, its API at [2001:db8::1]:8850: …"),
+            Some("[2001:db8::1]:8850".into())
         );
     }
 

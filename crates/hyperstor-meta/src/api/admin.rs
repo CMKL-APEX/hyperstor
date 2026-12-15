@@ -265,10 +265,18 @@ impl Api {
     async fn write_error(&self, e: TokenError, what: &str) -> ConnectError {
         match e {
             TokenError::NotLeader => {
-                let why = match self.ask(Admin::Leads).await {
+                let mut why = match self.ask(Admin::Leads).await {
                     Ok(Err(e)) => e,
                     _ => "this map service member isn't the leader".into(),
                 };
+                // The hint is the leader's map address; a caller without a
+                // certificate (a host joining) can't list the members to
+                // find its API, so the refusal names that too.
+                if let Some(map) = leader_named(&why)
+                    && let Some(api) = self.admin.runner.member_api(map).await
+                {
+                    why = format!("{why}, its API at {api}");
+                }
                 meta_error(
                     format!("{why}: {what}"),
                     ConnectError::unavailable,
@@ -892,6 +900,19 @@ fn ordinal(n: u64) -> String {
         _ => "th",
     };
     format!("{n}{suffix}")
+}
+
+/// The leader's map address a follower's refusal names ("… the leader is
+/// ADDR"), if it names one.
+fn leader_named(why: &str) -> Option<String> {
+    let a = why
+        .split("the leader is ")
+        .nth(1)?
+        .split_whitespace()
+        .next()?;
+    let a = a.trim_end_matches([')', '.', ',', ':']);
+    a.parse::<std::net::SocketAddr>().ok()?;
+    Some(a.to_string())
 }
 
 fn sealing_keys_pb(keys: &[SealKeyRow]) -> Vec<pb::SealingKey> {
@@ -1887,6 +1908,21 @@ impl OperationService for Api {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_refusal_names_the_leader_it_hints() {
+        assert_eq!(
+            super::leader_named(
+                "this map service member isn't the leader; the leader is 127.0.0.1:9849"
+            ),
+            Some("127.0.0.1:9849".into())
+        );
+        assert_eq!(
+            super::leader_named("this map service member isn't the leader"),
+            None
+        );
+        assert_eq!(super::leader_named("the leader is nowhere"), None);
+    }
+
     #[test]
     fn tokens_parse_only_in_their_form() {
         let pin = "a".repeat(64);
