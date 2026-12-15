@@ -131,6 +131,10 @@
 //!   in whole 4 KiB blocks; `--sparse` skips zero blocks; with `--map`,
 //!   straight to the map service (any of its members), without the API
 //!   (D123);
+//! - `dedup-estimate [--pool P] [--id ID] [--sample N] [--rate MIB]`: how
+//!   much deduplication and compression would save on the volumes, read
+//!   as `read-volume` reads, without a lease and without changing
+//!   anything; prints counts only (34-dedup.md §37.6);
 //! - `io-test`, `write-volume` and `read-volume` reach devices on the
 //!   data networks `--networks NAME[,NAME...]` names (their endpoints
 //!   there, D207), else on the `networks` line `hyperstor-install` writes
@@ -251,7 +255,7 @@ use hyperstor_ctl::*;
 mod login;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] status|nodes|pools|pgs|pg-grid|pg promote|pg objects|perf|top-volumes|advise|volumes|space|create-volume|delete-volume|io-test|out|in|weight|full-ratios|device add|device remove|device class|device endpoints|device upgrade|port list|port role|port lending|network list|network set|network remove|claim list|claim port|claim renew|claim release|pool create|pool set|pool copies|pool add-device|pool remove-device|pool delete|drain|token create|token list|token revoke|op list|op get|op watch|op cancel|cert list|cert revoke|cert show|cert renew|sealing-key list|sealing-key rotate|data-tls status|data-tls set|map backup|member list|member add|member remove|snapshot list|snapshot create|snapshot delete|snapshot group|snapshot group-delete|clone-volume|rollback-volume|flatten-volume|copy-volume|move-volume|expand-volume|write-volume|read-volume|enroll|trash list|trash restore|trash purge|trash settings|audit list|audit settings|scrub status|scrub pgs|scrub start|scrub set|s3 key create|s3 key list|s3 key revoke|s3 placement set|s3 placement list|s3 placement delete|s3 bucket list|s3 bucket show|s3 bucket delete|realm create|realm list|realm delete|realm tenant|realm pool|realm host|realm client|realm client-tokens|tenant create|tenant list|tenant rename|tenant delete|project create|project list|project rename|project delete|project move|dataset list|dataset get|dataset set|dataset inherit|dataset create|dataset destroy|dataset mount|admission offer|admission list|admission revoke|admission directories|admission end|admission staleness|admission pending|admission approve|admission reject|admission directory|cluster set-operator|auth login [--wait SECS] [--pool P] [--pg N] [--mib N] [--networks NAME[,NAME...]|none] [--device D] [--weight W|auto] [--nearfull PCT] [--backfillfull PCT] [--full PCT] [--node N] [--address A] [--class C] [--endpoints NET=ADDR[,NET=ADDR...]|none] [--classes C,C...|any] [--kind K] [--copies N] [--min N] [--pgs N] [--autoscale on|off] [--cache-grace SECS] [--capabilities on|off] [--chunk B] [--domain D] [--size S] [--name N] [--id ID] [--force] [--role R] [--ttl SECS] [--holder H] [--host H] [--client C] [--exclusive] [--all] [--lending off|idle|always|default] [--mode off|allow|require] [--encrypt on|off] [--match subnet CIDR|ib PREFIX] [--trusted] [--transports tcp[,ib|,roce]] [--service-level N] [--dscp N] [--pfc-priority N] [--dry-run] [--serial S] [--file F] [--out FILE] [--raft ADDR] [--map ADDR[,ADDR...]] [--epoch E] [--ids ID,ID...] [--group G] [--new-id ID] [--grace SECS] [--on-full keep|purge] [--since AGO] [--principal P] [--op OP] [--limit N] [--retention-days N] [--offset O] [--sparse] [--index runs|tree] [--usage] [--overdue] [--differing] [--deep] [--heat read|write] [--hours N] [--deep-every N] [--hole-repair repair|report] [--deep-rate MIB] [--reason TEXT] [--tenant N] [--project N] [--directory-project ID] [--to N] [--realm R[,R...]|any] [--description TEXT] [--data-pool NAME] [--index-pool NAME] [--directory ISSUER] [--url URL] [--pin SHA256] [--ui URL] [--days N] [--minutes N] [--admit open|approval] [--cap POOL=BYTES[,POOL=BYTES...]|none] [--directory-pin SHA256] [--dataset D] [--property P[=V]]... [--under TENANT[/PROJECT]] [--mountpoint DIR] [--mount-option O]...";
+const USAGE: &str = "usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] status|nodes|pools|pgs|pg-grid|pg promote|pg objects|perf|top-volumes|advise|volumes|space|create-volume|delete-volume|io-test|out|in|weight|full-ratios|device add|device remove|device class|device endpoints|device upgrade|port list|port role|port lending|network list|network set|network remove|claim list|claim port|claim renew|claim release|pool create|pool set|pool copies|pool add-device|pool remove-device|pool delete|drain|token create|token list|token revoke|op list|op get|op watch|op cancel|cert list|cert revoke|cert show|cert renew|sealing-key list|sealing-key rotate|data-tls status|data-tls set|map backup|member list|member add|member remove|snapshot list|snapshot create|snapshot delete|snapshot group|snapshot group-delete|clone-volume|rollback-volume|flatten-volume|copy-volume|move-volume|expand-volume|write-volume|read-volume|dedup-estimate|enroll|trash list|trash restore|trash purge|trash settings|audit list|audit settings|scrub status|scrub pgs|scrub start|scrub set|s3 key create|s3 key list|s3 key revoke|s3 placement set|s3 placement list|s3 placement delete|s3 bucket list|s3 bucket show|s3 bucket delete|realm create|realm list|realm delete|realm tenant|realm pool|realm host|realm client|realm client-tokens|tenant create|tenant list|tenant rename|tenant delete|project create|project list|project rename|project delete|project move|dataset list|dataset get|dataset set|dataset inherit|dataset create|dataset destroy|dataset mount|admission offer|admission list|admission revoke|admission directories|admission end|admission staleness|admission pending|admission approve|admission reject|admission directory|cluster set-operator|auth login [--wait SECS] [--pool P] [--pg N] [--mib N] [--networks NAME[,NAME...]|none] [--device D] [--weight W|auto] [--nearfull PCT] [--backfillfull PCT] [--full PCT] [--node N] [--address A] [--class C] [--endpoints NET=ADDR[,NET=ADDR...]|none] [--classes C,C...|any] [--kind K] [--copies N] [--min N] [--pgs N] [--autoscale on|off] [--cache-grace SECS] [--capabilities on|off] [--chunk B] [--domain D] [--size S] [--name N] [--id ID] [--force] [--role R] [--ttl SECS] [--holder H] [--host H] [--client C] [--exclusive] [--all] [--lending off|idle|always|default] [--mode off|allow|require] [--encrypt on|off] [--match subnet CIDR|ib PREFIX] [--trusted] [--transports tcp[,ib|,roce]] [--service-level N] [--dscp N] [--pfc-priority N] [--dry-run] [--serial S] [--file F] [--out FILE] [--raft ADDR] [--map ADDR[,ADDR...]] [--epoch E] [--ids ID,ID...] [--group G] [--new-id ID] [--grace SECS] [--on-full keep|purge] [--since AGO] [--principal P] [--op OP] [--limit N] [--retention-days N] [--offset O] [--sparse] [--sample N] [--rate MIB] [--index runs|tree] [--usage] [--overdue] [--differing] [--deep] [--heat read|write] [--hours N] [--deep-every N] [--hole-repair repair|report] [--deep-rate MIB] [--reason TEXT] [--tenant N] [--project N] [--directory-project ID] [--to N] [--realm R[,R...]|any] [--description TEXT] [--data-pool NAME] [--index-pool NAME] [--directory ISSUER] [--url URL] [--pin SHA256] [--ui URL] [--days N] [--minutes N] [--admit open|approval] [--cap POOL=BYTES[,POOL=BYTES...]|none] [--directory-pin SHA256] [--dataset D] [--property P[=V]]... [--under TENANT[/PROJECT]] [--mountpoint DIR] [--mount-option O]...";
 
 /// Prints with `ok` on success; a refusal the caller can act on (not
 /// found, invalid, claimed) as a message and exit 1. Not being allowed
@@ -441,6 +445,10 @@ struct Args {
     /// `write-volume`, `read-volume`: where in the volume; skip zero blocks.
     offset: u64,
     sparse: bool,
+    /// `dedup-estimate`: keep one unit in this many; read at most this
+    /// many MiB/s.
+    sample: Option<u32>,
+    rate: Option<u32>,
     /// `pg-grid`: each PG's usage too.
     usage: bool,
     /// `scrub pgs`: only PGs overdue.
@@ -652,6 +660,8 @@ fn main() {
         deep_rate: None,
         reason: None,
         offset: 0,
+        sample: None,
+        rate: None,
         sparse: false,
         usage: false,
         overdue: false,
@@ -958,6 +968,11 @@ fn main() {
             "--hours" => a.scrub_hours = Some(num(it.next())),
             "--deep-every" => a.deep_every = Some(num(it.next())),
             "--deep-rate" => a.deep_rate = Some(num(it.next())),
+            "--sample" => match num(it.next()) {
+                n if n.is_power_of_two() => a.sample = Some(n),
+                _ => usage(),
+            },
+            "--rate" => a.rate = Some(num(it.next()).max(1)),
             "--hole-repair" => match it.next().map(String::as_str) {
                 Some(v @ ("repair" | "report")) => a.hole_repair = Some(v.to_string()),
                 _ => usage(),
@@ -982,7 +997,7 @@ fn main() {
             | "advise" | "volumes" | "space" | "create-volume" | "delete-volume" | "io-test"
             | "out" | "in" | "weight" | "full-ratios" | "drain" | "clone-volume"
             | "rollback-volume" | "flatten-volume" | "expand-volume" | "write-volume"
-            | "read-volume" | "enroll" | "copy-volume" | "move-volume"
+            | "read-volume" | "dedup-estimate" | "enroll" | "copy-volume" | "move-volume"
                 if cmd.is_none() =>
             {
                 cmd = Some(arg.clone())
@@ -1453,7 +1468,13 @@ fn main() {
             | "read-volume"
     );
     // The data path's commands: --map instead of the API, if given.
-    let data_path = matches!(cmd.as_str(), "write-volume" | "read-volume");
+    let data_path = matches!(
+        cmd.as_str(),
+        "write-volume" | "read-volume" | "dedup-estimate"
+    );
+    if (a.sample.is_some() || a.rate.is_some()) && cmd != "dedup-estimate" {
+        usage();
+    }
     if ((a.offset != 0) && !data_path && cmd != "pg objects") || (a.sparse && cmd != "write-volume")
     {
         usage();
@@ -1569,7 +1590,12 @@ fn main() {
         "create-volume" | "expand-volume" | "read-volume"
     ) != a.size.is_some()
         || (cmd == "delete-volume" && a.id.is_none())
-        || (a.id.is_some() && cmd != "create-volume" && cmd != "delete-volume" && !needs_id)
+        || (a.id.is_some()
+            && !matches!(
+                cmd.as_str(),
+                "create-volume" | "delete-volume" | "dedup-estimate"
+            )
+            && !needs_id)
         || (a.force
             && cmd != "delete-volume"
             && cmd != "member remove"
@@ -3492,7 +3518,7 @@ where
                 Err(e) => return Err(e),
             }
         }
-        "write-volume" | "read-volume" => {
+        "write-volume" | "read-volume" | "dedup-estimate" => {
             let s = status().await?;
             let map = s.map_address.parse().map_err(|_| {
                 connectrpc::ConnectError::internal("the API gave no map service address")
@@ -5309,6 +5335,126 @@ fn op_exit(op: &pb::Operation) -> i32 {
 /// Writes `mib` MiB to a fresh volume in 1 MiB requests, reads it back
 /// and compares. A new random lineage each run, so runs never see each
 /// other's data.
+/// `dedup-estimate`: reads every volume of `--pool` (else of every pool
+/// but `.meta`), or volume `--id` alone, as `read-volume` does: without a
+/// lease, so attached volumes are read as they are written, and nothing
+/// changes. Holes aren't read. Prints counts only (34-dedup.md §37.6).
+async fn dedup_estimate(meta: Vec<std::net::SocketAddr>, a: &Args, networks: Vec<String>) -> i32 {
+    use hyperstor_ctl::dedup::{Estimate, Owner, Source};
+    const PIECE: u64 = 4 << 20;
+    let fail = |m: String| {
+        eprintln!("hsctl: {m}");
+        1
+    };
+    let only = match a.id.as_deref().map(parse_volume_id) {
+        None => None,
+        Some(Some(id)) => Some(id),
+        Some(None) => return fail("--id: a volume id, up to 32 hexadecimal digits".into()),
+    };
+    let named: Vec<String> = meta.iter().map(|m| m.to_string()).collect();
+    let named = named.join(",");
+    let cl = match hyperstor_reactor::time::timeout(
+        Duration::from_secs(5),
+        Client::connect_members(meta, random_u64()),
+    )
+    .await
+    {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => return fail(format!("map service {named}: {e}")),
+        Err(_) => return fail(format!("map service {named}: no answer in 5 s")),
+    };
+    cl.set_lease_label("hsctl");
+    on_networks(&cl, networks);
+    let map = cl.map();
+    let pools: Vec<u32> = match a.pool {
+        Some(p) if map.pools.contains_key(&p) => vec![p],
+        Some(p) => return fail(format!("--pool {p}: no such pool")),
+        None => map.pools.keys().copied().filter(|&p| p != 0).collect(),
+    };
+    let mut vols = Vec::new();
+    for p in pools {
+        match cl.list_volumes(p).await {
+            Ok(v) => vols.extend(v),
+            Err(e) => return fail(format!("pool {p}: {e}")),
+        }
+    }
+    vols.retain(|v| {
+        v.state == hyperstor_client::volume::VolumeState::Active && only.is_none_or(|id| v.id == id)
+    });
+    if only.is_some() && vols.is_empty() {
+        return fail("--id: no such volume".into());
+    }
+    let mut est = Estimate::new(a.sample.unwrap_or(256) as u64);
+    let rate = a.rate.unwrap_or(200) as f64 * 1048576.0;
+    let started = Instant::now();
+    let mut failed = 0u64;
+    for v in &vols {
+        let Some(info) = map.pools.get(&v.pool) else {
+            continue;
+        };
+        let o = Owner {
+            lineage: v.lineage,
+            branch: v.branch,
+            tenant: v.tenant,
+            pool: v.pool,
+            pg_count: info.pg_count,
+            chunk_size: info.chunk_size,
+        };
+        let layers = v.layers();
+        est.volumes += 1;
+        let mut off = 0u64;
+        while off < v.size {
+            let n = PIECE.min(v.size - off) / 4096 * 4096;
+            if n == 0 {
+                break;
+            }
+            let at = off;
+            off += n;
+            let held = match cl.sources(v.pool, v.lineage, &layers, at, n).await {
+                Ok(s) => s.iter().any(|s| s.0 != u32::MAX),
+                Err(_) => {
+                    failed += 1;
+                    continue;
+                }
+            };
+            if !held {
+                continue;
+            }
+            let (data, from) = match cl.read_sourced(v.pool, v.lineage, &layers, at, n).await {
+                Ok(r) => r,
+                Err(_) => {
+                    failed += 1;
+                    continue;
+                }
+            };
+            let sources: Vec<Source> = from
+                .iter()
+                .map(|&(b, e)| (b != u32::MAX).then_some((b, e)))
+                .collect();
+            est.add(&o, at / 4096, &data, &sources);
+            est.bytes_read += n;
+            // Stay under --rate: wait until the bytes read so far fit.
+            let due = est.bytes_read as f64 / rate;
+            let spent = started.elapsed().as_secs_f64();
+            if due > spent {
+                hyperstor_reactor::time::sleep(Duration::from_secs_f64(due - spent)).await;
+            }
+        }
+        eprintln!(
+            "hsctl: {} of {} volumes, {} MiB read",
+            est.volumes,
+            vols.len(),
+            est.bytes_read >> 20
+        );
+    }
+    print!("{}", est.render());
+    if failed > 0 {
+        eprintln!("hsctl: {failed} pieces of 4 MiB couldn't be read and aren't counted");
+        return 1;
+    }
+    0
+}
+
 /// Data written and read a piece at a time.
 const IO_PIECE: usize = 1 << 20;
 
@@ -5323,6 +5469,9 @@ async fn volume_io(
     a: &Args,
     networks: Vec<String>,
 ) -> i32 {
+    if cmd == "dedup-estimate" {
+        return dedup_estimate(meta, a, networks).await;
+    }
     let fail = |m: String| {
         eprintln!("hsctl: {m}");
         1
