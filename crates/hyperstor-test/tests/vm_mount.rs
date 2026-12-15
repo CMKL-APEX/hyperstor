@@ -119,6 +119,20 @@ systemctl start mnt-b.mount || fail "systemd: mnt-b.mount"
 [ "$(cat /mnt/b/f)" = "g64 $id" ] || fail "systemd: read back"
 systemctl stop mnt-b.mount
 say "systemd ok"
+# Locks between two mounts, two sessions (G79): a holder through one, a
+# try, an interrupted waiter and a killed one through the other.
+mount -t fuse.hsfs "fs-$id" /mnt/a && mount -t fuse.hsfs "fs-$id" /mnt/b || fail "two mounts"
+python3 -c 'import fcntl, os, time; fd = os.open("/mnt/a/lk", os.O_RDWR | os.O_CREAT); fcntl.flock(fd, fcntl.LOCK_EX); time.sleep(20)' &
+holder=$!
+sleep 2
+if flock -n -x /mnt/b/lk true; then say "locks b got it"; else say "locks b busy"; fi
+ms() { echo $(( ($(date +%s%N) - $1) / 1000000 )); }
+t=$(date +%s%N); timeout -s INT 3 flock -x /mnt/b/lk true; say "locks interrupted waiter gone after $(ms $t) ms"
+t=$(date +%s%N); timeout -s KILL 3 flock -x /mnt/b/lk true; say "locks killed waiter gone after $(ms $t) ms"
+kill $holder; wait $holder 2> /dev/null
+t=$(date +%s%N)
+if timeout 10 flock -x /mnt/b/lk true; then say "locks b after the holder's exit in $(ms $t) ms"; fi
+umount /mnt/a /mnt/b
 say "wanted-by $(systemctl show -p WantedBy --value mnt-b.mount)"
 cp "$seed/boot.sh" /opt/hs/
 cat > /etc/systemd/system/g64-boot.service <<UNIT
@@ -444,6 +458,20 @@ fn check(d: &Distro, images: &Path, seed: &Path, scratch: &Scratch) {
     }
     // `_netdev` makes it a remote filesystem, after the network.
     has(&first, d.name, "HS wanted-by remote-fs.target");
+    // G79: locks between two mounts' sessions; the holder's exit lets the
+    // lock go.
+    has(&first, d.name, "HS locks b busy");
+    has(&first, d.name, "HS locks b after the holder's exit");
+    // A signal ends a waiter's wait: the kernel passes INTERRUPT on
+    // (D493), unlike virtio-fs (D497). `timeout` signals it after 3 s.
+    for w in ["interrupted", "killed"] {
+        let ms: u64 = first
+            .iter()
+            .find_map(|l| l.strip_prefix(&format!("HS locks {w} waiter gone after ")))
+            .and_then(|l| l.strip_suffix(" ms")?.parse().ok())
+            .unwrap_or_else(|| panic!("{}: no {w} waiter\n{}", d.name, first.join("\n")));
+        assert!(ms < 6000, "{}: the {w} waiter took {ms} ms", d.name);
+    }
     // At boot, the line mounts though the map service and the metadata
     // server start beside it: the helper waits for them (D486).
     let second = boot(d.name, hypervisor(images, &disk, seed, kernel.as_deref()));

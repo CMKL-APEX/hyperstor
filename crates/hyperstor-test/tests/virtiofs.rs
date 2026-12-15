@@ -2,7 +2,7 @@
 //! 29-hsfs.md §32.4; 04-decisions.md D487–D489), with the test playing the
 //! hypervisor (`hyperstor_test::virtiofs`). No VM or root needed.
 
-use hyperstor_fuse::abi::op;
+use hyperstor_fuse::abi::{self, op};
 use hyperstor_test::vhost::Service;
 use hyperstor_test::virtiofs::{FsGuest, with_filesystem};
 use hyperstor_test::*;
@@ -164,5 +164,66 @@ fn a_restart_keeps_a_guests_open_files() {
     let l = svc.ctl(json!({"id": 1, "op": "list"}));
     assert_eq!(l["ok"]["filesystems"][0]["opens"], 0, "{l}");
     drop(g);
+    svc.stop();
+}
+
+/// F7, D493, D494: locks between two VMs' mounts of one filesystem, kept
+/// across a restart of the service, which resumes each mount's session.
+#[test]
+fn locks_hold_between_vms_and_across_a_restart() {
+    const EAGAIN: i32 = 11;
+    let all = (0, abi::OFFSET_MAX);
+    let (c, _server, fs) = with_filesystem("virtiofs-locks");
+    let mut svc = Service::start(&c, "vfs-l", &[]);
+    let s1 = socket(&fs_attach(&svc, &fs, "vm1", false));
+    let s2 = socket(&fs_attach(&svc, &fs, "vm2", false));
+    let (mut g1, mut g2) = (FsGuest::connect(&s1), FsGuest::connect(&s2));
+    // Both kinds of lock are the device's to keep, not the guest's.
+    let flags = g1.init().flags;
+    assert_eq!(
+        flags & (abi::init::POSIX_LOCKS | abi::init::FLOCK_LOCKS),
+        abi::init::POSIX_LOCKS | abi::init::FLOCK_LOCKS
+    );
+    g2.init();
+    let (ino, f1) = g1.create(ROOT, "db", O_RDWR).unwrap();
+    let f2 = g2.open(ino, O_RDWR, false).unwrap();
+    g1.lock(op::SETLK, ino, f1, 1, abi::F_WRLCK, all, false)
+        .unwrap();
+    g1.lock(op::SETLK, ino, f1, 2, abi::F_WRLCK, all, true)
+        .unwrap();
+    let held = g2
+        .lock(op::GETLK, ino, f2, 9, abi::F_RDLCK, (10, 20), false)
+        .unwrap();
+    assert_eq!(
+        (held.typ, held.start, held.end),
+        (abi::F_WRLCK, 0, abi::OFFSET_MAX)
+    );
+    let r = g2.lock(op::SETLK, ino, f2, 9, abi::F_RDLCK, (10, 20), false);
+    assert_eq!(r.unwrap_err(), EAGAIN);
+
+    svc.restart();
+    let state = std::fs::read_to_string(svc.dir.join("state.json")).unwrap();
+    assert!(state.contains("\"session\""), "{state}");
+    wait_for("the mounts again", 30, || {
+        let l = svc.ctl(json!({"id": 1, "op": "list"}));
+        let fss = l["ok"]["filesystems"].as_array()?.clone();
+        fss.iter().all(|f| f["mounting"] == false).then_some(())
+    });
+    drop((g1, g2));
+    let (mut g1, mut g2) = (FsGuest::connect(&s1), FsGuest::connect(&s2));
+    // Both kinds kept (D494).
+    let r = g2.lock(op::SETLK, ino, f2, 9, abi::F_RDLCK, (10, 20), false);
+    assert_eq!(r.unwrap_err(), EAGAIN);
+    let r = g2.lock(op::SETLK, ino, f2, 8, abi::F_RDLCK, all, true);
+    assert_eq!(r.unwrap_err(), EAGAIN);
+    // The guest's close lets go of what it took before the restart.
+    g1.close_as(op::FLUSH, ino, f1, 1, 0).unwrap();
+    g2.lock(op::SETLK, ino, f2, 9, abi::F_RDLCK, (10, 20), false)
+        .unwrap();
+    g1.close_as(op::RELEASE, ino, f1, 2, abi::RELEASE_FLOCK_UNLOCK)
+        .unwrap();
+    g2.lock(op::SETLK, ino, f2, 8, abi::F_RDLCK, all, true)
+        .unwrap();
+    drop((g1, g2));
     svc.stop();
 }

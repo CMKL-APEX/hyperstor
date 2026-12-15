@@ -17387,3 +17387,330 @@ fn hsfs_virtio_handles_outlive_their_process() {
     .join()
     .unwrap();
 }
+
+/// F7, D493–D496: advisory locks between two hosts' mounts, as their
+/// kernels ask for them. Byte-range locks conflict across hosts and
+/// `flock` locks apart from them; a test names the holder's range and
+/// type; a blocked `SETLKW` is granted once the holder's close lets go,
+/// and answered `EINTR` when interrupted; an unmount lets go of a
+/// session's locks; and a process that resumes its predecessor's
+/// session keeps its locks, the old client blocklisted.
+#[test]
+fn hsfs_locks_are_held_across_hosts() {
+    use hyperstor_fsmeta::client::Mount;
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::{Creds, Fs, ROOT};
+    use hyperstor_fuse::abi::{self, op};
+    use hyperstor_fuse::{FuseFs, Reply};
+    use hyperstor_kv::Store;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+    const STORE: u64 = 27;
+    const FS: u128 = 0xf7;
+    const EAGAIN: i32 = 11;
+    const EINTR: i32 = 4;
+    let c = Cluster::start(4, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    let mut o = Options::new("fs-locks", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+    o.store = STORE;
+    o.ttl = Duration::from_secs(30);
+    o.heartbeat = Duration::from_millis(200);
+    std::thread::spawn(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            Fs::make(&s, &hsfs_info(FS, "locks"), POOL, &Creds::root(), 0o777)
+                .await
+                .unwrap();
+            let _server = Server::start(o).unwrap();
+            let client = async |id: u64, host: &str| {
+                let cl = Client::connect(meta, id).await.unwrap();
+                cl.set_host(host);
+                let until = Instant::now() + Duration::from_secs(20);
+                while cl.map().fsmeta.is_empty() {
+                    assert!(Instant::now() < until);
+                    hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+                    cl.refresh_map().await.unwrap();
+                }
+                cl
+            };
+            let fuse = |m: Mount| {
+                let opts = hyperstor_fuse::Options {
+                    proc_groups: false,
+                    notify: false,
+                    ..Default::default()
+                };
+                Rc::new(FuseFs::new(Rc::new(m), opts))
+            };
+            let unique = Cell::new(100u64);
+            // One request: its reply.
+            let ask = async |fs: &FuseFs, opcode: u32, node: u64, arg: Vec<u8>, payload: &[u8]| {
+                let u = unique.get();
+                unique.set(u + 1);
+                let h = abi::InHeader {
+                    len: (abi::IN_HEADER + arg.len() + payload.len()) as u32,
+                    opcode,
+                    unique: u,
+                    nodeid: node,
+                    uid: 0,
+                    gid: 0,
+                    pid: 4242,
+                    total_extlen: 0,
+                };
+                fs.handle(&h, &arg, payload).await
+            };
+            let lk = |fh: u64, owner: u64, typ: u32, start: u64, end: u64, flock: bool| {
+                fuse_enc(|w| {
+                    abi::LkIn {
+                        fh,
+                        owner,
+                        lk: abi::FileLock {
+                            start,
+                            end,
+                            typ,
+                            pid: 31,
+                        },
+                        lk_flags: if flock { abi::LK_FLOCK } else { 0 },
+                    }
+                    .encode(w)
+                })
+            };
+            let closing = |fh: u64, owner: u64, flags: u32| {
+                fuse_enc(|w| {
+                    abi::ReleaseIn {
+                        fh,
+                        release_flags: flags,
+                        lock_owner: owner,
+                    }
+                    .encode(w)
+                })
+            };
+            let ok = |r: Reply| match r {
+                Reply::Data(b) => b,
+                r => panic!("{r:?}"),
+            };
+            let all = abi::OFFSET_MAX;
+            let a = fuse(
+                Mount::mount(client(6, "host-a").await, FS, false)
+                    .await
+                    .unwrap(),
+            );
+            let b = fuse(
+                Mount::mount(client(7, "host-b").await, FS, false)
+                    .await
+                    .unwrap(),
+            );
+            let make = fuse_enc(|w| {
+                abi::MakeIn {
+                    flags: 2,
+                    mode: 0o100644,
+                    ..Default::default()
+                }
+                .encode(op::CREATE, w)
+            });
+            let body = ok(ask(&a, op::CREATE, ROOT, make, &fuse_z(&[b"db"])).await);
+            let ino = abi::EntryOut::decode(&body).unwrap().nodeid;
+            let afh = abi::OpenOut::decode(&body[abi::EntryOut::SIZE..])
+                .unwrap()
+                .fh;
+            let open = fuse_enc(|w| abi::OpenIn { flags: 2 }.encode(w));
+            let bfh = abi::OpenOut::decode(&ok(ask(&b, op::OPEN, ino, open, &[]).await))
+                .unwrap()
+                .fh;
+
+            // A's process 1 holds bytes 0..=99 for writing.
+            let r = ask(
+                &a,
+                op::SETLK,
+                ino,
+                lk(afh, 1, abi::F_WRLCK, 0, 99, false),
+                &[],
+            )
+            .await;
+            ok(r);
+            // B can't read-lock inside it, and is told who holds what.
+            let r = ask(
+                &b,
+                op::SETLK,
+                ino,
+                lk(bfh, 9, abi::F_RDLCK, 50, 60, false),
+                &[],
+            )
+            .await;
+            assert_eq!(r, Reply::Error(EAGAIN));
+            let r = ask(
+                &b,
+                op::GETLK,
+                ino,
+                lk(bfh, 9, abi::F_WRLCK, 0, all, false),
+                &[],
+            )
+            .await;
+            let held = abi::FileLock::decode(&ok(r)).unwrap();
+            // Another host's process: no pid here.
+            let want = abi::FileLock {
+                start: 0,
+                end: 99,
+                typ: abi::F_WRLCK,
+                pid: 0,
+            };
+            assert_eq!(held, want);
+            // Past it, B locks freely.
+            let r = ask(
+                &b,
+                op::SETLK,
+                ino,
+                lk(bfh, 9, abi::F_RDLCK, 100, all, false),
+                &[],
+            )
+            .await;
+            ok(r);
+            // flock locks don't see fcntl's, but see each other.
+            let r = ask(
+                &b,
+                op::SETLK,
+                ino,
+                lk(bfh, 70, abi::F_WRLCK, 0, all, true),
+                &[],
+            )
+            .await;
+            ok(r);
+            let r = ask(
+                &a,
+                op::SETLK,
+                ino,
+                lk(afh, 80, abi::F_RDLCK, 0, all, true),
+                &[],
+            )
+            .await;
+            assert_eq!(r, Reply::Error(EAGAIN));
+            // B's release of its open lets go of its flock lock.
+            let rel = closing(bfh, 70, abi::RELEASE_FLOCK_UNLOCK);
+            ok(ask(&b, op::RELEASE, ino, rel, &[]).await);
+            let r = ask(
+                &a,
+                op::SETLK,
+                ino,
+                lk(afh, 80, abi::F_RDLCK, 0, all, true),
+                &[],
+            )
+            .await;
+            ok(r);
+            let open = fuse_enc(|w| abi::OpenIn { flags: 2 }.encode(w));
+            let bfh = abi::OpenOut::decode(&ok(ask(&b, op::OPEN, ino, open, &[]).await))
+                .unwrap()
+                .fh;
+
+            // B waits for bytes 50..=60; A's close lets go, and B gets
+            // them within the longest wait.
+            let waiting = {
+                let (b, arg) = (b.clone(), lk(bfh, 9, abi::F_RDLCK, 50, 60, false));
+                let h = abi::InHeader {
+                    len: (abi::IN_HEADER + arg.len()) as u32,
+                    opcode: op::SETLKW,
+                    unique: 1,
+                    nodeid: ino,
+                    pid: 4243,
+                    ..Default::default()
+                };
+                hyperstor_reactor::spawn(async move { b.handle(&h, &arg, &[]).await })
+            };
+            hyperstor_reactor::time::sleep(Duration::from_millis(300)).await;
+            assert!(!waiting.is_finished(), "B waits while A holds it");
+            let t = Instant::now();
+            ok(ask(&a, op::FLUSH, ino, closing(afh, 1, 0), &[]).await);
+            assert_eq!(waiting.await, Reply::Data(Vec::new()));
+            assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+
+            // A waits to write where B reads; interrupted, it's EINTR.
+            let waiting = {
+                let (a, arg) = (a.clone(), lk(afh, 1, abi::F_WRLCK, 55, 55, false));
+                let h = abi::InHeader {
+                    len: (abi::IN_HEADER + arg.len()) as u32,
+                    opcode: op::SETLKW,
+                    unique: 2,
+                    nodeid: ino,
+                    ..Default::default()
+                };
+                hyperstor_reactor::spawn(async move { a.handle(&h, &arg, &[]).await })
+            };
+            hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+            let int = fuse_enc(|w| {
+                w.u64(2);
+            });
+            assert_eq!(ask(&a, op::INTERRUPT, 0, int, &[]).await, Reply::None);
+            assert_eq!(waiting.await, Reply::Error(EINTR));
+
+            // A's next process resumes A's session (D494): its locks stay,
+            // and the old process's client can't use the session.
+            let a_session = a.mount().session();
+            let a2 = Mount::mount_with(client(8, "host-a").await, FS, false, false, a_session)
+                .await
+                .unwrap();
+            assert_eq!(a2.session(), a_session);
+            let a2 = fuse(a2);
+            a2.load_held().await.unwrap();
+            let r = ask(
+                &b,
+                op::SETLK,
+                ino,
+                lk(bfh, 9, abi::F_WRLCK, 0, all, true),
+                &[],
+            )
+            .await;
+            assert_eq!(r, Reply::Error(EAGAIN), "A's flock lock carried on");
+            let r = ask(&a, op::GETATTR, ino, vec![0; 16], &[]).await;
+            assert!(matches!(r, Reply::Error(_)), "the old process: {r:?}");
+            // Another host can't resume it.
+            let r = Mount::mount_with(client(9, "host-b").await, FS, false, false, a_session).await;
+            assert!(r.is_err(), "host-b resumed host-a's session");
+            // The new process's release lets go of what the old one took.
+            let rel = closing(afh, 80, abi::RELEASE_FLOCK_UNLOCK);
+            ok(ask(&a2, op::RELEASE, ino, rel, &[]).await);
+            let r = ask(
+                &b,
+                op::SETLK,
+                ino,
+                lk(bfh, 9, abi::F_WRLCK, 0, all, true),
+                &[],
+            )
+            .await;
+            ok(r);
+
+            // B's unmount lets go of its locks.
+            let r = ask(
+                &a2,
+                op::SETLK,
+                ino,
+                lk(afh, 1, abi::F_WRLCK, 0, all, false),
+                &[],
+            )
+            .await;
+            assert_eq!(r, Reply::Error(EAGAIN));
+            b.mount().unmount().await.unwrap();
+            let r = ask(
+                &a2,
+                op::SETLK,
+                ino,
+                lk(afh, 1, abi::F_WRLCK, 0, all, false),
+                &[],
+            )
+            .await;
+            ok(r);
+            let r = ask(
+                &a2,
+                op::SETLK,
+                ino,
+                lk(afh, 1, abi::F_UNLCK, 0, all, false),
+                &[],
+            )
+            .await;
+            ok(r);
+        })
+    })
+    .join()
+    .unwrap();
+}

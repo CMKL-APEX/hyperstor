@@ -72,3 +72,13 @@ another that follows the close (close-to-open). Between opens, a host
 keeps a file's data in its page cache for as long as nothing has been
 committed to the file since, and its attributes and names for up to a
 second.
+
+**Locks.** `flock` and `fcntl` locks hold across hosts and VMs, as
+they do within one host: the metadata servers keep them. They don't
+see each other, as on Linux. A process waiting for a lock another host
+holds notices its release within half a second; one waiting on a lock
+held on the same mount, at once. A signal ends the wait. A process's
+close of a file lets go of its `fcntl` locks of it; a host that stops
+answering loses its locks once its session expires, and is fenced
+first. There is no deadlock detection: two processes waiting for each
+other's locks wait until one is interrupted.

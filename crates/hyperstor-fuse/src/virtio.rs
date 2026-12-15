@@ -29,7 +29,13 @@ fn init(i: &abi::InitIn) -> Result<abi::InitOut, i32> {
         return Err(libc::EPROTO);
     }
     use abi::init as f;
-    let want = f::ASYNC_READ | f::BIG_WRITES | f::PARALLEL_DIROPS | f::MAX_PAGES | f::INIT_EXT;
+    let want = f::ASYNC_READ
+        | f::POSIX_LOCKS
+        | f::FLOCK_LOCKS
+        | f::BIG_WRITES
+        | f::PARALLEL_DIROPS
+        | f::MAX_PAGES
+        | f::INIT_EXT;
     Ok(abi::InitOut {
         major: abi::MAJOR,
         minor: abi::MINOR.min(i.minor),

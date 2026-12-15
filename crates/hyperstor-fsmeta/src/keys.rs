@@ -12,6 +12,8 @@
 //! | `s` session | `a` | a client's session (F7) |
 //! | `p` inode session | `p` | the session has the file open (F11) |
 //! | `q` session inode | `p` | the same, found by session |
+//! | `l` inode | `l` | the file's advisory locks (F7, [`crate::lock`]) |
+//! | `m` session inode | `l` | the session holds locks of the file |
 
 use hyperstor_codec::crc32c;
 
@@ -22,6 +24,7 @@ pub const CUT: &[u8] = b"c";
 pub const ORPHAN: &[u8] = b"o";
 pub const SESSIONS: &[u8] = b"s";
 pub const OPEN: &[u8] = b"p";
+pub const LOCKS: &[u8] = b"l";
 /// Extended attributes' columns begin with this.
 pub const XATTR: u8 = b'x';
 
@@ -114,6 +117,25 @@ pub fn second(row: &[u8]) -> Option<u64> {
     Some(u64::from_be_bytes(row.get(9..17)?.try_into().ok()?))
 }
 
+pub fn locks(ino: u64) -> Vec<u8> {
+    let mut k = LOCKS.to_vec();
+    k.extend_from_slice(&ino.to_be_bytes());
+    k
+}
+
+/// The files `session` holds locks of begin with this.
+pub fn locked_by(session: u64) -> Vec<u8> {
+    let mut k = vec![b'm'];
+    k.extend_from_slice(&session.to_be_bytes());
+    k
+}
+
+pub fn locked(session: u64, ino: u64) -> Vec<u8> {
+    let mut k = locked_by(session);
+    k.extend_from_slice(&ino.to_be_bytes());
+    k
+}
+
 pub fn xattr(name: &[u8]) -> Vec<u8> {
     let mut k = vec![XATTR];
     k.extend_from_slice(name);
@@ -144,5 +166,10 @@ mod tests {
         assert!(orphan(u64::MAX) < opens_of(0));
         assert!(open(u64::MAX, u64::MAX) < opened_by(0));
         assert!(opened(u64::MAX, u64::MAX) < session(0));
+        // Locks, by file and by session, apart from the rest.
+        assert!(inode(u64::MAX) < locks(0));
+        assert!(locks(u64::MAX) < locked_by(0));
+        assert!(locked(u64::MAX, u64::MAX) < COUNTER.to_vec());
+        assert_eq!(second(&locked(5, 7)), Some(7));
     }
 }
