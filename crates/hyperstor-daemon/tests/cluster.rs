@@ -9333,7 +9333,13 @@ fn random_snapshot_ops(seed: u64) {
             match rng.random_range(0..14u32) {
                 0..=3 => {
                     let b = rng.random_range(0..BLOCKS);
-                    let fill = rng.random_range(1..UNKNOWN);
+                    // A write of zeros, dropped where nothing else holds
+                    // the block (34-dedup.md §37.4 A), one time in four.
+                    let fill = if rng.random_range(0..4u32) == 0 {
+                        0
+                    } else {
+                        rng.random_range(1..UNKNOWN)
+                    };
                     let a = cl.attach(id).await.unwrap();
                     a.write(block_off(b), vec![fill; 4096]).await.unwrap();
                     a.detach().await.unwrap();
@@ -9499,9 +9505,89 @@ fn write_zeroes_and_discard_drop_blocks() {
     c.stop();
 }
 
+/// Blocks of zeros in a write are dropped rather than written where
+/// nothing else holds them (34-dedup.md §37.4 A): they read as zeros with
+/// no block behind them. Where a snapshot or a clone's parent holds the
+/// block, the zeros are written, so they read as zeros and not as theirs.
+/// A write mixing data and zeros writes the data. Snapshots never change.
+#[test]
+fn writes_of_zeros_drop_blocks() {
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    with_client(meta, 5, move |cl| async move {
+        const NONE: (u32, u64) = (u32::MAX, 0);
+        let at = |b: u64| b * 4096;
+        let z = |n: u64| vec![0u8; at(n) as usize];
+        let v = cl
+            .create_volume(POOL, 2 * CHUNK as u64, None, "v")
+            .await
+            .unwrap();
+        let a = cl.attach(v.id).await.unwrap();
+        for b in 0..2 {
+            a.write(at(b), vec![b as u8 + 1; 4096]).await.unwrap();
+        }
+        a.detach().await.unwrap();
+        let s = cl.snapshot(v.id, "s").await.unwrap();
+        let a = cl.attach(v.id).await.unwrap();
+        // The snapshot holds block 0: zeros written.
+        a.write(at(0), z(1)).await.unwrap();
+        // Only the head holds block 3: dropped; nothing holds 4: nothing.
+        a.write(at(3), vec![7; 4096]).await.unwrap();
+        a.write(at(3), z(2)).await.unwrap();
+        // Data, zeros, data: the zeros dropped between.
+        let mut mixed = vec![5u8; 4096];
+        mixed.extend(z(2));
+        mixed.extend(vec![6u8; 4096]);
+        a.write(at(6), mixed).await.unwrap();
+        // Zeros alone over a chunk nothing has written: no chunk made.
+        a.write(CHUNK as u64, z(4)).await.unwrap();
+        a.detach().await.unwrap();
+        let v = cl.volume(v.id).await.unwrap().unwrap();
+        let head = (0, v.head_epoch);
+        let snap = (0, s.epoch);
+        let (data, from) = cl
+            .read_sourced(POOL, v.lineage, &v.layers(), 0, at(10))
+            .await
+            .unwrap();
+        let fills: Vec<u8> = (0..10).map(|b| data[at(b) as usize]).collect();
+        assert_eq!(fills, [0, 2, 0, 0, 0, 0, 5, 0, 0, 6]);
+        assert!(data.chunks(4096).all(|c| c.iter().all(|x| *x == c[0])));
+        assert_eq!(
+            from,
+            [head, snap, NONE, NONE, NONE, NONE, head, NONE, NONE, head]
+        );
+        let (data, from) = cl
+            .read_sourced(POOL, v.lineage, &v.layers(), CHUNK as u64, at(4))
+            .await
+            .unwrap();
+        assert!(data.iter().all(|x| *x == 0));
+        assert_eq!(from, [NONE; 4]);
+        // The snapshot is as it was.
+        let sv = v.snapshot(s.epoch).unwrap().clone();
+        let got = cl
+            .read_at(POOL, v.lineage, &v.snapshot_layers(&sv), 0, at(4))
+            .await
+            .unwrap();
+        let fills: Vec<u8> = (0..4).map(|b| got[at(b) as usize]).collect();
+        assert_eq!(fills, [1, 2, 0, 0]);
+
+        // A clone's zeros over its parent's block read as zeros.
+        let k = cl.clone_snapshot(v.id, s.epoch, "k", None).await.unwrap();
+        let ka = cl.attach(k.id).await.unwrap();
+        ka.write(at(1), z(1)).await.unwrap();
+        assert_eq!(
+            ka.read(at(0), at(2)).await.unwrap()[..],
+            [vec![1u8; 4096], z(1)].concat()[..]
+        );
+        ka.detach().await.unwrap();
+    });
+    c.stop();
+}
+
 /// Storage nodes from before D357 (protocol 5) are never sent a range to
 /// zero: a write-zeroes writes zeros, as before, and a discard does
-/// nothing, which it may.
+/// nothing, which it may. The zeros written read as zeros; a primary of
+/// this build drops those nothing else holds (34-dedup.md §37.4 A).
 #[test]
 fn older_storage_nodes_get_zeros_written() {
     let mut c = Cluster::start(4, 1);
@@ -9533,7 +9619,8 @@ fn older_storage_nodes_get_zeros_written() {
         assert!(data[4096..8192].iter().all(|x| *x == 7));
         assert!(data[8192..].iter().all(|x| *x == 0));
         let head = (0, v.head_epoch);
-        assert_eq!(from, [head, head, head]);
+        const NONE: (u32, u64) = (u32::MAX, 0);
+        assert_eq!(from, [NONE, head, NONE]);
     });
     c.stop();
 }

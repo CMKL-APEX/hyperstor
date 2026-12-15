@@ -319,6 +319,14 @@ device is formatted with the cluster's id; a superblock without one
   writes decided. Blocks no version holds any more are freed. Later: a
   block map entry that reads as zeros, so a write-zeroes never
   allocates, with the on-device index's format (D357, #299).
+- **Blocks of zeros in a client's write are dropped the same way** (as
+  built, D491, I581; 34-dedup.md §37.4 A). The primary compares each
+  block's CRC, which came with the write, with the zero block's, and
+  only then the bytes. A block of zeros nothing else in the chunk holds
+  is dropped rather than written, and reads as zeros; one a snapshot or
+  a clone's parent holds is written, as for a write-zeroes. The rest of
+  the write is written. Decided on the chunk as committed, in the write
+  path, with no wait and no lock on the chunk.
 - **Freed space is discarded** (as built, D275, I322). Freed extents are
   queued, merged into runs, and become ready once a checkpoint that
   began after they were freed is named. The daemon takes them in

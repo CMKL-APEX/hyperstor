@@ -52,6 +52,9 @@ pub struct ShardMetrics {
     pub push_bytes: AtomicU64,
     /// Client writes answered with an error.
     pub write_errors: AtomicU64,
+    /// Blocks of zeros in client writes dropped rather than written
+    /// (34-dedup.md §37.4 A).
+    pub write_zero_blocks: AtomicU64,
     /// Light scrub (09-replication.md §8.5): objects compared, objects whose
     /// copies differed, repaired, and left unresolved.
     pub scrub_objects: AtomicU64,
@@ -244,6 +247,12 @@ pub fn render(node: u32, shards: &[(u32, Arc<ShardMetrics>)]) -> String {
         "counter",
         "Client writes answered with an error.",
         &|m| vec![("", g(&m.write_errors))],
+    );
+    family(
+        "hyperstor_write_zero_blocks_total",
+        "counter",
+        "Blocks of zeros in client writes dropped rather than written.",
+        &|m| vec![("", g(&m.write_zero_blocks))],
     );
     family(
         "hyperstor_reactor_stalls_total",
@@ -767,8 +776,9 @@ mod tests {
         let region = hyperstor_client::rpc::verbs::region_bytes().is_some();
         assert_eq!(
             t.matches("# TYPE ").count(),
-            40 + timed + 2 * region as usize
+            41 + timed + 2 * region as usize
         );
+        assert!(t.contains("# TYPE hyperstor_write_zero_blocks_total counter\n"));
         assert_eq!(t.contains("hyperstor_rdma_in_place_total"), region);
         // Histograms are cumulative and end at +Inf with the count.
         let c = Arc::new(ShardMetrics::default());

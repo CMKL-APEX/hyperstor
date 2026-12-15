@@ -798,6 +798,15 @@ tests = [
 ]
 
 [[milestone.item]]
+what = "Blocks of zeros in volume writes dropped at the chunk's primary where nothing else holds them"
+spec = ["34-dedup.md §37.4", "08-engine.md §7.4", "D491", "I581"]
+status = "done"
+tests = [
+    "cluster::writes_of_zeros_drop_blocks",
+    "hyperstor_daemon::tests::zero_blocks_are_found_by_crc_then_bytes",
+]
+
+[[milestone.item]]
 what = "Expand signalled to the guest (the config-change event)"
 spec = ["11-frontends.md §11.1", "I159", "I434"]
 status = "planned"

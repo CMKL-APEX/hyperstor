@@ -866,6 +866,7 @@ hyperstor_requests_total{node="0",device="0",kind="push"} 0
 | `hyperstor_request_bytes_total{kind}` | Data bytes in those requests |
 | `hyperstor_request_duration_seconds{kind}` | Histogram of client writes (until every replica has answered) and reads, from arrival to answer |
 | `hyperstor_write_errors_total` | Client writes answered with an error |
+| `hyperstor_write_zero_blocks_total` | Blocks of zeros in client writes dropped rather than written: they read as zeros and take no space |
 | `hyperstor_reactor_stalls_total` | Times a device's reactor was held 100 ms or more (each is logged with its length, and a slow commit with what it committed). Pings wait meanwhile, so stalls near the peer timeout (300 ms) can get a node reported silent |
 | `hyperstor_reactor_passes_total`, `hyperstor_reactor_enters_total{kind}` | Passes of a device's reactor loop, and its calls into the kernel: `poll` (no wait) and `sleep` (waits for a completion). Polls per second far above requests per second mean the reactor spends its core polling |
 | `hyperstor_reactor_spins_total{kind}`, `hyperstor_reactor_spin_seconds_total`, `hyperstor_reactor_spin_window_seconds` | Times the reactor polled idle instead of sleeping (`hyperstord --spin-us`), by how it ended: `hit` (work came within the window) or `miss` (the window ran out, then it slept), and the time spent polling. Many misses on a slow device mean the window costs CPU for nothing. `spin_window_seconds` is the window now: `--spin-us`, or where an adaptive window stands |

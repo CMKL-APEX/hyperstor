@@ -4,7 +4,7 @@ Part of the hyperstor design. Section numbers are global across the
 design documents (see [README.md](README.md)).
 
 **Status: proposed, for the owner's review. A (zeros) is decided and
-built (#646). The measuring tool (`hsctl dedup-estimate`, §37.6,
+built (D491, I581). The measuring tool (`hsctl dedup-estimate`, §37.6,
 I580) is built; the pilot's numbers are pending (§37.7), measured with
 the owner's go on 2026-12-15. Cross-tenant scope (§37.9) is open.**
 It looks at where duplicate data comes from on a hyperstor cluster,
@@ -88,8 +88,8 @@ The other facts a design has to fit:
 The primary already checks each block's CRC. A block whose CRC is the
 zero block's is compared with zeros and, if it is zeros and no other
 version or branch of the chunk holds it, dropped from the head version
-instead of written, as D357 drops a write-zeroes' (decided; built in
-#646). A block of zeros a snapshot or a clone's parent holds is written,
+instead of written, as D357 drops a write-zeroes' (decided, D491; built,
+I581). A block of zeros a snapshot or a clone's parent holds is written,
 so it reads as zeros and not as theirs; with #299's zeros entry in the
 engine, it can take no space either.
 
@@ -259,7 +259,7 @@ rests on them:
 
 ### 37.8 Recommendation
 
-1. **Build A now** (done: #646). It is small, changes no
+1. **Build A now** (done: D491, I581). It is small, changes no
    format, and its gain is known from the tool.
 2. **Run the tool on the pilot** and record the numbers in §37.7 and in
    02-benchmarks.md.
@@ -276,7 +276,7 @@ rests on them:
 1. Is dedup across tenants ever wanted (one operator's own tenants, a
    realm), given the side channel? Proposed: no; a tenant at most.
 2. Should A (zeros) be built now, before the pilot's numbers?
-   Answered: yes (2026-12-15, #646).
+   Answered: yes (2026-12-15, D491).
 3. The pilot measurement reads every volume once, at up to 100 MiB/s,
    with an administrator's identity. Answered: run it once now
    (2026-12-15; run at 50 MiB/s).
