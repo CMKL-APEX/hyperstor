@@ -5607,7 +5607,7 @@ impl Meta {
     /// the `Hello` its push connection began with, or one of its own in
     /// mode `off`, where push connections say none; or why not. A device
     /// not heard from yet is asked, for the next try.
-    fn nodes_read(&self, version: u16) -> Result<(), String> {
+    fn nodes_read(&self, version: u16) -> Result<(), NotRead> {
         const PROBED_FOR: Duration = Duration::from_secs(60);
         let map = self.map.borrow();
         let conns = self.conns.borrow();
@@ -5631,10 +5631,10 @@ impl Meta {
             match speaks {
                 Some(v) if v >= version => {}
                 Some(v) => {
-                    return Err(format!(
+                    return Err(NotRead::Old(format!(
                         "node {} speaks protocol {v}, before {version}: upgrade it first",
                         d.node
-                    ));
+                    )));
                 }
                 None => unknown.push(d.addr),
             }
@@ -5676,9 +5676,24 @@ impl Meta {
                 }
             });
         }
-        Err(format!(
+        Err(NotRead::Asking(format!(
             "asking {n} storage device(s) which protocol they speak"
-        ))
+        )))
+    }
+
+    /// [`Self::nodes_read`], waiting up to `wait` for the devices not
+    /// heard from yet to answer.
+    async fn nodes_speak(&self, version: u16, wait: Duration) -> Result<(), String> {
+        let t0 = Instant::now();
+        loop {
+            match self.nodes_read(version) {
+                Ok(()) => return Ok(()),
+                Err(NotRead::Asking(_)) if t0.elapsed() < wait => {
+                    hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
     }
 
     /// Drops a served connection whose caller showed a revoked
@@ -5968,6 +5983,16 @@ impl Meta {
     ) -> Result<(u64, DataTls, bool), String> {
         if !self.leads() {
             return Err(self.not_leader());
+        }
+        // Any mode but `off` is in the map's format 23, which nodes from
+        // before the data path's TLS can't read (#668).
+        if mode != DataTls::Off && self.map.borrow().data_tls == DataTls::Off {
+            self.nodes_speak(hyperstor_proto::TLS_VERSION, Duration::from_secs(5))
+                .await
+                .map_err(|why| format!("the data path's TLS isn't turned on: {why}"))?;
+            if !self.leads() {
+                return Err(self.not_leader());
+            }
         }
         if mode == DataTls::Require && self.map.borrow().data_tls != DataTls::Require {
             self.may_require().await?;
@@ -6782,6 +6807,23 @@ pub fn valid_class(c: &str) -> bool {
     (1..=32).contains(&c.len())
         && c.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Why [`Meta::nodes_read`] can't say every node is new enough yet.
+enum NotRead {
+    /// A node speaks an older protocol.
+    Old(String),
+    /// Some devices haven't said which protocol they speak; they are
+    /// being asked.
+    Asking(String),
+}
+
+impl std::fmt::Display for NotRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotRead::Old(why) | NotRead::Asking(why) => f.write_str(why),
+        }
+    }
 }
 
 #[cfg(test)]
