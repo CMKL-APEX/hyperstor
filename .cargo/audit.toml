@@ -2,4 +2,9 @@
 # ignored here only with the reason it doesn't reach Hyperstor, and until
 # the change that removes it.
 [advisories]
-ignore = []
+ignore = [
+    # chrono is unmaintained (a warning, no vulnerability). Hyperstor doesn't
+    # use it: it comes with cedar-policy (via serde_with) and openraft 0.9,
+    # through glidex-commons. Goes when both drop it.
+    "RUSTSEC-2026-0543",
+]
