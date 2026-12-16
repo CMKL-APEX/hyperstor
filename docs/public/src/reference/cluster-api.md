@@ -206,6 +206,8 @@ values are left out of answers.
 | `InheritDatasetProperty` | `{"dataset": "acme/ml", "name": "pool"}` | `was_set`, audited; on the leader |
 | `CreateFilesystem` | `{"dataset": "acme/ml/home"}`, optionally `"pool": "fast"`, `"chunk": 1048576`, `"stripe": 4`, `"uid"`, `"gid"`, `"mode": 493` | `filesystem`, as `ListDatasets` gives it, audited (D474). `-` as the project is the tenant's default; a filesystem needs a tenant. Its layout, unless given, from the `pool`, `chunk` and `stripe` properties, else 4 MiB and 16. `already_exists` (`dataset_exists`) for a name its project has; `not_found` for a tenant, project or pool there isn't; `invalid_argument` for a chunk that isn't a power of two from 4 KiB to 64 MiB, a stripe outside 1–256 or a mode past 07777; `failed_precondition` (`pool_not_in_realm`) |
 | `DeleteFilesystem` | `{"dataset": "acme/ml/home"}` (or its id) | `{}`, audited; its name is freed. `failed_precondition` (`filesystem_not_empty`) while it holds anything but its root directory |
+| `CreateFilesystemSnapshot` | `{"dataset": "acme/ml/home", "name": "monday"}` | `{"snapshot": {"name", "epoch", "created_ms"}}`, audited. Crash-consistent: every write acknowledged before it is in it (D508). `already_exists` for a name it has; `invalid_argument` for a name with `/`, `@` or NUL, `.`, `..` or over 255 bytes; `failed_precondition` (`in_use`) while another snapshot of it is being taken |
+| `ListFilesystemSnapshots` | `{"dataset": "acme/ml/home"}` | `{"snapshots": [...]}`, oldest first |
 
 ```sh
 cd /etc/hyperstor/pki

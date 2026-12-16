@@ -38,8 +38,16 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// and the map's format 29 that lists them. 17: file data versions at
 /// primaries ([`Msg::FsWrite`], [`Msg::FsFence`], [`Code::Truncated`];
 /// D483). 18: a fence over a range, [`Msg::FsFence`]'s `end` (a punched
-/// hole, D483).
-pub const VERSION: u16 = 18;
+/// hole, D483). 19: filesystem snapshots (D508): file chunks written under
+/// epochs, [`Msg::FsFloor`], [`Code::Snapshotted`], [`Msg::FsFence`]'s
+/// `epoch`, and the map's format 30 with write floors.
+pub const VERSION: u16 = 19;
+/// The first version whose primaries check a file chunk's write against
+/// its lineage's write floor in the map, keep a fence's older epochs, and
+/// read a map with floors (format 30, D508): what the map service wants of
+/// every storage node that is up before it sets a floor, and what a client
+/// wants of a primary before it writes under an epoch other than 0.
+pub const FS_SNAPSHOT_VERSION: u16 = 19;
 /// The first version whose primaries take a [`Msg::FsFence`] with an
 /// `end`: a fence over a range, not to the file's end (D483).
 pub const FS_PUNCH_VERSION: u16 = 18;
@@ -210,6 +218,10 @@ pub enum Code {
     /// fence in the PG: a truncate cut it (D483). The client re-reads the
     /// inode before writing again.
     Truncated = 16,
+    /// A file chunk's write under an epoch older than its lineage's write
+    /// floor in the map: a snapshot closed it (D508). The client asks the
+    /// metadata server for the head epoch before writing again.
+    Snapshotted = 17,
 }
 
 impl Code {
@@ -230,6 +242,7 @@ impl Code {
             14 => Code::Denied,
             15 => Code::ReadAfter,
             16 => Code::Truncated,
+            17 => Code::Snapshotted,
             _ => Code::Invalid,
         }
     }
@@ -555,13 +568,32 @@ pub enum Msg {
     /// sent only when it isn't [`FENCE_TO_END`], and then only to a
     /// primary of [`FS_PUNCH_VERSION`] or later. An older version than the fence's is answered
     /// at once; the same version again cuts again only until one has
-    /// finished. Answered `ExecOk`.
+    /// finished. Only chunk versions at `epoch` or later are cut, those
+    /// before it being snapshots' (D508); `epoch` is sent only when it
+    /// isn't 0, with `end`, and then only to a primary of
+    /// [`FS_SNAPSHOT_VERSION`] or later. Answered `ExecOk`.
     FsFence {
         to: Target,
         key: WireKey,
         version: u64,
         from: u64,
         end: u64,
+        epoch: u64,
+    },
+    /// Metadata server or map service to map service: file chunks of
+    /// `lineage` in `branch` may no longer be written under an epoch
+    /// before `epoch` (a snapshot's, D508). Answered `FsFloorOk` once every
+    /// storage node that is up holds a map that has it, or has lost its
+    /// map lease; refused `Invalid` until every one speaks
+    /// [`FS_SNAPSHOT_VERSION`]. A floor never goes down; one lower than
+    /// the map's is answered at once.
+    FsFloor {
+        lineage: u128,
+        branch: u32,
+        epoch: u64,
+    },
+    FsFloorOk {
+        map_epoch: u64,
     },
     /// Storage device to map service: the addresses whose connections it
     /// served without a certificate in the last minutes, with how many
@@ -1139,6 +1171,8 @@ mod kind {
     pub const FS_REPLY: u16 = 117;
     pub const FS_WRITE: u16 = 118;
     pub const FS_FENCE: u16 = 119;
+    pub const FS_FLOOR: u16 = 120;
+    pub const FS_FLOOR_OK: u16 = 121;
 }
 
 /// Who may send a message once connections authenticate (D377;
@@ -1162,6 +1196,9 @@ pub enum Sender {
     NodeOrMeta,
     /// An hsfs metadata server (D476): its heartbeats.
     Fsmeta,
+    /// An hsfs metadata server or the map service: a snapshot's write
+    /// floor (D508), which either may take.
+    FsmetaOrMeta,
 }
 
 /// Whom a storage node's report says it is from (D377): what must be the
@@ -1221,6 +1258,7 @@ impl Msg {
             | Msg::LeaseHeld { .. }
             | Msg::LeaseRenewOk { .. }
             | Msg::BlocklistOk { .. }
+            | Msg::FsFloorOk { .. }
             | Msg::ScrubAgesOk { .. }
             | Msg::ScrubNowOk { .. }
             | Msg::StuckStateOk { .. }
@@ -1265,6 +1303,7 @@ impl Msg {
             | Msg::FsWrite { .. }
             | Msg::Release { .. } => Sender::Client,
             Msg::FsHeartbeat { .. } | Msg::FsFence { .. } => Sender::Fsmeta,
+            Msg::FsFloor { .. } => Sender::FsmetaOrMeta,
             Msg::Repl { .. }
             | Msg::ReplExec { .. }
             | Msg::Push { .. }
@@ -1444,6 +1483,8 @@ impl Msg {
             Msg::FsReply => FS_REPLY,
             Msg::FsWrite { .. } => FS_WRITE,
             Msg::FsFence { .. } => FS_FENCE,
+            Msg::FsFloor { .. } => FS_FLOOR,
+            Msg::FsFloorOk { .. } => FS_FLOOR_OK,
             Msg::Unauthenticated { .. } => UNAUTHENTICATED,
             Msg::Lease { .. } => LEASE,
             Msg::LeaseOk { .. } => LEASE_OK,
@@ -1531,6 +1572,7 @@ impl Msg {
                 | Msg::LeaseHeld { .. }
                 | Msg::LeaseRenewOk { .. }
                 | Msg::BlocklistOk { .. }
+                | Msg::FsFloorOk { .. }
                 | Msg::Noted { .. }
                 | Msg::StartTlsOk
                 | Msg::StartTlsEncrypted
@@ -1960,13 +2002,27 @@ impl Msg {
                 version,
                 from,
                 end,
+                epoch,
             } => {
                 to.enc(e);
                 key.enc(e);
                 e.u64(*version).u64(*from);
-                if *end != FENCE_TO_END {
+                if *end != FENCE_TO_END || *epoch != 0 {
                     e.u64(*end);
                 }
+                if *epoch != 0 {
+                    e.u64(*epoch);
+                }
+            }
+            Msg::FsFloor {
+                lineage,
+                branch,
+                epoch,
+            } => {
+                e.u128(*lineage).u32(*branch).u64(*epoch);
+            }
+            Msg::FsFloorOk { map_epoch } => {
+                e.u64(*map_epoch);
             }
             Msg::LeaderStateOk {
                 heard,
@@ -2283,6 +2339,15 @@ impl Msg {
                 } else {
                     FENCE_TO_END
                 },
+                epoch: if d.remaining() > 0 { d.u64()? } else { 0 },
+            },
+            FS_FLOOR => Msg::FsFloor {
+                lineage: d.u128()?,
+                branch: d.u32()?,
+                epoch: d.u64()?,
+            },
+            FS_FLOOR_OK => Msg::FsFloorOk {
+                map_epoch: d.u64()?,
             },
             UNAUTHENTICATED => Msg::Unauthenticated {
                 device: d.u32()?,
@@ -3290,6 +3355,7 @@ mod tests {
                 version: 6,
                 from: 12345,
                 end: FENCE_TO_END,
+                epoch: 0,
             },
             Msg::FsFence {
                 to,
@@ -3297,7 +3363,30 @@ mod tests {
                 version: 7,
                 from: 4096,
                 end: 1 << 20,
+                epoch: 0,
             },
+            Msg::FsFence {
+                to,
+                key: key.clone(),
+                version: 8,
+                from: 0,
+                end: FENCE_TO_END,
+                epoch: 3,
+            },
+            Msg::FsFence {
+                to,
+                key: key.clone(),
+                version: 9,
+                from: 8192,
+                end: 1 << 21,
+                epoch: 4,
+            },
+            Msg::FsFloor {
+                lineage: u128::MAX - 5,
+                branch: 2,
+                epoch: 11,
+            },
+            Msg::FsFloorOk { map_epoch: 12 },
             Msg::StartTls,
             Msg::StartTlsOk,
             Msg::StartTlsOffer { encrypt: true },

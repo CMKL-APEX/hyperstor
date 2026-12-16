@@ -541,6 +541,12 @@ pub struct ClusterMap {
     /// picks one and moves to another when it fails. The map service lists
     /// one only once every storage node that is up reads the format.
     pub fsmeta: BTreeMap<String, SocketAddr>,
+    /// hsfs write floors (D508; 29-hsfs.md §32.7), by filesystem lineage
+    /// and branch: primaries refuse a file chunk's write under an older
+    /// epoch, so a snapshot's epoch is closed once every node holds the
+    /// map. The map service sets one only once every storage node that
+    /// is up reads the format.
+    pub fs_floors: BTreeMap<(u128, u32), u64>,
     /// Each node's host name, as it reports it (D348): for people, to find
     /// the machine. Not in the encoding, which clients read: the map
     /// service keeps them as rows of its own beside the map.
@@ -2423,7 +2429,10 @@ impl ClusterMap {
         // classes (13-protocol.md §13.2, D31), only while a network lists
         // another.
         // 29: hsfs metadata servers (D475), only while one heartbeats.
-        let format = if !self.fsmeta.is_empty() {
+        // 30: hsfs write floors (D508), only while there are any.
+        let format = if !self.fs_floors.is_empty() {
+            30
+        } else if !self.fsmeta.is_empty() {
             29
         } else if self
             .networks
@@ -2798,13 +2807,19 @@ impl ClusterMap {
                 e.str(id).str(&addr.to_string());
             }
         }
+        if format >= 30 {
+            e.u32(self.fs_floors.len() as u32);
+            for ((lineage, branch), epoch) in &self.fs_floors {
+                e.u128(*lineage).u32(*branch).u64(*epoch);
+            }
+        }
         e.into_vec()
     }
 
     pub fn decode(b: &[u8]) -> Result<Self, DecodeError> {
         let mut d = Dec::new(b);
         let v = d.u32()?;
-        if !(1..=29).contains(&v) {
+        if !(1..=30).contains(&v) {
             return Err(DecodeError::Invalid {
                 field: "map version",
                 value: v as u64,
@@ -3207,6 +3222,13 @@ impl ClusterMap {
                     value: addr.len() as u64,
                 })?;
                 m.fsmeta.insert(id, addr);
+            }
+        }
+        if v >= 30 {
+            for _ in 0..d.u32()? {
+                let lineage = d.u128()?;
+                let branch = d.u32()?;
+                m.fs_floors.insert((lineage, branch), d.u64()?);
             }
         }
         d.finish()?;
@@ -5343,5 +5365,23 @@ pool 1 v replicated size 2 min 1 pgs 8
         assert_eq!(ClusterMap::decode(&b).unwrap(), m);
         m.fsmeta.clear();
         assert_ne!(u32::from_le_bytes(m.encode()[..4].try_into().unwrap()), 29);
+    }
+
+    /// D508: hsfs write floors travel in format 30, only while there are
+    /// any, with the metadata servers beside them.
+    #[test]
+    fn write_floors_travel_only_while_set() {
+        let mut m = ClusterMap::new(7);
+        m.add_node(1, &["127.0.0.1:7001".parse().unwrap()], 0);
+        m.fs_floors.insert((u128::MAX - 3, 0), 4);
+        m.fs_floors.insert((1, 7), 1);
+        let b = m.encode();
+        assert_eq!(u32::from_le_bytes(b[..4].try_into().unwrap()), 30);
+        assert_eq!(ClusterMap::decode(&b).unwrap(), m);
+        m.fsmeta
+            .insert("fs-a".into(), "127.0.0.1:7450".parse().unwrap());
+        assert_eq!(ClusterMap::decode(&m.encode()).unwrap(), m);
+        m.fs_floors.clear();
+        assert_eq!(u32::from_le_bytes(m.encode()[..4].try_into().unwrap()), 29);
     }
 }

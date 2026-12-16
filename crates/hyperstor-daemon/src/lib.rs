@@ -3539,6 +3539,7 @@ impl ShardState {
                                 0,
                             ),
                             version,
+                            floor: (c.lineage, branch),
                         },
                         _ => {
                             reply(&err(Code::Invalid, &self.map(), "not a file chunk"), &[]);
@@ -3564,10 +3565,13 @@ impl ShardState {
                     version,
                     from,
                     end,
+                    epoch,
                 } => {
                     let (me, tx, req) = (self.clone(), tx.clone(), h.req);
                     spawn(async move {
-                        let m = me.fs_fence(instance, to, key, version, from, end).await;
+                        let m = me
+                            .fs_fence(instance, to, key, version, from, end, epoch)
+                            .await;
                         let _ = tx.send(Frame::new(req, &m, &[]));
                     });
                 }
@@ -3984,6 +3988,21 @@ impl ShardState {
         // comes after the map that blocklists its sender.
         if let Some(m) = fenced(&self.map(), instance, to.lease) {
             return send(m);
+        }
+        // A file's write under an epoch a snapshot closed, by the same map
+        // and with no wait from here to its queueing (D508): one that
+        // passes is queued before this node takes the map with the floor,
+        // so before the map service hears it holds it and the snapshot
+        // ends.
+        if let Some(f) = &file {
+            let floor = self.map().fs_floors.get(&f.floor).copied().unwrap_or(0);
+            if key.version < floor {
+                return send(err(
+                    Code::Snapshotted,
+                    &self.map(),
+                    format!("epoch {} is closed: the floor is {floor}", key.version),
+                ));
+            }
         }
         if let Err(m) = self.replicas_current(&to, &fills) {
             return send(m);
@@ -4438,7 +4457,10 @@ impl ShardState {
     /// for a truncate (the chunk holding `from` cut there) or a punched
     /// hole's end (its blocks dropped, partial ones zeroed), and marks
     /// the cut done.
+    /// Only chunk versions at `epoch` or later are cut: those before it
+    /// are snapshots' (D508).
     /// The answer: `ExecOk`, or why not; any step may be retried.
+    #[allow(clippy::too_many_arguments)]
     async fn fs_fence(
         self: &Rc<Self>,
         instance: u64,
@@ -4447,6 +4469,7 @@ impl ShardState {
         version: u64,
         from: u64,
         end: u64,
+        epoch: u64,
     ) -> Msg {
         let Some((fence, branch)) = (key.ns == hyperstor_placement::NS_FS)
             .then(|| FileChunk::parse_fence(&key.name))
@@ -4500,7 +4523,11 @@ impl ShardState {
                 continue;
             };
             let start = c.chunk.saturating_mul(size);
-            if b != branch || start.saturating_add(size) <= from || start >= end {
+            if b != branch
+                || k.version < epoch
+                || start.saturating_add(size) <= from
+                || start >= end
+            {
                 continue;
             }
             let wk = WireKey {
@@ -9454,10 +9481,12 @@ async fn punch_effects(
 const FENCE_DONE: &[u8] = b"done";
 
 /// The data version a file chunk's write is made under, checked against
-/// its fence (D483): the fence's key and the version.
+/// its fence (D483): the fence's key and the version; and its lineage and
+/// branch, whose write floor its epoch is checked against (D508).
 struct FileWrite {
     fence: ObjKey,
     version: u64,
+    floor: (u128, u32),
 }
 
 impl Drop for InflightGuard {

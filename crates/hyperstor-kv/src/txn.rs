@@ -396,6 +396,8 @@ pub struct Txn<'a> {
     /// The first key written: the primary, if it commits in two phases.
     first: Option<Key>,
     stop: Option<StopAfter>,
+    /// Begun at a timestamp given ([`Store::begin_at`]): reads only.
+    read_only: bool,
 }
 
 fn transactional(t: &Table) -> Result<(), KvError> {
@@ -417,7 +419,26 @@ impl Store {
             tables: HashMap::new(),
             first: None,
             stop: None,
+            read_only: false,
         })
+    }
+
+    /// A transaction that reads at `at`, a timestamp the oracle gave
+    /// already (a filesystem snapshot's, 29-hsfs.md §32.7, D510): it sees
+    /// what was committed by then, and may not write
+    /// ([`KvError::ReadOnly`]). Versions are kept until K3's collection,
+    /// which a snapshot's timestamp holds back (D430).
+    pub fn begin_at(&self, at: u64) -> Txn<'_> {
+        Txn {
+            store: self,
+            start: at,
+            began: Instant::now(),
+            writes: BTreeMap::new(),
+            tables: HashMap::new(),
+            first: None,
+            stop: None,
+            read_only: true,
+        }
     }
 
     /// Keys of `t` in `[from, to)` read at `s`, folded, from the range
@@ -1026,6 +1047,9 @@ impl<'a> Txn<'a> {
 
     fn write(&mut self, t: &Table, row: &[u8], column: &[u8], p: Pending) -> Result<(), KvError> {
         transactional(t)?;
+        if self.read_only {
+            return Err(KvError::ReadOnly);
+        }
         self.tables.entry(t.id).or_insert_with(|| t.clone());
         let k = (t.id, row.to_vec(), column.to_vec());
         if self.first.is_none() {
