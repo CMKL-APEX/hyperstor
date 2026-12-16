@@ -14580,8 +14580,12 @@ fn hsfs_metadata_stays_consistent_under_concurrent_clients() {
             for w in workers {
                 done += w.await;
             }
+            // Most operations get a POSIX answer about a tree the others
+            // change (ENOENT, EEXIST, ENOTEMPTY...): about 30% succeed,
+            // 62 to 85 of 240 in 8 runs, so a quarter failed now and then
+            // (#665). An eighth still catches workers getting nowhere.
             assert!(
-                done > WORKERS as usize * OPS / 4,
+                done > WORKERS as usize * OPS / 8,
                 "only {done} operations succeeded"
             );
             let (inodes, names) = hsfs_consistent(&s, fs.table()).await;
