@@ -72,7 +72,7 @@ fn a_filesystem_is_served_over_virtio_fs() {
     }
     assert!(back == body, "the file reads back");
     g.on_handle(op::RELEASE, ino, fh).unwrap();
-    // fallocate (D503): a punched hole reads as zeros with the size kept,
+    // fallocate (D507): a punched hole reads as zeros with the size kept,
     // a zeroed range past the end grows the file, plain fallocate only
     // grows it, and collapsing a range is refused.
     {

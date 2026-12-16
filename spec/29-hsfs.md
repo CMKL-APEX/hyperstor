@@ -208,7 +208,7 @@ file: a truncate, an open, a getattr or a mark behind a pending cut
 finishes it first, and a sweep finishes those whose fences failed. A
 write never lands in a cut range, and a later extend reads zeros.
 
-**Punched holes (D483, D503, I586).** `fallocate`'s `PUNCH_HOLE`
+**Punched holes (D483, D507, I588).** `fallocate`'s `PUNCH_HOLE`
 deallocates a range the same way: the metadata server commits a new
 data version with a pending cut that ends where the hole does (at most
 the size, which stays), and the fences carry that end (protocol 18).

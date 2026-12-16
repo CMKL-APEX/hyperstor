@@ -17051,7 +17051,7 @@ fn hsfs_truncates_fence_writes_made_before_them() {
     });
 }
 
-/// D483, D503: writers racing a punched hole's fences, at random
+/// D483, D507: writers racing a punched hole's fences, at random
 /// offsets and times, in either of two segments. Once the fences return,
 /// the hole reads as zeros and every write under the older data version
 /// is refused, while what is outside it, partial blocks at its edges
@@ -17172,7 +17172,7 @@ fn hsfs_punched_holes_fence_writes_made_before_them() {
     });
 }
 
-/// D483, D503 through a metadata server: a punched hole keeps the size,
+/// D483, D507 through a metadata server: a punched hole keeps the size,
 /// takes a new data version and answers once the range, in any segment
 /// below the mark, reads as zeros and stale writers are refused; a hole
 /// past the size stops at it. One whose fences can't all be answered

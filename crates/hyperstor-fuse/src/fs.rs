@@ -1016,7 +1016,7 @@ impl FuseFs {
         Ok(self.attr(ino, a))
     }
 
-    /// fallocate(2) (D503): a punched hole is deallocated through the
+    /// fallocate(2) (D507): a punched hole is deallocated through the
     /// metadata server, which fences it (D483); a zeroed range is a punch
     /// that may grow the file; plain fallocate only grows the size, as
     /// hsfs keeps no space for a file. Collapsing, inserting and

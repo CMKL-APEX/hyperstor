@@ -103,8 +103,8 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   version, drops the file's chunks of that segment in the PG past byte
   `from`, and is answered `ExecOk` once done. Sent only to a peer of
   version 17. From version 18, `FsFence` may end with `end`: only the
-  file's bytes in `[from, end)` are dropped, a punched hole (D503,
-  I586); sent with it only to a peer of 18, and without it for a cut
+  file's bytes in `[from, end)` are dropped, a punched hole (D507,
+  I588); sent with it only to a peer of 18, and without it for a cut
   to the file's end.
 - **Capabilities** (version 7, D363, D371, I442). `Capability { sealed }`,
   after `Hello` and `Host`: a sealed capability the connection keeps,

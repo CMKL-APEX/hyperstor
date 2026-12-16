@@ -132,7 +132,7 @@ t=$(date +%s%N); timeout -s KILL 3 flock -x /mnt/b/lk true; say "locks killed wa
 kill $holder; wait $holder 2> /dev/null
 t=$(date +%s%N)
 if timeout 10 flock -x /mnt/b/lk true; then say "locks b after the holder's exit in $(ms $t) ms"; fi
-# fallocate (D503): a hole punched through one mount reads as zeros
+# fallocate (D507): a hole punched through one mount reads as zeros
 # through the other, whose page cache held the data; plain fallocate
 # grows the size; collapsing a range is refused.
 head -c 3000000 /dev/urandom > /tmp/ref && cp /tmp/ref /mnt/a/h && sync /mnt/a/h || fail "fallocate: write"
@@ -476,7 +476,7 @@ fn check(d: &Distro, images: &Path, seed: &Path, scratch: &Scratch) {
     // lock go.
     has(&first, d.name, "HS locks b busy");
     has(&first, d.name, "HS locks b after the holder's exit");
-    // D503: a punched hole reads as zeros through another mount whose
+    // D507: a punched hole reads as zeros through another mount whose
     // page cache held the data; fallocate grows; collapsing is refused.
     has(&first, d.name, "HS fallocate punch ok");
     has(&first, d.name, "HS fallocate grow ok");

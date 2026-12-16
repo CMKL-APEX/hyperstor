@@ -1519,7 +1519,7 @@ tests = [
 
 [[milestone.item]]
 what = "hsfs H2c, part 2: data versions at primaries: a high-water mark in the inode, fences per PG of each segment a truncate, deallocate (fallocate's punched holes and zeroed ranges) or reclaim cuts, writes carrying their data version (G65)"
-spec = ["29-hsfs.md §32.5", "D365", "D483", "D503", "I570", "I586"]
+spec = ["29-hsfs.md §32.5", "D365", "D483", "D507", "I570", "I588"]
 status = "done"
 # Reclaim's fences are shown by cluster::hsfs_mounts_read_and_write_files_through_their_sessions (part 3).
 # fallocate through a guest's kernel is shown by virtiofs::a_filesystem_is_served_over_virtio_fs (H2e).
