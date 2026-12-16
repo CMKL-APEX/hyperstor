@@ -1395,9 +1395,9 @@ tests = [
 what = "hsfs H0: a pool flag requires capabilities (D371); clients show sealed capabilities on each connection and reactors serve a flagged pool's chunks only as granted, read-only where so; metadata servers issue them at mount and renewal (H2b, I567)"
 spec = ["29-hsfs.md §32.6", "13-protocol.md §13.2", "D363", "D371", "D476", "I442", "I567"]
 status = "done"
+# Issuing is shown by cluster::hsfs_mounts_carry_sealed_capabilities, tracked under H2b part 2b2.
 tests = [
     "cluster::a_pool_that_requires_capabilities_serves_only_what_a_client_shows",
-    "cluster::hsfs_mounts_carry_sealed_capabilities",
     "security::a_pool_requires_capabilities_when_told",
     "hyperstor_map::port_tests::pools_that_require_capabilities_travel_only_while_one_does",
     "hyperstor_meta::tests::a_pool_is_made_to_require_capabilities_and_not",
@@ -1522,6 +1522,7 @@ what = "hsfs H2c, part 2: data versions at primaries: a high-water mark in the i
 spec = ["29-hsfs.md §32.5", "D365", "D483", "D503", "I570", "I586"]
 status = "done"
 # Reclaim's fences are shown by cluster::hsfs_mounts_read_and_write_files_through_their_sessions (part 3).
+# fallocate through a guest's kernel is shown by virtiofs::a_filesystem_is_served_over_virtio_fs (H2e).
 # Also shown by hyperstor_placement::tests::file_chunks_go_round_robin_over_their_stripe_group_and_split_in_two,
 # hyperstor_proto::tests::frames_round_trip, hyperstor_fsmeta::attr::tests::records_round_trip
 # and hyperstor_fsmeta::wire::tests::requests_round_trip (fences' names, the messages, the inode's
@@ -1531,7 +1532,6 @@ tests = [
     "cluster::hsfs_truncates_through_the_metadata_server_fence_writers",
     "cluster::hsfs_punched_holes_fence_writes_made_before_them",
     "cluster::hsfs_holes_are_punched_through_the_metadata_server",
-    "virtiofs::a_filesystem_is_served_over_virtio_fs",
 ]
 
 [[milestone.item]]
