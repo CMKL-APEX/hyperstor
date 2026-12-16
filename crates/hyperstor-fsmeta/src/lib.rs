@@ -934,6 +934,7 @@ impl<'s> Fs<'s> {
                     a.data_version += 1;
                     if a.layout.is_some() {
                         a.cut = Some((a.data_version, old.min(size)));
+                        a.cut_end = attr::CUT_TO_END;
                         x.put(&self.table, &cut(ino), CUT, &[])?;
                     }
                 }
@@ -960,6 +961,42 @@ impl<'s> Fs<'s> {
                     _ => a.mtime = t,
                 }
             }
+            a.ctime = at;
+            w.set(ino, a.clone());
+            w.flush(self, x).await?;
+            Ok(a)
+        })
+        .await
+    }
+
+    /// Punches a hole in `ino`'s data over `[off, off + len)` (fallocate's
+    /// `FALLOC_FL_PUNCH_HOLE`, D483): its size kept, a new data version,
+    /// and a cut of the range up to the size, which the caller fences.
+    /// `EAGAIN` while another cut is pending, as for a truncate.
+    pub async fn deallocate(&self, c: &Creds, ino: u64, off: u64, len: u64) -> Result<Attr> {
+        let at = Time::now();
+        self.run(async |x| {
+            let mut w = Work::default();
+            let mut a = w.get(self, x, ino).await?;
+            match a.kind {
+                Kind::File => {}
+                Kind::Dir => return Err(Errno::IsDir.into()),
+                _ => return Err(Errno::Inval.into()),
+            }
+            check(c, &a, W)?;
+            let end = off.saturating_add(len).min(a.size);
+            if off < end && a.layout.is_some() {
+                if a.cut.is_some() {
+                    return Err(Errno::Again.into());
+                }
+                // Caches of the range are stale, and writes made under
+                // the older version are refused once fenced (D483).
+                a.data_version += 1;
+                a.cut = Some((a.data_version, off));
+                a.cut_end = end;
+                x.put(&self.table, &cut(ino), CUT, &[])?;
+            }
+            a.mtime = at;
             a.ctime = at;
             w.set(ino, a.clone());
             w.flush(self, x).await?;
@@ -1120,6 +1157,7 @@ impl<'s> Fs<'s> {
             };
             if a.cut.is_some_and(|(v, _)| v == version) {
                 a.cut = None;
+                a.cut_end = attr::CUT_TO_END;
                 x.delete(&self.table, &cut(ino), CUT)?;
                 w.set(ino, a);
                 w.flush(self, x).await?;
@@ -1154,6 +1192,7 @@ impl<'s> Fs<'s> {
                 a.data_version += 1;
                 a.size = 0;
                 a.cut = Some((a.data_version, 0));
+                a.cut_end = attr::CUT_TO_END;
                 x.put(t, &cut(ino), CUT, &[])?;
                 w.set(ino, a.clone());
                 w.flush(self, x).await?;

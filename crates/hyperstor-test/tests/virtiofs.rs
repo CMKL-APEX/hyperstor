@@ -72,6 +72,38 @@ fn a_filesystem_is_served_over_virtio_fs() {
     }
     assert!(back == body, "the file reads back");
     g.on_handle(op::RELEASE, ino, fh).unwrap();
+    // fallocate (D507): a punched hole reads as zeros with the size kept,
+    // a zeroed range past the end grows the file, plain fallocate only
+    // grows it, and collapsing a range is refused.
+    {
+        use abi::falloc::{COLLAPSE_RANGE, KEEP_SIZE, PUNCH_HOLE, ZERO_RANGE};
+        const EOPNOTSUPP: i32 = 95;
+        let fh = g.open(ino, O_RDWR, false).unwrap();
+        let size = body.len() as u64;
+        g.fallocate(ino, fh, 5000, 100_000, PUNCH_HOLE | KEEP_SIZE)
+            .unwrap();
+        assert_eq!(g.getattr(ino).unwrap().size, size);
+        let got = g.read(ino, fh, 0, 1 << 20).unwrap();
+        assert!(got[..5000] == body[..5000]);
+        assert!(got[5000..105_000].iter().all(|&b| b == 0));
+        assert!(got[105_000..] == body[105_000..1 << 20]);
+        g.fallocate(ino, fh, size - 10, 4096, ZERO_RANGE).unwrap();
+        assert_eq!(g.getattr(ino).unwrap().size, size - 10 + 4096);
+        let tail = g.read(ino, fh, size - 20, 8192).unwrap();
+        assert!(tail[..10] == body[body.len() - 20..body.len() - 10]);
+        assert!(tail[10..].iter().all(|&b| b == 0));
+        g.fallocate(ino, fh, 0, 4 << 20, 0).unwrap();
+        assert_eq!(g.getattr(ino).unwrap().size, 4 << 20);
+        g.fallocate(ino, fh, 0, 1 << 30, KEEP_SIZE).unwrap();
+        assert_eq!(g.getattr(ino).unwrap().size, 4 << 20);
+        assert_eq!(g.fallocate(ino, fh, 0, 4096, PUNCH_HOLE), Err(EOPNOTSUPP));
+        assert_eq!(
+            g.fallocate(ino, fh, 0, 4096, COLLAPSE_RANGE),
+            Err(EOPNOTSUPP)
+        );
+        g.on_handle(op::FLUSH, ino, fh).unwrap();
+        g.on_handle(op::RELEASE, ino, fh).unwrap();
+    }
     let dh = g.open(dir, 0, true).unwrap();
     assert_eq!(g.readdir(dir, dh, 0).unwrap(), [".", "..", "notes"]);
     g.on_handle(op::RELEASEDIR, dir, dh).unwrap();

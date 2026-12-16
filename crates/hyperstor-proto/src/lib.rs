@@ -37,11 +37,18 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// ([`Msg::FsHeartbeat`], [`Msg::FsCall`], [`Msg::FsReply`]; D468, D475)
 /// and the map's format 29 that lists them. 17: file data versions at
 /// primaries ([`Msg::FsWrite`], [`Msg::FsFence`], [`Code::Truncated`];
-/// D483).
-pub const VERSION: u16 = 17;
+/// D483). 18: a fence over a range, [`Msg::FsFence`]'s `end` (a punched
+/// hole, D483).
+pub const VERSION: u16 = 18;
+/// The first version whose primaries take a [`Msg::FsFence`] with an
+/// `end`: a fence over a range, not to the file's end (D483).
+pub const FS_PUNCH_VERSION: u16 = 18;
 /// The first version whose primaries take [`Msg::FsWrite`] and
 /// [`Msg::FsFence`] (D483).
 pub const FS_DATA_VERSION: u16 = 17;
+/// A [`Msg::FsFence`]'s `end` for a cut to the file's end (a truncate or
+/// a reclaim): sent as a version 17 fence, with no `end`.
+pub const FENCE_TO_END: u64 = u64::MAX;
 /// The first version that decodes [`Msg::FsHeartbeat`] and reads a map
 /// listing metadata servers (format 29, D475): what the map service wants
 /// of every storage node that is up before it lists one.
@@ -541,8 +548,12 @@ pub enum Msg {
     /// Metadata server to primary: the fence `key` (a file's, for one
     /// segment and stripe slot, D483) takes data version `version`; once
     /// the file's writes in flight in the PG are answered, the file's
-    /// chunks in the PG past byte `from` are dropped (the one holding
-    /// `from` cut there). An older version than the fence's is answered
+    /// bytes in the PG in `[from, end)` are dropped: chunks wholly in it
+    /// deleted, the one holding `from` cut there when `end` is
+    /// [`FENCE_TO_END`] (a truncate), and otherwise the range's blocks
+    /// dropped and the partial ones zeroed (a punched hole). `end` is
+    /// sent only when it isn't [`FENCE_TO_END`], and then only to a
+    /// primary of [`FS_PUNCH_VERSION`] or later. An older version than the fence's is answered
     /// at once; the same version again cuts again only until one has
     /// finished. Answered `ExecOk`.
     FsFence {
@@ -550,6 +561,7 @@ pub enum Msg {
         key: WireKey,
         version: u64,
         from: u64,
+        end: u64,
     },
     /// Storage device to map service: the addresses whose connections it
     /// served without a certificate in the last minutes, with how many
@@ -1947,10 +1959,14 @@ impl Msg {
                 key,
                 version,
                 from,
+                end,
             } => {
                 to.enc(e);
                 key.enc(e);
                 e.u64(*version).u64(*from);
+                if *end != FENCE_TO_END {
+                    e.u64(*end);
+                }
             }
             Msg::LeaderStateOk {
                 heard,
@@ -2262,6 +2278,11 @@ impl Msg {
                 key: WireKey::dec(&mut d)?,
                 version: d.u64()?,
                 from: d.u64()?,
+                end: if d.remaining() > 0 {
+                    d.u64()?
+                } else {
+                    FENCE_TO_END
+                },
             },
             UNAUTHENTICATED => Msg::Unauthenticated {
                 device: d.u32()?,
@@ -3268,6 +3289,14 @@ mod tests {
                 key: key.clone(),
                 version: 6,
                 from: 12345,
+                end: FENCE_TO_END,
+            },
+            Msg::FsFence {
+                to,
+                key: key.clone(),
+                version: 7,
+                from: 4096,
+                end: 1 << 20,
             },
             Msg::StartTls,
             Msg::StartTlsOk,

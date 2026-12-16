@@ -73,6 +73,15 @@ keeps a file's data in its page cache for as long as nothing has been
 committed to the file since, and its attributes and names for up to a
 second.
 
+**fallocate.** Punching a hole (`fallocate --punch-hole`) frees the
+range on the storage nodes; it reads as zeros on every host after. A
+zeroed range (`--zero-range`) is a punched hole that may grow the file.
+Plain `fallocate` and `posix_fallocate` only set the size: hsfs keeps no
+space for a file ahead of its writes, so a later write can still fail
+with `ENOSPC`. Collapsing and inserting ranges are refused
+(`EOPNOTSUPP`), as is punching a hole while any storage node is of a
+release from before punched holes.
+
 **Locks.** `flock` and `fcntl` locks hold across hosts and VMs, as
 they do within one host: the metadata servers keep them. They don't
 see each other, as on Linux. A process waiting for a lock another host

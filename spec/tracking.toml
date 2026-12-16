@@ -1374,9 +1374,9 @@ id = "HS14"
 title = "Distributed filesystem"
 
 [[milestone.item]]
-what = "hsfs H0: sealing keys in the map service (made on a storage node's first ask, rotated with the one before still valid, bytes for storage nodes and members only, audited), the sealed capability's format, and storage nodes fetching the keys from the cluster API (D370); no reactor checks a capability yet"
+what = "hsfs H0: sealing keys in the map service (made on a storage node's first ask, rotated with the one before still valid, bytes for storage nodes and members only, audited), the sealed capability's format, and storage nodes fetching the keys from the cluster API (D370), which their reactors open clients' capabilities with (the item below)"
 spec = ["29-hsfs.md §32.6", "22-nfs.md §26.7", "D133", "D363", "D370", "I439", "I440"]
-status = "partial"
+status = "done"
 tests = [
     "security::sealing_keys_rotate_and_reach_only_storage_nodes",
     "hyperstor_meta::sealkeys::tests::the_newest_two_keys_are_kept_in_order",
@@ -1392,9 +1392,10 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "hsfs H0: a pool flag requires capabilities (D371); clients show sealed capabilities on each connection and reactors serve a flagged pool's chunks only as granted, read-only where so; nothing issues capabilities yet"
-spec = ["29-hsfs.md §32.6", "13-protocol.md §13.2", "D363", "D371", "I442"]
-status = "partial"
+what = "hsfs H0: a pool flag requires capabilities (D371); clients show sealed capabilities on each connection and reactors serve a flagged pool's chunks only as granted, read-only where so; metadata servers issue them at mount and renewal (H2b, I567)"
+spec = ["29-hsfs.md §32.6", "13-protocol.md §13.2", "D363", "D371", "D476", "I442", "I567"]
+status = "done"
+# Issuing is shown by cluster::hsfs_mounts_carry_sealed_capabilities, tracked under H2b part 2b2.
 tests = [
     "cluster::a_pool_that_requires_capabilities_serves_only_what_a_client_shows",
     "security::a_pool_requires_capabilities_when_told",
@@ -1403,7 +1404,7 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "hsfs H1, first part: dataset names `tenant/project/name` over volumes and buckets (qualified where a project's names repeat), every property of §32.3 set on a tenant, project or dataset and inherited with its source, `pool` choosing a volume's pool, names unique in a project (copies `-copy`, restores `-restored`), DatasetService, `hsctl dataset` and `hsfs`; `readonly`, bucket names and the other properties not enforced yet"
+what = "hsfs H1, first part: dataset names `tenant/project/name` over volumes and buckets (qualified where a project's names repeat), every property of §32.3 set on a tenant, project or dataset and inherited with its source, `pool` choosing a volume's pool, names unique in a project (copies `-copy`, restores `-restored`), DatasetService, `hsctl dataset` and `hsfs`; `readonly` is enforced (the second part), and a new filesystem takes `pool`, `chunk`, `stripe` and `index_pool`; bucket names, `quota`, `refquota`, `reservation`, `compression`, `encryption`, `reads`, `weight`, `class`, `snapdir`, `nfs`, `s3` and `sync` not enforced yet"
 spec = ["29-hsfs.md §32.2", "29-hsfs.md §32.3", "29-hsfs.md §32.4", "D360", "D361", "D387", "D388", "D389", "I459"]
 status = "partial"
 tests = [
@@ -1517,11 +1518,11 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "hsfs H2c, part 2: data versions at primaries: a high-water mark in the inode, fences per PG of each segment a truncate, deallocate or reclaim cuts, writes carrying their data version (G65)"
-spec = ["29-hsfs.md §32.5", "D365", "D483", "I570"]
-status = "partial"
-# Deallocating a range (punching a hole) waits for fallocate, not yet an operation; reclaim's
-# fences are part 3's.
+what = "hsfs H2c, part 2: data versions at primaries: a high-water mark in the inode, fences per PG of each segment a truncate, deallocate (fallocate's punched holes and zeroed ranges) or reclaim cuts, writes carrying their data version (G65)"
+spec = ["29-hsfs.md §32.5", "D365", "D483", "D507", "I570", "I588"]
+status = "done"
+# Reclaim's fences are shown by cluster::hsfs_mounts_read_and_write_files_through_their_sessions (part 3).
+# fallocate through a guest's kernel is shown by virtiofs::a_filesystem_is_served_over_virtio_fs (H2e).
 # Also shown by hyperstor_placement::tests::file_chunks_go_round_robin_over_their_stripe_group_and_split_in_two,
 # hyperstor_proto::tests::frames_round_trip, hyperstor_fsmeta::attr::tests::records_round_trip
 # and hyperstor_fsmeta::wire::tests::requests_round_trip (fences' names, the messages, the inode's
@@ -1529,6 +1530,8 @@ status = "partial"
 tests = [
     "cluster::hsfs_truncates_fence_writes_made_before_them",
     "cluster::hsfs_truncates_through_the_metadata_server_fence_writers",
+    "cluster::hsfs_punched_holes_fence_writes_made_before_them",
+    "cluster::hsfs_holes_are_punched_through_the_metadata_server",
 ]
 
 [[milestone.item]]

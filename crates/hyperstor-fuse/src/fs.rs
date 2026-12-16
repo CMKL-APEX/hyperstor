@@ -43,7 +43,6 @@ const O_WRONLY: u32 = 0o1;
 const O_EXCL: u32 = 0o200;
 const S_IFMT: u32 = 0o170000;
 const ERANGE: i32 = 34;
-const EOPNOTSUPP: i32 = 95;
 const EINTR: i32 = 4;
 /// A blocked lock's first and longest waits before it tries again
 /// (D498): another host's unlock is seen within the longest.
@@ -972,8 +971,12 @@ impl FuseFs {
                 Reply::Data(Vec::new())
             }
             op::FSYNCDIR => Reply::Data(Vec::new()),
-            // Deallocating a range waits for H2c's deallocate (D483).
-            op::FALLOCATE => Reply::Error(EOPNOTSUPP),
+            op::FALLOCATE => {
+                let r = abi::FallocateIn::decode(arg).ok_or_else(bad)?;
+                self.open_file(r.fh, ino).await?;
+                self.fallocate(h, ino, r).await?;
+                Reply::Data(Vec::new())
+            }
             _ => Reply::Error(abi::ENOSYS),
         })
     }
@@ -1011,6 +1014,63 @@ impl FuseFs {
         }
         let a = attr_of(self.call(&self.creds(h), Op::Setattr { ino, set }).await)?;
         Ok(self.attr(ino, a))
+    }
+
+    /// fallocate(2) (D507): a punched hole is deallocated through the
+    /// metadata server, which fences it (D483); a zeroed range is a punch
+    /// that may grow the file; plain fallocate only grows the size, as
+    /// hsfs keeps no space for a file. Collapsing, inserting and
+    /// unsharing ranges are refused.
+    async fn fallocate(
+        &self,
+        h: &abi::InHeader,
+        ino: u64,
+        r: abi::FallocateIn,
+    ) -> Result<(), Errno> {
+        use abi::falloc::{KEEP_SIZE, PUNCH_HOLE, ZERO_RANGE};
+        if r.mode & !(KEEP_SIZE | PUNCH_HOLE | ZERO_RANGE) != 0
+            || (r.mode & PUNCH_HOLE != 0 && r.mode & KEEP_SIZE == 0)
+        {
+            return Err(Errno::NotSup);
+        }
+        if r.mode & PUNCH_HOLE != 0 && r.mode & ZERO_RANGE != 0 {
+            return Err(Errno::Inval);
+        }
+        let end = r.offset.checked_add(r.length).ok_or(Errno::FBig)?;
+        // As for a truncate: what the opens here wrote commits first, so
+        // the cut covers it.
+        for o in self.opens(ino) {
+            if o.pending() {
+                o.sync().await?;
+            }
+        }
+        let creds = self.creds(h);
+        let mut a = None;
+        if r.mode & (PUNCH_HOLE | ZERO_RANGE) != 0 {
+            let o = Op::Deallocate {
+                ino,
+                off: r.offset,
+                len: r.length,
+            };
+            a = Some(attr_of(self.call(&creds, o).await)?);
+        }
+        if r.mode & KEEP_SIZE == 0 {
+            let size = match &a {
+                Some(a) => a.size,
+                None => attr_of(self.call(&creds, Op::Getattr { ino }).await)?.size,
+            };
+            if end > size {
+                let set = SetAttr {
+                    size: Some(end),
+                    ..SetAttr::default()
+                };
+                a = Some(attr_of(self.call(&creds, Op::Setattr { ino, set }).await)?);
+            }
+        }
+        if let Some(a) = a {
+            self.seen(ino, a);
+        }
+        Ok(())
     }
 
     async fn open(&self, h: &abi::InHeader, ino: u64, flags: u32) -> Result<u64, Errno> {

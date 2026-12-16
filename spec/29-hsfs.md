@@ -208,6 +208,18 @@ file: a truncate, an open, a getattr or a mark behind a pending cut
 finishes it first, and a sweep finishes those whose fences failed. A
 write never lands in a cut range, and a later extend reads zeros.
 
+**Punched holes (D483, D507, I588).** `fallocate`'s `PUNCH_HOLE`
+deallocates a range the same way: the metadata server commits a new
+data version with a pending cut that ends where the hole does (at most
+the size, which stays), and the fences carry that end (protocol 18).
+A primary deletes the chunks wholly in the hole, drops the whole blocks
+of those at its edges and zeroes the partial ones. A punch is refused
+(`EOPNOTSUPP`) while a primary it would reach is older, checked before
+anything is committed. `ZERO_RANGE` is a punch that may grow the file;
+plain fallocate only grows the size, keeping no space, since hsfs is
+thin: a later write may still fail `ENOSPC`. Collapsing, inserting and
+unsharing ranges are refused.
+
 **Files through a mount (I569).** A mount opens a file as a row of its
 session and reads and writes its data straight to storage nodes
 (`hyperstor_fsmeta::file::OpenFile`). A read stops at the size the open

@@ -132,11 +132,17 @@ pub struct Attr {
     /// 64 GiB segment a client may have written. A client raises it before
     /// it first writes past it; a truncate fences the segments below it.
     pub mark: u64,
-    /// A truncate's cut whose fences haven't all been answered: the data
-    /// version it made and the byte it cuts from (D483). Another truncate
-    /// waits for it.
+    /// A truncate's or a punched hole's cut whose fences haven't all been
+    /// answered: the data version it made and the byte it cuts from
+    /// (D483). Another truncate or punch waits for it.
     pub cut: Option<(u64, u64)>,
+    /// Where that cut ends: [`CUT_TO_END`] for a truncate's or a
+    /// reclaim's, the hole's end for a punch's.
+    pub cut_end: u64,
 }
+
+/// [`Attr::cut_end`] for a cut to the file's end.
+pub const CUT_TO_END: u64 = hyperstor_proto::FENCE_TO_END;
 
 impl Attr {
     /// A new inode of `kind`, its times all `at`.
@@ -158,6 +164,7 @@ impl Attr {
             target: Vec::new(),
             mark: 0,
             cut: None,
+            cut_end: CUT_TO_END,
         }
     }
 
@@ -185,8 +192,20 @@ impl Attr {
         };
         e.bytes(&self.target);
         e.u64(self.mark);
-        match self.cut {
+        // A punch's cut goes after, where a server from before punches
+        // doesn't look: one reading it in the truncate's place would cut
+        // everything past the hole.
+        let (truncate, punch) = match self.cut {
+            Some(c) if self.cut_end == CUT_TO_END => (Some(c), None),
+            Some(c) => (None, Some(c)),
+            None => (None, None),
+        };
+        match truncate {
             Some((version, from)) => e.bool(true).u64(version).u64(from),
+            None => e.bool(false),
+        };
+        match punch {
+            Some((version, from)) => e.bool(true).u64(version).u64(from).u64(self.cut_end),
             None => e.bool(false),
         };
         e.into_vec()
@@ -221,7 +240,7 @@ impl Attr {
         };
         let target = d.bytes()?.to_vec();
         // Inodes written before D483 end here: no mark, no cut.
-        let (mark, cut) = if d.remaining() == 0 {
+        let (mark, mut cut) = if d.remaining() == 0 {
             (0, None)
         } else {
             let mark = d.u64()?;
@@ -231,6 +250,12 @@ impl Attr {
             };
             (mark, cut)
         };
+        // A punched hole's cut, written only where there is no truncate's.
+        let mut cut_end = CUT_TO_END;
+        if cut.is_none() && d.remaining() > 0 && d.bool()? {
+            cut = Some((d.u64()?, d.u64()?));
+            cut_end = d.u64()?;
+        }
         // Later fields are appended; a reader ignores those it doesn't know.
         Ok(Attr {
             kind,
@@ -249,6 +274,7 @@ impl Attr {
             target,
             mark,
             cut,
+            cut_end,
         })
     }
 }
@@ -291,7 +317,16 @@ mod tests {
         cut.cut = Some((4, 12345));
         assert_eq!(Attr::decode(&cut.encode()).unwrap(), cut);
         let before = a.encode();
-        assert_eq!(Attr::decode(&before[..before.len() - 9]).unwrap(), a);
+        assert_eq!(Attr::decode(&before[..before.len() - 10]).unwrap(), a);
+        assert_eq!(Attr::decode(&before[..before.len() - 1]).unwrap(), a);
+        // A punch's cut is where a server from before punches doesn't see
+        // it: in the truncate's place, it reads none.
+        let mut punch = cut.clone();
+        punch.cut_end = 1 << 20;
+        let b = punch.encode();
+        assert_eq!(Attr::decode(&b).unwrap(), punch);
+        assert_eq!(Attr::decode(&b[..b.len() - 25]).unwrap().cut, None);
+        assert_eq!(b.len(), before.len() + 24);
         let mut l = Attr::new(Kind::Symlink, 0o777, 0, 0, Time::now());
         l.target = b"../there".to_vec();
         assert_eq!(Attr::decode(&l.encode()).unwrap(), l);
