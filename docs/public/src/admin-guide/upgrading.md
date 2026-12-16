@@ -112,11 +112,13 @@ The map service's members go last, so for a while new hosts talk to old
 members:
 
 - **New S3 buckets.** A v0.0.9 S3 gateway asks the map service to check
-  a new bucket (its name, its pool) and answers `503 ServiceUnavailable`
-  when no member can. Creating buckets fails from the first upgraded
-  gateway until the members are upgraded; reads, writes and existing
-  buckets are unaffected. Upgrade gateways just before the members, or
-  expect it.
+  a new bucket (its name, its pool). While every member is still on
+  v0.0.8, none can, and the gateway makes the bucket as v0.0.8's did: in
+  its placement's pool, ignoring the project's `pool` property, and
+  without claiming its name among the project's datasets. While the
+  members themselves are being upgraded, a new bucket may be answered
+  `503 ServiceUnavailable` for a while: S3 clients try again. Reads,
+  writes and existing buckets are unaffected.
 - **Dataset names** are unique within a project only once every member
   runs v0.0.9.
 - **Join tokens** for the new roles (`host`, `fsmeta`) need v0.0.9
