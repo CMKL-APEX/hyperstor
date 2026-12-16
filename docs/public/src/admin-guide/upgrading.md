@@ -2,8 +2,11 @@
 
 A cluster is upgraded one host at a time while it keeps serving: each
 host's services restart on the new build, and the cluster recovers
-before the next host. This page covers an upgrade to v0.0.8 from v0.0.7
-or a later build of `main`.
+before the next host. This page covers an upgrade to v0.0.9 from v0.0.8
+([From v0.0.8 to v0.0.9](#from-v008-to-v009)), and the one before it,
+to v0.0.8 from v0.0.7 ([From v0.0.7 to v0.0.8](#from-v007-to-v008)).
+Go one release at a time: an upgrade from v0.0.7 straight to v0.0.9
+hasn't been tried.
 
 ## Before you start
 
@@ -20,7 +23,10 @@ or a later build of `main`.
   host, with the UI's built files beside them as `hyperstor-ui`:
   `hyperstor-install` installs the binaries and the UI it finds next to
   itself, and reads every one before writing any, so a missing file
-  changes nothing.
+  changes nothing. v0.0.9's installer needs two more than v0.0.8's,
+  `hyperstor-fsmeta` and `hyperstor-fuse`: copy every binary
+  `cargo build --workspace --release` makes, not the list you copied
+  last time.
 - **The previous build kept.** Keep a copy of `/usr/local/bin` from each
   host: going back is installing it the same way (see
   [Going back](#going-back)).
@@ -67,7 +73,130 @@ the storage node, the map service member, `hyperstor-mgmt`,
   again. VMs see a pause, not an error.
 - **The web UI** names the installed build in its footer.
 
-## What v0.0.8 changes on a host
+## From v0.0.8 to v0.0.9
+
+Follow [the order of hosts](#the-order-of-hosts) and
+[On each host](#on-each-host) as for any upgrade. On hosts that still run
+v0.0.8, the command line tool is `hyperstorctl`; once upgraded it is
+`hsctl` (see below).
+
+### Turn new features on only after every host
+
+While hosts of both builds run, nodes, clients and members work
+together: v0.0.9 sends its new messages only to peers that say they
+take them, and an old member answers the map service's new pre-vote as
+before, so elections work in a group of both builds. Some new features,
+though, change the cluster map into a format v0.0.8's nodes and clients
+can't read. **Turn none of these on until every host runs v0.0.9:**
+
+- `hsctl data-tls set --mode allow`. `require` and `--encrypt on`
+  check that every node is new enough first; `allow` doesn't yet, so
+  it's up to you.
+- Networks with RDMA transports (`hsctl network set --transports
+  tcp,ib` or `tcp,roce`).
+- Read-only volumes and buckets (`readonly=on`), and pools that require
+  capabilities.
+- hsfs metadata servers (`hyperstor-install --fsmeta`) and filesystems.
+- Converting devices to the on-device index
+  ([below](#converting-devices-to-the-on-device-index)).
+
+An upgraded cluster keeps the data path's TLS mode `off` and its
+sessions unencrypted; only a new all-in-one cluster starts with them on
+(see [Managing](managing.md)).
+
+### While members are still on v0.0.8
+
+The map service's members go last, so for a while new hosts talk to old
+members:
+
+- **New S3 buckets.** A v0.0.9 S3 gateway asks the map service to check
+  a new bucket (its name, its pool) and answers `503 ServiceUnavailable`
+  when no member can. Creating buckets fails from the first upgraded
+  gateway until the members are upgraded; reads, writes and existing
+  buckets are unaffected. Upgrade gateways just before the members, or
+  expect it.
+- **Dataset names** are unique within a project only once every member
+  runs v0.0.9.
+- **Join tokens** for the new roles (`host`, `fsmeta`) need v0.0.9
+  members.
+- A storage node that can't fetch its sealing keys, or a host that
+  can't get a host certificate, from an old member says so as a warning
+  and goes on.
+
+### What v0.0.9 changes on a host
+
+The installer takes care of these; nothing needs doing by hand:
+
+- **`hyperstorctl` is now `hsctl`**, and `/etc/hyperstor/hsctl.conf`
+  replaces `hyperstorctl.conf`. The installer leaves `hyperstorctl` as a
+  link to `hsctl`, so scripts (and glidex) keep working; a later release
+  drops the link. It also adds `hsfs`, a link to `hsctl`.
+- **For hsfs mounts:** `/sbin/mount.fuse.hsfs` (a link to
+  `hyperstor-fuse`), `/etc/hyperstor/hsfs.conf`, and
+  `/etc/modprobe.d/hyperstor-fuse.conf`, which turns on FUSE over
+  io_uring now and at boot. Kernels before 6.14 get a warning, not an
+  error; mounts need 6.14 or later.
+- **Kernel TLS:** the installer loads the `tls` module and lists it in
+  `/etc/modules-load.d/hyperstor-tls.conf`, for encrypted sessions. If
+  it can't, it warns.
+- Map service hosts get a certificate for their storage node and their
+  host; storage hosts with `--vhost` ask for a host certificate.
+- A second udev rule per device matches it by its label, so a drive
+  whose by-id path changes is still found.
+- `hyperstor-vhost` restarts last on the host, once the cluster
+  answers, and its directory and sockets change owner (below).
+- New options are saved when given: `--api-addresses`, `--api`,
+  `--fsmeta`, `--index-cache-mib` (`auto` by default).
+
+No new packages or ports are needed for what v0.0.8 already ran.
+`hyperstor-fsmeta.service` and its port (8847) appear only with
+`--fsmeta`.
+
+### What clients and operators notice in v0.0.9
+
+- **VM disks: each volume's socket belongs to the user who attached
+  it.** Name every user your hypervisors run as with `--vhost-user`;
+  connections from others are refused. In v0.0.8 the first user named
+  gave its group to every socket.
+- **VM disks hold I/O through outages** for up to an hour by default
+  (`hyperstor-vhost --hold-outage`, 3600 s): a guest pauses instead of
+  seeing an I/O error after about 30 s.
+- **VM disks offer discard and write-zeroes**, which drop blocks
+  instead of writing zeros. Blocks of zeros in volume writes are dropped
+  at the primary too, so writing zeros frees space rather than using it.
+- **Dataset names are unique within a project.** A new volume, clone or
+  copy with a name already taken gets `dataset_exists`, and S3 answers
+  `BucketAlreadyExists`. Duplicates made before the upgrade stay, listed
+  as `name@id`.
+- A volume created without a pool goes to the pool its project's or
+  tenant's `pool` property names, if set.
+- Every TLS connection prefers a post-quantum key exchange (X25519 with
+  ML-KEM-768) and falls back to X25519 with older peers.
+- Storage nodes, `hyperstor-vhost` and `hyperstor-ublk` pick up renewed
+  certificates without a restart.
+
+### Converting devices to the on-device index
+
+Devices can also be converted to the on-device index, format 6
+(`hsctl device upgrade --all --index tree`), the same way: once every
+node runs a build that has it, then a restart of each node in turn. It is
+one-way too. See
+[Pools and devices](pools-and-devices.md#converting-devices-to-the-on-device-index).
+
+Nothing is converted on its own: v0.0.9 still formats new devices
+without the index unless asked (`--index tree`).
+
+Formats 3, 4 and 5, earlier layouts of the on-device index made by
+builds of `main` between the releases (v0.0.8 has none), are
+**deprecated** (D461). A device on one still opens and serves, and logs
+`format N is deprecated` when it opens. Convert it to format 6 the same
+way: format 6 is as fast or faster in what was measured, checks every
+link between its pages, and lets deep scrub check and repair the index.
+A later release will refuse formats 3 to 5, and its notes will say so.
+
+## From v0.0.7 to v0.0.8
+
+### What v0.0.8 changes on a host
 
 The installer takes care of these; nothing needs doing by hand:
 
@@ -89,7 +218,7 @@ The installer takes care of these; nothing needs doing by hand:
   `/etc/hyperstor/pki` is set to `0751`, so other users can't list it.
   Each service reaches its own files by name, as before.
 
-## What clients and operators notice
+### What clients and operators notice in v0.0.8
 
 - **S3 clients.** As in S3, every `x-amz-*` header a request carries
   must be signed, except `x-amz-content-sha256`; otherwise the answer is
@@ -125,7 +254,7 @@ The installer takes care of these; nothing needs doing by hand:
   only once they have caught up with the leader's log (see
   [Adding and removing members](map-service.md#adding-and-removing-members)).
 
-## Converting devices to v0.0.8's format
+### Converting devices to v0.0.8's format
 
 v0.0.8 formats new devices in a new shard format and opens devices of
 the old one as they are. Once **every** node runs v0.0.8 and the
@@ -142,27 +271,18 @@ storage nodes one at a time, as for the upgrade. Converting is
 only once you won't go back; the details are in
 [Pools and devices](pools-and-devices.md#converting-devices-to-v008s-format).
 
-## Converting devices to the on-device index
-
-Devices can also be converted to the on-device index, format 6
-(`hsctl device upgrade --all --index tree`), the same way: once every
-node runs a build that has it, then a restart of each node in turn. It is
-one-way too. See
-[Pools and devices](pools-and-devices.md#converting-devices-to-the-on-device-index).
-
-Formats 3, 4 and 5, earlier layouts of the on-device index, are
-**deprecated** (D461). A device on one still opens and serves, and logs
-`format N is deprecated` when it opens. Convert it to format 6 the same
-way: format 6 is as fast or faster in what was measured, checks every
-link between its pages, and lets deep scrub check and repair the index.
-A later release will refuse formats 3 to 5, and its notes will say so.
-
 ## Going back
 
 Until devices are converted, going back to the previous build is the
 same procedure with the old binaries: install them on each host in the
 same order. After converting, a node of an earlier build refuses the
 converted devices.
+
+Going back from v0.0.9 to v0.0.8 also needs the cluster map in a format
+v0.0.8 reads: none of the features in
+[Turn new features on only after every host](#turn-new-features-on-only-after-every-host)
+turned on, or turned off again first. Going back from v0.0.9 hasn't
+been tried.
 
 ## When something goes wrong
 
@@ -176,6 +296,10 @@ converted devices.
   doesn't have`: an older build met a device converted to, or formatted
   with, the on-device index (format 6 needs a build that has it). Install
   that build on the host.
+- **A v0.0.8 node or client stops following the map** after a feature
+  was turned on mid-upgrade: it can't read the map's new format. Turn
+  the feature off again (for the data path's TLS, `hsctl data-tls set
+  --mode off`), then finish the upgrade.
 - **Health stays degraded** after a host: wait for recovery to end
   (`hsctl status --wait`) before the next host; with two copies
   down at once, PGs of pools whose `min` is 2 stop taking writes.
@@ -183,4 +307,5 @@ converted devices.
 A rolling upgrade was rehearsed on a three-host test cluster from a
 build made just after v0.0.7, and v0.0.8's changes were rolled out this
 way to a four-host pilot; CI doesn't test upgrades between releases
-yet.
+yet. v0.0.9 is to be rolled out to the pilot as a release candidate
+before the release.
