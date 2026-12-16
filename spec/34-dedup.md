@@ -7,7 +7,8 @@ design documents (see [README.md](README.md)).
 built (D491, I581). The measuring tool (`hsctl dedup-estimate`, §37.6,
 I580, I582, I584) is built; the pilot's numbers are in (§37.7, two
 runs on 2026-12-15 with the owner's go). D comes next, before E
-(D493); its detailed design is open. Scope is decided (D492): a tenant, or
+(D493); its design (§37.10) rests on D494–D497, settled, and is
+otherwise open for review. Scope is decided (D492): a tenant, or
 wider by an explicit grant.**
 It looks at where duplicate data comes from on a hyperstor cluster,
 what already avoids storing it twice, four ways to go further, what each
@@ -137,8 +138,8 @@ Data is written as today. A background pass in each PG hashes units
 **content object** named by its hash, in namespace `cas` of the same
 pool, placed by the hash like any named object. The unit in the data
 object becomes a reference: an index entry naming the content object.
-The content object keeps its references' count and a list of who holds
-them, for repair.
+Content objects keep no counts; a sweep frees those nothing refers to
+(D494). The design is §37.10.
 
 - **Saves:** the TENANT column of §37.6 (§37.5 confines it to a tenant),
   minus a reference per unit.
@@ -148,11 +149,11 @@ them, for repair.
   second hop, about +50–90 µs at QD1 (a 4 KiB read is 46 µs p50 over
   RDMA, §37.7).
 - **Overwrites** of a deduplicated unit write a new block in the data
-  object and drop a reference: a write to a second PG, after the ack.
-- **Format:** a new index entry kind (a reference), a new namespace, and
-  counts that must stay right across crashes, splits, recovery and
-  deletes. Counts that drift are found by a scrub of references against
-  holders, as Ceph's chunk scrub does.
+  object and drop the reference locally; nothing goes to the content's
+  PG (D494).
+- **Format:** a new index entry kind (a reference) and a new namespace.
+  With counts, they would have to stay right across crashes, splits,
+  recovery and deletes; D494 chose a sweep instead (§37.10.6).
 - **Size:** the largest change of the four: comparable to S3's data
   path. A multi-stage milestone.
 
@@ -308,3 +309,191 @@ guest's own tools would remove.
    (2026-12-15; run at 50 MiB/s).
 4. D or E after A? Answered (2026-12-15, D493): D first, on the
    pilot's numbers (§37.7).
+5. How are shared units freed, which data is deduplicated, what unit,
+   and who is charged? Answered (2026-12-15): a sweep without counts
+   (D494), cold data only (D495), 64 KiB (D496), logical usage with
+   what dedup saves shown apart (D497). The design is §37.10.
+
+### 37.10 Design of D: a content pool, swept
+
+Proposed, for the owner's review, on D492–D497. What is settled is
+marked with its decision; the rest is proposed here.
+
+#### 37.10.1 Names and domains
+
+- **Dedup domain** (D492): a tenant, or tenants joined by a realm or a
+  grant. Each domain has a 256-bit **domain key**, made at random when
+  the domain is, kept in `.meta` as volume keys are, and given only to
+  the primaries of pools with dedup on.
+- **Content id:** keyed BLAKE3 of the unit's 64 KiB under the domain
+  key (D496). The same bytes in two domains have different ids, so they
+  are never matched (D492), and nobody without the key can test whether
+  a guessed unit is held.
+- **Content object:** namespace `cas`, name `(domain, content id)`, in
+  the same pool as the data it came from, placed by a hash of its name
+  like any named object, so content spreads evenly over the pool's PGs.
+  It holds the unit's 16 blocks with their CRCs, and attributes: the
+  sweep that last marked it and when it was made. It is never written
+  again; it is deleted only by a sweep (§37.10.6).
+
+| Why keyed | Plain BLAKE3 would let anyone who reads a reference, or a dump of the `cas` namespace, test for known content, and would match units across domains. |
+|---|---|
+
+#### 37.10.2 References in the index
+
+- A new block-map entry, the **reference run** (index format 7): first
+  block, count (1–16, inside one unit), the content id, the first
+  block's offset in the unit, and each block's CRC32C. About 104 bytes
+  for a whole unit, against a range entry's 80.
+- A reference run reads as the content object's blocks. It owns no
+  physical blocks, so D415 holds for the blocks the engine owns: each
+  has one owner, a version or a content object.
+- A device holding reference runs sets an incompatible feature flag
+  (D157). A pool can turn dedup on only when all its devices are on
+  format 7.
+- Recovery and scrub compare digests over the entries (D90): a
+  reference run's digest is over its content id, offset and CRCs, so
+  copies compare without reading the content. Deep scrub of the data
+  object checks the reference run's CRCs against the content object's
+  at the content's PG, in that PG's own deep scrub.
+
+#### 37.10.3 The pass
+
+Each PG's primary runs a **dedup pass** over its chunks on pools with
+dedup on, at a rate per device like deep scrub's (28-scrub.md), in its
+own budget.
+
+1. **Cold data only** (D495). A snapshot version is cold. A head
+   version is cold when its revision hasn't changed for `cold-after`
+   (default 24 h): the pass keeps each chunk's revision and when it
+   first saw it in the PG's key–value table (about 40 bytes a 4 MiB
+   chunk, 10 KiB a GiB). S3 objects and `hsfs` files written once are
+   cold once their revision has held that long.
+2. **Units:** aligned 64 KiB units with all 16 blocks held, not all
+   zeros (A drops those), not reference runs already. A unit with holes
+   is left as it is.
+3. **Hash** each unit: keyed BLAKE3, about 29 µs per unit on one core
+   (§37.7), so a pass at 100 MiB/s takes about 5% of a core.
+4. **Look up**, batched, at the content id's PG primary:
+
+   | Reply | What the pass does |
+   |---|---|
+   | `present` | Converts its unit to a reference run (step 5). |
+   | `seen` (another unit was recorded as a candidate) | Sends the unit (`store`), which makes the content object, then converts its unit. The content PG asks the candidate's PG to convert its unit too (`convert`, checked there by hashing it again; a lost one is redone by that PG's next pass). |
+   | `new` | Nothing. The content PG records a **candidate**: content id → where the unit is, about 80 bytes, in its key–value table (on the device index, not in memory). |
+
+5. **Convert:** an op list on the chunk version, compare-and-set on the
+   revision the pass hashed, so a write since aborts it. It replaces
+   the unit's runs with one reference run and frees the blocks. It
+   replicates as any op list, so every copy holds the same reference.
+
+Candidates cost about 1.2 GiB of table per TiB of unique cold data at
+64 KiB, on devices. Each pass refreshes its candidates; the sweep drops
+those not refreshed in two passes.
+
+#### 37.10.4 Reads, writes and the engine's other paths
+
+- **Reads:** the primary reads its index as now. For a reference run it
+  reads those blocks of the content object from that PG, as a client
+  would (any copy the read policy allows), checks them against the
+  CRCs in the run and returns them. One extra hop, about +50–90 µs at
+  QD1, only for deduplicated (cold) units. Telling the client to read
+  the content object directly is a later option; it changes the
+  protocol.
+- **Writes** over a head's reference run split it: the written blocks
+  get physical blocks, the rest stays a reference with its offset.
+  Nothing is sent to the content's PG (D494).
+- **Snapshots and clones:** a reference in a snapshot is read through
+  as any block; a clone reads through its parent's references.
+  Deleting a snapshot moves reference runs as it moves block runs
+  (D104), index work only.
+- **PG splits** (`Take`) move reference runs with the rest: a reference
+  names content, not where it is. Content objects split like any named
+  object.
+- **Deleting** a volume, snapshot, S3 object or file drops its
+  reference runs locally. The content stays until a sweep frees it.
+
+#### 37.10.5 Accounting (D497)
+
+- A reference run counts its blocks to the branch that holds it, as if
+  it held them (D336, logical). Quotas and usage use logical bytes, so
+  one tenant's deletes never move another's usage.
+- The pool and each domain show **saved by dedup**: bytes referenced
+  minus bytes in content objects, from the last sweep.
+- A pool's physical use is what is on its devices; pool-full alarms and
+  placement use it. Deleting a volume frees up to what it counted, and
+  may free less; usage says so.
+
+#### 37.10.6 The sweep (D494)
+
+A content object has no count. A **sweep** per domain, an operation the
+map service's leader runs (as scrub operations, 28-scrub.md), frees
+those nothing refers to.
+
+1. **Start:** the leader records sweep `s` in `.meta`. From then on,
+   content PGs mark every content object they `store` or answer
+   `present` for with `s`.
+2. **Mark:** each PG primary of the pool scans its index for the
+   domain's reference runs and sends their content ids in batches
+   (`mark s`) to their PGs, which mark each with `s`. A PG starts its
+   scan only when no conversion it looked up before `s` started is
+   still pending; conversions are in memory at the primary, so this is
+   a wait of at most one batch.
+3. **Complete:** when every PG of the pool has reported under the same
+   map epoch. A PG whose primary changed or that split during the sweep
+   scans again.
+4. **Free:** content PGs delete content objects marked neither `s` nor
+   `s − 1`: two sweeps must miss an object before it goes, against a
+   bug in either. Candidates not refreshed in two passes go too.
+
+- **Cost:** index reads only, about 16 million reference runs per TiB
+  deduplicated, plus one small marking write per content object.
+  Daily by default, at a set rate.
+- **Space** comes back two sweeps after the last reference goes: about
+  two days by default.
+- **Why safe:** a reference is made only after a `present` or `store`
+  (which marks with the running sweep), or before a sweep starts (its
+  PG's scan finds it). Content made after `s` started is marked `s`.
+
+#### 37.10.7 Turning it on and off
+
+- **Per pool, off by default** (§37.5); on needs format 7 on every
+  device, and a domain for each tenant whose data the pool holds
+  (D492).
+- **Off:** passes stop; references stay and read as before. `hsctl
+  pool dedup undo` rewrites references back to blocks where space
+  allows, as an operation (AD3).
+- **Joining or leaving a domain** (D492): content ids are keyed by
+  domain, so new data matches only in the new domain; references made
+  before stay valid, since they name their domain.
+- **Encryption at rest** (D160, not built): a dedup pool encrypts
+  content objects under the domain's key, not a branch's; per-branch
+  erase isn't available in it (§37.5).
+
+#### 37.10.8 What it costs and what it saves
+
+| | |
+|---|---|
+| Saves | About 31% of a VM pool's non-zero data on the pilot's numbers (§37.7, TENANT at 64K), less for hot data the pass leaves |
+| Write path | Unchanged |
+| Reads | +1 hop for deduplicated units, all cold |
+| Background | Pass: about 5% of a core per 100 MiB/s; sweep: index reads |
+| On devices | Reference runs (~104 B per unit), candidates (~80 B per unique cold unit), content objects' metadata |
+| Format | Index format 7; `cas` namespace; storage protocol messages `lookup`, `store`, `convert`, `mark` |
+
+#### 37.10.9 Stages
+
+| Stage | Built | Shown by |
+|---|---|---|
+| DD0 | Reference runs in the index (format 7), reads through them at the primary, an op that converts a unit (test-only caller) | Engine crash test with reference runs; reads through references across PGs |
+| DD1 | Content objects, `lookup`/`store`/`convert`, the pass with cold detection, behind a pool setting | Cluster test: two volumes' cold copies become one content object; a write in between aborts a conversion |
+| DD2 | The sweep, candidates' trim | Randomized test against a model: passes, writes, snapshots, deletes, splits, primary changes and sweeps; no reference ever dangles, unreferenced content goes within two sweeps |
+| DD3 | Accounting, `hsctl` and UI, metrics, docs, `undo` | End-to-end test; a measurement on the pilot against §37.7 |
+
+#### 37.10.10 Open, for the owner's review
+
+- `cold-after`'s default (24 h) and whether a pool may set it.
+- Two sweeps before a free, rather than one.
+- Reads through the primary first; redirect to the client later.
+- Replicated pools first; EC pools (09-replication.md §8.6) later,
+  with content objects in the same EC profile.

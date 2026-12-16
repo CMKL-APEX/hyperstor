@@ -807,6 +807,26 @@ tests = [
 ]
 
 [[milestone.item]]
+what = "Dedup DD0: reference runs in the index (format 7), reads through them"
+spec = ["34-dedup.md §37.10.2", "D494"]
+status = "planned"
+
+[[milestone.item]]
+what = "Dedup DD1: content objects, lookup/store/convert, the pass over cold data"
+spec = ["34-dedup.md §37.10.3", "D495"]
+status = "planned"
+
+[[milestone.item]]
+what = "Dedup DD2: the sweep frees unreferenced content"
+spec = ["34-dedup.md §37.10.6", "D494"]
+status = "planned"
+
+[[milestone.item]]
+what = "Dedup DD3: logical usage with savings apart, hsctl, metrics, undo"
+spec = ["34-dedup.md §37.10.5", "D497"]
+status = "planned"
+
+[[milestone.item]]
 what = "Expand signalled to the guest (the config-change event)"
 spec = ["11-frontends.md §11.1", "I159", "I434"]
 status = "planned"
