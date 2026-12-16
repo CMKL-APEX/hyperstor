@@ -903,7 +903,13 @@ fn main() {
                 }
                 demote_host(&root, real, &mut s, force_role, given.get("join").cloned());
             } else if force_role {
-                usage();
+                // Only a role change has a limit `--force` lifts: a first
+                // install with any member count needs none. Said, not just
+                // the usage line, and refused rather than ignored, since a
+                // stray `--force` may have meant `--force-format`.
+                fail(
+                    "--force applies only to a role change: a storage host made a member (--role both) or a member made storage only (--role storage); this run changes no role. A first install needs none, whatever the member count",
+                );
             }
             if !s.join.is_empty() {
                 // SAFETY: geteuid has no preconditions.
@@ -5036,6 +5042,25 @@ fn install(
 ) {
     let mut own = s.clone();
     let s = &mut own;
+    // A first install takes any member count; an even one is said, as a
+    // role change says it, but not refused.
+    let first = s.join.is_empty()
+        && cluster_file.is_some()
+        && !root.join("etc/hyperstor/cluster.txt").exists();
+    if first && (s.role == "meta" || s.role == "both") {
+        let n = parse_members(&s.members).map_or(0, |m| m.len());
+        if n > 0 && n.is_multiple_of(2) {
+            eprintln!(
+                "hyperstor-install: {n} members survive no more failures than {}, and commit slower{}",
+                n - 1,
+                if n == 2 {
+                    ": two survive no failure, three survive one"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
     let mut p = plan(root, s, cluster_file);
     follow_members(root, s, &mut p);
     // SAFETY: geteuid has no preconditions.
