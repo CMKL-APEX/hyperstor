@@ -1169,7 +1169,9 @@ tests = [
     "hyperstor_fabric::readiness::tests::a_service_level_that_nccl_or_sharp_uses_warns",
     "hyperstor_fabric::readiness::tests::a_pfc_priority_that_isnt_lossless_warns",
     "hyperstor_fabric::readiness::tests::rdma_ports_are_reported_with_the_networks_they_carry",
+    "hyperstor_fabric::readiness::tests::a_lags_other_member_is_checked_too",
     "hyperstor_install::tests::the_fabric_checks_see_networks_classes_and_this_hosts_roles",
+    "hyperstor_install::tests::the_fabric_checks_ask_the_api_where_the_member_serves_it",
 ]
 
 [[milestone.item]]

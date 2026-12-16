@@ -41,6 +41,31 @@ pub struct Seen {
     pub pfc: BTreeMap<String, Result<[bool; 8], String>>,
 }
 
+/// Gives a LAG's other members its RDMA device. With one RDMA device
+/// over both ports of a card in one bond (mlx5's `mlx5_bond_N`), sysfs
+/// lists the device under the card's first function only, so its other
+/// member would have no `rdma` line and its PFC would go unread, though
+/// PFC is set per port. A member is a port with no RDMA device of its
+/// own, under the same master as a port with one, on the same card
+/// (domain, bus and slot of its PCI address).
+pub fn lag_members(ports: &mut [NetPort]) {
+    let slot = |pci: &str| pci.rsplit_once('.').map(|(s, _)| s.to_string());
+    let lent: Vec<_> = ports
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.rdma.is_none() && p.master.is_some() && slot(&p.pci).is_some())
+        .filter_map(|(i, p)| {
+            let q = ports.iter().find(|q| {
+                q.rdma.is_some() && q.master == p.master && slot(&q.pci) == slot(&p.pci)
+            })?;
+            Some((i, q.rdma.clone()?))
+        })
+        .collect();
+    for (i, r) in lent {
+        ports[i].rdma = Some(r);
+    }
+}
+
 /// The host's RDMA ports that a network's sessions may move to: those of
 /// the network's fabric that are on it, for each network that lists `ib`
 /// or `roce`.
@@ -181,16 +206,13 @@ fn classes(seen: &Seen, on: &[(&NetPort, &Network)]) -> Vec<Finding> {
     let mut found = Vec::new();
     for (p, n) in on {
         let role = role_of(seen, p);
-        let (class, set) = match n.class {
-            Class::Ib { service_level } => (
-                format!("service level {service_level}"),
-                format!("hsctl network set {} --service-level N", n.name),
-            ),
-            Class::Roce { dscp, priority } => (
-                format!("DSCP {dscp}, PFC priority {priority}"),
-                format!("hsctl network set {} --dscp N --pfc-priority N", n.name),
-            ),
+        let class = match n.class {
+            Class::Ib { service_level } => format!("service level {service_level}"),
+            Class::Roce { dscp, priority } => format!("DSCP {dscp}, PFC priority {priority}"),
             Class::None => continue,
+        };
+        let Some(set) = n.set_class_command() else {
+            continue;
         };
         let mut wrong = Vec::new();
         if matches!(role, Some(Role::Converged | Role::Compute)) && !n.class.own() {
@@ -394,10 +416,70 @@ mod tests {
             );
             assert_eq!(levels_of(&found, "class"), [want], "{dscp} {priority}");
         }
+        // The warning gives the whole `hsctl network set`: what
+        // `SetNetwork` takes as given (kind, match, trust) repeated, so the
+        // line can be run as it is and leaves the network trusted.
+        let found = check(&ports, &[roce_net(0, 0)], &seen("ens1", Role::Converged));
+        assert!(
+            found[1].detail.contains(
+                "(hsctl network set --name eth --kind data --match \"subnet 198.51.100.0/24\" --trusted --transports tcp,roce --dscp N --pfc-priority N)"
+            ),
+            "{found:?}"
+        );
+        let mut untrusted = ib_net(0);
+        untrusted.trusted = false;
+        let found = check(
+            &[ib_port("ib0", "ACTIVE", Some(7))],
+            &[untrusted],
+            &seen("ib0", Role::Converged),
+        );
+        assert!(
+            found[1].detail.contains(
+                "(hsctl network set --name fast --kind data --match \"ib fe80:0000:0000:0000\" --transports tcp,ib --service-level N)"
+            ),
+            "{found:?}"
+        );
         // A port the map gives no role says so, and doesn't warn.
         let found = check(&ports, &[roce_net(0, 0)], &Seen::default());
         assert_eq!(levels_of(&found, "class"), [Level::Ok]);
         assert!(found[1].detail.contains("no role in the map"), "{found:?}");
+    }
+
+    /// A LAG's second member, which sysfs gives no RDMA device, is
+    /// reported and has its PFC read as the first; a port of another card
+    /// under the same bond, and one under no bond, are left alone.
+    #[test]
+    fn a_lags_other_member_is_checked_too() {
+        let member = |name: &str, pci: &str, master: Option<&str>, rdma: bool| {
+            let mut p = eth_port(name, "198.51.100.7", rdma);
+            p.pci = pci.into();
+            p.master = master.map(str::to_string);
+            p
+        };
+        let mut ports = [
+            member("ens1f0", "0000:e1:00.0", Some("bond0"), true),
+            member("ens1f1", "0000:e1:00.1", Some("bond0"), false),
+            member("ens2f0", "0000:e2:00.0", Some("bond0"), false),
+            member("ens1f2", "0000:e1:00.2", None, false),
+        ];
+        lag_members(&mut ports);
+        let rdma: Vec<_> = ports
+            .iter()
+            .map(|p| p.rdma.as_ref().map(|r| r.device.as_str()))
+            .collect();
+        assert_eq!(rdma, [Some("mlx5_ens1f0"), Some("mlx5_ens1f0"), None, None]);
+        let network = roce_net(26, 3);
+        let mut seen = seen("ens1f0", Role::Storage);
+        for p in ["ens1f0", "ens1f1"] {
+            seen.pfc.insert(
+                p.into(),
+                Ok([false, false, false, true, false, false, false, false]),
+            );
+        }
+        let found = check(&ports, &[network], &seen);
+        assert_eq!(levels_of(&found, "rdma"), [Level::Ok, Level::Ok]);
+        assert_eq!(levels_of(&found, "pfc"), [Level::Ok, Level::Ok]);
+        assert!(found[1].detail.contains("(ens1f1)"), "{found:?}");
     }
 
     /// 13-protocol.md §13.2: a service level that NCCL or SHARP is set to

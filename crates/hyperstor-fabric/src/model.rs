@@ -18,6 +18,15 @@ impl NetworkKind {
     pub fn carries_data(self) -> bool {
         matches!(self, NetworkKind::Data | NetworkKind::Both)
     }
+
+    /// As the map, the API and `hsctl` name it.
+    pub fn name(self) -> &'static str {
+        match self {
+            NetworkKind::Control => "control",
+            NetworkKind::Data => "data",
+            NetworkKind::Both => "both",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +36,17 @@ pub enum Transport {
     Ib,
 }
 
+impl Transport {
+    /// As the map, the API and `hsctl` name it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Transport::Tcp => "tcp",
+            Transport::Roce => "roce",
+            Transport::Ib => "ib",
+        }
+    }
+}
+
 /// How a port is recognised as on a network.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetMatch {
@@ -34,6 +54,17 @@ pub enum NetMatch {
     Subnet { net: IpAddr, prefix: u8 },
     /// An InfiniBand port with this subnet prefix (`fe80:0000:0000:0000`).
     IbSubnet(String),
+}
+
+impl NetMatch {
+    /// As the map, the API and `hsctl`'s `--match` give it: `subnet
+    /// IP/LEN` or `ib PREFIX`.
+    pub fn text(&self) -> String {
+        match self {
+            NetMatch::Subnet { net, prefix } => format!("subnet {net}/{prefix}"),
+            NetMatch::IbSubnet(prefix) => format!("ib {prefix}"),
+        }
+    }
 }
 
 /// A network's traffic class for hyperstor (D31): what its sessions'
@@ -178,6 +209,28 @@ impl Network {
             class: Class::None,
             matches,
         })
+    }
+
+    /// The `hsctl network set` that gives the network a class of its own,
+    /// `N` left for the operator: the whole network, since what
+    /// `SetNetwork` takes as given (its kind, its match and its trust)
+    /// must be repeated, and a `--trusted` left out would make it
+    /// untrusted. None for a network on TCP alone.
+    pub fn set_class_command(&self) -> Option<String> {
+        let class = match self.class {
+            Class::None => return None,
+            Class::Ib { .. } => "--service-level N",
+            Class::Roce { .. } => "--dscp N --pfc-priority N",
+        };
+        let transports: Vec<&str> = self.transports.iter().map(|t| t.name()).collect();
+        Some(format!(
+            "hsctl network set --name {} --kind {} --match \"{}\"{} --transports {} {class}",
+            self.name,
+            self.kind.name(),
+            self.matches.text(),
+            if self.trusted { " --trusted" } else { "" },
+            transports.join(","),
+        ))
     }
 
     /// The network with its transports and class as the map and the API

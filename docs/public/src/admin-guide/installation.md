@@ -117,20 +117,29 @@ On a host with an RDMA port, `hyperstor-install check` adds lines about
 the fabric. They are warnings at most: a host can't ask the switches.
 
 ```
+info  fabric    networks and port roles from the map, through the cluster API at 192.0.2.10:8850
 ok    rdma      mlx5_0 port 1 (ibp12s0): InfiniBand, ACTIVE, 200 Gb/s, subnet manager at LID 7, partition key 0xffff; carries fast
-warn  class     fast on ibp12s0 (converged): service level 0: the port carries other traffic too, and the network has no class of its own: its sessions share the default class (hsctl network set fast --service-level N)
+warn  class     fast on ibp12s0 (converged): service level 0: the port carries other traffic too, and the network has no class of its own: its sessions share the default class (hsctl network set --name fast --kind data --match "ib fe80:0000:0000:0000" --trusted --transports tcp,ib --service-level N)
 ```
 
-- **`rdma`** names each port and, for a port that a network's sessions
+- **`fabric`** says where the networks and the ports' roles were read
+  from: the map, through the cluster API, where the host has joined the
+  cluster and can reach it; else the cluster file the host was
+  installed with, which doesn't have what `hsctl` changed since. Run the
+  check as root, so it can use the host's identity. Only the leader
+  lists ports; on another member the check asks the leader.
+
+- **`rdma`** names each port (both members of a bonded pair whose card
+  has one RDMA device over the two) and, for a port that a network's sessions
   may move to, warns when it isn't active, when no subnet manager
   answers on its subnet, or when it is only a limited member of its
   partition.
 - **`class`** gives the traffic class of each such network. It warns:
   - when the port's role is `converged` or `compute` and the network has
     no class of its own, so storage shares the default class with the
-    port's other traffic. Give it one with `hsctl network set NAME
-    --service-level N` (InfiniBand) or `--dscp N --pfc-priority N`
-    (RoCE);
+    port's other traffic. Give it one with the `hsctl network set` the
+    line ends with, `N` filled in: it repeats the network's kind, match
+    and trust, which `network set` takes as given;
   - when an InfiniBand network's service level is the one NCCL or SHARP
     is set to use on the host (`NCCL_IB_SL` in the environment,
     `/etc/nccl.conf`, the file `NCCL_CONF_FILE` names or
@@ -141,9 +150,6 @@ warn  class     fast on ibp12s0 (converged): service level 0: the port carries o
   it on with `dcb pfc set dev NETDEV prio-pfc N:on`, and on the switches
   too. It is information where the port's settings can't be read.
 
-The networks and the ports' roles are read from the cluster where the
-host has joined it and can reach it, else from the cluster file the
-host was installed with.
 
 ### Host checks for tools
 
@@ -180,6 +186,7 @@ them; `detail` is for people and may change.
 | `systemd` | systemd is running |
 | `vhost` | with `--vhost`: the `--vhost-user` users exist |
 | `routing` | on a storage host with endpoints: each endpoint address leaves by its own port |
+| `fabric` | on a host with an RDMA port: where the networks and the ports' roles the next lines judge by were read from, the map or the installed cluster file |
 | `rdma` | on a host with an RDMA port, one line a port: its link layer and state; on InfiniBand its subnet manager and partition key |
 | `class` | one line for each port a network that lists `ib` or `roce` is on: the network's traffic class; warn on a `converged` or `compute` port without a class of its own, or a service level that NCCL or SHARP is set to use |
 | `pfc` | one line for each port a network that lists `roce` is on: whether the network's PFC priority is lossless there |

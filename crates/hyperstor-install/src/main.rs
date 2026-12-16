@@ -1391,9 +1391,11 @@ fn checks(root: &Path, s: &Settings) -> Vec<Finding> {
     // The fabric (13-protocol.md §13.2, D31): this host's RDMA ports, the
     // class of the networks whose sessions may move to them, and PFC for
     // the RoCE ones. Warnings at most: the switches can't be asked.
-    let ports = glidex_topology::Host::read().ports;
+    let mut ports = glidex_topology::Host::read().ports;
+    hyperstor_fabric::readiness::lag_members(&mut ports);
     if ports.iter().any(|p| p.rdma.is_some()) {
-        let (networks, roles) = fabric_view(root, s).unwrap_or_default();
+        let ((networks, roles), from) = fabric_view(root, s);
+        note(Level::Info, "fabric", from);
         let seen = fabric_seen(root, &ports, &networks, roles);
         for f in hyperstor_fabric::readiness::check(&ports, &networks, &seen) {
             use hyperstor_fabric::readiness::Level as L;
@@ -1463,20 +1465,65 @@ type FabricView = (
 );
 
 /// The cluster's networks and this host's ports' roles in effect, by
-/// netdev, for the fabric checks: from the map, through the cluster API,
-/// where this host has an identity for it and the API answers; else from
-/// the installed cluster file, which doesn't have what `hsctl` set since.
-/// None where neither says.
-fn fabric_view(root: &Path, s: &Settings) -> Option<FabricView> {
-    live_fabric(root, s).or_else(|| {
-        let text = fs::read_to_string(root.join("etc/hyperstor/cluster.txt")).ok()?;
-        Some(filed_fabric(&text, &local_nodes(s)))
-    })
+/// netdev, for the fabric checks, and where they came from, said in the
+/// `fabric` line: from the map, through the cluster API, where this host
+/// has an identity for it and the API answers; else from the installed
+/// cluster file, which doesn't have what `hsctl` set since. Only the
+/// leader lists ports: a follower's refusal is followed to the leader's
+/// API, and where that fails too the networks are still the map's and
+/// only the roles the file's.
+fn fabric_view(root: &Path, s: &Settings) -> (FabricView, String) {
+    let nodes = local_nodes(s);
+    let filed = || {
+        fs::read_to_string(root.join("etc/hyperstor/cluster.txt"))
+            .ok()
+            .map(|t| filed_fabric(&t, &nodes))
+    };
+    const FILE: &str = "the installed cluster file, which lacks what hsctl changed since";
+    match live_fabric(root, s) {
+        Live::Map(view, at) => (
+            view,
+            format!("networks and port roles from the map, through the cluster API at {at}"),
+        ),
+        Live::Networks(networks, why) => {
+            let roles = filed().map(|(_, r)| r).unwrap_or_default();
+            (
+                (networks, roles),
+                format!(
+                    "networks from the map; port roles from {FILE}: the ports couldn't be listed ({why})"
+                ),
+            )
+        }
+        Live::None(why) => match filed() {
+            Some(view) => (
+                view,
+                format!(
+                    "networks and port roles from {FILE}: the cluster API wasn't asked or didn't answer ({why})"
+                ),
+            ),
+            None => (
+                Default::default(),
+                format!(
+                    "no network known: no cluster file, and the cluster API wasn't asked or didn't answer ({why})"
+                ),
+            ),
+        },
+    }
+}
+
+/// What [`live_fabric`] got from the map.
+enum Live {
+    /// The networks and the roles, and the API that listed the ports.
+    Map(FabricView, String),
+    /// The networks; the ports couldn't be listed, for this reason.
+    Networks(Vec<hyperstor_fabric::model::Network>, String),
+    /// Nothing, for this reason.
+    None(String),
 }
 
 /// [`fabric_view`] from the map: the API is this host's own, or the one
-/// it joined through.
-fn live_fabric(root: &Path, s: &Settings) -> Option<FabricView> {
+/// it joined through, and for the ports the leader's.
+fn live_fabric(root: &Path, s: &Settings) -> Live {
     let nodes = local_nodes(s);
     let names: Vec<String> = nodes
         .iter()
@@ -1484,28 +1531,111 @@ fn live_fabric(root: &Path, s: &Settings) -> Option<FabricView> {
         .chain(["node".to_string(), "admin".to_string()])
         .collect();
     let (chain, key, ca) =
-        hyperstor_pki::identity_files(&under(root, "/etc/hyperstor/pki"), &names).ok()?;
-    let api = if s.join.is_empty() {
-        format!("127.0.0.1:{}", s.api_port)
-    } else {
-        s.join.clone()
+        match hyperstor_pki::identity_files(&under(root, "/etc/hyperstor/pki"), &names) {
+            Ok(files) => files,
+            Err(e) => return Live::None(format!("no identity of this host's to ask with: {e}")),
+        };
+    let tls = match hyperstor_pki::client_config(&chain, &key, &ca) {
+        Ok(tls) => tls,
+        Err(e) => return Live::None(format!("this host's identity: {e}")),
     };
-    let tls = || hyperstor_pki::client_config(&chain, &key, &ca).ok();
-    let status = api_call(&api, tls()?, |c| async move {
-        hyperstor_api::ClusterServiceClient::new(c.0, c.1)
-            .get_status(hyperstor_api::GetStatusRequest::default())
+    let mut status = Err(String::new());
+    let mut api = String::new();
+    for at in fabric_apis(root, s) {
+        status = api_call(&at, tls.clone(), |c| async move {
+            hyperstor_api::ClusterServiceClient::new(c.0, c.1)
+                .get_status(hyperstor_api::GetStatusRequest::default())
+                .await
+                .map(|r| r.into_owned())
+        })
+        .map_err(|e| format!("{at}: {e}"));
+        api = at;
+        if status.is_ok() {
+            break;
+        }
+    }
+    let status = match status {
+        Ok(status) => status,
+        Err(e) => return Live::None(e),
+    };
+    let networks = status.networks.iter().filter_map(network_of).collect();
+    let ports = |at: &str| {
+        api_call(at, tls.clone(), |c| async move {
+            hyperstor_api::ClusterServiceClient::new(c.0, c.1)
+                .list_ports(hyperstor_api::ListPortsRequest::default())
+                .await
+                .map(|r| r.into_owned())
+        })
+    };
+    let listed = match ports(&api) {
+        Ok(listed) => Ok((listed, api.clone())),
+        Err(e) if e.contains("(not_leader)") => match leaders_api(&api, tls.clone()) {
+            Some(leader) => ports(&leader).map(|l| (l, leader)),
+            None => Err(format!("{e}; the members name no leader's API")),
+        },
+        Err(e) => Err(e),
+    };
+    match listed {
+        Ok((listed, at)) => Live::Map((networks, roles_listed(&listed, &nodes)), at),
+        Err(e) => Live::Networks(networks, e),
+    }
+}
+
+/// Where this host can ask the cluster API, most likely first: its own
+/// member's (the first address `meta.env` gives `--api`, which a member
+/// serves on its host's addresses, not on the loopback), `hsctl`'s, the
+/// one it joined through, then the loopback at the API's port.
+fn fabric_apis(root: &Path, s: &Settings) -> Vec<String> {
+    let mut at = Vec::new();
+    if let Ok(env) = fs::read_to_string(under(root, "/etc/hyperstor/meta.env")) {
+        let mut words = env.split(|c: char| c.is_whitespace() || c == '"');
+        while let Some(w) = words.next() {
+            if w == "--api"
+                && let Some(a) = words.next().and_then(|a| a.split(',').next())
+            {
+                at.push(a.to_string());
+            }
+        }
+    }
+    if let Ok(conf) = fs::read_to_string(under(root, "/etc/hyperstor/hsctl.conf")) {
+        at.extend(
+            conf.lines()
+                .filter_map(|l| l.trim().strip_prefix("api "))
+                .map(|a| a.trim().to_string()),
+        );
+    }
+    if !s.join.is_empty() {
+        at.push(s.join.clone());
+    }
+    at.push(format!("127.0.0.1:{}", s.api_port));
+    let mut seen = std::collections::BTreeSet::new();
+    at.retain(|a| !a.is_empty() && seen.insert(a.clone()));
+    at
+}
+
+/// The leader's cluster API, as the members at `api` list it (the address
+/// a leader records for itself while it leads, I583).
+fn leaders_api(api: &str, tls: hyperstor_pki::ClientConfig) -> Option<String> {
+    let members = api_call(api, tls, |c| async move {
+        hyperstor_api::MemberServiceClient::new(c.0, c.1)
+            .list_members(hyperstor_api::ListMembersRequest::default())
             .await
             .map(|r| r.into_owned())
     })
     .ok()?;
-    let listed = api_call(&api, tls()?, |c| async move {
-        hyperstor_api::ClusterServiceClient::new(c.0, c.1)
-            .list_ports(hyperstor_api::ListPortsRequest::default())
-            .await
-            .map(|r| r.into_owned())
-    })
-    .ok()?;
-    let roles = listed
+    members
+        .members
+        .iter()
+        .find(|m| m.leader && !m.api_address.is_empty())
+        .map(|m| m.api_address.clone())
+}
+
+/// This host's ports' roles, by netdev, from the ports the map lists.
+fn roles_listed(
+    listed: &hyperstor_api::ListPortsResponse,
+    nodes: &[u32],
+) -> BTreeMap<String, hyperstor_fabric::model::Role> {
+    listed
         .ports
         .iter()
         .filter(|p| nodes.contains(&p.node))
@@ -1515,11 +1645,7 @@ fn live_fabric(root: &Path, s: &Settings) -> Option<FabricView> {
                 hyperstor_fabric::model::Role::from_name(&p.role)?,
             ))
         })
-        .collect();
-    Some((
-        status.networks.iter().filter_map(network_of).collect(),
-        roles,
-    ))
+        .collect()
 }
 
 /// [`fabric_view`] from a cluster file's text: its networks, and the
@@ -1591,8 +1717,10 @@ fn fabric_seen(
             seen.pkeys.insert((r.device.clone(), r.port), k);
         }
     }
-    let env: String = std::env::vars()
-        .map(|(k, v)| format!("{k}={v}\n"))
+    // `vars_os`: `vars` panics on a variable that isn't UTF-8, and one
+    // anywhere in the environment would stop the whole check.
+    let env: String = std::env::vars_os()
+        .filter_map(|(k, v)| Some(format!("{}={}\n", k.to_str()?, v.to_str()?)))
         .collect();
     seen.levels = levels(&env, "this environment");
     let named = std::env::var("NCCL_CONF_FILE").ok();
@@ -7092,6 +7220,34 @@ mod tests {
             s.reactors = reactors;
             assert_eq!(local_storage(&s), want, "{role}");
         }
+    }
+
+    /// The fabric checks ask the cluster API where this host's member
+    /// serves it (its host's address, not the loopback), then `hsctl`'s,
+    /// the one joined through, and the loopback last.
+    #[test]
+    fn the_fabric_checks_ask_the_api_where_the_member_serves_it() {
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path();
+        let mut s = Settings::defaults();
+        s.api_port = 8850;
+        assert_eq!(fabric_apis(r, &s), ["127.0.0.1:8850"]);
+        fs::create_dir_all(under(r, "/etc/hyperstor")).unwrap();
+        fs::write(
+            under(r, "/etc/hyperstor/meta.env"),
+            "HS_ARGS=--listen 192.0.2.10:8849 --api 192.0.2.10:8850,198.51.100.10:8850 --api-tls /etc/hyperstor/pki\n",
+        )
+        .unwrap();
+        fs::write(
+            under(r, "/etc/hyperstor/hsctl.conf"),
+            "api 192.0.2.11:8850\ntls /etc/hyperstor/pki\n",
+        )
+        .unwrap();
+        s.join = "192.0.2.10:8850".into();
+        assert_eq!(
+            fabric_apis(r, &s),
+            ["192.0.2.10:8850", "192.0.2.11:8850", "127.0.0.1:8850"]
+        );
     }
 
     /// The fabric checks' view of a cluster (13-protocol.md §13.2): a
