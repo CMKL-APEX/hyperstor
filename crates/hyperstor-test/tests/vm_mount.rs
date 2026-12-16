@@ -132,6 +132,20 @@ t=$(date +%s%N); timeout -s KILL 3 flock -x /mnt/b/lk true; say "locks killed wa
 kill $holder; wait $holder 2> /dev/null
 t=$(date +%s%N)
 if timeout 10 flock -x /mnt/b/lk true; then say "locks b after the holder's exit in $(ms $t) ms"; fi
+# fallocate (D503): a hole punched through one mount reads as zeros
+# through the other, whose page cache held the data; plain fallocate
+# grows the size; collapsing a range is refused.
+head -c 3000000 /dev/urandom > /tmp/ref && cp /tmp/ref /mnt/a/h && sync /mnt/a/h || fail "fallocate: write"
+cmp -s /tmp/ref /mnt/b/h || fail "fallocate: read before"
+fallocate -p -o 5000 -l 100000 /mnt/a/h 2> /tmp/err || { cat /tmp/err > /dev/ttyS0; fail "fallocate -p"; }
+python3 - <<'PY' && say "fallocate punch ok" || say "fallocate punch wrong"
+ref = open("/tmp/ref", "rb").read()
+got = open("/mnt/b/h", "rb").read()
+want = ref[:5000] + bytes(100000) + ref[105000:]
+assert got == want, (len(got), next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), None))
+PY
+fallocate -l 4194304 /mnt/a/h && [ "$(stat -c %s /mnt/b/h)" = 4194304 ] && say "fallocate grow ok"
+fallocate -c -o 0 -l 4096 /mnt/a/h 2> /tmp/err || say "fallocate collapse $(head -1 /tmp/err)"
 umount /mnt/a /mnt/b
 say "wanted-by $(systemctl show -p WantedBy --value mnt-b.mount)"
 cp "$seed/boot.sh" /opt/hs/
@@ -462,6 +476,11 @@ fn check(d: &Distro, images: &Path, seed: &Path, scratch: &Scratch) {
     // lock go.
     has(&first, d.name, "HS locks b busy");
     has(&first, d.name, "HS locks b after the holder's exit");
+    // D503: a punched hole reads as zeros through another mount whose
+    // page cache held the data; fallocate grows; collapsing is refused.
+    has(&first, d.name, "HS fallocate punch ok");
+    has(&first, d.name, "HS fallocate grow ok");
+    has(&first, d.name, "HS fallocate collapse");
     // A signal ends a waiter's wait: the kernel passes INTERRUPT on
     // (D498), unlike virtio-fs (D502). `timeout` signals it after 3 s.
     for w in ["interrupted", "killed"] {

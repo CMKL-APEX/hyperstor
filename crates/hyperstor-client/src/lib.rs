@@ -2139,15 +2139,24 @@ impl Client {
     }
 
     /// Sends a file's fence `name` (D483) to its PG's primary in `pool`:
-    /// data version `version`, the file's chunks in the PG past byte
-    /// `from` dropped. Done when it returns; safe to send again.
+    /// data version `version`, the file's bytes in the PG in
+    /// `[from, end)` dropped (`end` [`hyperstor_proto::FENCE_TO_END`]
+    /// for a truncate; otherwise a punched hole, which needs a primary of
+    /// [`hyperstor_proto::FS_PUNCH_VERSION`]). Done when it returns; safe
+    /// to send again.
     pub async fn fence_file(
         &self,
         pool: u32,
         name: &[u8],
         version: u64,
         from: u64,
+        end: u64,
     ) -> Result<(), ClientError> {
+        let needs = if end == hyperstor_proto::FENCE_TO_END {
+            hyperstor_proto::FS_DATA_VERSION
+        } else {
+            hyperstor_proto::FS_PUNCH_VERSION
+        };
         let (msg, _) = self
             .send_primary(
                 pool,
@@ -2156,13 +2165,14 @@ impl Client {
                     name,
                 },
                 0,
-                hyperstor_proto::FS_DATA_VERSION,
+                needs,
                 Payload::Copy(&[]),
                 &|to, key| Msg::FsFence {
                     to,
                     key,
                     version,
                     from,
+                    end,
                 },
             )
             .await?;
@@ -2172,6 +2182,44 @@ impl Client {
                 "unexpected {m:?}"
             )))),
         }
+    }
+
+    /// The protocol version that object `name` of namespace `ns` in
+    /// `pool`'s primary speaks, by this client's connection to it: what a
+    /// caller checks before it commits to something only newer primaries
+    /// do (a punched hole's fences, D483).
+    pub async fn primary_version(
+        &self,
+        pool: u32,
+        ns: u8,
+        name: &[u8],
+    ) -> Result<u16, ClientError> {
+        let mut last = String::new();
+        for attempt in 0..RETRIES {
+            if attempt > 0 {
+                sleep(Duration::from_millis((10 * attempt as u64).min(200))).await;
+                let _ = self.refresh_map().await;
+            }
+            let map = self.map();
+            let Some(p) = map.pools.get(&pool) else {
+                last = format!("unknown pool {pool}");
+                continue;
+            };
+            let pg = p.pg_of_key(ns, name);
+            let Some(primary) = map.pg(pool, pg).and_then(|i| i.primary()) else {
+                last = format!("PG {pool}.{pg} has no primary");
+                continue;
+            };
+            let Some(addr) = self.addr_of(&map, primary) else {
+                last = format!("device {primary} has no address");
+                continue;
+            };
+            match self.conn(addr).await {
+                Ok(c) => return Ok(c.version()),
+                Err(e) => last = e.to_string(),
+            }
+        }
+        Err(ClientError::Exhausted(RETRIES, last))
     }
 
     /// Reads `len` bytes at `off` of object `name` of namespace `ns`, both

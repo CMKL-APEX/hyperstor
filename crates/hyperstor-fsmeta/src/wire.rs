@@ -175,6 +175,15 @@ pub enum Op {
     },
     /// The locks the session holds (D499: what a resumed mount had).
     HeldLocks,
+    /// Punches a hole over `[off, off + len)`, the size kept (D483):
+    /// answered once the range is cut at every primary. `EOPNOTSUPP`
+    /// while a primary it would reach is older than
+    /// [`hyperstor_proto::FS_PUNCH_VERSION`].
+    Deallocate {
+        ino: u64,
+        off: u64,
+        len: u64,
+    },
 }
 
 /// A lock call's own part; its session is the request's.
@@ -196,6 +205,7 @@ impl Op {
                 | Op::Rmdir { .. }
                 | Op::Rename { .. }
                 | Op::Setattr { .. }
+                | Op::Deallocate { .. }
                 | Op::Setxattr { .. }
                 | Op::Removexattr { .. }
         )
@@ -233,6 +243,7 @@ impl Op {
             Op::SetLock { .. } => "set_lock",
             Op::Unlock { .. } => "unlock",
             Op::HeldLocks => "held_locks",
+            Op::Deallocate { .. } => "deallocate",
         }
     }
 }
@@ -536,6 +547,7 @@ impl Request {
             }
             Op::Unlock { ino, owner, flock } => e.u16(28).u64(*ino).u64(*owner).bool(*flock),
             Op::HeldLocks => e.u16(29),
+            Op::Deallocate { ino, off, len } => e.u16(30).u64(*ino).u64(*off).u64(*len),
             Op::Close {
                 ino,
                 writing,
@@ -734,6 +746,11 @@ impl Request {
                 flock: d.bool()?,
             },
             29 => Op::HeldLocks,
+            30 => Op::Deallocate {
+                ino: d.u64()?,
+                off: d.u64()?,
+                len: d.u64()?,
+            },
             v => {
                 return Err(DecodeError::Invalid {
                     field: "metadata operation",
@@ -1056,6 +1073,11 @@ mod tests {
                 flock: true,
             },
             Op::HeldLocks,
+            Op::Deallocate {
+                ino: 5,
+                off: 4096,
+                len: 1 << 20,
+            },
         ]
     }
 

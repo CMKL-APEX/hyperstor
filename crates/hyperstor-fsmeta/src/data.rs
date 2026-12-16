@@ -79,43 +79,78 @@ impl FileData {
         .name(self.branch)
     }
 
-    /// The fences of a cut at byte `from` under data version `version`
-    /// (D483), for every segment from `from`'s to the one ending at the
-    /// high-water mark `mark` (bytes): each segment's stripe slots, one
-    /// fence each, sent at once. Done when it returns: the file's chunks
-    /// past `from` are gone, and writes under older versions refused.
+    /// The fences' names of a cut of `[from, end)` (D483), for every
+    /// segment from `from`'s to the last below both `end` and the
+    /// high-water mark `mark` (bytes): each segment's stripe slots.
+    fn fence_names(&self, from: u64, end: u64, mark: u64) -> Vec<Vec<u8>> {
+        let per_segment = hyperstor_placement::SEGMENT_SHIFT - u32::from(self.shift);
+        let first = from >> hyperstor_placement::SEGMENT_SHIFT;
+        let last = mark.max(from.saturating_add(1)).min(end).saturating_sub(1)
+            >> hyperstor_placement::SEGMENT_SHIFT;
+        let mut out = Vec::new();
+        for segment in first..=last.max(first) {
+            for slot in 0..u64::from(self.stripe) {
+                out.push(
+                    FileChunk {
+                        lineage: self.lineage,
+                        inode: self.inode,
+                        chunk: (segment << per_segment) + slot,
+                        stripe: self.stripe,
+                        shift: self.shift,
+                    }
+                    .fence_name(self.branch),
+                );
+            }
+        }
+        out
+    }
+
+    /// The fences of a cut of `[from, end)` under data version `version`
+    /// (D483; `end` [`hyperstor_proto::FENCE_TO_END`] for a truncate or
+    /// a reclaim), sent at once to every PG the cut's segments up to the
+    /// high-water mark `mark` place. Done when it returns: the file's
+    /// bytes there are gone, and writes under older versions refused.
     pub async fn fence(
         &self,
         c: &Rc<Client>,
         version: u64,
         from: u64,
+        end: u64,
         mark: u64,
     ) -> Result<(), ClientError> {
-        let per_segment = hyperstor_placement::SEGMENT_SHIFT - u32::from(self.shift);
-        let first = from >> hyperstor_placement::SEGMENT_SHIFT;
-        let last = mark.max(from.saturating_add(1)).saturating_sub(1)
-            >> hyperstor_placement::SEGMENT_SHIFT;
         let mut handles = Vec::new();
-        for segment in first..=last {
-            for slot in 0..u64::from(self.stripe) {
-                let name = FileChunk {
-                    lineage: self.lineage,
-                    inode: self.inode,
-                    chunk: (segment << per_segment) + slot,
-                    stripe: self.stripe,
-                    shift: self.shift,
-                }
-                .fence_name(self.branch);
-                let (pool, c) = (self.pool, c.clone());
-                handles.push(hyperstor_reactor::spawn(async move {
-                    c.fence_file(pool, &name, version, from).await
-                }));
-            }
+        for name in self.fence_names(from, end, mark) {
+            let (pool, c) = (self.pool, c.clone());
+            handles.push(hyperstor_reactor::spawn(async move {
+                c.fence_file(pool, &name, version, from, end).await
+            }));
         }
         for h in handles {
             h.await?;
         }
         Ok(())
+    }
+
+    /// Whether every primary a hole punched in `[from, end)` would fence
+    /// takes a fence over a range (protocol
+    /// [`hyperstor_proto::FS_PUNCH_VERSION`]): checked before the punch
+    /// commits, since an older primary could never finish its cut.
+    pub async fn punch_served(
+        &self,
+        c: &Rc<Client>,
+        from: u64,
+        end: u64,
+        mark: u64,
+    ) -> Result<bool, ClientError> {
+        for name in self.fence_names(from, end, mark) {
+            let v = c
+                .primary_version(self.pool, hyperstor_placement::NS_FS, &name)
+                .await?;
+            if v < hyperstor_proto::FS_PUNCH_VERSION {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// `[off, off + len)` cut at chunks' edges.

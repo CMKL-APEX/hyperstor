@@ -383,6 +383,30 @@ impl FsGuest {
         Ok(abi::FuseAttr::decode(&mut r))
     }
 
+    /// fallocate(2) of `[offset, offset + length)` through handle `fh`,
+    /// with `mode` (`abi::falloc`).
+    pub fn fallocate(
+        &mut self,
+        ino: u64,
+        fh: u64,
+        offset: u64,
+        length: u64,
+        mode: u32,
+    ) -> Result<(), i32> {
+        let mut w = abi::Writer::default();
+        abi::FallocateIn {
+            fh,
+            offset,
+            length,
+            mode,
+        }
+        .encode(&mut w);
+        match self.call(op::FALLOCATE, ino, &w.0, &[], 0) {
+            (0, _) => Ok(()),
+            (e, _) => Err(e),
+        }
+    }
+
     /// `GETLK`, `SETLK` or `SETLKW` (by `opcode`) of `start..=end` for
     /// `owner` through handle `fh`: `flock`'s if `flock`. `GETLK`'s answer
     /// is the lock found, of type `F_UNLCK` if none.

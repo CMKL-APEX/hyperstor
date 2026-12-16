@@ -22,7 +22,7 @@
 //! reclaimed, and orphans no session holds are reclaimed. Servers sweep
 //! side by side; the transactions keep them from doing anything twice.
 
-use crate::attr::Attr;
+use crate::attr::{self, Attr};
 use crate::data::FileData;
 use crate::errno;
 use crate::lock::Owner;
@@ -564,6 +564,39 @@ impl Local {
                 // a sweep fences again any this doesn't finish.
                 Answer::Attr(self.settled(&fs, ino, a).await?)
             }
+            Op::Deallocate { ino, off, len } => {
+                // Every primary the punch reaches must fence a range: an
+                // older one could never finish its cut, and truncates
+                // would wait on it.
+                let a = fs.getattr(ino).await?;
+                if let Some(layout) = a.layout {
+                    let end = off.saturating_add(len).min(a.size);
+                    let data = FileData::new(fs.info().lineage, ino, &layout)
+                        .ok_or_else(|| errno::corrupt("a file with a layout no node places"))?;
+                    if off < end
+                        && !data
+                            .punch_served(self.client(), off, end, a.mark)
+                            .await
+                            .map_err(|_| Errno::Io)?
+                    {
+                        return Err(Errno::NotSup.into());
+                    }
+                }
+                let mut tries = 0;
+                let a = loop {
+                    match fs.deallocate(c, ino, off, len).await {
+                        // An earlier cut first.
+                        Err(e) if e == Errno::Again.into() && tries < CUT_TRIES => {
+                            tries += 1;
+                            let pending = fs.getattr(ino).await?;
+                            self.fence_cut(&fs, ino, &pending).await?;
+                        }
+                        Err(e) if e == Errno::Again.into() => return Err(Errno::Io.into()),
+                        r => break r?,
+                    }
+                };
+                Answer::Attr(self.settled(&fs, ino, a).await?)
+            }
             Op::Mark { ino, end } => {
                 let a = fs.raise_mark(sid, ino, end).await?;
                 Answer::Attr(self.settled(&fs, ino, a).await?)
@@ -629,7 +662,7 @@ impl Local {
         let Some(data) = FileData::new(fs.info().lineage, ino, &layout) else {
             return Err(errno::corrupt("a file with a layout no node places"));
         };
-        data.fence(self.client(), version, from, a.mark)
+        data.fence(self.client(), version, from, a.cut_end, a.mark)
             .await
             .map_err(|e| {
                 eprintln!(
@@ -651,7 +684,7 @@ impl Local {
                 break;
             };
             self.fence_cut(fs, ino, &a).await?;
-            if a.cut.is_some_and(|(_, from)| from == 0) {
+            if a.cut.is_some_and(|(_, from)| from == 0) && a.cut_end == attr::CUT_TO_END {
                 break;
             }
         }

@@ -661,6 +661,52 @@ impl IoIn {
     }
 }
 
+/// `fuse_fallocate_in`: fallocate(2) on an open file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FallocateIn {
+    pub fh: u64,
+    pub offset: u64,
+    pub length: u64,
+    pub mode: u32,
+}
+
+impl FallocateIn {
+    pub const SIZE: usize = 32;
+
+    pub fn decode(b: &[u8]) -> Option<FallocateIn> {
+        let mut r = Reader::new(b);
+        let f = FallocateIn {
+            fh: r.u64(),
+            offset: r.u64(),
+            length: r.u64(),
+            mode: r.u32(),
+        };
+        r.skip(4);
+        r.ok().then_some(f)
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.u64(self.fh)
+            .u64(self.offset)
+            .u64(self.length)
+            .u32(self.mode)
+            .zeros(4);
+    }
+}
+
+/// fallocate(2)'s modes (`linux/falloc.h`).
+pub mod falloc {
+    /// The size is kept, whatever the range.
+    pub const KEEP_SIZE: u32 = 0x01;
+    /// The range is deallocated; it reads as zeros. With `KEEP_SIZE`.
+    pub const PUNCH_HOLE: u32 = 0x02;
+    pub const COLLAPSE_RANGE: u32 = 0x08;
+    /// The range reads as zeros, allocated.
+    pub const ZERO_RANGE: u32 = 0x10;
+    pub const INSERT_RANGE: u32 = 0x20;
+    pub const UNSHARE_RANGE: u32 = 0x40;
+}
+
 /// `fuse_lk_in.lk_flags`: a `flock` lock, not `fcntl`'s.
 pub const LK_FLOCK: u32 = 1;
 /// `fuse_release_in.release_flags`: let go of the open's `flock` lock.

@@ -52,10 +52,10 @@ use hyperstor_meta::{ClusterMap, NO_DEVICE, PgInfo, ScrubSettings};
 use hyperstor_pki::seal::{Access, Capability};
 use hyperstor_placement::FileChunk;
 use hyperstor_proto::{
-    Code, DAMAGED, HeldBlocks, LEASE_EXPIRES, LEASE_LOST, LEASE_RENEWED, LEASE_RETRY, LEASE_RW,
-    Looked, Msg, ScrubDetail, Target, VERSION, WATCH_CHANGED, WATCH_QUIESCE, WireKey, WireObject,
-    WireOp, block_crcs, decode_digests, decode_holds, decode_object, decode_ops, encode_digests,
-    encode_holds, encode_looked, encode_object, encode_ops, verify_crcs,
+    Code, DAMAGED, FENCE_TO_END, HeldBlocks, LEASE_EXPIRES, LEASE_LOST, LEASE_RENEWED, LEASE_RETRY,
+    LEASE_RW, Looked, Msg, ScrubDetail, Target, VERSION, WATCH_CHANGED, WATCH_QUIESCE, WireKey,
+    WireObject, WireOp, block_crcs, decode_digests, decode_holds, decode_object, decode_ops,
+    encode_digests, encode_holds, encode_looked, encode_object, encode_ops, verify_crcs,
 };
 use hyperstor_reactor::chan::{OneSender, Sender, channel, oneshot};
 use hyperstor_reactor::net::{TcpListener, TcpStream, UdpSocket};
@@ -3563,10 +3563,11 @@ impl ShardState {
                     key,
                     version,
                     from,
+                    end,
                 } => {
                     let (me, tx, req) = (self.clone(), tx.clone(), h.req);
                     spawn(async move {
-                        let m = me.fs_fence(instance, to, key, version, from).await;
+                        let m = me.fs_fence(instance, to, key, version, from, end).await;
                         let _ = tx.send(Frame::new(req, &m, &[]));
                     });
                 }
@@ -4433,8 +4434,10 @@ impl ShardState {
 
     /// A file's fence as its PG's primary (D483): takes `version` unless
     /// the fence has a newer one (or has cut at this one), then drops the
-    /// file's chunks in the PG past byte `from` (cuts the one holding it),
-    /// and marks the cut done.
+    /// file's bytes in the PG in `[from, end)`, `end` [`FENCE_TO_END`]
+    /// for a truncate (the chunk holding `from` cut there) or a punched
+    /// hole's end (its blocks dropped, partial ones zeroed), and marks
+    /// the cut done.
     /// The answer: `ExecOk`, or why not; any step may be retried.
     async fn fs_fence(
         self: &Rc<Self>,
@@ -4443,6 +4446,7 @@ impl ShardState {
         key: WireKey,
         version: u64,
         from: u64,
+        end: u64,
     ) -> Msg {
         let Some((fence, branch)) = (key.ns == hyperstor_placement::NS_FS)
             .then(|| FileChunk::parse_fence(&key.name))
@@ -4496,7 +4500,7 @@ impl ShardState {
                 continue;
             };
             let start = c.chunk.saturating_mul(size);
-            if b != branch || start.saturating_add(size) <= from {
+            if b != branch || start.saturating_add(size) <= from || start >= end {
                 continue;
             }
             let wk = WireKey {
@@ -4512,8 +4516,12 @@ impl ShardState {
                 let Some(size) = me.shard.borrow().stat(okey).map(|s| s.size) else {
                     return Ok(Vec::new());
                 };
-                if start >= from {
+                if start >= from && start.saturating_add(1 << fence.shift) <= end {
                     return Ok(vec![WireOp::Delete]);
+                }
+                if end != FENCE_TO_END {
+                    return punch_effects(me, okey, size, from.max(start) - start, end - start)
+                        .await;
                 }
                 if size <= at {
                     return Ok(Vec::new());
@@ -9384,6 +9392,65 @@ const FENCES_KEPT: usize = 1 << 16;
 
 /// A block, as file chunks are written and cut (D365).
 const FS_BLOCK: u64 = hyperstor_engine::BLOCK as u64;
+
+/// What a punched hole over `[lo, hi)` of a file chunk (bytes of the
+/// chunk) does to `okey`, `size` bytes now (D483): its whole blocks
+/// there dropped, and the block at each partial edge written again with
+/// zeros over the hole. Past the chunk's end, nothing.
+async fn punch_effects(
+    me: &ShardState,
+    okey: &ObjKey,
+    size: u64,
+    lo: u64,
+    hi: u64,
+) -> Result<Vec<WireOp>, Msg> {
+    // Bytes past the end read as zeros already; the last block is whole
+    // to the engine.
+    let hi = match hi >= size {
+        true => size.next_multiple_of(FS_BLOCK),
+        false => hi,
+    };
+    if lo >= hi {
+        return Ok(Vec::new());
+    }
+    let (first, last) = (lo.next_multiple_of(FS_BLOCK), hi / FS_BLOCK * FS_BLOCK);
+    let mut effects = Vec::new();
+    if first < last {
+        effects.push(WireOp::Zero {
+            off: first,
+            len: last - first,
+        });
+    }
+    // The partial blocks at the edges: one when both are in one block.
+    let mut edges = Vec::new();
+    if !lo.is_multiple_of(FS_BLOCK) {
+        edges.push(lo / FS_BLOCK * FS_BLOCK);
+    }
+    if !hi.is_multiple_of(FS_BLOCK) && !edges.contains(&last) {
+        edges.push(last);
+    }
+    for block in edges {
+        let mut kept = match me
+            .device_read(ReadKind::Background, |sh| {
+                sh.read_begin(okey, block, FS_BLOCK)
+            })
+            .await
+        {
+            Ok(b) => b.to_vec(),
+            Err(EngineError::NotFound) => return Ok(effects),
+            Err(e) => return Err(err(Code::Io, &me.map(), e.to_string())),
+        };
+        let from = lo.max(block) - block;
+        let to = hi.min(block + FS_BLOCK) - block;
+        kept.resize(FS_BLOCK as usize, 0);
+        kept[from as usize..to as usize].fill(0);
+        effects.push(WireOp::Write {
+            off: block,
+            data: kept,
+        });
+    }
+    Ok(effects)
+}
 const FENCE_DONE: &[u8] = b"done";
 
 /// The data version a file chunk's write is made under, checked against
