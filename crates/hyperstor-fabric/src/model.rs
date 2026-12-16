@@ -36,6 +36,31 @@ pub enum NetMatch {
     IbSubnet(String),
 }
 
+/// A network's traffic class for hyperstor (D31): what its sessions'
+/// queue pairs send with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Class {
+    /// A network on TCP alone has none.
+    #[default]
+    None,
+    /// On InfiniBand, a service level, 0 to 15.
+    Ib { service_level: u8 },
+    /// On RoCE, a DSCP value, 0 to 63, and a PFC priority, 0 to 7.
+    Roce { dscp: u8, priority: u8 },
+}
+
+impl Class {
+    /// Whether the class is the network's own: any but the default one,
+    /// which a port's other traffic is in too.
+    pub fn own(self) -> bool {
+        match self {
+            Class::None => false,
+            Class::Ib { service_level } => service_level != 0,
+            Class::Roce { dscp, priority } => dscp != 0 || priority != 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Network {
     pub name: String,
@@ -43,6 +68,8 @@ pub struct Network {
     /// D25: plaintext after the handshake.
     pub trusted: bool,
     pub transports: Vec<Transport>,
+    /// The class its sessions send in where they move to RDMA.
+    pub class: Class,
     pub matches: NetMatch,
 }
 
@@ -148,8 +175,38 @@ impl Network {
             kind,
             trusted,
             transports: vec![Transport::Tcp],
+            class: Class::None,
             matches,
         })
+    }
+
+    /// The network with its transports and class as the map and the API
+    /// give them (13-protocol.md §13.2): `tcp`, `tcp,ib` with a service
+    /// level, or `tcp,roce` with a DSCP value and a PFC priority. `tcp`
+    /// is always listed; a word that names no transport is passed over.
+    pub fn carried_by(
+        mut self,
+        transports: &str,
+        service_level: u32,
+        dscp: u32,
+        priority: u32,
+    ) -> Network {
+        let listed = |name: &str| transports.split(',').any(|t| t.trim() == name);
+        self.transports = vec![Transport::Tcp];
+        self.class = Class::None;
+        if listed("ib") {
+            self.transports.push(Transport::Ib);
+            self.class = Class::Ib {
+                service_level: service_level.min(15) as u8,
+            };
+        } else if listed("roce") {
+            self.transports.push(Transport::Roce);
+            self.class = Class::Roce {
+                dscp: dscp.min(63) as u8,
+                priority: priority.min(7) as u8,
+            };
+        }
+        self
     }
 }
 

@@ -1388,6 +1388,23 @@ fn checks(root: &Path, s: &Settings) -> Vec<Finding> {
             }
         }
     }
+    // The fabric (13-protocol.md §13.2, D31): this host's RDMA ports, the
+    // class of the networks whose sessions may move to them, and PFC for
+    // the RoCE ones. Warnings at most: the switches can't be asked.
+    let ports = glidex_topology::Host::read().ports;
+    if ports.iter().any(|p| p.rdma.is_some()) {
+        let (networks, roles) = fabric_view(root, s).unwrap_or_default();
+        let seen = fabric_seen(root, &ports, &networks, roles);
+        for f in hyperstor_fabric::readiness::check(&ports, &networks, &seen) {
+            use hyperstor_fabric::readiness::Level as L;
+            let level = match f.level {
+                L::Ok => Level::Ok,
+                L::Info => Level::Info,
+                L::Warn => Level::Warn,
+            };
+            note(level, f.name, f.detail);
+        }
+    }
     // libblkid (D332, D334, D344): whether lsblk, blkid, wipefs and mkfs
     // know a hyperstor device, whether an update replaced the copy that
     // did, and whether apt is whole.
@@ -1414,6 +1431,202 @@ fn checks(root: &Path, s: &Settings) -> Vec<Finding> {
         }
     }
     found
+}
+
+/// A network as the fabric model takes it, from the cluster API's: with
+/// its transports and class (13-protocol.md §13.2).
+fn network_of(n: &hyperstor_api::Network) -> Option<hyperstor_fabric::model::Network> {
+    Some(
+        hyperstor_fabric::model::Network::from_parts(&n.name, &n.kind, n.trusted, &n.matches)?
+            .carried_by(
+                n.transports.as_deref().unwrap_or("tcp"),
+                n.service_level.unwrap_or(0),
+                n.dscp.unwrap_or(0),
+                n.pfc_priority.unwrap_or(0),
+            ),
+    )
+}
+
+/// The storage nodes this host runs, by number: the one it joined as,
+/// or an all-in-one install's.
+fn local_nodes(s: &Settings) -> Vec<u32> {
+    match s.node {
+        Some(n) => vec![n],
+        None if s.all_in_one => (0..s.nodes).collect(),
+        None => Vec::new(),
+    }
+}
+
+type FabricView = (
+    Vec<hyperstor_fabric::model::Network>,
+    BTreeMap<String, hyperstor_fabric::model::Role>,
+);
+
+/// The cluster's networks and this host's ports' roles in effect, by
+/// netdev, for the fabric checks: from the map, through the cluster API,
+/// where this host has an identity for it and the API answers; else from
+/// the installed cluster file, which doesn't have what `hsctl` set since.
+/// None where neither says.
+fn fabric_view(root: &Path, s: &Settings) -> Option<FabricView> {
+    live_fabric(root, s).or_else(|| {
+        let text = fs::read_to_string(root.join("etc/hyperstor/cluster.txt")).ok()?;
+        Some(filed_fabric(&text, &local_nodes(s)))
+    })
+}
+
+/// [`fabric_view`] from the map: the API is this host's own, or the one
+/// it joined through.
+fn live_fabric(root: &Path, s: &Settings) -> Option<FabricView> {
+    let nodes = local_nodes(s);
+    let names: Vec<String> = nodes
+        .iter()
+        .map(|n| format!("node-{n}"))
+        .chain(["node".to_string(), "admin".to_string()])
+        .collect();
+    let (chain, key, ca) =
+        hyperstor_pki::identity_files(&under(root, "/etc/hyperstor/pki"), &names).ok()?;
+    let api = if s.join.is_empty() {
+        format!("127.0.0.1:{}", s.api_port)
+    } else {
+        s.join.clone()
+    };
+    let tls = || hyperstor_pki::client_config(&chain, &key, &ca).ok();
+    let status = api_call(&api, tls()?, |c| async move {
+        hyperstor_api::ClusterServiceClient::new(c.0, c.1)
+            .get_status(hyperstor_api::GetStatusRequest::default())
+            .await
+            .map(|r| r.into_owned())
+    })
+    .ok()?;
+    let listed = api_call(&api, tls()?, |c| async move {
+        hyperstor_api::ClusterServiceClient::new(c.0, c.1)
+            .list_ports(hyperstor_api::ListPortsRequest::default())
+            .await
+            .map(|r| r.into_owned())
+    })
+    .ok()?;
+    let roles = listed
+        .ports
+        .iter()
+        .filter(|p| nodes.contains(&p.node))
+        .filter_map(|p| {
+            Some((
+                p.name.clone(),
+                hyperstor_fabric::model::Role::from_name(&p.role)?,
+            ))
+        })
+        .collect();
+    Some((
+        status.networks.iter().filter_map(network_of).collect(),
+        roles,
+    ))
+}
+
+/// [`fabric_view`] from a cluster file's text: its networks, and the
+/// roles of the ports it gives `nodes`.
+fn filed_fabric(text: &str, nodes: &[u32]) -> FabricView {
+    let Ok(map) = hyperstor_meta::parse_cluster(text) else {
+        return Default::default();
+    };
+    let networks = map
+        .networks
+        .iter()
+        .filter_map(|(name, n)| {
+            Some(
+                hyperstor_fabric::model::Network::from_parts(
+                    name,
+                    n.kind.name(),
+                    n.trusted,
+                    &n.matches,
+                )?
+                .carried_by(
+                    n.transports.names(),
+                    n.service_level.into(),
+                    n.dscp.into(),
+                    n.priority.into(),
+                ),
+            )
+        })
+        .collect();
+    let roles = map
+        .ports
+        .keys()
+        .filter_map(|id| {
+            let (node, netdev) = id.split_once('/')?;
+            nodes
+                .contains(&node.parse().ok()?)
+                .then(|| (netdev.to_string(), map.port_role(id)))
+        })
+        .collect();
+    (networks, roles)
+}
+
+/// What this host says of itself for the fabric checks: its InfiniBand
+/// ports' partition keys, the service levels NCCL and SHARP are set to
+/// use (this environment, `/etc/nccl.conf`, the file `NCCL_CONF_FILE`
+/// names, `/etc/environment`), and PFC on the ports a RoCE network's
+/// sessions may move to, as `dcb` shows it.
+fn fabric_seen(
+    root: &Path,
+    ports: &[glidex_topology::net::NetPort],
+    networks: &[hyperstor_fabric::model::Network],
+    roles: BTreeMap<String, hyperstor_fabric::model::Role>,
+) -> hyperstor_fabric::readiness::Seen {
+    use hyperstor_fabric::readiness::{carried, levels, pfc};
+    let mut seen = hyperstor_fabric::readiness::Seen {
+        roles,
+        ..Default::default()
+    };
+    for r in ports.iter().filter_map(|p| p.rdma.as_ref()) {
+        // From the host's own /sys, as its ports are.
+        let file = format!(
+            "/sys/class/infiniband/{}/ports/{}/pkeys/0",
+            r.device, r.port
+        );
+        let key = fs::read_to_string(file)
+            .ok()
+            .and_then(|t| u16::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok());
+        if let Some(k) = key.filter(|_| r.link_layer == glidex_topology::net::LinkLayer::Infiniband)
+        {
+            seen.pkeys.insert((r.device.clone(), r.port), k);
+        }
+    }
+    let env: String = std::env::vars()
+        .map(|(k, v)| format!("{k}={v}\n"))
+        .collect();
+    seen.levels = levels(&env, "this environment");
+    let named = std::env::var("NCCL_CONF_FILE").ok();
+    for path in ["/etc/nccl.conf", "/etc/environment"]
+        .into_iter()
+        .chain(named.as_deref())
+    {
+        if let Ok(text) = fs::read_to_string(under(root, path)) {
+            seen.levels.extend(levels(&text, path));
+        }
+    }
+    for (p, n) in carried(ports, networks) {
+        if !matches!(n.class, hyperstor_fabric::model::Class::Roce { .. }) {
+            continue;
+        }
+        let read = match Command::new("dcb")
+            .args(["pfc", "show", "dev", &p.name])
+            .output()
+        {
+            Ok(o) => pfc(&String::from_utf8_lossy(&o.stdout)).ok_or_else(|| {
+                let said = String::from_utf8_lossy(&o.stderr).into_owned()
+                    + &String::from_utf8_lossy(&o.stdout);
+                let said = said.lines().next().unwrap_or("").trim().to_string();
+                if said.is_empty() {
+                    "dcb shows no priorities for it".into()
+                } else {
+                    format!("dcb: {said}")
+                }
+            }),
+            Err(_) => Err("dcb, of iproute2, isn't installed".into()),
+        };
+        seen.pfc.insert(p.name.clone(), read);
+    }
+    seen
 }
 
 /// What the patched build's version adds to Ubuntu's (D332). Installers
@@ -3850,9 +4063,7 @@ fn keep_endpoints(root: &Path, s: &Settings, p: &mut Plan) {
     let networks: Vec<hyperstor_fabric::model::Network> = status
         .networks
         .iter()
-        .filter_map(|n| {
-            hyperstor_fabric::model::Network::from_parts(&n.name, &n.kind, n.trusted, &n.matches)
-        })
+        .filter_map(network_of)
         .filter(|n| n.kind.carries_data())
         .collect();
     if networks.is_empty() {
@@ -6881,6 +7092,76 @@ mod tests {
             s.reactors = reactors;
             assert_eq!(local_storage(&s), want, "{role}");
         }
+    }
+
+    /// The fabric checks' view of a cluster (13-protocol.md §13.2): a
+    /// network's transports and class from the API's and from a cluster
+    /// file's, and the roles of this host's ports only.
+    #[test]
+    fn the_fabric_checks_see_networks_classes_and_this_hosts_roles() {
+        use hyperstor_fabric::model::{Class, Role, Transport};
+        let api = |transports: Option<&str>, level, dscp, priority| hyperstor_api::Network {
+            name: "fast".into(),
+            kind: "data".into(),
+            trusted: true,
+            matches: "subnet 198.51.100.0/24".into(),
+            transports: transports.map(str::to_string),
+            service_level: level,
+            dscp,
+            pfc_priority: priority,
+            ..Default::default()
+        };
+        let n = network_of(&api(Some("tcp,ib"), Some(3), None, None)).unwrap();
+        assert_eq!(n.transports, [Transport::Tcp, Transport::Ib]);
+        assert_eq!(n.class, Class::Ib { service_level: 3 });
+        let n = network_of(&api(Some("tcp,roce"), None, Some(26), Some(3))).unwrap();
+        assert_eq!(n.transports, [Transport::Tcp, Transport::Roce]);
+        assert_eq!(
+            n.class,
+            Class::Roce {
+                dscp: 26,
+                priority: 3
+            }
+        );
+        // An older map service names no transports: TCP, and no class.
+        let n = network_of(&api(None, None, None, None)).unwrap();
+        assert_eq!((n.transports, n.class), (vec![Transport::Tcp], Class::None));
+
+        let file = "cluster 1\n\
+                    network fast data trusted transports tcp,ib service-level 5 subnet 198.51.100.0/24\n\
+                    network eth data transports tcp,roce dscp 26 pfc-priority 3 subnet 203.0.113.0/24\n\
+                    network mgmt control subnet 192.0.2.0/24\n\
+                    node 0 rack 0 192.0.2.10:9100\n\
+                    node 1 rack 0 192.0.2.11:9100\n\
+                    port 0 ib0 converged\n\
+                    port 0 ens1 compute\n\
+                    port 1 ib0 storage\n";
+        hyperstor_meta::parse_cluster(file).unwrap();
+        let (networks, roles) = filed_fabric(file, &[0]);
+        let class = |name: &str| networks.iter().find(|n| n.name == name).unwrap().class;
+        assert_eq!(class("fast"), Class::Ib { service_level: 5 });
+        assert_eq!(
+            class("eth"),
+            Class::Roce {
+                dscp: 26,
+                priority: 3
+            }
+        );
+        assert_eq!(class("mgmt"), Class::None);
+        assert_eq!(
+            roles,
+            [
+                ("ens1".to_string(), Role::Compute),
+                ("ib0".to_string(), Role::Converged)
+            ]
+            .into()
+        );
+        assert_eq!(
+            filed_fabric(file, &[1]).1,
+            [("ib0".to_string(), Role::Storage)].into()
+        );
+        assert!(filed_fabric(file, &[]).1.is_empty());
+        assert!(filed_fabric("not a cluster file", &[0]).0.is_empty());
     }
 
     /// #528: an `AddDevice` the map service couldn't confirm yet is asked

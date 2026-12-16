@@ -115,6 +115,13 @@ the reason and the fix:
   devices (`/dev/ng*`) for the given namespaces (D29);
 - the IOMMU, `memlock` limits, RDMA devices and their GIDs, the
   storage NIC's NUMA node against the devices' (H7);
+- the fabric (13-protocol.md §13.2, D31, I589), on a host with an RDMA
+  port: each port's link layer and state and, on InfiniBand, its subnet
+  manager and partition key (`rdma`); the traffic class of each network
+  whose sessions may move to it (`class`); and PFC for a RoCE network's
+  priority (`pfc`). The networks and the ports' roles come from the map
+  where the host can ask the cluster API, else from the installed
+  cluster file. Warnings at most;
 - free cores for reactors after the host's reservations;
 - clock sync (leases depend on bounded drift, D48);
 - the kernel's TLS module, for sessions encrypted off trusted networks
@@ -133,7 +140,7 @@ tools (#416, I433): `worst`, then `checks`, each with `name`, `level`
 (`ok`, `info`, `warn`, `fail`) and `detail`; the exit status is the same.
 The names are stable: `kernel`, `io_uring`, `memlock`, `cpus`, `nvme`,
 `clock`, `disk`, `ports`, `ktls`, `rootkey`, `systemd`, `vhost`,
-`routing`, `libblkid`. A new check gets a new name; a name is never reused for
+`routing`, `rdma`, `class`, `pfc`, `libblkid`. A new check gets a new name; a name is never reused for
 another check. *Why:* a tool decides on which check failed without
 parsing text written for people.
 
