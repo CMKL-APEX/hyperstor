@@ -4208,4 +4208,92 @@ taken at #560; this is main since, on guests, **one round**.
 - These are virtual machines with memory devices, measured once: the
   direction, not the figures. Main has moved since 2026-12-07 (I551 and
   I553 among others), so the two days are not one comparison. A
-  bare-metal run at this main is still owed.
+  bare-metal run at this main follows, below.
+
+## 2026-12-16: HS6 on InfiniBand against plain verbs, on bare metal (HS6)
+
+The section above, taken again on the hosts themselves: what a session on
+queue pairs gives beside TCP on the same port, and how far both are from
+the port, at #661's head 6c449eb5. Its data path is main's at a65eeba6:
+the commits between them change tests only.
+
+- **Hosts:** prism2 (the map service on CPUs 56–57, storage node 0 with
+  `hyperstord --cpus 52`, the client on CPU 54) and prism1 (node 1,
+  `--cpus 52`). ConnectX-6, InfiniBand HDR 200 Gb/s through one switch,
+  `mlx5_1` at both ends; prism2's is a card otherwise passed through to
+  guests, bound to `mlx5_core` for the run and given back after. A
+  scratch cluster, not the pilot's. The layout of 2026-12-07.
+- **Storage:** an 8 GiB file in `/dev/shm` on each node. Pool 1: two
+  copies (`min 1`), 64 PGs, 4 MiB chunks, failure domain host. No
+  payload region (`HS_PAYLOAD_ARENA_MB` unset, the default).
+- **Command:** `HS_BENCH_CPUS=54 HS_BENCH_SECS=10 hyperstor-bench remote
+  MAP`, with `network ibnet both trusted transports tcp|tcp,ib subnet
+  IB/LEN` in the cluster file, a fresh cluster for every run. **Three
+  rounds** of the two, in alternating order; medians.
+- **Plain verbs** between the two ports, perftest, once each, before
+  the runs (`ib_write_bw` and `ib_read_bw -D 5 -F --report_gbits`; the
+  latency tools with `-n 200000 -F`, and `-n 20000` at 1 MiB):
+
+| Plain verbs | Result |
+|---|---|
+| RDMA write, 64 KiB / 1 MiB, one queue pair | 195.2 / 194.7 Gb/s |
+| RDMA read, 64 KiB / 1 MiB, one queue pair | 184.1 / 194.5 Gb/s |
+| SEND latency, 2 bytes / 4 KiB | 1.73 / 3.28 µs average (p99 1.81 / 4.53) |
+| RDMA write latency, 2 bytes / 4 KiB / 1 MiB | 1.65 / 3.15 / 52.6 µs average (p99 1.79 / 3.96 / 64.0) |
+| RDMA read latency, 2 bytes / 4 KiB / 1 MiB | 3.20 / 4.05 / 47.1 µs average (p99 3.22 / 4.11 / 62.1) |
+
+| Test | TCP: ops/s | `tcp,ib`: ops/s | Change | p50 µs | p99 µs | Client CPU µs per op |
+|---|---|---|---|---|---|---|
+| 4 KiB random writes, QD1 | 4,704 | 8,316 | +77% | 187 → 91 | 441 → 523 | 29.5 → 18.0 |
+| 4 KiB random writes, QD32 | 15,970 | 42,895 | +169% | 2,309 → 609 | 3,753 → 1,523 | 29.3 → 9.1 |
+| 4 KiB random reads, QD1 | 11,434 | 18,018 | +58% | 74 → 49 | 295 → 443 | 32.2 → 17.7 |
+| 4 KiB random reads, QD32 | 38,362 | 96,096 | +150% | 898 → 298 | 1,801 → 1,584 | 23.1 → 8.1 |
+| 1 MiB writes, QD4 | 990 | 1,110 | +12% | 3,959 → 3,501 | 7,104 → 6,819 | 454.9 → 309.6 |
+| 1 MiB reads, QD1 | 1,224 | 1,749 | +43% | 709 → 510 | 1,226 → 922 | 402.8 → 141.6 |
+| 1 MiB reads, QD2 | 1,751 | 2,534 | +45% | 1,100 → 701 | 1,848 → 1,588 | 361.0 → 145.5 |
+| 1 MiB reads, QD4 | 2,388 | 3,009 | +26% | 1,596 → 1,236 | 2,897 → 2,845 | 328.8 → 165.8 |
+
+Rounds, ops/s, TCP then `tcp,ib`: 4 KiB writes QD1 4,760 / 4,704 /
+4,640 and 8,250 / 8,316 / 8,414; QD32 15,931 / 15,970 / 16,046 and
+42,895 / 43,097 / 42,564; 4 KiB reads QD1 11,434 / 11,899 / 11,415 and
+18,018 / 18,338 / 17,787; QD32 37,941 / 38,571 / 38,362 and 95,896 /
+96,395 / 96,096; 1 MiB writes 990 / 1,003 / 983 and 1,110 / 1,137 /
+1,101; 1 MiB reads QD1 1,207 / 1,273 / 1,224 and 1,749 / 1,763 / 1,729;
+QD2 1,751 / 1,803 / 1,751 and 2,457 / 2,534 / 2,541; QD4 2,388 / 2,342
+/ 2,402 and 2,904 / 3,011 / 3,009.
+
+**Findings.**
+
+1. **The queue pairs carried it.** Queue pairs in RTS during each run
+   (`rdma res show qp`): 10 on prism2 and 23 on prism1 with `tcp,ib`,
+   5 and 20 with `tcp`, which is the idle count (other work's). Across
+   each `tcp,ib` run prism2's port counted 18,620 to 19,203 RDMA reads
+   and 71,103 to 73,086 RDMA writes received, prism1's 4,424 to 4,561
+   RDMA reads; across each TCP run, none. No out-of-sequence, sequence
+   error, receiver-not-ready retry, acknowledgement timeout or
+   duplicate request in any run.
+2. **Against TCP on the same port:** +58% to +169% at 4 KiB and +12% to
+   +45% at 1 MiB, with 38% to 65% less client CPU an operation. The
+   guests' direction holds; the 1 MiB writes gain less here (+12%
+   against +43%), as on 2026-12-07 (+16%).
+3. **QD1 latency against the port.** A 4 KiB read takes 49 µs at the
+   median against 4.05 µs for `ib_read_lat` of 4 KiB; a write to two
+   copies 91 µs against 3.15 µs for `ib_write_lat`. A 1 MiB read takes
+   510 µs against 47 µs on the port. The wire is a tenth of the 1 MiB
+   read and less of the 4 KiB ones; the rest is the software path at
+   both ends (2026-11-07, finding 1).
+4. **Throughput against the port.** 1 MiB reads at QD4 move 3,155 MB/s
+   (25 Gb/s) through one client reactor, 1 MiB writes 1,164 MB/s to two
+   copies; one queue pair of plain verbs moves 184 to 195 Gb/s. The
+   client's one reactor and the copies are the limit, as on 2026-12-07
+   (finding 5).
+5. **Against 2026-12-07** (#560, `tcp,ib`): 1 MiB reads +28% at QD1
+   (1,749 against 1,364), +32% at QD2 and +33% at QD4; 1 MiB writes the
+   same (1,110); 4 KiB writes and reads at QD1 3% and 4% lower (8,316
+   against 8,553, 18,018 against 18,776), within that day's spread
+   between builds (finding 3 there). The 1 MiB reads gained with what
+   main took since, among it a read's CRCs verified in the engine's
+   buffer (I551); which change gave how much wasn't measured here.
+6. **The p99 at QD1 is worse with queue pairs**, as between the guests:
+   4 KiB writes 523 against 441 µs, 4 KiB reads 443 against 295 µs, in
+   every round. The medians are half TCP's. Not looked into here.
