@@ -1,5 +1,5 @@
 use crate::endpoints::{fabric, rank};
-use crate::model::{Lending, NetMatch, Network, NetworkKind, Role, Transport};
+use crate::model::{Class, Lending, NetMatch, Network, NetworkKind, Role, Transport};
 use crate::path::{PathLoad, choose};
 use crate::reconcile::{Change, Claim, Observed, Policy, PortState, apply, reconcile};
 use glidex_topology::Closeness;
@@ -126,6 +126,7 @@ fn networks() -> Vec<Network> {
             kind: NetworkKind::Control,
             trusted: false,
             transports: vec![Transport::Tcp],
+            class: Class::None,
             matches: NetMatch::Subnet {
                 net: "203.0.113.0".parse().unwrap(),
                 prefix: 24,
@@ -136,6 +137,7 @@ fn networks() -> Vec<Network> {
             kind: NetworkKind::Data,
             trusted: true,
             transports: vec![Transport::Tcp, Transport::Ib],
+            class: Class::Ib { service_level: 0 },
             matches: NetMatch::IbSubnet("fe80:0000:0000:0000".into()),
         },
         Network {
@@ -143,6 +145,7 @@ fn networks() -> Vec<Network> {
             kind: NetworkKind::Data,
             trusted: false,
             transports: vec![Transport::Tcp],
+            class: Class::None,
             matches: NetMatch::Subnet {
                 net: "198.51.100.0".parse().unwrap(),
                 prefix: 24,
