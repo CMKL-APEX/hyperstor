@@ -2297,6 +2297,18 @@ fn recovery_logs_the_copies_it_changes() {
 #[test]
 fn a_returning_node_goes_down_once() {
     let mut c = Cluster::all_in_one("return", 3);
+    // Liveness that a loaded host's pauses don't trip (#565): a 3 s
+    // heartbeat timeout and 2 s peer reports, not 800 ms and 600 ms. Under
+    // load the returned node missed a heartbeat and went down a second
+    // time, which flap damping rightly reports (D149), so health never got
+    // back to ok. Peers still report before the timeout, as deployed.
+    let slow = ["--peer-timeout-ms", "2000"];
+    c.stop_meta();
+    c.start_meta_with(&["--down-after-ms", "3000"]);
+    for n in 0..3 {
+        c.kill_node(n);
+        c.start_node_with(n, &slow);
+    }
     // On a slow host every node may be marked down once at the start, by
     // the heartbeat timeout, while its device opens (I198), and up again
     // later (not a flap, I284): what is checked is the kill and the
@@ -2307,7 +2319,7 @@ fn a_returning_node_goes_down_once() {
     wait_for("node 2 down", 20, || {
         c.ctl(&["status"]).has("node(s) down: 2").then_some(())
     });
-    c.start_node(2);
+    c.start_node_with(2, &slow);
     c.ctl(&["status", "--wait", "60"]).ok();
     // Long enough for stale reports to have done their damage.
     std::thread::sleep(std::time::Duration::from_secs(3));
@@ -2322,10 +2334,9 @@ fn a_returning_node_goes_down_once() {
         1,
         "{changes:#?}"
     );
-    // Its peers usually notice a dead node first (600 ms here, NODE_ARGS;
-    // before the 800 ms heartbeat timeout), but on a slow host the timeout
-    // can come first (CI): either way it goes down once, held down 2 s
-    // (D149).
+    // Its peers usually notice a dead node first (2 s here, before the
+    // 3 s heartbeat timeout), but on a slow host the timeout can come
+    // first (CI): either way it goes down once, held down 2 s (D149).
     assert!(
         (changes[0].contains("down (reported silent by nodes [0, 1]")
             || changes[0].contains("down (no heartbeat for "))

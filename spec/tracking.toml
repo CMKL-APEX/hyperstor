@@ -1162,13 +1162,22 @@ tests = [
 
 [[milestone.item]]
 what = "Fabric readiness checks: no separate traffic class on a converged or compute port, a PFC priority that isn't lossless, a service level equal to NCCL's or SHARP's"
-spec = ["13-protocol.md §13.2", "D31"]
-status = "planned"
+spec = ["13-protocol.md §13.2", "19-administration.md §23.4.1", "D31", "I589"]
+status = "done"
+tests = [
+    "hyperstor_fabric::readiness::tests::a_shared_port_without_a_class_of_its_own_warns",
+    "hyperstor_fabric::readiness::tests::a_service_level_that_nccl_or_sharp_uses_warns",
+    "hyperstor_fabric::readiness::tests::a_pfc_priority_that_isnt_lossless_warns",
+    "hyperstor_fabric::readiness::tests::rdma_ports_are_reported_with_the_networks_they_carry",
+    "hyperstor_fabric::readiness::tests::a_lags_other_member_is_checked_too",
+    "hyperstor_install::tests::the_fabric_checks_see_networks_classes_and_this_hosts_roles",
+    "hyperstor_install::tests::the_fabric_checks_ask_the_api_where_the_member_serves_it",
+]
 
 [[milestone.item]]
 what = "Measured on InfiniBand between two hosts against the perftest baseline: QD1 latency, and throughput per port"
 spec = ["02-benchmarks.md"]
-status = "planned"
+status = "partial"
 
 [[milestone]]
 id = "HS6b"
@@ -1609,7 +1618,7 @@ tests = [
 
 [[milestone.item]]
 what = "hsfs H3, part 1: crash-consistent snapshots: file chunks under the filesystem's head epoch, the write floor in the map held by every storage node before a snapshot ends, writers refused below it learning the new head, cuts masking what snapshots keep; snapshots taken and listed through the API, hsctl and hsfs, and mounted read only as NAME@SNAPSHOT. Not yet: deleting a snapshot, live rollback, clones and promote, child datasets"
-spec = ["29-hsfs.md §32.7", "D366", "D508", "D509", "D510", "D511", "I591"]
+spec = ["29-hsfs.md §32.7", "D366", "D508", "D509", "D510", "D511", "I595"]
 status = "partial"
 # Also shown by hyperstor_proto::tests::frames_round_trip (FsFloor, FsFence's epoch)
 # and hyperstor_fsmeta::wire::tests::requests_round_trip (Head, Snapshot, a snapshot's requests).
