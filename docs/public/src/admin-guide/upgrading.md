@@ -89,9 +89,11 @@ before, so elections work in a group of both builds. Some new features,
 though, change the cluster map into a format v0.0.8's nodes and clients
 can't read. **Turn none of these on until every host runs v0.0.9:**
 
-- `hsctl data-tls set --mode allow`. `require` and `--encrypt on`
-  check that every node is new enough first; `allow` doesn't yet, so
-  it's up to you.
+- The data path's TLS (`hsctl data-tls set --mode allow`, then
+  `require` and `--encrypt on`). The map service refuses it, naming the
+  node, while a storage node that is up speaks too old a protocol; it
+  doesn't ask clients (`hyperstor-vhost`, `hyperstor-s3`), so upgrade
+  them first.
 - Networks with RDMA transports (`hsctl network set --transports
   tcp,ib` or `tcp,roce`).
 - Read-only volumes and buckets (`readonly=on`), and pools that require
@@ -289,6 +291,9 @@ been tried.
 - **A node doesn't come back up.** `journalctl -u hyperstord@N` on its
   host says why. Install the previous build on that host to bring it
   back, then look into it before going on.
+- **`data-tls set` is refused** with `node N speaks protocol V, before
+  8: upgrade it first`: node N still runs v0.0.8. Upgrade its host, then
+  try again; a node's answer is remembered for up to a minute.
 - **A node refuses a device** with `the device has format version N,
   newer than this build reads`: an older build met a converted device.
   Install v0.0.8 or later on that host.
@@ -298,8 +303,7 @@ been tried.
   that build on the host.
 - **A v0.0.8 node or client stops following the map** after a feature
   was turned on mid-upgrade: it can't read the map's new format. Turn
-  the feature off again (for the data path's TLS, `hsctl data-tls set
-  --mode off`), then finish the upgrade.
+  the feature off again, then finish the upgrade.
 - **Health stays degraded** after a host: wait for recovery to end
   (`hsctl status --wait`) before the next host; with two copies
   down at once, PGs of pools whose `min` is 2 stop taking writes.
