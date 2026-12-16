@@ -409,11 +409,16 @@ the pNFS export.
 - **Snapshot:** one `hyperstor-kv` timestamp for the metadata and one
   epoch for the chunks, taken in one transaction. Constant time. `-r`
   takes the same timestamp for every child.
-- **Crash-consistent (D508).** The metadata server tells every open
-  session to write under the new epoch and waits for each to
-  acknowledge; one that does not within its lease is cut off. File
-  chunks carry the epoch as their version, as a volume's do, and cuts
-  (truncate, punch, reclaim) drop only versions at the head epoch.
+- **Crash-consistent (D508).** File chunks carry the head epoch as
+  their version, as a volume's do. A snapshot is noted as pending,
+  its new epoch published as the lineage's write floor in the map and
+  held by every storage node, then committed with the new head epoch
+  in one transaction. Writes under the old epoch are refused from the
+  floor on, and their clients ask for the head epoch and write again:
+  a write acknowledged under the old epoch is in the snapshot, and none
+  after. Cuts (truncate, punch, reclaim) drop only versions at the head
+  epoch; older versions in a cut range are hidden by masks in the
+  inode.
 - **Read by mounting `name@snap` (D510)**, read-only: metadata at the
   snapshot's timestamp, chunks through the layers up to its epoch.
   `.snapshot/` (the `snapdir` property) comes later in H3.
