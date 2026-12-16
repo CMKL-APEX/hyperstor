@@ -6462,6 +6462,9 @@ fn delegates_act_under_the_lease_and_are_fenced_with_it() {
         let vo = o.preempt(v).await.unwrap();
         assert!(o.map().blocked(va.lease()) && o.map().blocked(d));
         assert!(!o.map().blocked(a.instance) && !o.map().blocked(g.instance));
+        // Refused either by the primary (fenced) or, when the delegate's
+        // header watch has already seen the preemption drop it from the
+        // delegates, by its own client (lost): both are right (#662).
         let r = gd.write(0, pattern(3, 4096)).await;
         assert!(
             matches!(
@@ -6469,7 +6472,7 @@ fn delegates_act_under_the_lease_and_are_fenced_with_it() {
                 Err(ClientError::Server {
                     code: Code::Fenced,
                     ..
-                })
+                }) | Err(ClientError::LeaseLost(_))
             ),
             "{r:?}"
         );
