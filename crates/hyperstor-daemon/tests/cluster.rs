@@ -12139,6 +12139,29 @@ fn connections_authenticate_when_the_cluster_allows_it() {
     );
 }
 
+/// The data path's TLS isn't turned on while a node speaks a protocol
+/// from before it (#668): any mode but `off` puts the map in format 23,
+/// which such a node can't read, so it would stop following the map. The
+/// mode stays `off`.
+#[test]
+fn data_tls_allow_is_refused_while_a_node_is_too_old_to_read_it() {
+    use hyperstor_meta::DataTls;
+    let c = Cluster::start(3, 1);
+    c.older
+        .set_version(1, Some(hyperstor_proto::TLS_VERSION - 1));
+    let e = c.data_tls(DataTls::Allow).unwrap_err();
+    assert!(
+        e.contains("node 1 speaks protocol") && e.contains("upgrade it first"),
+        "{e}"
+    );
+    assert_eq!(c.published().data_tls, DataTls::Off);
+    // `require` and encryption are refused before it too.
+    assert!(c.data_tls(DataTls::Require).is_err());
+    assert!(c.data_tls_encrypt(DataTls::Allow, Some(true)).is_err());
+    assert_eq!(c.published().data_tls, DataTls::Off);
+    c.stop();
+}
+
 /// Sessions encrypted on networks not marked trusted (D405, D406;
 /// 30-data-path-tls.md §33.9). The cluster's addresses are named a
 /// network not marked trusted, and the cluster told to encrypt there:
