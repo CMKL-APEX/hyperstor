@@ -4142,3 +4142,70 @@ clone parents 8,863,839. Sample 1 in 256.
    its shares stand nearly as they were. A third run with I584's tool
    would confirm them.
 
+
+## 2026-12-16: HS6 on InfiniBand against plain verbs, between two guests (HS6)
+
+HS6's measurement: what a session on queue pairs gives beside TCP on the
+same port, and how far both are from the port itself (the baseline of
+2026-11-07), with main at de08ab41. The bare-metal run of 2026-12-07 was
+taken at #560; this is main since, on guests, **one round**.
+
+- **Guests:** two of the development hosts' virtual machines, 12 virtual
+  CPUs each, an InfiniBand HDR port at 200 Gb/s in each (`mlx5_0`). A:
+  the map service on CPUs 8–9, storage node 0 (`hyperstord --cpus 4`)
+  and the client on CPU 6. B: storage node 1 (`--cpus 4`). The layout of
+  2026-12-07.
+- **Storage:** an 8 GiB file in `/dev/shm` on each node. Pool 1: two
+  copies (`min 1`), 64 PGs, 4 MiB chunks, failure domain host.
+- **Command:** `HS_BENCH_CPUS=6 HS_BENCH_SECS=10 hyperstor-bench remote
+  MAP`, with `network ibnet both trusted transports tcp|tcp,ib subnet
+  IB/LEN` in the cluster file; the cluster made again for the second
+  run.
+- **Plain verbs** between the two ports, perftest, once each
+  (`ib_write_bw` and `ib_read_bw -D 5 -F --report_gbits`, the latency
+  tools with `-n 200000 -F`):
+
+| Plain verbs | Result |
+|---|---|
+| RDMA write, 64 KiB / 1 MiB, one queue pair | 193.7 / 193.1 Gb/s |
+| RDMA read, 64 KiB / 1 MiB, one queue pair | 127.6 / 183.5 Gb/s |
+| SEND latency, 2 bytes / 4 KiB | 2.15 / 4.15 µs average (p99 4.24 / 7.66) |
+| RDMA write latency, 2 bytes / 4 KiB | 2.11 / 3.85 µs average (p99 4.18 / 6.99) |
+| RDMA read latency, 2 bytes / 4 KiB | 4.01 / 4.59 µs average (p99 4.17 / 4.76) |
+
+| Test | TCP: ops/s | `tcp,ib`: ops/s | Change | p50 µs | p99 µs | Client CPU µs per op |
+|---|---|---|---|---|---|---|
+| 4 KiB random writes, QD1 | 4,139 | 8,376 | +102% | 218 → 91 | 483 → 535 | 30.4 → 17.3 |
+| 4 KiB random writes, QD32 | 14,753 | 41,117 | +179% | 2,135 → 653 | 4,467 → 1,576 | 26.1 → 9.2 |
+| 4 KiB random reads, QD1 | 11,792 | 19,031 | +61% | 70 → 45 | 277 → 349 | 26.2 → 14.6 |
+| 4 KiB random reads, QD32 | 41,920 | 91,708 | +119% | 724 → 292 | 1,956 → 1,382 | 22.1 → 8.0 |
+| 1 MiB writes, QD4 | 766 | 1,093 | +43% | 4,948 → 3,513 | 11,107 → 8,141 | 514.6 → 312.3 |
+| 1 MiB reads, QD1 | 1,091 | 1,596 | +46% | 894 → 568 | 1,205 → 1,053 | 423.0 → 173.9 |
+| 1 MiB reads, QD2 | 1,490 | 2,431 | +63% | 1,231 → 763 | 2,254 → 1,737 | 394.6 → 169.8 |
+| 1 MiB reads, QD4 | 1,974 | 3,102 | +57% | 1,866 → 1,211 | 3,912 → 2,829 | 378.3 → 170.4 |
+
+- **The queue pairs carried it.** Queue pairs in RTS on the port during
+  the runs (`rdma res show qp`): 8 on A and 6 on B with `tcp,ib`, 3 and
+  3 with `tcp`. Across the `tcp,ib` run the ports counted 18,483 RDMA
+  reads and 71,307 RDMA writes received on A and 4,399 RDMA reads on B
+  (`hw_counters`), none across the TCP run; no receiver-not-ready,
+  out-of-sequence, acknowledgement timeout or repeated request in
+  either.
+- **QD1 latency against the port.** A 4 KiB read takes 45 µs at the
+  median and a write to two copies 91 µs; a request and its answer of
+  4 KiB on the bare port take 4.6 µs (`ib_read_lat`). The wire is about
+  a tenth of the read; the rest is the software path at both ends
+  (2026-11-07, finding 1). TCP on the same port: 70 and 218 µs.
+- **Throughput against the port.** 1 MiB reads at QD4 move 3,253 MB/s
+  (26 Gb/s) through one client reactor, and 1 MiB writes 1,146 MB/s to
+  two copies; one queue pair of plain verbs moves 183 to 194 Gb/s. As
+  on 2026-12-07 (finding 5), the copies and the client's one reactor
+  are the limit, not the link. Node 0 shares the client's guest, so the
+  reads it serves do not cross the link.
+- The p99 of 4 KiB at QD1 is no better with queue pairs (535 against
+  483 µs for writes, 349 against 277 for reads); one round on guests
+  does not say why, and it was not looked into here.
+- These are virtual machines with memory devices, measured once: the
+  direction, not the figures. Main has moved since 2026-12-07 (I551 and
+  I553 among others), so the two days are not one comparison. A
+  bare-metal run at this main is still owed.

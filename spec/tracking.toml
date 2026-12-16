@@ -1175,7 +1175,7 @@ tests = [
 [[milestone.item]]
 what = "Measured on InfiniBand between two hosts against the perftest baseline: QD1 latency, and throughput per port"
 spec = ["02-benchmarks.md"]
-status = "planned"
+status = "partial"
 
 [[milestone]]
 id = "HS6b"
