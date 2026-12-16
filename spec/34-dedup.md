@@ -324,7 +324,11 @@ marked with its decision; the rest is proposed here.
 - **Dedup domain** (D492): a tenant, or tenants joined by a realm or a
   grant. Each domain has a 256-bit **domain key**, made at random when
   the domain is, kept in `.meta` as volume keys are, and given only to
-  the primaries of pools with dedup on.
+  the primaries of pools with dedup on. Until encryption at rest is
+  built, `.meta`'s roles are its only guard; once D162 is built, domain
+  keys are wrapped by the cluster key-encryption key, as branch keys
+  are, so a lost drive holding `.meta` doesn't give away a key that
+  tests guessed units against content ids.
 - **Content id:** keyed BLAKE3 of the unit's 64 KiB under the domain
   key (D496). The same bytes in two domains have different ids, so they
   are never matched (D492), and nobody without the key can test whether
@@ -529,7 +533,9 @@ those nothing refers to.
   before stay valid, since they name their domain.
 - **Encryption at rest** (D160, not built): a dedup pool encrypts
   content objects under the domain's key, not a branch's; per-branch
-  erase isn't available in it (§37.5).
+  erase isn't available in it (§37.5). Proposed in D508, open for
+  review: erasing one volume there is a delete and then the sweep
+  (§37.10.6), while erasing a tenant by key still works.
 
 #### 37.10.8 What it costs and what it saves
 
