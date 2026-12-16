@@ -178,7 +178,10 @@ async fn fetch(
 
 /// What the cluster API says of a new bucket (D421): the pool its
 /// project's or tenant's `pool` names (0: the placement's), or why it may
-/// not be made, as the error to answer.
+/// not be made, as the error to answer. When every member answers that it
+/// has no `PrepareBucket` (builds from before it, as members are upgraded
+/// last), the bucket is made as their own gateways made it: in its
+/// placement's pool, its name not claimed (#669).
 async fn prepare(
     addrs: &[String],
     tls: &Arc<rustls::ClientConfig>,
@@ -188,6 +191,7 @@ async fn prepare(
 ) -> Result<(u32, u32), ApiError> {
     use hyperstor_api::proto::hyperstor::v1 as pb;
     let mut why = Vec::new();
+    let mut older = 0;
     for a in addrs {
         let Ok(uri) = format!("https://{a}").parse::<http::Uri>() else {
             continue;
@@ -215,11 +219,23 @@ async fn prepare(
                     e.message.unwrap_or_default(),
                 ));
             }
+            // An unknown procedure: a member from before buckets were
+            // checked by the cluster API.
+            Err(e) if e.code == connectrpc::ErrorCode::Unimplemented => {
+                older += 1;
+                why.push(format!("{a}: has no PrepareBucket"));
+            }
             Err(e) => why.push(format!(
                 "{a}: {}",
                 e.message.as_deref().unwrap_or("no answer")
             )),
         }
+    }
+    if older > 0 && older == addrs.len() {
+        eprintln!(
+            "hyperstor-s3: no map service member checks new buckets yet (older builds): bucket {name} made in its placement's pool, its name unchecked"
+        );
+        return Ok((0, 0));
     }
     eprintln!(
         "hyperstor-s3: a new bucket's checks from the cluster API: {}",
@@ -2781,6 +2797,77 @@ async fn write_object(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `n` map service members on the cluster's TLS that answer every
+    /// request with `status[i]` (a member from before `PrepareBucket`
+    /// answers an unknown procedure 404), and a gateway's TLS to them.
+    async fn members(status: &[u16]) -> (Vec<String>, Arc<rustls::ClientConfig>) {
+        use hyperstor_pki::{Identity, Role};
+        let root = hyperstor_pki::new_root("c").unwrap();
+        let ca = hyperstor_pki::new_intermediate(&root, "c").unwrap();
+        let who = |role, id: &str| Identity {
+            cluster: "c".into(),
+            role,
+            id: id.into(),
+        };
+        let lo: std::net::IpAddr = [127, 0, 0, 1].into();
+        let server = hyperstor_pki::issue(&ca, &who(Role::Meta, "1"), &[lo], &[], 1).unwrap();
+        let client = hyperstor_pki::issue(&ca, &who(Role::S3, "s3"), &[], &[], 1).unwrap();
+        let mut sc = hyperstor_pki::server_config(&server.cert, &server.key, &root.cert).unwrap();
+        sc.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let accept = tokio_rustls::TlsAcceptor::from(Arc::new(sc));
+        let mut addrs = Vec::new();
+        for &code in status {
+            let l = tokio::net::TcpListener::bind((lo, 0)).await.unwrap();
+            addrs.push(l.local_addr().unwrap().to_string());
+            let accept = accept.clone();
+            tokio::spawn(async move {
+                while let Ok((s, _)) = l.accept().await {
+                    let Ok(tls) = accept.accept(s).await else {
+                        continue;
+                    };
+                    let answer = hyper::service::service_fn(move |_| async move {
+                        Response::builder()
+                            .status(code)
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from_static(b"{}")))
+                    });
+                    tokio::spawn(
+                        hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(tls), answer),
+                    );
+                }
+            });
+        }
+        let tls = hyperstor_pki::client_config(&client.cert, &client.key, &root.cert).unwrap();
+        (addrs, Arc::new(tls))
+    }
+
+    /// While every member is from before `PrepareBucket` (an upgrade from
+    /// v0.0.8 upgrades them last), a new bucket is made in its placement's
+    /// pool rather than refused (#669); while any member may still answer
+    /// otherwise, it is refused to be tried again, as before.
+    #[tokio::test]
+    async fn new_buckets_are_made_while_every_member_is_older() {
+        let (addrs, tls) = members(&[404, 404, 404]).await;
+        assert_eq!(prepare(&addrs, &tls, 1, 2, "b").await.unwrap(), (0, 0));
+        for status in [[404, 404, 503], [503, 503, 503]] {
+            let (addrs, tls) = members(&status).await;
+            let e = prepare(&addrs, &tls, 1, 2, "b").await.unwrap_err();
+            assert_eq!(
+                (e.status, e.code),
+                (503, "ServiceUnavailable"),
+                "{status:?}"
+            );
+        }
+        // A member that doesn't answer at all isn't taken for an old one.
+        let (mut addrs, tls) = members(&[404, 404]).await;
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        addrs.push(gone.local_addr().unwrap().to_string());
+        drop(gone);
+        let e = prepare(&addrs, &tls, 1, 2, "b").await.unwrap_err();
+        assert_eq!(e.status, 503);
+    }
 
     #[tokio::test]
     async fn a_body_that_stops_arriving_is_given_up() {
