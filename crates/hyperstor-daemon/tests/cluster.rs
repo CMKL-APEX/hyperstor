@@ -12186,6 +12186,29 @@ fn connections_authenticate_when_the_cluster_allows_it() {
     );
 }
 
+/// The data path's TLS isn't turned on while a node speaks a protocol
+/// from before it (#668): any mode but `off` puts the map in format 23,
+/// which such a node can't read, so it would stop following the map. The
+/// mode stays `off`.
+#[test]
+fn data_tls_allow_is_refused_while_a_node_is_too_old_to_read_it() {
+    use hyperstor_meta::DataTls;
+    let c = Cluster::start(3, 1);
+    c.older
+        .set_version(1, Some(hyperstor_proto::TLS_VERSION - 1));
+    let e = c.data_tls(DataTls::Allow).unwrap_err();
+    assert!(
+        e.contains("node 1 speaks protocol") && e.contains("upgrade it first"),
+        "{e}"
+    );
+    assert_eq!(c.published().data_tls, DataTls::Off);
+    // `require` and encryption are refused before it too.
+    assert!(c.data_tls(DataTls::Require).is_err());
+    assert!(c.data_tls_encrypt(DataTls::Allow, Some(true)).is_err());
+    assert_eq!(c.published().data_tls, DataTls::Off);
+    c.stop();
+}
+
 /// Sessions encrypted on networks not marked trusted (D405, D406;
 /// 30-data-path-tls.md §33.9). The cluster's addresses are named a
 /// network not marked trusted, and the cluster told to encrypt there:
@@ -17525,8 +17548,41 @@ fn hsfs_mounts_carry_sealed_capabilities() {
     let member = c.pki.identity(Role::Meta, "1");
     let fsmeta = c.pki.identity(Role::Fsmeta, "fs-c");
     let other = c.pki.identity(Role::Host, "h3");
+    let asks = c.pki.identity(Role::Meta, "1");
     std::thread::spawn(move || {
         block_on(async move {
+            // Not until every node starts TLS: a connection a node opened
+            // bare, in mode `off`, stays bare under `allow`, and without
+            // its certificate the member's writes to the table would be
+            // refused where capabilities are required.
+            let hello = hyperstor_proto::Msg::Hello {
+                min_version: hyperstor_proto::OLDEST_VERSION,
+                max_version: hyperstor_proto::VERSION,
+                id: 9,
+                instance: 9,
+            };
+            let map = Client::connect(meta, 9).await.unwrap().map();
+            let until = Instant::now() + Duration::from_secs(20);
+            for d in map.devices.keys() {
+                let addr = map.device_addr(*d).unwrap();
+                loop {
+                    let (conn, _) = hyperstor_rpc::Conn::open(
+                        addr,
+                        Duration::from_secs(5),
+                        &hello,
+                        Some(&asks.calling(false)),
+                    )
+                    .await
+                    .unwrap();
+                    let tls = conn.peer().is_some();
+                    conn.kill();
+                    if tls {
+                        break;
+                    }
+                    assert!(Instant::now() < until, "device {d} never started TLS");
+                    sleep(Duration::from_millis(50)).await;
+                }
+            }
             // Made as the map service makes it, by a member's certificate.
             let made = Client::connect(meta, 5).await.unwrap();
             made.set_identity(member);
