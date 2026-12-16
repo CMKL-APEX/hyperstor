@@ -141,6 +141,7 @@ fn list_summary(list: &OpList, tree_bytes: u64) -> String {
             Op::Delete => ("delete", 0),
             Op::Absorb(_) => ("absorb", 0),
             Op::Take(_) => ("take", 0),
+            Op::Refer { .. } => ("refer", 0),
         };
         let e = kinds.entry(k).or_default();
         e.0 += 1;
@@ -848,6 +849,9 @@ pub struct Shard {
     /// superblock mirrors at the end of the log ring, dense block maps
     /// relative to the data start.
     v2: bool,
+    /// Whether its tree may hold references to content objects (format 7,
+    /// [`Shard::allow_references`]).
+    refs: bool,
     /// Blocks of the log ring that hold records: the region's, less the
     /// mirrors in the second format.
     ring: u64,
@@ -991,6 +995,10 @@ pub struct ReadPlan {
     /// (byte offset on the device, offset in `out`, length) of each run.
     ios: Vec<(u64, usize, usize)>,
     crcs: Vec<(u64, u32)>,
+    /// Blocks in content objects (format 7): (first logical block,
+    /// reference), maximal. Their part of the buffer is left for the
+    /// caller.
+    refs: Vec<(u64, crate::Reference)>,
 }
 
 impl ReadPlan {
@@ -1007,9 +1015,31 @@ impl ReadPlan {
         std::mem::replace(&mut self.out, AlignedBuf::zeroed(0))
     }
 
+    /// The blocks of the read that are in content objects (dedup, format
+    /// 7), as (first logical block, reference): the caller reads them
+    /// there, into their part of the buffer, which the shard leaves.
+    pub fn references(&self) -> &[(u64, crate::Reference)] {
+        &self.refs
+    }
+
+    /// Takes [`ReadPlan::references`]: a caller that reads them itself
+    /// does so before [`ReadPlan::finish`], which otherwise refuses the
+    /// read, never answering a reference's blocks as zeros.
+    pub fn take_references(&mut self) -> Vec<(u64, crate::Reference)> {
+        std::mem::take(&mut self.refs)
+    }
+
+    fn untaken(&self) -> Result<(), EngineError> {
+        match self.refs.first() {
+            Some(&(lblock, _)) => Err(EngineError::Referenced { lblock }),
+            None => Ok(()),
+        }
+    }
+
     /// The data, once the device reads into `buf` are done, with every
     /// block read from the device checked against its CRC.
     pub fn finish(self, buf: AlignedBuf) -> Result<AlignedBuf, EngineError> {
+        self.untaken()?;
         for &(lb, crc) in &self.crcs {
             let at = ((lb - self.lb0) as usize) * BLOCK;
             if crc32c(&buf[at..at + BLOCK]) != crc {
@@ -1026,6 +1056,7 @@ impl ReadPlan {
     /// own check finds it. A hole's, or that of a block still in memory,
     /// is computed here.
     pub fn finish_crcs(self, buf: AlignedBuf) -> Result<(AlignedBuf, Vec<u32>), EngineError> {
+        self.untaken()?;
         let mut known: Vec<Option<u32>> = vec![None; buf.len() / BLOCK];
         for &(lb, crc) in &self.crcs {
             let i = (lb - self.lb0) as usize;
@@ -1287,6 +1318,7 @@ impl Shard {
             .ok_or_else(|| EngineError::Corrupt(format!("shard {shard}: no valid superblock")))?;
 
         let mut sh = Shard {
+            refs: false,
             dev,
             region,
             v2,
@@ -1677,6 +1709,19 @@ impl Shard {
         Ok(pages)
     }
 
+    /// Lets the shard take references to content objects ([`Op::Refer`]),
+    /// once its device has format 7 ([`crate::enable_references`]):
+    /// only into a tree of format 6's layout, which a device of format 7
+    /// has.
+    pub fn allow_references(&mut self) {
+        self.refs = self.has_child_crcs();
+    }
+
+    /// Whether the shard takes references (format 7).
+    pub fn has_references(&self) -> bool {
+        self.refs
+    }
+
     /// Whether the shard's block-map tree keeps its checksums in its
     /// leaves (format 5, D449).
     pub fn has_leaf_crcs(&self) -> bool {
@@ -2053,6 +2098,7 @@ impl Shard {
             .map(|op| match op {
                 Op::SetAttr(k, v) | Op::KvPut(k, v) => (k.len() + v.len()) as u64,
                 Op::Write { data, .. } => 8 * (data.len() as u64).div_ceil(BLOCK as u64),
+                Op::Refer { reference, .. } => 48 + 4 * reference.crcs.len() as u64,
                 Op::Take(src) => entries(src),
                 _ => 0,
             })
@@ -3185,6 +3231,21 @@ impl Shard {
                 Op::Absorb(src) | Op::Take(src) if *src == key => {
                     return Err(OpError::SelfAbsorb);
                 }
+                Op::Refer { off, reference } => {
+                    if !self.refs {
+                        return Err(OpError::NoReferences);
+                    }
+                    if off % BLOCK as u64 != 0 {
+                        return Err(OpError::Unaligned);
+                    }
+                    let end = (off / BLOCK as u64).saturating_add(reference.crcs.len() as u64);
+                    if !reference.is_valid() || end > crate::tree::mapleaf::MAX_BLOCK + 1 {
+                        return Err(OpError::BadReference);
+                    }
+                    // It frees blocks: let through on a full shard.
+                    mutates = true;
+                    takes_room |= held.is_none();
+                }
                 Op::Delete
                 | Op::Truncate(_)
                 | Op::KvDel(_)
@@ -3276,14 +3337,15 @@ impl Shard {
                                 Loc::Mapped { pblock, .. } => {
                                     !in_ranges(&self.round_fresh, *pblock)
                                 }
-                                Loc::Hole => false,
+                                // A reference is replaced by new blocks.
+                                Loc::Hole | Loc::Ref(_) => false,
                             });
                             if ok {
                                 deferred_pbs = locs
                                     .iter()
                                     .map(|l| match l {
                                         Loc::Mapped { pblock, .. } => *pblock,
-                                        Loc::Hole => unreachable!("checked above"),
+                                        _ => unreachable!("checked above"),
                                     })
                                     .collect();
                             }
@@ -3382,6 +3444,23 @@ impl Shard {
                         step(&mut self.index, fx, ROp::Take(src), &mut rops);
                     }
                 }
+                Op::Refer { off, reference } => {
+                    let lb = off / BLOCK as u64;
+                    let end = (lb + reference.crcs.len() as u64) * BLOCK as u64;
+                    step(
+                        &mut self.index,
+                        fx,
+                        ROp::Ref {
+                            lb,
+                            r: Box::new(reference),
+                        },
+                        &mut rops,
+                    );
+                    let size = self.index.objects.get(&key).map_or(0, |o| o.size);
+                    if end > size {
+                        step(&mut self.index, fx, ROp::SetSize(end), &mut rops);
+                    }
+                }
                 Op::Absorb(src) => {
                     let Some(s) = self.index.objects.get(&src) else {
                         continue;
@@ -3403,6 +3482,25 @@ impl Shard {
                                     mc.push(crc)
                                 }
                                 _ => moves.push((l, p, vec![crc])),
+                            }
+                        }
+                    }
+                    // Its references this object lacks, cut where it holds
+                    // blocks (format 7): they own no blocks, so the
+                    // source's drop frees nothing of theirs.
+                    let mut ref_moves: Vec<(u64, crate::Reference)> = Vec::new();
+                    for (lb, r) in s.blocks.references() {
+                        let mut from = None;
+                        for k in 0..=r.crcs.len() as u64 {
+                            let lack = k < r.crcs.len() as u64
+                                && !mine.is_some_and(|o| o.all_mapped(lb + k, 1));
+                            match (lack, from) {
+                                (true, None) => from = Some(k),
+                                (false, Some(f)) => {
+                                    ref_moves.push((lb + f, r.slice(f, k - f)));
+                                    from = None;
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -3432,6 +3530,14 @@ impl Shard {
                             &mut self.index,
                             fx,
                             ROp::Map { lb, pblock, crcs },
+                            &mut rops,
+                        );
+                    }
+                    for (lb, r) in ref_moves {
+                        step(
+                            &mut self.index,
+                            fx,
+                            ROp::Ref { lb, r: Box::new(r) },
                             &mut rops,
                         );
                     }
@@ -4433,6 +4539,21 @@ impl Shard {
         self.read_through(plan)
     }
 
+    /// [`Shard::read`], with the blocks in content objects (format 7)
+    /// left zero in the data and named beside it, for a caller that reads
+    /// them there.
+    pub fn read_referenced(
+        &self,
+        key: &ObjKey,
+        off: u64,
+        len: u64,
+    ) -> Result<(AlignedBuf, Vec<(u64, crate::Reference)>), EngineError> {
+        let mut plan = self.plan_object(key, off, len, false)?;
+        self.tree_error()?;
+        let refs = plan.take_references();
+        Ok((self.read_through(plan)?, refs))
+    }
+
     /// Plans a read of `[off, off + len)` of an object, for a caller that
     /// makes the device reads itself (on a reactor's ring) and then calls
     /// [`Shard::read_end`] and [`ReadPlan::finish`].
@@ -4479,12 +4600,7 @@ impl Shard {
         let o = self.index.objects.get(key).ok_or(EngineError::NotFound)?;
         let lb0 = off / BLOCK as u64;
         let locs = o.lookup_range(lb0, len / BLOCK as u64);
-        Ok(
-            self.plan_read(off, len, payload, |lb| match locs[(lb - lb0) as usize] {
-                Loc::Mapped { pblock, crc } => Some((pblock, crc)),
-                Loc::Hole => None,
-            }),
-        )
+        Ok(self.plan_read(off, len, payload, |lb| locs[(lb - lb0) as usize].clone()))
     }
 
     /// A read planned by [`Shard::read_begin`] or
@@ -4590,7 +4706,7 @@ impl Shard {
         off: u64,
         len: u64,
         payload: bool,
-        locate: impl Fn(u64) -> Option<(u64, u32)>,
+        locate: impl Fn(u64) -> Loc,
     ) -> ReadPlan {
         let mut out = match payload {
             true => AlignedBuf::payload(len as usize),
@@ -4602,9 +4718,28 @@ impl Shard {
         // to read from the device.
         let mut ranges: Vec<(u64, u64, u64)> = Vec::new();
         let mut crcs: Vec<(u64, u32)> = Vec::new();
+        let mut refs: Vec<(u64, crate::Reference)> = Vec::new();
         for i in 0..n {
             let lb = lb0 + i;
-            if let Some((pblock, crc)) = locate(lb) {
+            let (pblock, crc) = match locate(lb) {
+                Loc::Hole => continue,
+                Loc::Mapped { pblock, crc } => (pblock, crc),
+                Loc::Ref(r) => {
+                    match refs.last_mut() {
+                        Some((l, last))
+                            if *l + last.crcs.len() as u64 == lb
+                                && last.domain == r.domain
+                                && last.content == r.content
+                                && last.offset as usize + last.crcs.len() == r.offset as usize =>
+                        {
+                            last.crcs.extend(&r.crcs)
+                        }
+                        _ => refs.push((lb, *r)),
+                    }
+                    continue;
+                }
+            };
+            {
                 if let Some(d) = self.pending.get(&pblock).or(self.applying.get(&pblock)) {
                     let at = (i as usize) * BLOCK;
                     out[at..at + BLOCK].copy_from_slice(d);
@@ -4633,6 +4768,7 @@ impl Shard {
             lb0,
             ios,
             crcs,
+            refs,
         }
     }
 
@@ -4700,7 +4836,10 @@ impl Shard {
     fn digest_head(o: &Object) -> Fnv {
         let mut h = Fnv::new();
         h.u64(o.size.div_ceil(BLOCK as u64));
-        for (lb, _, crcs) in o.blocks.runs() {
+        // A block in a content object (format 7) counts as the block it
+        // reads as: copies compare without reading content, and a copy
+        // converted and one not yet agree.
+        for (lb, crcs) in o.blocks.held_crcs() {
             for (i, c) in crcs.iter().enumerate() {
                 if *c != zero_block_crc() {
                     h.u64(lb + i as u64).u64(u64::from(*c));
@@ -4984,11 +5123,13 @@ impl Shard {
             if let Op::Absorb(src) = op
                 && let Some(s) = self.index.objects.get(src)
             {
-                // A Forget and a Map per run, a CRC per block.
+                // A Forget and a Map per run, a CRC per block; a record
+                // per reference (format 7), whose CRCs block_count counts.
                 n += 64
                     + src.name.len()
                     + s.blocks.run_count() as usize * 48
-                    + 4 * s.block_count() as usize;
+                    + 4 * s.block_count() as usize
+                    + s.blocks.references().len() * 80;
             }
         }
         n
@@ -5151,10 +5292,10 @@ impl Shard {
             return Err(EngineError::NotFound);
         }
         Ok(self.plan_read(off, len, payload, |lb| {
-            objs.iter().find_map(|o| match o.lookup(lb) {
-                Loc::Mapped { pblock, crc } => Some((pblock, crc)),
-                Loc::Hole => None,
-            })
+            objs.iter()
+                .map(|o| o.lookup(lb))
+                .find(|l| *l != Loc::Hole)
+                .unwrap_or(Loc::Hole)
         }))
     }
 
@@ -5189,6 +5330,8 @@ pub fn estimate(list: &OpList) -> usize {
                 }
                 Op::SetAttr(k, v) | Op::KvPut(k, v) | Op::KvDelRange(k, v) => k.len() + v.len(),
                 Op::RmAttr(k) | Op::KvDel(k) => k.len(),
+                // Its record: the content id, the checksums, a size.
+                Op::Refer { reference, .. } => 80 + 4 * reference.crcs.len(),
                 _ => 16,
             };
     }
@@ -6482,7 +6625,7 @@ mod tests {
             (0..6)
                 .map(|lb| match o.lookup(lb) {
                     Loc::Mapped { crc, .. } => crc,
-                    Loc::Hole => crc32c(&[0u8; BLOCK]),
+                    _ => crc32c(&[0u8; BLOCK]),
                 })
                 .collect()
         };

@@ -441,6 +441,12 @@ is designed, not built; the measurements behind each choice are in
   as an extra check inside the drive (D418, G40).
 - **Zeros:** a range entry can mark its blocks as reading zeros, with
   no physical extent, so a write-zeroes never allocates (D357, #299).
+- **References** (format 7, dedup, 34-dedup.md §37.10.2): an entry
+  can name blocks of a content object instead of a physical extent:
+  its domain, content id, the first block's place in the 64 KiB unit,
+  and each block's CRC32C. It is a zeros entry with a flag bit in its
+  count; zeros entries count fewer than 2^29 blocks. Only devices with
+  format 7's flag hold them (I589).
 - **Commit and checkpoint** (D410). Commits go to the log as now
   (§7.3) and change pages only in memory. A checkpoint writes the dirty
   leaves, CRC pages and their ancestors to new places, then the new root

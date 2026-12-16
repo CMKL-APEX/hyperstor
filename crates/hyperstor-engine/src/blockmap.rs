@@ -19,6 +19,7 @@
 use crate::tree::TreeRef;
 use crate::tree::map::Loc as TreeLoc;
 use crate::tree::mapleaf::What as TreeWhat;
+pub use crate::tree::mapleaf::{Crcs, Reference, UNIT_BLOCKS};
 use std::collections::BTreeMap;
 
 /// A contiguous run of logical blocks mapped to contiguous physical blocks.
@@ -40,10 +41,16 @@ impl Run {
 }
 
 /// Where a logical block's data is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Loc {
     Hole,
-    Mapped { pblock: u64, crc: u32 },
+    Mapped {
+        pblock: u64,
+        crc: u32,
+    },
+    /// In a content object (dedup, format 7): the block's place in its
+    /// unit and its checksum. Only a tree holds these.
+    Ref(Box<Reference>),
 }
 
 /// Physical block number marking a hole in a dense map.
@@ -146,6 +153,7 @@ impl BlockMap {
                             pblock: physical,
                             crc,
                         }),
+                        TreeLoc::Ref(r) => Some(Loc::Ref(r)),
                         _ => None,
                     })
                 })
@@ -167,6 +175,7 @@ impl BlockMap {
                                 pblock: physical,
                                 crc,
                             },
+                            TreeLoc::Ref(r) => Loc::Ref(r),
                             _ => Loc::Hole,
                         })
                         .collect()
@@ -199,16 +208,17 @@ impl BlockMap {
         }
     }
 
-    /// Blocks mapped.
+    /// Blocks held: mapped, or in a content object (format 7), which
+    /// count as the object's own (logical usage, D497).
     pub fn block_count(&self) -> u64 {
         match self {
             BlockMap::Runs(m) => m.values().map(Run::len).sum(),
             BlockMap::Dense(v, _) => v.iter().filter(|s| unpack(**s, 0).is_some()).count() as u64,
-            BlockMap::Tree(t) => tree_runs(t, 0, END).iter().map(|r| r.2).sum(),
+            BlockMap::Tree(t) => tree_held(t).iter().map(|r| r.1).sum(),
         }
     }
 
-    /// The logical blocks mapped, as a bit set: bit `b % 64` of word
+    /// The logical blocks held (mapped, or in a content object), as a bit set: bit `b % 64` of word
     /// `b / 64` for block `b`, into `out` (cleared first, as long as the
     /// last block mapped needs). What the space walk lays over each other
     /// (20-tenants.md §24.4, D338).
@@ -246,7 +256,7 @@ impl BlockMap {
                 }
             }
             BlockMap::Tree(t) => {
-                for (lb, _, n) in tree_runs(t, 0, END) {
+                for (lb, n) in tree_held(t) {
                     let end = lb + n;
                     if out.len() < end.div_ceil(64) as usize {
                         out.resize(end.div_ceil(64) as usize, 0);
@@ -314,6 +324,64 @@ impl BlockMap {
             }
         }
         out
+    }
+
+    /// Every block held, by a mapping or a reference, as (first logical
+    /// block, CRCs) in logical order: what a digest covers, the same for
+    /// a block whichever way it is held. A tree's in one walk.
+    pub fn held_crcs(&self) -> Vec<(u64, Vec<u32>)> {
+        let BlockMap::Tree(t) = self else {
+            return self.runs().into_iter().map(|(lb, _, c)| (lb, c)).collect();
+        };
+        let items = t.cell().run(|m| m.items_in(t.number, 0, END));
+        let mut out = Vec::with_capacity(items.len());
+        for it in items {
+            match &it.what {
+                TreeWhat::Mapped { crcs: Some(c), .. } => out.push((it.block, c.to_vec())),
+                TreeWhat::Mapped { physical, .. } => {
+                    let (p, n) = (*physical, it.count);
+                    let mut got = Vec::new();
+                    t.cell().run(|m| m.table_crcs(p, n, &mut got));
+                    // An error leaves fewer: zeros, as `runs` gives.
+                    got.resize(n as usize, 0);
+                    out.push((it.block, got));
+                }
+                TreeWhat::Ref(r) => out.push((it.block, r.crcs.to_vec())),
+                TreeWhat::Zeros => {}
+            }
+        }
+        out
+    }
+
+    /// The object's references (dedup, format 7), as (first logical
+    /// block, reference), in logical order, maximal. Only a tree holds
+    /// any; [`BlockMap::runs`] has the blocks it maps.
+    pub fn references(&self) -> Vec<(u64, Reference)> {
+        let BlockMap::Tree(t) = self else {
+            return Vec::new();
+        };
+        t.cell()
+            .run(|m| m.items_in(t.number, 0, END))
+            .into_iter()
+            .filter_map(|it| match it.what {
+                TreeWhat::Ref(r) => Some((it.block, *r)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Makes `[lb, lb + r.crcs.len())` read from a content object. Returns
+    /// the physical extents it held. Only a tree takes one: other maps
+    /// refuse it, as a device without format 7 has none.
+    pub fn refer(&mut self, lb: u64, r: Reference) -> Result<Vec<(u64, u64)>, String> {
+        let BlockMap::Tree(t) = self else {
+            return Err("a reference in a block map outside a tree".into());
+        };
+        let n = r.crcs.len() as u64;
+        if lb.saturating_add(n) > END {
+            return Err(format!("a reference at block {lb}, past a tree's blocks"));
+        }
+        Ok(t.cell().run(|m| m.refer(t.number, lb, r)))
     }
 
     /// Calls `f(logical, physical, blocks)` for each mapping in logical
@@ -678,7 +746,7 @@ fn split_at(m: &mut BTreeMap<u64, Run>, lb: u64) {
 
 impl PartialEq for BlockMap {
     fn eq(&self, other: &Self) -> bool {
-        self.runs() == other.runs()
+        self.runs() == other.runs() && self.references() == other.references()
     }
 }
 
@@ -695,6 +763,19 @@ fn tree_runs(t: &TreeRef, lo: u64, hi: u64) -> Vec<(u64, u64, u64)> {
         .into_iter()
         .filter_map(|it| match it.what {
             TreeWhat::Mapped { physical, .. } => Some((it.block, physical, it.count)),
+            TreeWhat::Zeros | TreeWhat::Ref(_) => None,
+        })
+        .collect()
+}
+
+/// An object's blocks held in its tree, mapped or referenced: (logical,
+/// blocks).
+fn tree_held(t: &TreeRef) -> Vec<(u64, u64)> {
+    t.cell()
+        .run(|m| m.items_in(t.number, 0, END))
+        .into_iter()
+        .filter_map(|it| match it.what {
+            TreeWhat::Mapped { .. } | TreeWhat::Ref(_) => Some((it.block, it.count)),
             TreeWhat::Zeros => None,
         })
         .collect()

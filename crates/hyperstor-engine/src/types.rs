@@ -136,6 +136,15 @@ pub enum Op {
     /// nothing. Moves an object to its PG's new key when the PG splits
     /// (24-pools-and-devices.md §27.5). `src` must be another object.
     Take(ObjKey),
+    /// Makes the blocks from `off` read from a content object, as
+    /// `reference` says, instead of blocks of their own, which are freed:
+    /// a dedup conversion (34-dedup.md §37.10.3), put after an
+    /// [`Op::AssertRevision`] of the revision hashed. Only on a device of
+    /// format 7 ([`crate::enable_references`]).
+    Refer {
+        off: u64,
+        reference: crate::Reference,
+    },
 }
 
 /// An atomic list of operations on one object.
@@ -169,6 +178,10 @@ pub enum OpError {
     SelfAbsorb,
     #[error("a write's CRCs don't count its blocks")]
     Crcs,
+    #[error("the device holds no references to content (index format 7)")]
+    NoReferences,
+    #[error("a reference must name 1 to 16 blocks within its unit")]
+    BadReference,
 }
 
 /// Engine failures. After an I/O error during a commit, the shard refuses
@@ -205,6 +218,9 @@ pub enum EngineError {
     },
     #[error("device too small for the requested layout")]
     TooSmall,
+    /// A step that needs the device in a given index format first.
+    #[error("the device needs index format {0} first: hsctl device upgrade --index tree")]
+    NeedsFormat(u32),
     #[error("object not found")]
     NotFound,
     #[error("checksum mismatch in logical block {lblock}")]
@@ -221,6 +237,10 @@ pub enum EngineError {
     /// once [`crate::Shard::without_index_reads`]'s pages are read.
     #[error("an index page isn't cached")]
     IndexMiss,
+    /// A read met blocks in a content object (dedup, format 7) and its
+    /// caller didn't take them ([`crate::ReadPlan::take_references`]).
+    #[error("logical block {lblock} is in a content object, which this read doesn't follow")]
+    Referenced { lblock: u64 },
 }
 
 impl From<DecodeError> for EngineError {

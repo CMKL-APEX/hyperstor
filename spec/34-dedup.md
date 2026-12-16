@@ -342,20 +342,28 @@ marked with its decision; the rest is proposed here.
 #### 37.10.2 References in the index
 
 - A new block-map entry, the **reference run** (index format 7): first
-  block, count (1–16, inside one unit), the content id, the first
-  block's offset in the unit, and each block's CRC32C. About 104 bytes
-  for a whole unit, against a range entry's 80.
+  block, count (1–16, inside one unit), the domain (a 64-bit number),
+  the content id, the first block's offset in the unit, and each
+  block's CRC32C. 48 bytes and 4 a block: 112 for a whole unit, against
+  a range entry's 80. Adjacent parts of one unit merge into one entry.
+  Built (DD0, I589).
 - A reference run reads as the content object's blocks. It owns no
   physical blocks, so D415 holds for the blocks the engine owns: each
   has one owner, a version or a content object.
 - A device holding reference runs sets an incompatible feature flag
   (D157). A pool can turn dedup on only when all its devices are on
-  format 7.
+  format 7. Format 7 is format 6 with the flag: nothing is converted,
+  the flag is set before the first reference is written, and older
+  builds refuse the device from then on.
 - Recovery and scrub compare digests over the entries (D90): a
-  reference run's digest is over its content id, offset and CRCs, so
-  copies compare without reading the content. Deep scrub of the data
+  reference run's blocks digest as the blocks they read as, by their
+  CRCs, so copies compare without reading the content, and a copy
+  converted and one not yet converted agree. Deep scrub of the data
   object checks the reference run's CRCs against the content object's
   at the content's PG, in that PG's own deep scrub.
+- **No read answers a reference's blocks as zeros.** A read in the
+  engine that meets one names it beside the data; a caller that doesn't
+  take the references gets an error, not the zeros where they are.
 
 #### 37.10.3 The pass
 
@@ -510,7 +518,7 @@ those nothing refers to.
 
 | Stage | Built | Shown by |
 |---|---|---|
-| DD0 | Reference runs in the index (format 7); read replies carrying references, the client library reading content objects and caching references, the primary's path for older clients; an op that converts a unit (test-only caller) | Engine crash test with reference runs; reads through references across PGs, from a new client and an old one; a leased volume's write drops its cached references |
+| DD0 | Reference runs in the index (format 7, built: I589); read replies carrying references, the client library reading content objects and caching references, the primary's path for older clients; an op that converts a unit (test-only caller) | Engine crash test with reference runs; reads through references across PGs, from a new client and an old one; a leased volume's write drops its cached references |
 | DD1 | Content objects, `lookup`/`store`/`convert`, the pass with cold detection, behind a pool setting | Cluster test: two volumes' cold copies become one content object; a write in between aborts a conversion |
 | DD2 | The sweep, candidates' trim | Randomized test against a model: passes, writes, snapshots, deletes, splits, primary changes and sweeps; no reference ever dangles, unreferenced content goes within two sweeps |
 | DD3 | Accounting, `hsctl` and UI, metrics, docs, `undo` | End-to-end test; a measurement on the pilot against §37.7 |

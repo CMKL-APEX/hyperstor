@@ -11,7 +11,7 @@
 
 use super::cow::{Cow, PageAlloc};
 use super::inner::{self, Key};
-use super::mapleaf::{self, Found, Item, MAX_BLOCK, What};
+use super::mapleaf::{self, Found, Item, MAX_BLOCK, Reference, What};
 use super::page::{self, Kind, PAGE};
 use super::radix::Radix;
 use crate::{BlockDev, EngineError};
@@ -50,11 +50,17 @@ pub struct Root {
 }
 
 /// Where a logical block is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Loc {
     Hole,
     Zeros,
-    Mapped { physical: u64, crc: u32 },
+    Mapped {
+        physical: u64,
+        crc: u32,
+    },
+    /// One block of a reference (format 7): its place in the unit and its
+    /// checksum.
+    Ref(Box<Reference>),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -199,6 +205,7 @@ impl MapTree {
         Ok(match mapleaf::find(pg, h.count, object, block, leaf)? {
             Found::Hole => Loc::Hole,
             Found::Zeros => Loc::Zeros,
+            Found::Ref(r) => Loc::Ref(r),
             Found::Packed { physical, crc, .. } => Loc::Mapped { physical, crc },
             Found::Range {
                 physical,
@@ -260,7 +267,7 @@ impl MapTree {
                 self.patch_leaf(&path, leaf, &[(crc_at, &crc.to_le_bytes())])?;
                 Ok(Some(physical))
             }
-            Found::Zeros | Found::Hole => Ok(None),
+            Found::Zeros | Found::Hole | Found::Ref(_) => Ok(None),
         }
     }
 
@@ -408,6 +415,11 @@ impl MapTree {
             let slots = &mut out[at..at + it.count as usize];
             match &it.what {
                 What::Zeros => slots.fill(Loc::Zeros),
+                What::Ref(r) => {
+                    for (k, s) in slots.iter_mut().enumerate() {
+                        *s = Loc::Ref(Box::new(r.slice(k as u64, 1)));
+                    }
+                }
                 What::Mapped { physical, crcs: c } => {
                     let c: &[u32] = match c {
                         Some(c) => c,
@@ -478,6 +490,26 @@ impl MapTree {
         count: u64,
     ) -> Result<Vec<(u64, u64)>, EngineError> {
         self.edit(object, block, count, Some(What::Zeros))
+    }
+
+    /// Makes `[block, block + r.crcs.len())` of `object` read from a
+    /// content object (dedup, format 7), owning no physical blocks.
+    /// Returns the extents freed.
+    pub fn refer(
+        &mut self,
+        object: u64,
+        block: u64,
+        r: Reference,
+    ) -> Result<Vec<(u64, u64)>, EngineError> {
+        if !r.is_valid() {
+            return Err(EngineError::Corrupt(format!(
+                "a reference of {} blocks from block {} of its unit",
+                r.crcs.len(),
+                r.offset
+            )));
+        }
+        let n = r.crcs.len() as u64;
+        self.edit(object, block, n, Some(What::Ref(Box::new(r))))
     }
 
     /// Drops `[block, block + count)` of `object`. Returns the extents
@@ -1166,6 +1198,17 @@ mod tests {
     enum M {
         Mapped(u64, u32),
         Zero,
+        /// Content (one of a few, all of domain 9), place in the unit, CRC.
+        Ref(u8, u8, u32),
+    }
+
+    fn ref_loc(content: u8, offset: u8, crc: u32) -> Loc {
+        Loc::Ref(Box::new(Reference {
+            domain: 9,
+            content: [content; 32],
+            offset,
+            crcs: mapleaf::Crcs::One(crc),
+        }))
     }
 
     type Model = BTreeMap<(u64, u64), M>;
@@ -1188,6 +1231,7 @@ mod tests {
                 let m = match t.lookup(object, b).unwrap() {
                     Loc::Mapped { physical, crc } => M::Mapped(physical, crc),
                     Loc::Zeros => M::Zero,
+                    Loc::Ref(r) => M::Ref(r.content[0], r.offset, r.crcs[0]),
                     Loc::Hole => panic!("an item's block {b} reads as a hole"),
                 };
                 out.insert((object, b), m);
@@ -1369,10 +1413,10 @@ mod tests {
                 .range((o, lb)..(o, lb + n))
                 .filter_map(|(_, m)| match m {
                     M::Mapped(p, _) => Some(*p),
-                    M::Zero => None,
+                    _ => None,
                 })
                 .collect();
-            let freed = match r(10) {
+            let freed = match r(12) {
                 0..=5 => {
                     let crcs: Vec<u32> = (0..n).map(|_| r(1 << 32) as u32).collect();
                     let f = t.map(o, lb, next_phys, &crcs).unwrap();
@@ -1381,6 +1425,41 @@ mod tests {
                     }
                     next_phys += n;
                     f
+                }
+                10 | 11 => {
+                    // A reference over part of a unit, where it fits.
+                    let off = r(16);
+                    let n = n.min(16 - off);
+                    let dropped: BTreeSet<u64> = model
+                        .range((o, lb)..(o, lb + n))
+                        .filter_map(|(_, m)| match m {
+                            M::Mapped(p, _) => Some(*p),
+                            _ => None,
+                        })
+                        .collect();
+                    let content = r(3) as u8;
+                    let crcs: Vec<u32> = (0..n).map(|_| r(1 << 32) as u32).collect();
+                    let f = t
+                        .refer(
+                            o,
+                            lb,
+                            Reference {
+                                domain: 9,
+                                content: [content; 32],
+                                offset: off as u8,
+                                crcs: mapleaf::Crcs::from_slice(&crcs),
+                            },
+                        )
+                        .unwrap();
+                    for k in 0..n {
+                        model.insert(
+                            (o, lb + k),
+                            M::Ref(content, (off + k) as u8, crcs[k as usize]),
+                        );
+                    }
+                    let got: BTreeSet<u64> = f.iter().flat_map(|&(p, c)| p..p + c).collect();
+                    assert_eq!(got, dropped, "seed {seed} step {step}: a reference frees");
+                    continue;
                 }
                 6 | 7 => {
                     let f = t.zero(o, lb, n).unwrap();
@@ -1404,6 +1483,7 @@ mod tests {
                 let want = match model.get(&(o, b)) {
                     None => Loc::Hole,
                     Some(M::Zero) => Loc::Zeros,
+                    Some(M::Ref(c, off, crc)) => ref_loc(*c, *off, *crc),
                     Some(M::Mapped(p, c)) => Loc::Mapped {
                         physical: *p,
                         crc: *c,
@@ -1434,20 +1514,22 @@ mod tests {
                     .map(|b| match model.get(&(o, b)) {
                         None => Loc::Hole,
                         Some(M::Zero) => Loc::Zeros,
+                        Some(M::Ref(c, off, crc)) => ref_loc(*c, *off, *crc),
                         Some(M::Mapped(p, c)) => Loc::Mapped {
                             physical: *p,
                             crc: *c,
                         },
                     })
                     .collect();
-                let all = (lo..hi).all(|b| matches!(model.get(&(o, b)), Some(M::Mapped(..))));
+                let held = |m: Option<&M>| matches!(m, Some(M::Mapped(..) | M::Ref(..)));
+                let all = (lo..hi).all(|b| held(model.get(&(o, b))));
                 assert_eq!(
                     t.all_mapped(o, lo, hi).unwrap(),
                     all,
                     "seed {seed} step {step}: all_mapped ({o}, {lo}..{hi})"
                 );
                 let short = lo + 1 + r(4);
-                let all = (lo..short).all(|b| matches!(model.get(&(o, b)), Some(M::Mapped(..))));
+                let all = (lo..short).all(|b| held(model.get(&(o, b))));
                 assert_eq!(
                     t.all_mapped(o, lo, short).unwrap(),
                     all,
@@ -1482,7 +1564,7 @@ mod tests {
                         .values()
                         .filter_map(|m| match m {
                             M::Mapped(p, _) => Some(*p),
-                            M::Zero => None,
+                            _ => None,
                         })
                         .collect();
                     assert_eq!(bits, mapped, "seed {seed} step {step}: the bitmap");
