@@ -2005,10 +2005,13 @@ impl Client {
     ) -> Result<(), ClientError> {
         let send = async |ops: &[hyperstor_proto::WireOp]| {
             // Only a primary that decodes them is sent transactions' ops.
-            let version = if ops
-                .iter()
-                .any(|o| matches!(o, hyperstor_proto::WireOp::Refer { .. }))
-            {
+            let version = if ops.iter().any(|o| {
+                matches!(
+                    o,
+                    hyperstor_proto::WireOp::Refer { .. }
+                        | hyperstor_proto::WireOp::AssertRevision(_)
+                )
+            }) {
                 hyperstor_proto::REFS_VERSION
             } else if ops.iter().any(|o| o.is_transactional()) {
                 hyperstor_proto::TXN_VERSION

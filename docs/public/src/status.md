@@ -133,7 +133,7 @@ covered by tests that run on every change.
 | Discard and write-zeroes that drop blocks rather than write them, in hyperstor-vhost and hyperstor-ublk, decided per block by each chunk's primary | Done |
 | Blocks of zeros in volume writes dropped at the chunk's primary where nothing else holds them | Done |
 | Dedup DD0: reference runs in the index (format 7), clients read content objects and cache references | Done |
-| Dedup DD1: content objects, lookup/store/convert, the pass over cold data | Planned |
+| Dedup DD1: content objects, lookup/store/convert, the pass over cold data | In progress |
 | Dedup DD2: the sweep frees unreferenced content | Planned |
 | Dedup DD3: logical usage with savings apart, hsctl, metrics, undo | Planned |
 | Expand signalled to the guest (the config-change event) | Planned |

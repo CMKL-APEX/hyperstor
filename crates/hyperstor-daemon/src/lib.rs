@@ -24,6 +24,7 @@
 // request: its size costs nothing worth boxing it for.
 #![allow(clippy::result_large_err)]
 
+mod dedup;
 pub mod diag;
 pub mod drive;
 pub mod faults;
@@ -905,7 +906,7 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
                             sh.device_id,
                             began.elapsed().as_millis()
                         );
-                        if let Some(note) = legacy_index_note(st.format) {
+                        if let Some(note) = legacy_index_note(st.format.get()) {
                             eprintln!("hyperstord: device {}: {note}", sh.device_id);
                         }
                         let all_open = opened.0.clone().unwrap();
@@ -924,6 +925,7 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
                         spawn(st.clone().backfiller());
                         spawn(st.clone().strays(stray_grace));
                         spawn(st.clone().scrubbers(scrub_interval));
+                        spawn(st.clone().dedup_passes());
                         spawn(st.clone().asked_scrubs());
                         spawn(st.clone().checkpoint_scrub(scrub_interval));
                         if discard {
@@ -1018,9 +1020,12 @@ struct ShardState {
     read_timeouts: Cell<u32>,
     /// What the device is, reported with its space (D178).
     kind: Cell<hyperstor_meta::DeviceKind>,
-    /// The device's shard format, 1 or 2 (v0.0.8's, D274), reported with
-    /// its space.
-    format: u8,
+    /// The device's shard format, 1 to 7 (D274, D452; 7 once a pool with
+    /// dedup lets it hold references), reported with its space.
+    format: Cell<u8>,
+    /// Dedup's pass and the lookups this node answers (34-dedup.md
+    /// §37.10.3).
+    dedup: dedup::State,
     /// The test hook of `NodeConfig::commit_delays`.
     commit_delays: RefCell<Option<Arc<faults::CommitDelays>>>,
     /// The test hook of `NodeConfig::pings`.
@@ -1573,7 +1578,9 @@ fn decode_ops_as(version: u16, payload: &[u8]) -> Option<Vec<WireOp>> {
         WireOp::WriteCrcs { .. } => version >= hyperstor_proto::WRITE_CRCS_VERSION,
         WireOp::ZeroRange { .. } => version >= hyperstor_proto::ZERO_RANGE_VERSION,
         o if o.is_transactional() => version >= hyperstor_proto::TXN_VERSION,
-        WireOp::Refer { .. } => version >= hyperstor_proto::REFS_VERSION,
+        WireOp::Refer { .. } | WireOp::AssertRevision(_) => {
+            version >= hyperstor_proto::REFS_VERSION
+        }
         _ => true,
     };
     ops.iter().all(known).then_some(ops)
@@ -1740,6 +1747,7 @@ fn engine_op(key: &ObjKey, op: WireOp) -> Option<Op> {
         WireOp::AssertExists
         | WireOp::AssertAbsent
         | WireOp::AssertAttr { .. }
+        | WireOp::AssertRevision(_)
         | WireOp::AssertKv { .. }
         | WireOp::AssertKvEmpty { .. }
         | WireOp::AssertReadsBefore { .. }
@@ -2074,7 +2082,8 @@ impl ShardState {
             index_cache_cap: Cell::new(None),
             read_timeouts: Cell::new(0),
             kind: Cell::new(hyperstor_meta::DeviceKind::File),
-            format,
+            format: Cell::new(format),
+            dedup: dedup::State::default(),
             commit_delays: RefCell::new(None),
             ping_faults: RefCell::new(None),
             client,
@@ -3310,6 +3319,28 @@ impl ShardState {
                 reply(&err(Code::Denied, &self.map(), why), &[]);
                 continue;
             }
+            // Dedup's domain keys are the cluster's services' alone
+            // (34-dedup.md §37.10.1): a client that held one could test
+            // whether a guessed unit is stored.
+            if let Some((to, key, _)) = msg.object_access()
+                && to.pool == hyperstor_meta::META_POOL
+                && key.name.starts_with(b"dedup/key/")
+                && let Some(p) = peer.as_ref()
+                && !matches!(
+                    p.who.role,
+                    hyperstor_pki::Role::Node | hyperstor_pki::Role::Meta
+                )
+            {
+                reply(
+                    &err(
+                        Code::Denied,
+                        &self.map(),
+                        "dedup keys are the cluster's own",
+                    ),
+                    &[],
+                );
+                continue;
+            }
             // A read-only volume's chunks take no client's writes of data
             // (D420): dropping a snapshot's versions and flattening are the
             // map service's to refuse. Peers (instance 0) carry what a
@@ -3934,6 +3965,10 @@ impl ShardState {
                 }
                 Msg::Digests { .. } if self.no_digests.get() => {
                     reply(&err(Code::Invalid, &self.map(), "unsupported request"), &[])
+                }
+                Msg::DedupLookup { to, domain, ids } => {
+                    let m = self.dedup_answer(to, domain, ids).await;
+                    reply(&m, &[]);
                 }
                 Msg::Digests { to, deep } => {
                     // Answered from a task of its own: a deep read takes a
@@ -5868,6 +5903,14 @@ impl ShardState {
                 }
                 // Decided apart, by `reads_before`.
                 WireOp::AssertReadsBefore { .. } => {}
+                // Dedup's conversion, on the revision its pass hashed: a
+                // write since aborts it (34-dedup.md §37.10.3).
+                WireOp::AssertRevision(r) => {
+                    let now = sh.stat(key).map_or(0, |st| st.revision);
+                    if now != *r {
+                        return Err(format!("revision {now}, not {r} as asserted"));
+                    }
+                }
                 _ => {}
             }
         }
@@ -7082,7 +7125,7 @@ impl ShardState {
                     .client
                     .call_meta(&Msg::DeviceFormat {
                         device: self.me,
-                        format: self.format,
+                        format: self.format.get(),
                     })
                     .await;
                 let r = self

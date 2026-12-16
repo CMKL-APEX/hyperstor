@@ -822,7 +822,12 @@ tests = [
 [[milestone.item]]
 what = "Dedup DD1: content objects, lookup/store/convert, the pass over cold data"
 spec = ["34-dedup.md §37.10.3", "D495"]
-status = "planned"
+status = "partial"
+tests = [
+    "cluster::passes_make_two_volumes_cold_copies_one_content_object",
+    "hyperstor_daemon::dedup::tests::units_are_whole_mapped_and_not_zeros",
+    "hyperstor_map::tests::pools_with_dedup_travel_only_while_one_has_it",
+]
 
 [[milestone.item]]
 what = "Dedup DD2: the sweep frees unreferenced content"

@@ -200,6 +200,10 @@ pub struct PoolInfo {
     /// Whether the pool's reactors serve a client only what it has shown
     /// a sealed capability for (D371; 29-hsfs.md §32.6). Off: as before.
     pub capabilities: bool,
+    /// Dedup (34-dedup.md §37.10.7, D494): on with the seconds a head
+    /// chunk's revision must hold before the pass takes it (`cold-after`,
+    /// D503); None: off, as by default.
+    pub dedup: Option<u32>,
 }
 
 /// A pool's scrub settings (D224; 28-scrub.md §31.2). Every pool has
@@ -2423,7 +2427,11 @@ impl ClusterMap {
         // classes (13-protocol.md §13.2, D31), only while a network lists
         // another.
         // 29: hsfs metadata servers (D475), only while one heartbeats.
-        let format = if !self.fsmeta.is_empty() {
+        // 30: pools' dedup settings (34-dedup.md §37.10.7), only while a
+        // pool has dedup on.
+        let format = if self.pools.values().any(|p| p.dedup.is_some()) {
+            30
+        } else if !self.fsmeta.is_empty() {
             29
         } else if self
             .networks
@@ -2798,13 +2806,21 @@ impl ClusterMap {
                 e.str(id).str(&addr.to_string());
             }
         }
+        if format >= 30 {
+            for p in self.pools.values() {
+                match p.dedup {
+                    Some(cold) => e.bool(true).u32(cold),
+                    None => e.bool(false),
+                };
+            }
+        }
         e.into_vec()
     }
 
     pub fn decode(b: &[u8]) -> Result<Self, DecodeError> {
         let mut d = Dec::new(b);
         let v = d.u32()?;
-        if !(1..=29).contains(&v) {
+        if !(1..=30).contains(&v) {
             return Err(DecodeError::Invalid {
                 field: "map version",
                 value: v as u64,
@@ -2884,6 +2900,7 @@ impl ClusterMap {
                     cache_grace: CACHE_GRACE_SECS,
                     scrub: ScrubSettings::default(),
                     capabilities: false,
+                    dedup: None,
                 },
             );
         }
@@ -3209,6 +3226,11 @@ impl ClusterMap {
                 m.fsmeta.insert(id, addr);
             }
         }
+        if v >= 30 {
+            for p in m.pools.values_mut() {
+                p.dedup = if d.bool()? { Some(d.u32()?) } else { None };
+            }
+        }
         d.finish()?;
         Ok(m)
     }
@@ -3238,6 +3260,7 @@ pub fn replicated_pool(id: u32, name: &str, size: u8, pg_count: u32) -> PoolInfo
         cache_grace: CACHE_GRACE_SECS,
         scrub: ScrubSettings::default(),
         capabilities: false,
+        dedup: None,
     }
 }
 
@@ -3980,6 +4003,7 @@ mod tests {
             cache_grace: CACHE_GRACE_SECS,
             scrub: ScrubSettings::default(),
             capabilities: false,
+            dedup: None,
         });
         m.recompute();
         m
@@ -4943,6 +4967,7 @@ mod tests {
             cache_grace: CACHE_GRACE_SECS,
             scrub: ScrubSettings::default(),
             capabilities: false,
+            dedup: None,
         });
         m.recompute();
         let before = m.clone();
@@ -5113,6 +5138,25 @@ pool 1 v replicated size 2 min 1 pgs 8
         assert_eq!(ClusterMap::decode(&b).unwrap(), m);
         assert_eq!(m.volume_tenant(5, 9), 6);
         assert!(!m.host_may_attach("h1", m.volume_tenant(5, 9)));
+    }
+
+    /// Dedup's pool setting (34-dedup.md §37.10.7) travels in format 30,
+    /// and only while a pool has dedup on.
+    #[test]
+    fn pools_with_dedup_travel_only_while_one_has_it() {
+        let mut m = parse_cluster(FILE).unwrap();
+        let before = m.encode();
+        let format = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap());
+        assert!(format(&before) < 30);
+        let pool = *m.pools.keys().next().unwrap();
+        m.pools.get_mut(&pool).unwrap().dedup = Some(86_400);
+        let b = m.encode();
+        assert_eq!(format(&b), 30);
+        let back = ClusterMap::decode(&b).unwrap();
+        assert_eq!(back, m);
+        assert_eq!(back.pools[&pool].dedup, Some(86_400));
+        m.pools.get_mut(&pool).unwrap().dedup = None;
+        assert_eq!(m.encode(), before);
     }
 
     /// D371: a pool that requires capabilities travels in format 22, and
