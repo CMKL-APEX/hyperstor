@@ -7,8 +7,8 @@ design documents (see [README.md](README.md)).
 built (D491, I581). The measuring tool (`hsctl dedup-estimate`, §37.6,
 I580, I582, I584) is built; the pilot's numbers are in (§37.7, two
 runs on 2026-12-15 with the owner's go). D comes next, before E
-(D493); its design (§37.10) rests on D494–D497, settled, and is
-otherwise open for review. Scope is decided (D492): a tenant, or
+(D493); its design (§37.10) rests on D494–D497 and D503–D506,
+settled, and is otherwise open for review. Scope is decided (D492): a tenant, or
 wider by an explicit grant.**
 It looks at where duplicate data comes from on a hyperstor cluster,
 what already avoids storing it twice, four ways to go further, what each
@@ -316,7 +316,7 @@ guest's own tools would remove.
 
 ### 37.10 Design of D: a content pool, swept
 
-Proposed, for the owner's review, on D492–D497. What is settled is
+Proposed, for the owner's review, on D492–D497 and D503–D506. What is settled is
 marked with its decision; the rest is proposed here.
 
 #### 37.10.1 Names and domains
@@ -365,7 +365,8 @@ own budget.
 
 1. **Cold data only** (D495). A snapshot version is cold. A head
    version is cold when its revision hasn't changed for `cold-after`
-   (default 24 h): the pass keeps each chunk's revision and when it
+   (default 24 h, settable per pool, D503): the pass keeps each
+   chunk's revision and when it
    first saw it in the PG's key–value table (about 40 bytes a 4 MiB
    chunk, 10 KiB a GiB). S3 objects and `hsfs` files written once are
    cold once their revision has held that long.
@@ -393,13 +394,37 @@ those not refreshed in two passes.
 
 #### 37.10.4 Reads, writes and the engine's other paths
 
-- **Reads:** the primary reads its index as now. For a reference run it
-  reads those blocks of the content object from that PG, as a client
-  would (any copy the read policy allows), checks them against the
-  CRCs in the run and returns them. One extra hop, about +50–90 µs at
-  QD1, only for deduplicated (cold) units. Telling the client to read
-  the content object directly is a later option; it changes the
-  protocol.
+- **Reads go to the content object from the client** (D505). The
+  primary reads its index as now; for blocks in a reference run it
+  answers with the reference (content id, offset, count, CRCs) instead
+  of data, in the same reply as the plain blocks around it. The client
+  reads those blocks from the content object's PG itself (any copy the
+  read policy allows), checks them against the reference's CRCs, and
+  fills them in. A first read takes one more round trip than a plain
+  one, about +50–90 µs at QD1, only for deduplicated (cold) units.
+  - **References cached at the client.** The client library keeps
+    references it was given, by object and unit, in a bounded cache, so
+    a repeated read of a deduplicated unit goes to the content object
+    at once, with no extra round trip. Kept only where nobody else can
+    change them: a volume the client holds the lease of (its own writes
+    drop the entries they cover), snapshots and a clone's parents (never
+    written), and S3 objects (never rewritten). `hsfs` files, which
+    other hosts write, are not cached.
+  - **A stale reference is harmless.** Content objects never change,
+    so a cached reference reads exactly the bytes it was given for. If
+    the sweep freed that content (only possible once the volume holds
+    no such reference, which for a leased volume its own write caused),
+    the read finds no object and asks the primary again.
+  - **Who may read content.** A content id is a 256-bit keyed hash,
+    which nobody guesses; a storage node serves a `cas` read to a
+    client allowed on the pool (realm bindings, D375), as it serves a
+    volume read. Knowing the id is what grants the unit, as holding its
+    reference does.
+  - **One implementation.** ublk, `hyperstor-vhost`, the S3 gateway and
+    `hsfs` read through the client library, which does this once.
+  - **Older clients.** A client that doesn't offer the feature in
+    `Hello` (13-protocol.md §13.1) gets the data: its primary reads the
+    content object for it, as a compatibility path only.
 - **Writes** over a head's reference run split it: the written blocks
   get physical blocks, the rest stays a reference with its offset.
   Nothing is sent to the content's PG (D494).
@@ -444,7 +469,7 @@ those nothing refers to.
    scans again.
 4. **Free:** content PGs delete content objects marked neither `s` nor
    `s − 1`: two sweeps must miss an object before it goes, against a
-   bug in either. Candidates not refreshed in two passes go too.
+   bug in either (D504). Candidates not refreshed in two passes go too.
 
 - **Cost:** index reads only, about 16 million reference runs per TiB
   deduplicated, plus one small marking write per content object.
@@ -476,24 +501,32 @@ those nothing refers to.
 |---|---|
 | Saves | About 31% of a VM pool's non-zero data on the pilot's numbers (§37.7, TENANT at 64K), less for hot data the pass leaves |
 | Write path | Unchanged |
-| Reads | +1 hop for deduplicated units, all cold |
+| Reads | +1 round trip on a first read of a deduplicated unit, all cold; none once its reference is cached |
 | Background | Pass: about 5% of a core per 100 MiB/s; sweep: index reads |
 | On devices | Reference runs (~104 B per unit), candidates (~80 B per unique cold unit), content objects' metadata |
-| Format | Index format 7; `cas` namespace; storage protocol messages `lookup`, `store`, `convert`, `mark` |
+| Format | Index format 7; `cas` namespace; storage protocol messages `lookup`, `store`, `convert`, `mark`; references in read replies, a `Hello` feature |
 
 #### 37.10.9 Stages
 
 | Stage | Built | Shown by |
 |---|---|---|
-| DD0 | Reference runs in the index (format 7), reads through them at the primary, an op that converts a unit (test-only caller) | Engine crash test with reference runs; reads through references across PGs |
+| DD0 | Reference runs in the index (format 7); read replies carrying references, the client library reading content objects and caching references, the primary's path for older clients; an op that converts a unit (test-only caller) | Engine crash test with reference runs; reads through references across PGs, from a new client and an old one; a leased volume's write drops its cached references |
 | DD1 | Content objects, `lookup`/`store`/`convert`, the pass with cold detection, behind a pool setting | Cluster test: two volumes' cold copies become one content object; a write in between aborts a conversion |
 | DD2 | The sweep, candidates' trim | Randomized test against a model: passes, writes, snapshots, deletes, splits, primary changes and sweeps; no reference ever dangles, unreferenced content goes within two sweeps |
 | DD3 | Accounting, `hsctl` and UI, metrics, docs, `undo` | End-to-end test; a measurement on the pilot against §37.7 |
 
-#### 37.10.10 Open, for the owner's review
+#### 37.10.10 Answered
 
-- `cold-after`'s default (24 h) and whether a pool may set it.
-- Two sweeps before a free, rather than one.
-- Reads through the primary first; redirect to the client later.
-- Replicated pools first; EC pools (09-replication.md §8.6) later,
-  with content objects in the same EC profile.
+Settled with the owner on 2026-12-16:
+- `cold-after`: 24 h by default, settable per pool (D503).
+- Two sweeps must miss a content object before it is freed (D504).
+- Reads of deduplicated units go from the client to the content
+  object, with references cached at the client (D505); this design
+  had proposed reads through the primary first.
+- Replicated pools first; erasure-coded pools later, with content
+  objects in the pool's own EC profile, once the replicated design has
+  run on the pilot (D506).
+
+What remains open for review is what §37.10 proposes beyond D492–D506:
+keyed content ids, the pass's `lookup`/`store`/`convert` protocol,
+format 7's reference run, and `cas` reads granted by the id.

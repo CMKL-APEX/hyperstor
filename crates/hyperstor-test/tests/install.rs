@@ -249,6 +249,70 @@ fn bad_flags_are_refused() {
     assert!(!root.join("etc").exists());
 }
 
+/// `--force` outside a role change is refused with its reason, not just
+/// the usage line, and nothing is written; a first install of two
+/// members goes ahead without it, saying what two members survive.
+#[test]
+fn a_stray_force_is_explained_and_two_members_are_allowed() {
+    let _one = one_at_a_time();
+    let s = Scratch::new("force-msg");
+    let base = free_ports(6);
+    let file = s.path("cluster.txt");
+    std::fs::write(
+        &file,
+        format!(
+            "cluster 9\nnode 0 rack 0 127.0.0.1:{}\n\
+             pool 1 vol replicated size 2 min 1 pgs 16 domain host\n",
+            base + 5
+        ),
+    )
+    .unwrap();
+    let members = format!(
+        "1=127.0.0.1:{}/127.0.0.1:{},2=127.0.0.1:{}/127.0.0.1:{}",
+        base + 1,
+        base + 2,
+        base + 3,
+        base + 4
+    );
+    let root = s.path("root");
+    link_binaries(&root);
+    let data = s.path("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let api_port = base.to_string();
+    let args = [
+        "--cluster",
+        file.to_str().unwrap(),
+        "--role",
+        "meta",
+        "--members",
+        members.as_str(),
+        "--member-id",
+        "1",
+        "--api-port",
+        api_port.as_str(),
+        "--data-dir",
+        data.to_str().unwrap(),
+    ];
+    let mut forced = args.to_vec();
+    forced.push("--force");
+    let r = install_cmd(&root, "install", &forced).expect(1);
+    assert!(
+        r.has("--force applies only to a role change") && !r.has("usage:"),
+        "{}",
+        r.out
+    );
+    assert!(!root.join("etc").exists(), "nothing written");
+    let r = install(&root, &args);
+    assert!(
+        r.has("2 members survive no more failures than 1"),
+        "{}",
+        r.out
+    );
+    // Installed: a run again says nothing of it.
+    let r = install(&root, &args);
+    assert!(!r.has("members survive"), "{}", r.out);
+}
+
 /// An installer beside an incomplete set of binaries refuses before
 /// writing any: a host is never left with some binaries new and its
 /// services still running the old ones (I293).

@@ -2297,4 +2297,8 @@ FUSE over io_uring, with the `fuse` module's `enable_uring` off.
 | 435 | (2026-12-15) Deadlock detection for `fcntl` locks (`EDEADLK`): none for now, as NFS (recommended); detect, with a wait-for record per blocked lock | None for now | D500 |
 | 436 | (2026-12-15) What a lock costs: a metadata call each (recommended), measured before anything else; locks kept at the client and given back when another asks | A call each | D501 |
 | 437 | (2026-12-15) G79 found a guest process waiting for a lock can't be interrupted or killed (virtio-fs drops `INTERRUPT`): keep waiting locks and document it (recommended); refuse waiting locks in VMs, as virtiofsd does | Keep waiting locks | D502 |
+| 438 | (2026-12-16) How long a head chunk goes unwritten before dedup takes it: 24 h settable per pool (recommended), 24 h fixed, 7 days, or 1 h | 24 h, per pool | D503 |
+| 439 | (2026-12-16) How many sweeps must miss a content object before it is freed: two (recommended), one, or two then one | Two | D504 |
+| 440 | (2026-12-16) How reads reach a deduplicated unit: through the primary first, redirect later (recommended); the client reads the content object, caching references; or the primary only | Client redirect | D505 |
+| 441 | (2026-12-16) When dedup supports erasure-coded pools: replicated first (recommended), replicated only, or both from the start | Replicated first | D506 |
 | 442 | (2026-12-15) Which fallocate(2) modes hsfs mounts answer, a punched hole fenced per D483 in each: punch, zero range and plain fallocate that only grows the size, keeping no space (recommended); punch and zero only, plain fallocate refused; punch only | Punch, zero, grow | D507 |

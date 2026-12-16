@@ -807,8 +807,8 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "Dedup DD0: reference runs in the index (format 7), reads through them"
-spec = ["34-dedup.md §37.10.2", "D494"]
+what = "Dedup DD0: reference runs in the index (format 7), clients read content objects and cache references"
+spec = ["34-dedup.md §37.10.2", "34-dedup.md §37.10.4", "D494", "D505"]
 status = "planned"
 
 [[milestone.item]]

@@ -903,7 +903,13 @@ fn main() {
                 }
                 demote_host(&root, real, &mut s, force_role, given.get("join").cloned());
             } else if force_role {
-                usage();
+                // Only a role change has a limit `--force` lifts: a first
+                // install with any member count needs none. Said, not just
+                // the usage line, and refused rather than ignored, since a
+                // stray `--force` may have meant `--force-format`.
+                fail(
+                    "--force applies only to a role change: a storage host made a member (--role both) or a member made storage only (--role storage); this run changes no role. A first install needs none, whatever the member count",
+                );
             }
             if !s.join.is_empty() {
                 // SAFETY: geteuid has no preconditions.
@@ -1024,6 +1030,21 @@ fn worst(found: &[Finding]) -> Level {
 }
 
 /// Runs every check, printing one line each; returns whether one failed.
+/// This host's storage nodes and the device files they make, as the
+/// checks count them: `--all-in-one` runs `nodes` nodes of one file each;
+/// a storage host (`--role storage` or `both`) one node with a file per
+/// reactor; any other role none. `nodes` is saved on every host, but
+/// only an all-in-one install uses it.
+fn local_storage(s: &Settings) -> (u32, u32) {
+    if s.all_in_one {
+        (s.nodes, s.nodes)
+    } else if s.role == "storage" || s.role == "both" {
+        (1, s.reactors.max(1))
+    } else {
+        (0, 0)
+    }
+}
+
 fn check(root: &Path, s: &Settings) -> bool {
     let found = checks(root, s);
     for f in &found {
@@ -1131,16 +1152,14 @@ fn checks(root: &Path, s: &Settings) -> Vec<Finding> {
     // CPUs: a reactor per storage node, plus the map service.
     // SAFETY: sysconf has no preconditions.
     let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as u32;
-    if cpus > s.nodes {
+    let (nodes, files) = local_storage(s);
+    if cpus > files {
         note(Level::Ok, "cpus", format!("{cpus} online"));
     } else {
         note(
             Level::Warn,
             "cpus",
-            format!(
-                "{cpus} online for {} storage nodes: reactors will share cores",
-                s.nodes
-            ),
+            format!("{cpus} online for {files} reactors: they will share cores"),
         );
     }
 
@@ -1182,7 +1201,7 @@ fn checks(root: &Path, s: &Settings) -> Vec<Finding> {
     }
 
     // Space for the device files, which are sparse but fill up.
-    let need = u64::from(s.nodes) * s.size_gib;
+    let need = u64::from(files) * s.size_gib;
     let mut dir = Path::new(&s.data_dir);
     while !dir.exists() {
         dir = dir.parent().unwrap_or(Path::new("/"));
@@ -1200,14 +1219,14 @@ fn checks(root: &Path, s: &Settings) -> Vec<Finding> {
     // Ports: in use is fine when it's our own running service.
     let busy: Vec<String> = [s.api_port, s.map_port]
         .into_iter()
-        .chain((0..s.nodes).map(|n| s.node_port + n as u16))
-        .chain((0..s.nodes).map(|n| s.admin_port + n as u16))
+        .chain((0..files).map(|n| s.node_port + n as u16))
+        .chain((0..nodes).map(|n| s.admin_port + n as u16))
         .filter(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_err())
         .map(|p| p.to_string())
         // Storage nodes answer pings over UDP at their TCP port's number
         // (D185).
         .chain(
-            (0..s.nodes)
+            (0..files)
                 .map(|n| s.node_port + n as u16)
                 .filter(|p| std::net::UdpSocket::bind(("127.0.0.1", *p)).is_err())
                 .map(|p| format!("{p}/udp")),
@@ -5036,6 +5055,25 @@ fn install(
 ) {
     let mut own = s.clone();
     let s = &mut own;
+    // A first install takes any member count; an even one is said, as a
+    // role change says it, but not refused.
+    let first = s.join.is_empty()
+        && cluster_file.is_some()
+        && !root.join("etc/hyperstor/cluster.txt").exists();
+    if first && (s.role == "meta" || s.role == "both") {
+        let n = parse_members(&s.members).map_or(0, |m| m.len());
+        if n > 0 && n.is_multiple_of(2) {
+            eprintln!(
+                "hyperstor-install: {n} members survive no more failures than {}, and commit slower{}",
+                n - 1,
+                if n == 2 {
+                    ": two survive no failure, three survive one"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
     let mut p = plan(root, s, cluster_file);
     follow_members(root, s, &mut p);
     // SAFETY: geteuid has no preconditions.
@@ -6821,6 +6859,29 @@ fn uninstall(root: &Path, real: bool, s: &Settings) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The host checks count this host's own files: `nodes` (3 by
+    /// default, saved on every host) only for an all-in-one install. A
+    /// storage host of 1 reactor at 1 TiB needs 1 TiB, not 3 (the
+    /// pilot's spark hosts warned of 3072 GiB needed).
+    #[test]
+    fn checks_count_this_hosts_own_device_files() {
+        let mut s = Settings::defaults();
+        assert_eq!(s.nodes, 3);
+        s.all_in_one = true;
+        assert_eq!(local_storage(&s), (3, 3));
+        s.all_in_one = false;
+        for (role, reactors, want) in [
+            ("both", 1, (1, 1)),
+            ("storage", 4, (1, 4)),
+            ("meta", 2, (0, 0)),
+            ("vhost", 1, (0, 0)),
+        ] {
+            s.role = role.into();
+            s.reactors = reactors;
+            assert_eq!(local_storage(&s), want, "{role}");
+        }
+    }
 
     /// #528: an `AddDevice` the map service couldn't confirm yet is asked
     /// again, and the answer to that, the device already there, is taken.
