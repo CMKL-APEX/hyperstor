@@ -999,6 +999,8 @@ pub struct ReadPlan {
     /// reference), maximal. Their part of the buffer is left for the
     /// caller.
     refs: Vec<(u64, crate::Reference)>,
+    /// The pool of the object read: where its content objects are.
+    pool: u32,
 }
 
 impl ReadPlan {
@@ -1027,6 +1029,17 @@ impl ReadPlan {
     /// read, never answering a reference's blocks as zeros.
     pub fn take_references(&mut self) -> Vec<(u64, crate::Reference)> {
         std::mem::take(&mut self.refs)
+    }
+
+    /// The pool of the object read, whose content objects its references
+    /// name (34-dedup.md §37.10.1).
+    pub fn pool(&self) -> u32 {
+        self.pool
+    }
+
+    /// The first logical block of the read.
+    pub fn first_block(&self) -> u64 {
+        self.lb0
     }
 
     fn untaken(&self) -> Result<(), EngineError> {
@@ -4600,7 +4613,9 @@ impl Shard {
         let o = self.index.objects.get(key).ok_or(EngineError::NotFound)?;
         let lb0 = off / BLOCK as u64;
         let locs = o.lookup_range(lb0, len / BLOCK as u64);
-        Ok(self.plan_read(off, len, payload, |lb| locs[(lb - lb0) as usize].clone()))
+        let mut plan = self.plan_read(off, len, payload, |lb| locs[(lb - lb0) as usize].clone());
+        plan.pool = key.pool;
+        Ok(plan)
     }
 
     /// A read planned by [`Shard::read_begin`] or
@@ -4769,6 +4784,7 @@ impl Shard {
             ios,
             crcs,
             refs,
+            pool: 0,
         }
     }
 
@@ -5291,12 +5307,14 @@ impl Shard {
         if objs.is_empty() {
             return Err(EngineError::NotFound);
         }
-        Ok(self.plan_read(off, len, payload, |lb| {
+        let mut plan = self.plan_read(off, len, payload, |lb| {
             objs.iter()
                 .map(|o| o.lookup(lb))
                 .find(|l| *l != Loc::Hole)
                 .unwrap_or(Loc::Hole)
-        }))
+        });
+        plan.pool = layers[0].pool;
+        Ok(plan)
     }
 
     /// For each block of `[off, off + len)`, the index in `layers` of the

@@ -38,8 +38,14 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// and the map's format 29 that lists them. 17: file data versions at
 /// primaries ([`Msg::FsWrite`], [`Msg::FsFence`], [`Code::Truncated`];
 /// D483). 18: a fence over a range, [`Msg::FsFence`]'s `end` (a punched
-/// hole, D483).
-pub const VERSION: u16 = 18;
+/// hole, D483). 19: dedup's references ([`Msg::ReadRefsOk`] answering a
+/// read, [`WireOp::Refer`] in operation lists; 34-dedup.md §37.10.4,
+/// D505).
+pub const VERSION: u16 = 19;
+/// The first version a primary answers with [`Msg::ReadRefsOk`], whose
+/// clients read content objects themselves, and that takes
+/// [`WireOp::Refer`] (D505).
+pub const REFS_VERSION: u16 = 19;
 /// The first version whose primaries take a [`Msg::FsFence`] with an
 /// `end`: a fence over a range, not to the file's end (D483).
 pub const FS_PUNCH_VERSION: u16 = 18;
@@ -948,6 +954,17 @@ pub enum Msg {
         crcs: Vec<u32>,
         sources: Vec<(u32, u64)>,
     },
+    /// The answer to a [`Msg::Read`] or [`Msg::ReadAt`] of a client of
+    /// [`REFS_VERSION`] or later whose blocks include some in content
+    /// objects (dedup, D505): as [`Msg::ReadOk`] or [`Msg::ReadAtOk`]
+    /// (`sources` empty for a `Read`), with those blocks' data left out
+    /// (zeros in the payload, their CRCs the references'), and the
+    /// references, which the client reads from the content objects.
+    ReadRefsOk {
+        crcs: Vec<u32>,
+        sources: Vec<(u32, u64)>,
+        refs: Vec<WireRef>,
+    },
     /// Client to primary: the versions of the object `key` names.
     Versions {
         to: Target,
@@ -1139,7 +1156,64 @@ mod kind {
     pub const FS_REPLY: u16 = 117;
     pub const FS_WRITE: u16 = 118;
     pub const FS_FENCE: u16 = 119;
+    pub const READ_REFS_OK: u16 = 120;
 }
+
+/// Blocks of a read in a content object (dedup, 34-dedup.md §37.10.4):
+/// from block `at` of the read, the content object's blocks from
+/// `offset` of its unit, one per CRC. The object is `cas_name(domain,
+/// content)` in namespace 8, in the pool read.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WireRef {
+    pub at: u32,
+    pub domain: u64,
+    pub content: [u8; 32],
+    pub offset: u8,
+    pub crcs: Vec<u32>,
+}
+
+impl WireRef {
+    fn enc(&self, e: &mut Enc) {
+        e.u32(self.at)
+            .u64(self.domain)
+            .raw(&self.content)
+            .u8(self.offset)
+            .seq(&self.crcs, |e, c| {
+                e.u32(*c);
+            });
+    }
+
+    fn dec(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
+        let at = d.u32()?;
+        let domain = d.u64()?;
+        let content: [u8; 32] = d.raw(32)?.try_into().expect("32 bytes");
+        let offset = d.u8()?;
+        let crcs = d.seq(4, |d| d.u32())?;
+        if crcs.is_empty() || offset as usize + crcs.len() > 16 {
+            return Err(DecodeError::Invalid {
+                field: "reference blocks",
+                value: crcs.len() as u64,
+            });
+        }
+        Ok(WireRef {
+            at,
+            domain,
+            content,
+            offset,
+            crcs,
+        })
+    }
+
+    /// The content object's name: domain (u64, little-endian), content id.
+    pub fn name(&self) -> Vec<u8> {
+        let mut n = self.domain.to_le_bytes().to_vec();
+        n.extend_from_slice(&self.content);
+        n
+    }
+}
+
+/// The namespace of dedup content objects (`hyperstor_engine::Namespace::Cas`).
+pub const NS_CAS: u8 = 8;
 
 /// Who may send a message once connections authenticate (D377;
 /// 30-data-path-tls.md §33.5).
@@ -1234,6 +1308,7 @@ impl Msg {
             | Msg::FetchOk { .. }
             | Msg::FetchPartOk { .. }
             | Msg::ReadAtOk { .. }
+            | Msg::ReadRefsOk { .. }
             | Msg::VersionsOk { .. }
             | Msg::WatchOk { .. }
             | Msg::Error { .. } => Sender::Any,
@@ -1503,6 +1578,7 @@ impl Msg {
             Msg::Quiesce { .. } => QUIESCE,
             Msg::Release { .. } => RELEASE,
             Msg::ReadAtOk { .. } => READ_AT_OK,
+            Msg::ReadRefsOk { .. } => READ_REFS_OK,
             Msg::Sources { .. } => SOURCES,
             Msg::Error { .. } => ERROR,
         }
@@ -1545,6 +1621,7 @@ impl Msg {
                 | Msg::FetchPartOk { .. }
                 | Msg::VersionsOk { .. }
                 | Msg::ReadAtOk { .. }
+                | Msg::ReadRefsOk { .. }
                 | Msg::WatchOk { .. }
                 | Msg::Error { .. }
         )
@@ -2047,6 +2124,17 @@ impl Msg {
                     e.u32(*b).u64(*ep);
                 });
             }
+            Msg::ReadRefsOk {
+                crcs: c,
+                sources,
+                refs,
+            } => {
+                crcs(e, c);
+                e.seq(sources, |e, (b, ep)| {
+                    e.u32(*b).u64(*ep);
+                });
+                e.seq(refs, |e, r| r.enc(e));
+            }
             Msg::VersionsOk { versions } => {
                 e.seq(versions, |e, v| {
                     e.u64(*v);
@@ -2490,6 +2578,11 @@ impl Msg {
                 crcs: crcs(&mut d)?,
                 sources: d.seq(12, |d| Ok((d.u32()?, d.u64()?)))?,
             },
+            READ_REFS_OK => Msg::ReadRefsOk {
+                crcs: crcs(&mut d)?,
+                sources: d.seq(12, |d| Ok((d.u32()?, d.u64()?)))?,
+                refs: d.seq(49, WireRef::dec)?,
+            },
             VERSIONS_OK => Msg::VersionsOk {
                 versions: d.seq(8, |d| d.u64())?,
             },
@@ -2778,6 +2871,17 @@ pub enum WireOp {
     /// the primary, never sent to replicas; a primary from before
     /// [`TXN_VERSION`] served no such reads, so it is left out for one.
     ForgetReads,
+    /// Makes the blocks from `off` read from a content object instead of
+    /// blocks of their own (dedup's conversion, 34-dedup.md §37.10.3):
+    /// the unit's blocks from `offset`, one per CRC. Only a primary of
+    /// [`REFS_VERSION`] or later decodes it, on a device of format 7.
+    Refer {
+        off: u64,
+        domain: u64,
+        content: [u8; 32],
+        offset: u8,
+        crcs: Vec<u32>,
+    },
 }
 
 impl WireOp {
@@ -2886,6 +2990,22 @@ pub fn encode_ops(ops: &[WireOp]) -> Vec<u8> {
             WireOp::ForgetReads => {
                 e.u8(20);
             }
+            WireOp::Refer {
+                off,
+                domain,
+                content,
+                offset,
+                crcs,
+            } => {
+                e.u8(21)
+                    .u64(*off)
+                    .u64(*domain)
+                    .raw(content)
+                    .u8(*offset)
+                    .seq(crcs, |e, c| {
+                        e.u32(*c);
+                    });
+            }
         }
     }
     e.into_vec()
@@ -2955,6 +3075,13 @@ pub fn decode_ops(b: &[u8]) -> Result<Vec<WireOp>, DecodeError> {
                 token: d.u64()?,
             },
             20 => WireOp::ForgetReads,
+            21 => WireOp::Refer {
+                off: d.u64()?,
+                domain: d.u64()?,
+                content: d.raw(32)?.try_into().expect("32 bytes"),
+                offset: d.u8()?,
+                crcs: d.seq(4, |d| d.u32())?,
+            },
             k => {
                 return Err(DecodeError::Invalid {
                     field: "operation",
@@ -3756,6 +3883,17 @@ mod tests {
                 crcs: vec![1, 2],
                 sources: vec![(0, 3), (u32::MAX, 0)],
             },
+            Msg::ReadRefsOk {
+                crcs: vec![1, 2, 3],
+                sources: vec![],
+                refs: vec![WireRef {
+                    at: 1,
+                    domain: 9,
+                    content: [4; 32],
+                    offset: 14,
+                    crcs: vec![2, 3],
+                }],
+            },
             Msg::DropVersions {
                 to,
                 key: WireKey {
@@ -3900,6 +4038,13 @@ mod tests {
                 token: u64::MAX,
             },
             WireOp::ForgetReads,
+            WireOp::Refer {
+                off: 65536,
+                domain: 7,
+                content: [1; 32],
+                offset: 0,
+                crcs: vec![5; 16],
+            },
             WireOp::WriteCrcs {
                 off: 8192,
                 data: vec![2; 8192],

@@ -18,7 +18,7 @@ use hyperstor_codec::{Dec, Enc};
 use hyperstor_map::META_POOL;
 use hyperstor_proto::{
     Code, LEASE_EXPIRES, LEASE_LOST, LEASE_RENEW_EVERY, LEASE_RENEWED, LEASE_RW, Looked, Msg,
-    WATCH_QUIESCE, WireOp,
+    WATCH_QUIESCE, WireOp, WireRef,
 };
 use hyperstor_reactor::time::sleep;
 use std::cell::{Cell, RefCell};
@@ -773,6 +773,21 @@ impl Client {
 /// A delegate ([`Client::delegate`]) is the same handle acting under
 /// another client's lease (D33): it renews nothing, and is lost when its
 /// identity is fenced or the holder no longer lists it.
+/// One block of a reference a leased volume's read came through (D505).
+#[derive(Debug, Clone, Copy)]
+struct CachedRef {
+    domain: u64,
+    content: [u8; 32],
+    offset: u8,
+    crc: u32,
+    /// The volume's (branch, head epoch, incarnation) it was read under.
+    at: (u32, u64, u64),
+}
+
+/// Blocks a handle keeps references of: 64 Ki blocks, 256 MiB of a
+/// volume's deduplicated data, in about 4 MiB.
+const REF_CACHE_BLOCKS: usize = 1 << 16;
+
 pub struct Attached {
     client: Rc<Client>,
     volume: RefCell<Volume>,
@@ -805,6 +820,12 @@ pub struct Attached {
     /// For the read cache (D102): the version each block was last read
     /// from, when that version can't change (not the head).
     known: RefCell<HashMap<(u64, u64), (u32, u64)>>,
+    /// References its reads came through (dedup, D505), by (chunk, block):
+    /// read from the content object at once next time, with no trip to
+    /// the primary. Nobody else changes a leased volume, so only this
+    /// handle's own writes drop them; each is kept with the version of
+    /// the volume read through, and used only under that one.
+    refs: RefCell<HashMap<(u64, u64), CachedRef>>,
     /// Bumped as each write starts and ends: a read that saw a write
     /// doesn't record where its blocks came from.
     writes: Cell<u64>,
@@ -967,8 +988,10 @@ impl Attached {
         self.writes.set(self.writes.get() + 1);
         if let Some(blocks) = self.blocks(&v, off, data.len() as u64) {
             let mut known = self.known.borrow_mut();
+            let mut refs = self.refs.borrow_mut();
             for b in blocks {
                 known.remove(&b);
+                refs.remove(&b);
             }
         }
         let r = self
@@ -1005,8 +1028,10 @@ impl Attached {
         self.writes.set(self.writes.get() + 1);
         if let Some(blocks) = self.blocks(&v, off, len) {
             let mut known = self.known.borrow_mut();
+            let mut refs = self.refs.borrow_mut();
             for b in blocks {
                 known.remove(&b);
+                refs.remove(&b);
             }
         }
         let r = self
@@ -1073,6 +1098,9 @@ impl Attached {
     /// cache when it has them (D102).
     pub async fn read(&self, off: u64, len: u64) -> Result<Vec<u8>, ClientError> {
         let v = self.usable(off, len)?;
+        if let Some(out) = self.through_refs(&v, off, len).await {
+            return Ok(out);
+        }
         let blocks = self.blocks(&v, off, len).filter(|_| v.incarnation != 0);
         let Some(blocks) = blocks else {
             let r = self
@@ -1123,9 +1151,12 @@ impl Attached {
         }
         let r = self
             .client
-            .read_layers(self.lease, v.pool, v.lineage, &v.layers(), off, len, true)
+            .read_layers_refs(self.lease, v.pool, v.lineage, &v.layers(), off, len, true)
             .await;
-        let (data, sources) = self.check(r)?;
+        let (data, sources, refs) = self.check(r)?;
+        if unchanged(self) {
+            self.keep_refs(&v, off, len, &refs);
+        }
         // Only what no write overlapped, from the header we read through.
         if unchanged(self) {
             let mut known = self.known.borrow_mut();
@@ -1140,6 +1171,91 @@ impl Attached {
             }
         }
         Ok(data)
+    }
+
+    /// The read, straight from content objects, when every block of it is
+    /// a reference this handle has cached under this version of the
+    /// volume. None otherwise, or if a content object is gone (a sweep
+    /// freed it: the volume no longer refers to it, D505), which drops
+    /// the entries for a read through the primary.
+    async fn through_refs(&self, v: &Volume, off: u64, len: u64) -> Option<Vec<u8>> {
+        let blocks = self.blocks(v, off, len)?;
+        let at = (v.branch, v.head_epoch, v.incarnation);
+        let wire: Vec<WireRef> = {
+            let refs = self.refs.borrow();
+            if refs.is_empty() {
+                return None;
+            }
+            let mut wire: Vec<WireRef> = Vec::new();
+            for (i, b) in blocks.iter().enumerate() {
+                let c = refs.get(b).filter(|c| c.at == at)?;
+                match wire.last_mut() {
+                    Some(w)
+                        if w.at as usize + w.crcs.len() == i
+                            && (w.domain, w.content) == (c.domain, c.content)
+                            && w.offset as usize + w.crcs.len() == c.offset as usize =>
+                    {
+                        w.crcs.push(c.crc)
+                    }
+                    _ => wire.push(WireRef {
+                        at: i as u32,
+                        domain: c.domain,
+                        content: c.content,
+                        offset: c.offset,
+                        crcs: vec![c.crc],
+                    }),
+                }
+            }
+            wire
+        };
+        let mut out = vec![0u8; len as usize];
+        for w in &wire {
+            match self.client.read_content(v.pool, w).await {
+                Ok(d) => {
+                    let a = w.at as usize * BLOCK as usize;
+                    out[a..a + d.len()].copy_from_slice(&d);
+                }
+                Err(_) => {
+                    let mut refs = self.refs.borrow_mut();
+                    for b in &blocks {
+                        refs.remove(b);
+                    }
+                    return None;
+                }
+            }
+        }
+        self.client.ref_hits.set(self.client.ref_hits.get() + 1);
+        Some(out)
+    }
+
+    /// Caches the references a read of `[off, off + len)` came through
+    /// ([`Self::through_refs`]).
+    fn keep_refs(&self, v: &Volume, off: u64, len: u64, wire: &[WireRef]) {
+        let Some(blocks) = self.blocks(v, off, len) else {
+            return;
+        };
+        let at = (v.branch, v.head_epoch, v.incarnation);
+        let mut refs = self.refs.borrow_mut();
+        if refs.len() + blocks.len() > REF_CACHE_BLOCKS {
+            refs.clear();
+        }
+        for w in wire {
+            for (k, crc) in w.crcs.iter().enumerate() {
+                let Some(b) = blocks.get(w.at as usize + k) else {
+                    continue;
+                };
+                refs.insert(
+                    *b,
+                    CachedRef {
+                        domain: w.domain,
+                        content: w.content,
+                        offset: w.offset + k as u8,
+                        crc: *crc,
+                        at,
+                    },
+                );
+            }
+        }
     }
 
     /// The blocks, if every one is known and in the cache.
@@ -1527,6 +1643,7 @@ impl Client {
             paused: Cell::new(false),
             inflight: Cell::new(0),
             known: RefCell::new(HashMap::new()),
+            refs: RefCell::new(HashMap::new()),
             writes: Cell::new(0),
         });
         self.attached.borrow_mut().insert(id, Rc::downgrade(&a));
@@ -1585,6 +1702,7 @@ impl Client {
             paused: Cell::new(false),
             inflight: Cell::new(0),
             known: RefCell::new(HashMap::new()),
+            refs: RefCell::new(HashMap::new()),
             writes: Cell::new(0),
         });
         // Quiesces for snapshots as the holder does.
@@ -1719,6 +1837,7 @@ impl Client {
             paused: Cell::new(false),
             inflight: Cell::new(0),
             known: RefCell::new(HashMap::new()),
+            refs: RefCell::new(HashMap::new()),
             writes: Cell::new(0),
         });
         self.attached.borrow_mut().insert(id, Rc::downgrade(&a));

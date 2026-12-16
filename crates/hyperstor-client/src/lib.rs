@@ -14,12 +14,12 @@ pub mod trash;
 pub mod volume;
 
 use hyperstor_map::ClusterMap;
-use hyperstor_proto::{Code, Msg, Target, VERSION, WireKey, block_crcs, verify_crcs};
+use hyperstor_proto::{Code, Msg, Target, VERSION, WireKey, WireRef, block_crcs, verify_crcs};
 use hyperstor_reactor::spawn;
 use hyperstor_reactor::time::sleep;
 use rpc::stage::{self, Stage};
 use rpc::{Conn, RpcError};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::rc::Rc;
@@ -260,6 +260,9 @@ pub struct Client {
     /// Blocks of versions that can't change, for every volume this client
     /// serves (D102).
     pub(crate) cache: RefCell<cache::ReadCache>,
+    /// Reads a leased volume served from cached references alone, with
+    /// no trip to a primary (D505).
+    pub(crate) ref_hits: Cell<u64>,
     pub id: u64,
     pub instance: u64,
     /// Recorded with every lease this client takes, for whoever finds the
@@ -815,6 +818,7 @@ impl Client {
             attached: RefCell::new(HashMap::new()),
             renewing: std::cell::Cell::new(false),
             cache: RefCell::new(cache::ReadCache::new(cache::DEFAULT_BYTES)),
+            ref_hits: Cell::new(0),
             id,
             // Never 0: storage nodes take 0 for peers, which are never
             // blocklisted.
@@ -1703,6 +1707,13 @@ impl Client {
                             stage::add(Stage::ClientVerify, checking);
                             Ok((roff, payload))
                         }
+                        Msg::ReadRefsOk { crcs, refs, .. } => {
+                            stage::add(Stage::ClientAnswer, asked);
+                            let mut payload = payload;
+                            me.fill_refs(pool, &mut payload, &refs).await?;
+                            verify_crcs(&payload, &crcs).map_err(|_| ClientError::Checksum)?;
+                            Ok((roff, payload))
+                        }
                         m => Err(ClientError::Rpc(RpcError::Protocol(format!(
                             "unexpected {m:?}"
                         )))),
@@ -1788,6 +1799,25 @@ impl Client {
         len: u64,
         data: bool,
     ) -> Result<(Vec<u8>, Vec<(u32, u64)>), ClientError> {
+        self.read_layers_refs(lease, pool, lineage, layers, off, len, data)
+            .await
+            .map(|(d, s, _)| (d, s))
+    }
+
+    /// [`Self::read_layers`], with the references its blocks in content
+    /// objects came through (dedup, D505), each `at` its first block's
+    /// place in the whole read: what a leased volume caches.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn read_layers_refs(
+        self: &Rc<Self>,
+        lease: u64,
+        pool: u32,
+        lineage: u128,
+        layers: &[(u32, u64, u64)],
+        off: u64,
+        len: u64,
+        data: bool,
+    ) -> Result<(Vec<u8>, Vec<(u32, u64)>, Vec<WireRef>), ClientError> {
         // Timed as a plain read is ([`Self::read`]), when it reads data.
         let large = move |n: u64| if data { n as usize } else { 0 };
         let whole = stage::start(large(len));
@@ -1833,7 +1863,21 @@ impl Client {
                             let checking = stage::start(payload.len());
                             verify_crcs(&payload, &crcs).map_err(|_| ClientError::Checksum)?;
                             stage::add(Stage::ClientVerify, checking);
-                            Ok((roff, payload, sources))
+                            Ok((roff, payload, sources, Vec::new()))
+                        }
+                        Msg::ReadRefsOk {
+                            crcs,
+                            sources,
+                            mut refs,
+                        } if sources.len() as u64 == n / BLOCK => {
+                            stage::add(Stage::ClientAnswer, asked);
+                            let mut payload = payload;
+                            me.fill_refs(pool, &mut payload, &refs).await?;
+                            verify_crcs(&payload, &crcs).map_err(|_| ClientError::Checksum)?;
+                            for r in &mut refs {
+                                r.at += (roff / BLOCK) as u32;
+                            }
+                            Ok((roff, payload, sources, refs))
                         }
                         m => Err(ClientError::Rpc(RpcError::Protocol(format!(
                             "unexpected {m:?}"
@@ -1849,24 +1893,36 @@ impl Client {
         // As a plain read: one that came whole in one piece is returned
         // as it came.
         if data
-            && let [(0, p, sources)] = &mut parts[..]
+            && let [(0, p, sources, refs)] = &mut parts[..]
             && p.len() == len as usize
         {
             stage::add(Stage::ClientRead, whole);
-            return Ok((std::mem::take(p), std::mem::take(sources)));
+            return Ok((
+                std::mem::take(p),
+                std::mem::take(sources),
+                std::mem::take(refs),
+            ));
         }
         let copying = stage::start(large(len));
         let mut out = vec![0u8; if data { len as usize } else { 0 }];
         let mut all = Vec::with_capacity((len / BLOCK) as usize);
-        for (roff, p, sources) in parts {
+        let mut all_refs = Vec::new();
+        for (roff, p, sources, refs) in parts {
             if data {
                 out[roff as usize..roff as usize + p.len()].copy_from_slice(&p);
             }
             all.extend(sources);
+            all_refs.extend(refs);
         }
         stage::add(Stage::ClientCopy, copying);
         stage::add(Stage::ClientRead, whole);
-        Ok((out, all))
+        Ok((out, all, all_refs))
+    }
+
+    /// Reads of leased volumes served from cached references alone
+    /// (dedup, D505).
+    pub fn ref_hits(&self) -> u64 {
+        self.ref_hits.get()
     }
 
     /// Sets the size of the read cache (D102); 0 turns it off.
@@ -1914,6 +1970,30 @@ impl Client {
         self.exec_at(pool, Route::Object { ns, name }, ops).await
     }
 
+    /// [`Self::exec`] on version `epoch` of chunk `chunk` of `branch` of
+    /// lineage `lineage`'s volume chunks, routed as their reads and writes
+    /// are: what dedup's conversion runs ([`WireOp::Refer`] after an
+    /// assertion, 34-dedup.md §37.10.3).
+    ///
+    /// [`WireOp::Refer`]: hyperstor_proto::WireOp::Refer
+    pub async fn exec_chunk(
+        &self,
+        pool: u32,
+        lineage: u128,
+        chunk: u64,
+        branch: u32,
+        epoch: u64,
+        ops: &[hyperstor_proto::WireOp],
+    ) -> Result<(), ClientError> {
+        let route = Route::Chunk {
+            lineage,
+            chunk,
+            branch,
+            epoch,
+        };
+        self.exec_at(pool, route, ops).await
+    }
+
     async fn exec_at(
         &self,
         pool: u32,
@@ -1922,7 +2002,12 @@ impl Client {
     ) -> Result<(), ClientError> {
         let send = async |ops: &[hyperstor_proto::WireOp]| {
             // Only a primary that decodes them is sent transactions' ops.
-            let version = if ops.iter().any(|o| o.is_transactional()) {
+            let version = if ops
+                .iter()
+                .any(|o| matches!(o, hyperstor_proto::WireOp::Refer { .. }))
+            {
+                hyperstor_proto::REFS_VERSION
+            } else if ops.iter().any(|o| o.is_transactional()) {
                 hyperstor_proto::TXN_VERSION
             } else {
                 0
@@ -2246,10 +2331,62 @@ impl Client {
                 verify_crcs(&payload, &crcs).map_err(|_| ClientError::Checksum)?;
                 Ok(payload)
             }
+            // A content object holds no references: one answered so is
+            // refused, never followed again.
+            Msg::ReadRefsOk { crcs, refs, .. } if ns != hyperstor_proto::NS_CAS => {
+                let mut payload = payload;
+                Box::pin(self.fill_refs(pool, &mut payload, &refs)).await?;
+                verify_crcs(&payload, &crcs).map_err(|_| ClientError::Checksum)?;
+                Ok(payload)
+            }
             m => Err(ClientError::Rpc(RpcError::Protocol(format!(
                 "unexpected {m:?}"
             )))),
         }
+    }
+
+    /// Reads the blocks a reference names from its content object in
+    /// `pool` (dedup, 34-dedup.md §37.10.4), each checked against the
+    /// reference's CRC: what the client's check of the read would catch,
+    /// caught at the content object.
+    pub async fn read_content(&self, pool: u32, r: &WireRef) -> Result<Vec<u8>, ClientError> {
+        let n = r.crcs.len() as u64;
+        let data = self
+            .read_object(
+                pool,
+                hyperstor_proto::NS_CAS,
+                &r.name(),
+                r.offset as u64 * BLOCK,
+                n * BLOCK,
+            )
+            .await?;
+        if block_crcs(&data) != r.crcs {
+            return Err(ClientError::Checksum);
+        }
+        Ok(data)
+    }
+
+    /// Fills the blocks of `buf` (a read's payload) that `refs` name from
+    /// their content objects (D505).
+    async fn fill_refs(
+        &self,
+        pool: u32,
+        buf: &mut [u8],
+        refs: &[WireRef],
+    ) -> Result<(), ClientError> {
+        for r in refs {
+            let data = self.read_content(pool, r).await?;
+            let at = r.at as usize * BLOCK as usize;
+            let end = at + data.len();
+            if end > buf.len() {
+                return Err(ClientError::Rpc(RpcError::Protocol(format!(
+                    "a reference past the read: block {}",
+                    r.at
+                ))));
+            }
+            buf[at..end].copy_from_slice(&data);
+        }
+        Ok(())
     }
 }
 

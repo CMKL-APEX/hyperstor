@@ -21,6 +21,18 @@ pub enum Namespace {
     Fs = 6,
     /// Engine-internal objects and tests.
     Internal = 7,
+    /// Dedup content objects (34-dedup.md §37.10.1): named by their
+    /// domain and content id ([`cas_name`]), never written again.
+    Cas = 8,
+}
+
+/// The name of the content object a reference names: its domain (u64,
+/// little-endian), then its content id.
+pub fn cas_name(domain: u64, content: &[u8; 32]) -> Vec<u8> {
+    let mut n = Vec::with_capacity(40);
+    n.extend_from_slice(&domain.to_le_bytes());
+    n.extend_from_slice(content);
+    n
 }
 
 impl Namespace {
@@ -33,6 +45,7 @@ impl Namespace {
             5 => Self::S3,
             6 => Self::Fs,
             7 => Self::Internal,
+            8 => Self::Cas,
             _ => {
                 return Err(DecodeError::Invalid {
                     field: "namespace",

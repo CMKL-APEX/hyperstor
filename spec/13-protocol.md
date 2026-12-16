@@ -119,6 +119,20 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   storage node greets its peers with `Hello` too, so a primary sends
   replicas of version 3 plain writes, and a client whose primary
   refuses the list as malformed (version 3) sends it once more plain.
+- **Dedup's references** (version 19, D505, I591; 34-dedup.md
+  §37.10.4). A `Read` or `ReadAt` from a client that said version 19
+  in its `Hello`, whose blocks include some in content objects, is
+  answered `ReadRefsOk { crcs, sources, refs }` (kind 120): as
+  `ReadOk` or `ReadAtOk` (`sources` empty for a `Read`), the referenced
+  blocks zeros in the payload and their CRCs the references', and each
+  reference `{ at, domain, content, offset, crcs }`: from block `at` of
+  the read, the blocks of content object `(domain, content)` (namespace
+  8, in the pool read) from `offset` of its unit. The client reads them
+  there and checks them against the CRCs. Any other reader, and a
+  client of an older version, gets the data: its node reads the content
+  objects for it. `Refer { off, domain, content, offset, crcs }` (op
+  21) in an operation list converts blocks to a reference; only a
+  primary of version 19 is sent one.
 - **Security** per D25.
 
 ### 13.2 Transports (D30)

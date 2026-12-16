@@ -402,6 +402,14 @@ those not refreshed in two passes.
 
 #### 37.10.4 Reads, writes and the engine's other paths
 
+Built in DD0 (I589, I591), as below, with these differences for now:
+a client reads a content object from its PG's primary, not any copy;
+every reader but a client's `Read` and `ReadAt` (recovery, scrub,
+hsfs, the S3 gateway, a member reading for its primary) gets the data
+from its node, which reads the content object itself, so recovery
+pushes the blocks, not the reference; and a pool that requires
+capabilities (D363) has no rule yet for reading content objects.
+
 - **Reads go to the content object from the client** (D505). The
   primary reads its index as now; for blocks in a reference run it
   answers with the reference (content id, offset, count, CRCs) instead
@@ -518,7 +526,7 @@ those nothing refers to.
 
 | Stage | Built | Shown by |
 |---|---|---|
-| DD0 | Reference runs in the index (format 7, built: I589); read replies carrying references, the client library reading content objects and caching references, the primary's path for older clients; an op that converts a unit (test-only caller) | Engine crash test with reference runs; reads through references across PGs, from a new client and an old one; a leased volume's write drops its cached references |
+| DD0 | Reference runs in the index (format 7, built: I589, I591); read replies carrying references, the client library reading content objects and caching references, the primary's path for older clients; an op that converts a unit (test-only caller) | Engine crash test with reference runs; reads through references across PGs, from a new client and an old one; a leased volume's write drops its cached references |
 | DD1 | Content objects, `lookup`/`store`/`convert`, the pass with cold detection, behind a pool setting | Cluster test: two volumes' cold copies become one content object; a write in between aborts a conversion |
 | DD2 | The sweep, candidates' trim | Randomized test against a model: passes, writes, snapshots, deletes, splits, primary changes and sweeps; no reference ever dangles, unreferenced content goes within two sweeps |
 | DD3 | Accounting, `hsctl` and UI, metrics, docs, `undo` | End-to-end test; a measurement on the pilot against §37.7 |
