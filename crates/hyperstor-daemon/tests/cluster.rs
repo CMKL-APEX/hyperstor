@@ -17478,8 +17478,41 @@ fn hsfs_mounts_carry_sealed_capabilities() {
     let member = c.pki.identity(Role::Meta, "1");
     let fsmeta = c.pki.identity(Role::Fsmeta, "fs-c");
     let other = c.pki.identity(Role::Host, "h3");
+    let asks = c.pki.identity(Role::Meta, "1");
     std::thread::spawn(move || {
         block_on(async move {
+            // Not until every node starts TLS: a connection a node opened
+            // bare, in mode `off`, stays bare under `allow`, and without
+            // its certificate the member's writes to the table would be
+            // refused where capabilities are required.
+            let hello = hyperstor_proto::Msg::Hello {
+                min_version: hyperstor_proto::OLDEST_VERSION,
+                max_version: hyperstor_proto::VERSION,
+                id: 9,
+                instance: 9,
+            };
+            let map = Client::connect(meta, 9).await.unwrap().map();
+            let until = Instant::now() + Duration::from_secs(20);
+            for d in map.devices.keys() {
+                let addr = map.device_addr(*d).unwrap();
+                loop {
+                    let (conn, _) = hyperstor_rpc::Conn::open(
+                        addr,
+                        Duration::from_secs(5),
+                        &hello,
+                        Some(&asks.calling(false)),
+                    )
+                    .await
+                    .unwrap();
+                    let tls = conn.peer().is_some();
+                    conn.kill();
+                    if tls {
+                        break;
+                    }
+                    assert!(Instant::now() < until, "device {d} never started TLS");
+                    sleep(Duration::from_millis(50)).await;
+                }
+            }
             // Made as the map service makes it, by a member's certificate.
             let made = Client::connect(meta, 5).await.unwrap();
             made.set_identity(member);
