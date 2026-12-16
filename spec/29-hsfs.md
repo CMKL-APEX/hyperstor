@@ -409,13 +409,24 @@ the pNFS export.
 - **Snapshot:** one `hyperstor-kv` timestamp for the metadata and one
   epoch for the chunks, taken in one transaction. Constant time. `-r`
   takes the same timestamp for every child.
-- **Clone:** a new branch of the same lineage, reading metadata at the
-  snapshot's timestamp. A clone's unwritten chunks are its parent's
-  versions in the same PG on the same devices, so reading through never
-  crosses the network. Inode numbers are handed out per lineage (F3), so
-  branches never collide.
-- **Rollback** to the newest snapshot in place; **promote** swaps a
-  clone with its origin.
+- **Crash-consistent (D508).** The metadata server tells every open
+  session to write under the new epoch and waits for each to
+  acknowledge; one that does not within its lease is cut off. File
+  chunks carry the epoch as their version, as a volume's do, and cuts
+  (truncate, punch, reclaim) drop only versions at the head epoch.
+- **Read by mounting `name@snap` (D510)**, read-only: metadata at the
+  snapshot's timestamp, chunks through the layers up to its epoch.
+  `.snapshot/` (the `snapdir` property) comes later in H3.
+- **Clone (D509):** a new branch of the same lineage. Its metadata is
+  the origin's table as of the snapshot's timestamp, copied into its own
+  table as a long operation; it mounts once the copy is done. A clone's
+  unwritten chunks are its parent's versions in the same PG on the same
+  devices, so reading through never crosses the network. Chunk names
+  carry the branch (D482), so inode numbers that repeat across branches
+  never collide.
+- **Rollback** to the newest snapshot in place, live (D511): mounts
+  stay, every session drops its caches, and an open file whose inode is
+  gone answers `ESTALE`. **Promote** swaps a clone with its origin.
 - **Send and receive** are the interface to `hyperstor-sync` (D64):
   `send -i` is the versions between two snapshot epochs. Within a
   federation a `sync` policy does it continuously; `hsfs send` to a
