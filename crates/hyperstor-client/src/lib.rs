@@ -263,6 +263,8 @@ pub struct Client {
     /// Reads a leased volume served from cached references alone, with
     /// no trip to a primary (D505).
     pub(crate) ref_hits: Cell<u64>,
+    /// Content objects read from a member other than the primary (D505).
+    member_reads: Cell<u64>,
     pub id: u64,
     pub instance: u64,
     /// Recorded with every lease this client takes, for whoever finds the
@@ -819,6 +821,7 @@ impl Client {
             renewing: std::cell::Cell::new(false),
             cache: RefCell::new(cache::ReadCache::new(cache::DEFAULT_BYTES)),
             ref_hits: Cell::new(0),
+            member_reads: Cell::new(0),
             id,
             // Never 0: storage nodes take 0 for peers, which are never
             // blocklisted.
@@ -2351,6 +2354,10 @@ impl Client {
     /// caught at the content object.
     pub async fn read_content(&self, pool: u32, r: &WireRef) -> Result<Vec<u8>, ClientError> {
         let n = r.crcs.len() as u64;
+        // Any copy is current: a content object never changes (D505).
+        if let Some(data) = self.read_content_at_member(pool, r).await {
+            return Ok(data);
+        }
         let data = self
             .read_object(
                 pool,
@@ -2364,6 +2371,67 @@ impl Client {
             return Err(ClientError::Checksum);
         }
         Ok(data)
+    }
+
+    /// One try of [`Self::read_content`] at a member of the content
+    /// object's PG other than its primary, chosen by the content id, so a
+    /// content many volumes refer to is read from every copy, not one
+    /// device (D505). Content objects never change, so any copy that has
+    /// one is current. None, for the primary to answer, when the pool
+    /// isn't replicated, the choice is the primary, or the member
+    /// answers anything but the blocks the reference names.
+    async fn read_content_at_member(&self, pool: u32, r: &WireRef) -> Option<Vec<u8>> {
+        let map = self.map();
+        let p = map.pools.get(&pool)?;
+        if p.kind != hyperstor_map::PoolKind::Replicated {
+            return None;
+        }
+        let name = r.name();
+        let pg = p.pg_of_key(hyperstor_proto::NS_CAS, &name);
+        let info = map.pg(pool, pg)?;
+        let members: Vec<u32> = info
+            .acting
+            .iter()
+            .copied()
+            .filter(|d| *d != hyperstor_map::NO_DEVICE && map.live(*d))
+            .collect();
+        if members.len() < 2 {
+            return None;
+        }
+        let pick = members[(r.content[0] as usize) % members.len()];
+        if Some(pick) == info.primary() {
+            return None;
+        }
+        let conn = self.conn(self.addr_of(&map, pick)?).await.ok()?;
+        let ask = Msg::Read {
+            to: Target {
+                pool,
+                pg,
+                map_epoch: map.epoch,
+                pg_epoch: info.epoch,
+                lease: 0,
+            },
+            key: WireKey {
+                ns: hyperstor_proto::NS_CAS,
+                name,
+                version: 0,
+            },
+            off: r.offset as u64 * BLOCK,
+            len: r.crcs.len() as u64 * BLOCK,
+        };
+        match conn.call(&ask, &[]).await.ok()? {
+            (Msg::ReadOk { crcs }, data) if crcs == r.crcs && block_crcs(&data) == r.crcs => {
+                self.member_reads.set(self.member_reads.get() + 1);
+                Some(data)
+            }
+            _ => None,
+        }
+    }
+
+    /// Content objects read from a member other than their PG's primary
+    /// ([`Self::read_content`]).
+    pub fn member_reads(&self) -> u64 {
+        self.member_reads.get()
     }
 
     /// Fills the blocks of `buf` (a read's payload) that `refs` name from

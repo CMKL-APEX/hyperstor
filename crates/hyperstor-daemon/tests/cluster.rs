@@ -5410,6 +5410,7 @@ fn an_outvoted_primary_fetches_a_large_table_in_parts() {
             attrs: Vec::new(),
             kv: vec![(b"stray".to_vec(), b"entry".to_vec())],
             runs: None,
+            refs: Vec::new(),
         };
         let (reply, _) = conn
             .call(
@@ -18351,4 +18352,138 @@ fn reads_follow_references_to_content_objects() {
         assert_eq!(cl.ref_hits(), hits + 3, "the rest still cached");
         a.detach().await.unwrap();
     });
+}
+
+/// Dedup DD0's other paths (34-dedup.md §37.10.4, D505): a content
+/// object is read from a member of its PG other than the primary, and
+/// one missing is `NotFound`, never zeros; a PG's member lost and
+/// backfilled gets the chunk's reference, not its blocks, so every copy
+/// refers to the same content and reads back whole.
+#[test]
+fn content_reads_any_copy_and_backfill_carries_references() {
+    use hyperstor_proto::{Code, Msg, Target, WireKey, WireOp};
+    REFS_FORMAT.with(|f| f.set(true));
+    let mut c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    const B: usize = 4096;
+    let len = 32 * B as u64;
+    let domain = 4u64;
+    // A content id whose PG's chosen member (by its first byte, as the
+    // client chooses) isn't the primary.
+    let (content, data, victim) = with_client(meta, 5, move |cl| async move {
+        let map = cl.map();
+        let pool = &map.pools[&POOL];
+        let content = (0..=255u8)
+            .map(|b| [b; 32])
+            .find(|c| {
+                let name = hyperstor_engine::cas_name(domain, c);
+                let info = map
+                    .pg(POOL, pool.pg_of_key(hyperstor_proto::NS_CAS, &name))
+                    .unwrap();
+                let members: Vec<u32> = info.acting.clone();
+                members.len() > 1 && Some(members[c[0] as usize % members.len()]) != info.primary()
+            })
+            .unwrap();
+        let unit = pattern(91, 16 * B);
+        let crcs = hyperstor_proto::block_crcs(&unit);
+        let name = hyperstor_engine::cas_name(domain, &content);
+        cl.write_object(POOL, hyperstor_proto::NS_CAS, &name, 0, &unit, None)
+            .await
+            .unwrap();
+        let mut data = pattern(3, len as usize);
+        data[..16 * B].copy_from_slice(&unit);
+        cl.write(POOL, 1, 0, data.clone()).await.unwrap();
+        let refer = WireOp::Refer {
+            off: 0,
+            domain,
+            content,
+            offset: 0,
+            crcs,
+        };
+        cl.exec_chunk(POOL, 1, 0, 0, 0, &[refer]).await.unwrap();
+        assert!(cl.read(POOL, 1, 0, len).await.unwrap() == data);
+        assert!(cl.member_reads() > 0, "the content read from a member");
+        // A content object nobody stored: not found, not zeros.
+        let missing = hyperstor_engine::cas_name(domain, &[0xff; 32]);
+        let m = cl.map();
+        let pg = m.pools[&POOL].pg_of_key(hyperstor_proto::NS_CAS, &missing);
+        let info = m.pg(POOL, pg).unwrap();
+        for d in &info.acting {
+            let conn = hyperstor_rpc::Conn::connect(m.device_addr(*d).unwrap())
+                .await
+                .unwrap();
+            let ask = Msg::Read {
+                to: Target {
+                    pool: POOL,
+                    pg,
+                    map_epoch: m.epoch,
+                    pg_epoch: info.epoch,
+                    lease: 0,
+                },
+                key: WireKey {
+                    ns: hyperstor_proto::NS_CAS,
+                    name: missing.clone(),
+                    version: 0,
+                },
+                off: 0,
+                len: 4096,
+            };
+            let (reply, _) = conn.call(&ask, &[]).await.unwrap();
+            assert!(
+                matches!(
+                    reply,
+                    Msg::Error {
+                        code: Code::NotFound,
+                        ..
+                    }
+                ),
+                "device {d}: {reply:?}"
+            );
+        }
+        // A member of the chunk's PG to lose: not its primary.
+        let pg = pg_of(1, 0, m.pools[&POOL].pg_count);
+        let info = m.pg(POOL, pg).unwrap();
+        let victim = *info
+            .acting
+            .iter()
+            .find(|d| Some(**d) != info.primary())
+            .unwrap();
+        (content, data, m.devices[&victim].node)
+    });
+    c.kill(victim as usize);
+    let d = data.clone();
+    with_client(meta, 6, move |cl| async move {
+        let t = std::time::Instant::now();
+        loop {
+            cl.refresh_map().await.unwrap();
+            let m = cl.map();
+            let pg = pg_of(1, 0, m.pools[&POOL].pg_count);
+            let info = m.pg(POOL, pg).unwrap();
+            if info.acting == info.up && !info.acting.iter().any(|d| m.devices[d].node == victim) {
+                break;
+            }
+            assert!(t.elapsed().as_secs() < 30, "the PG backfilled");
+            hyperstor_reactor::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(cl.read(POOL, 1, 0, len).await.unwrap() == d);
+    });
+    let settled = c.published();
+    let (_, devs) = c.stop();
+    let pg = pg_of(1, 0, settled.pools[&POOL].pg_count);
+    let info = settled.pg(POOL, pg).unwrap();
+    let key = ObjKey::new(POOL, pg, Namespace::Vol, chunk_name(1, 0), 0);
+    for (id, dev) in devs {
+        if !info.acting.contains(&id) {
+            continue;
+        }
+        let sh = hyperstor_engine::open(&copy(&dev))
+            .unwrap()
+            .1
+            .pop()
+            .unwrap();
+        let (buf, refs) = sh.read_referenced(&key, 0, len).unwrap();
+        assert_eq!(refs.len(), 1, "device {id} refers to the content");
+        assert_eq!((refs[0].0, refs[0].1.content), (0, content));
+        assert!(buf[16 * B..] == data[16 * B..], "device {id}");
+    }
 }

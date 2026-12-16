@@ -3182,6 +3182,11 @@ pub struct WireObject {
     /// present, so an object without holes is what older nodes decode,
     /// and they refuse one with holes rather than fill them.
     pub runs: Option<Vec<(u64, u64)>>,
+    /// Its blocks in content objects (dedup, D505), each `at` its first
+    /// logical block; none of them in `data` or `runs`. Encoded after
+    /// `runs` (which are then always encoded) and only when there are
+    /// some: sent only to a node of [`REFS_VERSION`] or later.
+    pub refs: Vec<WireRef>,
 }
 
 pub fn encode_object(o: &WireObject) -> Vec<u8> {
@@ -3192,10 +3197,19 @@ pub fn encode_object(o: &WireObject) -> Vec<u8> {
     e.bytes(&o.data);
     enc_pairs(&mut e, &o.attrs);
     enc_pairs(&mut e, &o.kv);
-    if let Some(runs) = &o.runs {
+    let all = (!o.data.is_empty()).then(|| vec![(0, (o.data.len() / 4096) as u64)]);
+    let runs = match (&o.runs, o.refs.is_empty()) {
+        (Some(r), _) => Some(r.clone()),
+        (None, false) => Some(all.unwrap_or_default()),
+        (None, true) => None,
+    };
+    if let Some(runs) = &runs {
         e.seq(runs, |e, (lb, n)| {
             e.u64(*lb).u64(*n);
         });
+    }
+    if !o.refs.is_empty() {
+        e.seq(&o.refs, |e, r| r.enc(e));
     }
     e.into_vec()
 }
@@ -3227,12 +3241,18 @@ pub fn decode_object(b: &[u8]) -> Result<WireObject, DecodeError> {
     } else {
         None
     };
+    let refs = if d.remaining() > 0 {
+        d.seq(49, WireRef::dec)?
+    } else {
+        Vec::new()
+    };
     let o = WireObject {
         size,
         data,
         attrs,
         kv,
         runs,
+        refs,
     };
     d.finish()?;
     Ok(o)
@@ -4069,6 +4089,7 @@ mod tests {
             attrs: vec![(b"v".to_vec(), b"1".to_vec())],
             kv: vec![(b"x".to_vec(), b"y".to_vec())],
             runs: None,
+            refs: Vec::new(),
         };
         let mut enc = encode_object(&o);
         assert_eq!(decode_object(&enc).unwrap(), o);
@@ -4085,6 +4106,26 @@ mod tests {
             ..sparse.clone()
         };
         assert!(decode_object(&encode_object(&short)).is_err());
+        // With references (protocol 19): the runs encoded too, the
+        // referenced blocks in neither.
+        for runs in [None, Some(vec![(0, 1), (40, 1)])] {
+            let refd = WireObject {
+                size: 64 * 4096,
+                data: vec![5; if runs.is_some() { 2 } else { 1 } * 4096],
+                runs: runs.clone(),
+                refs: vec![WireRef {
+                    at: 16,
+                    domain: 1,
+                    content: [6; 32],
+                    offset: 0,
+                    crcs: vec![1; 16],
+                }],
+                ..o.clone()
+            };
+            let back = decode_object(&encode_object(&refd)).unwrap();
+            assert_eq!(back.refs, refd.refs);
+            assert_eq!(back.runs, runs.or(Some(vec![(0, 1)])));
+        }
         let holds = vec![(
             WireKey {
                 ns: 1,

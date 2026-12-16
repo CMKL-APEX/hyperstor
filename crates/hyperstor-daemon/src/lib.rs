@@ -1344,8 +1344,10 @@ fn dataset_chunk(key: &WireKey) -> Option<(u128, u32)> {
 /// (`heat::volume_of`) that one of them grants, for writing if it
 /// writes, and not expired; or, for the cluster's own services (storage
 /// nodes' key-value jobs, map service members, metadata servers), any
-/// object that is no dataset's chunk, such as their tables (D479). Else
-/// why not.
+/// object that is no dataset's chunk, such as their tables (D479). A
+/// dedup content object is read by whoever may use the pool: its 256-bit
+/// keyed id, which only a reference gives, is what grants it (D505); it
+/// is written only by those services. Else why not.
 fn allowed(
     caps: &[Capability],
     role: Option<hyperstor_pki::Role>,
@@ -1354,6 +1356,12 @@ fn allowed(
     now_unix: u64,
 ) -> Result<(), String> {
     use hyperstor_pki::Role;
+    if key.ns == hyperstor_proto::NS_CAS {
+        if !write || matches!(role, Some(Role::Node | Role::Meta | Role::Fsmeta)) {
+            return Ok(());
+        }
+        return Err("content objects are written by the cluster's services alone".into());
+    }
     let Some((lineage, branch)) = dataset_chunk(key) else {
         if matches!(role, Some(Role::Node | Role::Meta | Role::Fsmeta)) {
             return Ok(());
@@ -2759,7 +2767,8 @@ impl ShardState {
                 let Ok(conn) = self.peer(addr).await else {
                     return false;
                 };
-                let Some(parts) = self.push_parts(to, &key, false).await else {
+                let refs = conn.version() >= hyperstor_proto::REFS_VERSION;
+                let Some(parts) = self.push_parts(to, &key, false, refs).await else {
                     return false;
                 };
                 if !push_all(&conn, parts).await {
@@ -3699,7 +3708,15 @@ impl ShardState {
                         let arrived = std::time::Instant::now();
                         let spans = Spans::begin(len as usize);
                         let refs = speaks >= hyperstor_proto::REFS_VERSION;
-                        let (m, p) = me.read(to, key, off, len, refs, &spans).await;
+                        // A content object never changes: any in-sync
+                        // member serves it, not only the primary (D505).
+                        let member = key.ns == hyperstor_proto::NS_CAS
+                            && me.map().pg(to.pool, to.pg).and_then(|p| p.primary()) != Some(me.me);
+                        let (m, p) = if member {
+                            me.read_as(to, key, off, len, false, false, &spans).await
+                        } else {
+                            me.read(to, key, off, len, refs, &spans).await
+                        };
                         me.heat.request(pool, pg, vol, false, p.len() as u64);
                         me.metrics.read_latency.observe(arrived.elapsed());
                         metrics::ShardMetrics::add(&me.metrics.reads, 1);
@@ -6145,6 +6162,18 @@ impl ShardState {
             }),
             None => {}
         }
+        // Its blocks in content objects, referred to as the sender's are.
+        for r in obj.refs {
+            first.push(Op::Refer {
+                off: r.at as u64 * 4096,
+                reference: hyperstor_engine::Reference {
+                    domain: r.domain,
+                    content: r.content,
+                    offset: r.offset,
+                    crcs: hyperstor_engine::Crcs::from_slice(&r.crcs),
+                },
+            });
+        }
         first.push(Op::Truncate(obj.size));
         first.extend(obj.attrs.into_iter().map(|(k, v)| Op::SetAttr(k, v)));
         let mut lists = vec![OpList {
@@ -7693,7 +7722,8 @@ impl ShardState {
             while self.backfill_bytes(target) >= BACKFILL_BUDGET {
                 sleep(Duration::from_millis(1)).await;
             }
-            let Some(parts) = self.push_parts(to, &key, legacy).await else {
+            let refs = conn.version() >= hyperstor_proto::REFS_VERSION;
+            let Some(parts) = self.push_parts(to, &key, legacy, refs).await else {
                 return false;
             };
             // An object's parts in order on this connection, which the
@@ -7739,10 +7769,10 @@ impl ShardState {
     /// to it are refused and retried, operation lists wait) for one more
     /// read on the ring (I285). None if a read fails its checksums or
     /// times out, or the key stays held by another.
-    async fn read_for_push(&self, key: &ObjKey) -> Option<PushRead> {
+    async fn read_for_push(&self, key: &ObjKey, refs: bool) -> Option<PushRead> {
         for _ in 0..PUSH_READ_TRIES {
             let watch = Watch::new(&self.watched, key);
-            let r = self.push_read(key).await;
+            let r = self.push_read(key, refs).await;
             if watch.written() {
                 metrics::ShardMetrics::add(&self.metrics.push_rereads, 1);
                 continue;
@@ -7753,23 +7783,63 @@ impl ShardState {
         // `.await`, so no write to the key comes between.
         let _held = self.hold_key(key).await?;
         metrics::ShardMetrics::add(&self.metrics.push_holds, 1);
-        self.push_read(key).await
+        self.push_read(key, refs).await
     }
 
-    /// One read of `key` for [`Self::read_for_push`], on the ring.
-    async fn push_read(&self, key: &ObjKey) -> Option<PushRead> {
+    /// One read of `key` for [`Self::read_for_push`], on the ring. Its
+    /// blocks in content objects (dedup) come as references with `refs`
+    /// (a member of [`hyperstor_proto::REFS_VERSION`]), so its copy refers
+    /// to the same content; otherwise as data, read from the content
+    /// objects, so an older member or a fetch gets every block it holds.
+    async fn push_read(&self, key: &ObjKey, refs: bool) -> Option<PushRead> {
         self.drained().await;
         let mut held = None;
-        let r = self
-            .device_read(ReadKind::Background, |sh| {
-                let size = sh.stat(key).ok_or(EngineError::NotFound)?.size;
-                held = Some((size, sh.held_runs(key).ok_or(EngineError::NotFound)?));
-                sh.read_begin(key, 0, size.div_ceil(4096) * 4096)
-            })
-            .await;
+        let r = async {
+            let (mut plan, buf) = self
+                .device_read_planned(ReadKind::Background, &Spans::off(), |sh| {
+                    let size = sh.stat(key).ok_or(EngineError::NotFound)?.size;
+                    held = Some((size, sh.held_runs(key).ok_or(EngineError::NotFound)?));
+                    sh.read_begin(key, 0, size.div_ceil(4096) * 4096)
+                })
+                .await?;
+            let found = plan.take_references();
+            let pool = plan.pool();
+            Ok::<_, EngineError>((plan.finish(buf)?, found, pool))
+        }
+        .await;
         self.shard.idle().await;
         match (r, held) {
-            (Ok(buf), Some((size, runs))) => Some(PushRead::Held(size, cut_runs(&buf, size, runs))),
+            (Ok((buf, found, _)), Some((size, runs))) if refs || found.is_empty() => {
+                let wire = found
+                    .into_iter()
+                    .map(|(lb, r)| WireRef {
+                        at: lb as u32,
+                        domain: r.domain,
+                        content: r.content,
+                        offset: r.offset,
+                        crcs: r.crcs.to_vec(),
+                    })
+                    .collect();
+                Some(PushRead::Held(size, cut_runs(&buf, size, runs), wire))
+            }
+            (Ok((mut buf, found, pool)), Some((size, mut runs))) => {
+                // Every block the object holds, as data.
+                self.fill_references(pool, 0, &found, &mut buf).await.ok()?;
+                runs.extend(found.iter().map(|(lb, r)| (*lb, r.crcs.len() as u64)));
+                runs.sort_unstable();
+                let mut merged: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
+                for (lb, n) in runs {
+                    match merged.last_mut() {
+                        Some((l, c)) if *l + *c == lb => *c += n,
+                        _ => merged.push((lb, n)),
+                    }
+                }
+                Some(PushRead::Held(
+                    size,
+                    cut_runs(&buf, size, merged),
+                    Vec::new(),
+                ))
+            }
             (Err(EngineError::NotFound), None) => Some(PushRead::Absent),
             _ => None,
         }
@@ -7820,9 +7890,10 @@ impl ShardState {
         to: Target,
         key: &ObjKey,
         legacy: bool,
+        refs: bool,
     ) -> Option<Vec<(Msg, Vec<u8>)>> {
-        let read = self.read_for_push(key).await?;
-        let PushRead::Held(size, (data, runs)) = read else {
+        let read = self.read_for_push(key, refs && !legacy).await?;
+        let PushRead::Held(size, (data, runs), wire) = read else {
             return Some(vec![self.push_from(to, key, legacy, read)?]);
         };
         if legacy {
@@ -7830,7 +7901,7 @@ impl ShardState {
                 to,
                 key,
                 legacy,
-                PushRead::Held(size, (data, runs)),
+                PushRead::Held(size, (data, runs), wire),
             )?]);
         }
         let limit = self.push_part_bytes.get();
@@ -7871,6 +7942,7 @@ impl ShardState {
             attrs,
             kv: rest.next().unwrap_or_default(),
             runs,
+            refs: wire,
         };
         let mut out = vec![(
             Msg::PushObject {
@@ -7898,7 +7970,7 @@ impl ShardState {
     /// commit is done ([`Self::drained`]): writes queued later then follow
     /// the push on the same connection.
     async fn push_of(&self, to: Target, key: &ObjKey, legacy: bool) -> Option<(Msg, Vec<u8>)> {
-        let read = self.read_for_push(key).await?;
+        let read = self.read_for_push(key, false).await?;
         self.push_from(to, key, legacy, read)
     }
 
@@ -7911,7 +7983,7 @@ impl ShardState {
         legacy: bool,
         read: PushRead,
     ) -> Option<(Msg, Vec<u8>)> {
-        let PushRead::Held(size, (data, runs)) = read else {
+        let PushRead::Held(size, (data, runs), wire) = read else {
             // Absent: a delete, which every version understands.
             let m = Msg::Push {
                 to,
@@ -7945,6 +8017,7 @@ impl ShardState {
                 .unwrap_or_default(),
             kv: sh.kv_scan(key, b"", None, usize::MAX),
             runs,
+            refs: wire,
         };
         let m = Msg::PushObject {
             to,
@@ -8527,7 +8600,8 @@ impl ShardState {
                 ok = false;
                 continue;
             };
-            let Some(parts) = self.push_parts(to, key, false).await else {
+            let refs = conn.version() >= hyperstor_proto::REFS_VERSION;
+            let Some(parts) = self.push_parts(to, key, false, refs).await else {
                 ok = false;
                 continue;
             };
@@ -8987,8 +9061,8 @@ impl ShardState {
             );
         }
         // The first part has the data, read on the ring (I257).
-        let (size, (data, runs)) = match self.read_for_push(&okey).await {
-            Some(PushRead::Held(size, held)) => (size, held),
+        let (size, (data, runs)) = match self.read_for_push(&okey, false).await {
+            Some(PushRead::Held(size, held, _)) => (size, held),
             Some(PushRead::Absent) => return absent,
             None => {
                 return (
@@ -9013,6 +9087,7 @@ impl ShardState {
                 .unwrap_or_default(),
             kv,
             runs,
+            refs: Vec::new(),
         };
         (Msg::FetchPartOk { found: true, next }, encode_object(&obj))
     }
@@ -9096,6 +9171,14 @@ impl ShardState {
             {
                 return (
                     err(Code::NotFound, &self.map(), "not in the cache"),
+                    IoBuf::default(),
+                );
+            }
+            // A content object missing is gone (a sweep freed it), never
+            // zeros (D505).
+            Err(EngineError::NotFound) if key.ns == hyperstor_proto::NS_CAS => {
+                return (
+                    err(Code::NotFound, &self.map(), "no such content object"),
                     IoBuf::default(),
                 );
             }
@@ -9697,8 +9780,9 @@ type HeldData = (Vec<u8>, Option<Vec<(u64, u64)>>);
 enum PushRead {
     /// It has none here: pushed as a delete.
     Absent,
-    /// Its size and what it holds.
-    Held(u64, HeldData),
+    /// Its size, what it holds, and its blocks in content objects (dedup)
+    /// where the push carries them as references: then not in the data.
+    Held(u64, HeldData, Vec<WireRef>),
 }
 
 /// The data of an object of `size` bytes to send whole, from `buf`, a
@@ -9927,6 +10011,20 @@ mod tests {
             assert!(allowed(held, role, &table, false, 50).is_err());
             assert_eq!(allowed(held, role, &chunk, true, 50), Ok(()));
             assert!(allowed(held, role, &chunk, false, 100).is_err());
+        }
+        // A dedup content object: read by its id alone, written by the
+        // services alone (D505).
+        let content = WireKey {
+            ns: hyperstor_proto::NS_CAS,
+            name: hyperstor_engine::cas_name(1, &[2; 32]),
+            version: 0,
+        };
+        for role in [None, Some(Role::Host), Some(Role::S3), Some(Role::Admin)] {
+            assert_eq!(allowed(&[], role, &content, false, 50), Ok(()));
+            assert!(allowed(held, role, &content, true, 50).is_err());
+        }
+        for role in [Role::Node, Role::Meta, Role::Fsmeta] {
+            assert_eq!(allowed(&[], Some(role), &content, true, 50), Ok(()));
         }
     }
 

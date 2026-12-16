@@ -402,13 +402,12 @@ those not refreshed in two passes.
 
 #### 37.10.4 Reads, writes and the engine's other paths
 
-Built in DD0 (I589, I591), as below, with these differences for now:
-a client reads a content object from its PG's primary, not any copy;
-every reader but a client's `Read` and `ReadAt` (recovery, scrub,
-hsfs, the S3 gateway, a member reading for its primary) gets the data
-from its node, which reads the content object itself, so recovery
-pushes the blocks, not the reference; and a pool that requires
-capabilities (D363) has no rule yet for reading content objects.
+Built in DD0 (I589, I591, I592), as below. Every reader but a client's
+`Read` and `ReadAt` (recovery's reads, scrub, hsfs, the S3 gateway, a
+member reading for its primary, clients before protocol 19) gets the
+data from its node, which reads the content objects itself. Recovery
+pushes references to members of protocol 19, and the data to older
+ones.
 
 - **Reads go to the content object from the client** (D505). The
   primary reads its index as now; for blocks in a reference run it
@@ -435,7 +434,16 @@ capabilities (D363) has no rule yet for reading content objects.
     which nobody guesses; a storage node serves a `cas` read to a
     client allowed on the pool (realm bindings, D375), as it serves a
     volume read. Knowing the id is what grants the unit, as holding its
-    reference does.
+    reference does. In a pool that requires capabilities (D371) too:
+    content objects are no dataset's chunk, read by any connection the
+    pool takes, written only by the cluster's services (I592).
+  - **Any copy.** A client reads a content object from a member of its
+    PG chosen by the content id, so content many volumes share is read
+    from every copy; any member serves it, since it never changes; a
+    miss or a wrong CRC goes to the primary (I592).
+  - **Recovery** pushes a reference run as a reference to a member of
+    protocol 19, so the copy rebuilt refers to the same content, and as
+    its blocks to an older member (I592).
   - **One implementation.** ublk, `hyperstor-vhost`, the S3 gateway and
     `hsfs` read through the client library, which does this once.
   - **Older clients.** A client that doesn't offer the feature in
