@@ -118,6 +118,8 @@ design is split by topic, with section numbers kept across files.
   their status (`done`, `partial`, `planned`) and the tests that show them
   working. CI fails when a tracked test is renamed, removed or failing,
   or when a `done` item has no test; untracked tests are only listed.
+  An item that is a measurement names its section of
+  `spec/02-benchmarks.md` instead (`measured`).
   After changing it, regenerate the public status page
   (`scripts/tracking.py status > docs/public/src/status.md`).
 - **User-facing changes update `docs/public/`** (docs/README.md): a new
