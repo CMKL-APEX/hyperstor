@@ -186,7 +186,7 @@ covered by tests that run on every change.
 | Payloads: inline SENDs for small messages, headers from registered buffers, data by RDMA reads and writes that only the server starts; no server rkey leaves the server | Done |
 | Transports per network in the map (`tcp`, `roce`, `ib`), RDMA to a peer when both have it on a common network, TCP otherwise | In progress |
 | A traffic class per network set on every queue pair: DSCP and PFC priority on RoCE, a service level on InfiniBand | In progress |
-| Fabric readiness checks: no separate traffic class on a converged or compute port, a PFC priority that isn't lossless, a service level equal to NCCL's or SHARP's | Done |
+| Fabric readiness checks: no separate traffic class on a converged or compute port, a PFC priority that isn't lossless, a service level equal to NCCL's | Done |
 | Measured on InfiniBand between two hosts against the perftest baseline: QD1 latency, and throughput per port | In progress |
 
 ## HS11: Key-value ranges

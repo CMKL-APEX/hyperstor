@@ -230,10 +230,11 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   host can't read the switches' SL-to-VL tables, so this is an
   installation step, with a readiness warning when hyperstor's service
   level equals the one in the host's NCCL or SHARP configuration
-  (`NCCL_IB_SL`, `SHARP_COLL_*`). As built (I589): the `class` line
-  warns when the level equals `NCCL_IB_SL`, or a `SHARP_COLL_…_SL`
-  setting, in the checker's environment, `/etc/nccl.conf`, the file
-  `NCCL_CONF_FILE` names, or `/etc/environment`.
+  (`NCCL_IB_SL`, `SHARP_COLL_*`). As built (I589, I596): the `class`
+  line warns when the level equals `NCCL_IB_SL` in the checker's
+  environment, `/etc/nccl.conf`, the file `NCCL_CONF_FILE` names, or
+  `/etc/environment`. SHARP's level isn't read: its documentation names
+  no setting for it on a host, so comparing it stays a step by hand.
 - **Fabric requirements** (RoCEv2): a lossless traffic class (PFC) or
   ECN with DCQCN congestion control, consistently on NICs and switches.
   The node's readiness check (as in host-topology §5) reports, per RDMA
@@ -242,6 +243,7 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   warning, not a refusal, since switches can't be checked from the host.
   On InfiniBand it checks the port state, the subnet manager and the
   partition key. As built (I589): the `rdma` line gives each device's
-  link layer and state, with the netdev's MTU on Ethernet and the
-  subnet manager's LID and the first partition key on InfiniBand.
+  link layer and state, with the netdev's MTU on Ethernet (the RDMA
+  path's is smaller) and the subnet manager's LID and the first
+  partition key on InfiniBand.
   Not yet: the RoCE mode and GID table, the trust settings and ECN.
