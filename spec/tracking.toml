@@ -8,6 +8,10 @@
 #   means updating this file;
 # - an item that is `done` names at least one test; `partial` may name
 #   some; `planned` names none;
+# - an item whose delivery is a measurement, which no test can show,
+#   names the sections of 02-benchmarks.md that record it instead
+#   (`measured`, each a section's heading without the `## `), and may be
+#   `done` by them: every section named exists;
 # - citations in `spec` exist (scripts/spec-check.py).
 #
 # Tests are `<test binary>::<path>` as `cargo test` prints them: the
@@ -1177,7 +1181,10 @@ tests = [
 [[milestone.item]]
 what = "Measured on InfiniBand between two hosts against the perftest baseline: QD1 latency, and throughput per port"
 spec = ["02-benchmarks.md"]
-status = "partial"
+status = "done"
+measured = [
+    "2026-12-16: HS6 on InfiniBand against plain verbs, on bare metal (HS6)",
+]
 
 [[milestone]]
 id = "HS6b"

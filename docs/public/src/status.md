@@ -5,7 +5,8 @@
 
 Hyperstor is built in milestones. This page lists what each one
 delivers and what is available today; every item marked done is
-covered by tests that run on every change.
+covered by tests that run on every change or, where it is a
+measurement, by a recorded run.
 
 | Milestone | Status |
 |---|---|
@@ -187,7 +188,7 @@ covered by tests that run on every change.
 | Transports per network in the map (`tcp`, `roce`, `ib`), RDMA to a peer when both have it on a common network, TCP otherwise | In progress |
 | A traffic class per network set on every queue pair: DSCP and PFC priority on RoCE, a service level on InfiniBand | In progress |
 | Fabric readiness checks: no separate traffic class on a converged or compute port, a PFC priority that isn't lossless, a service level equal to NCCL's or SHARP's | Done |
-| Measured on InfiniBand between two hosts against the perftest baseline: QD1 latency, and throughput per port | In progress |
+| Measured on InfiniBand between two hosts against the perftest baseline: QD1 latency, and throughput per port | Done |
 
 ## HS11: Key-value ranges
 
