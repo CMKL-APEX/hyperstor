@@ -44,8 +44,8 @@ usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt U
 | `audit list` | The audit log, newest first: every change and every refused call, by the map service and by `hyperstor-mgmt` for people; `--since`, `--principal`, `--op` and `--limit` (default 100) narrow it. Administrators only |
 | `audit settings` | How long audit records are kept; with `--retention-days`, sets it (0: forever) |
 | `kv holds` | Key–value transactions' safe point and the holds on timestamps that keep it back. Below the safe point, old versions of transactional tables are collected and reads are refused; it trails the clock by ten minutes, no later than the oldest hold |
-| `kv hold` | Holds `--ts T` (a transaction timestamp: microseconds since the Unix epoch) as `--name N`, so versions read at it stay; setting a held name moves it. Refused (exit 1) below the safe point. Needs every map service member on a build that has it |
-| `kv release` | Releases hold `--name N`; old versions it kept are collected | 
+| `kv hold` | Holds `--ts T` (a transaction timestamp: microseconds since the Unix epoch) as `--name op/N`, so versions read at it stay; setting a held name moves it. An operator's holds are named `op/…` (others belong to their clients: hsfs's snapshots hold `fs/…`). Refused (exit 1) below the safe point or for another name. A hold older than a day is a health warning. Needs every map service member on a build that has it |
+| `kv release` | Releases hold `--name op/N`; old versions it kept are collected | 
 | `trash list` | What's in the trash, in `--pool` or every pool: volumes and snapshots, when each was deleted and when it will be purged |
 | `trash restore` | Brings volume `--id` back (or its snapshot at `--epoch`), as `--name` if given, else under its own name, or `NAME-restored` if another volume of its pool, or another dataset of its project, took it meanwhile. Operators may |
 | `trash purge` | Deletes volume `--id` (or its snapshot at `--epoch`) from the trash for good, at once, as an operation: prints its id; with `--wait`, follows it to the end |

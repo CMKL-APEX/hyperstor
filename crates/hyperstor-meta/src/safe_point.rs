@@ -29,6 +29,27 @@ pub const FRESH: Duration = Duration::from_secs(5);
 /// The longest hold name.
 pub const MAX_NAME: usize = 128;
 
+/// The prefix of operators' holds (D517): the cluster API sets and
+/// releases only these, clients over the map protocol never these, so
+/// neither moves or releases the other's (hsfs's are `fs/…`).
+pub const OPERATOR: &str = "op/";
+
+/// Holds older than this are a health warning (D518): one forgotten, or a
+/// client's left behind, keeps every transactional table's old versions.
+pub const OLD_HOLD: Duration = Duration::from_secs(24 * 3600);
+
+/// The holds older than [`OLD_HOLD`] at `now` (µs), oldest first.
+pub fn old_holds(holds: &BTreeMap<String, u64>, now: u64) -> Vec<(String, u64)> {
+    let before = now.saturating_sub(OLD_HOLD.as_micros() as u64);
+    let mut out: Vec<_> = holds
+        .iter()
+        .filter(|(_, ts)| **ts < before)
+        .map(|(n, ts)| (n.clone(), *ts))
+        .collect();
+    out.sort_by_key(|(_, ts)| *ts);
+    out
+}
+
 /// The safe point at `now` (µs), from the one recorded and the holds:
 /// `behind` ago ([`BEHIND`] but in tests), no later than the oldest hold,
 /// never earlier than `kept`.
@@ -292,6 +313,26 @@ mod tests {
         assert_eq!(collection_point(&r, pgs(0), 100), 0);
         note(&mut r, 90, &[(1, 0, 8), (1, 1, 8), (1, 2, 8), (1, 3, 8)]);
         assert_eq!(collection_point(&r, pgs(8), 100), 90);
+    }
+
+    #[test]
+    fn holds_older_than_a_day_are_named_oldest_first() {
+        let day = OLD_HOLD.as_micros() as u64;
+        let now = 10 * day;
+        let holds: BTreeMap<String, u64> = [
+            ("op/fresh".to_string(), now - day / 2),
+            ("fs/1/3".to_string(), now - 3 * day),
+            ("op/old".to_string(), now - 2 * day),
+        ]
+        .into();
+        assert_eq!(
+            old_holds(&holds, now),
+            [
+                ("fs/1/3".to_string(), now - 3 * day),
+                ("op/old".to_string(), now - 2 * day)
+            ]
+        );
+        assert!(old_holds(&holds, day).is_empty());
     }
 
     #[test]

@@ -2067,6 +2067,13 @@ impl Meta {
             detail,
         };
         let not_leader = |e: &str| e.starts_with("this map service member isn't the leader");
+        // Operators' holds aren't a client's to set or release (D517).
+        if name.starts_with(safe_point::OPERATOR) {
+            return fail(
+                Code::Invalid,
+                format!("holds named {}… are operators'", safe_point::OPERATOR),
+            );
+        }
         if ts == 0 {
             return match self.release_kv_hold(name).await {
                 Ok(_) => Msg::KvHoldOk {

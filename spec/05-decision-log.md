@@ -2318,4 +2318,6 @@ What D430 left open for stage K3 (#680), asked with options before code.
 | 449 | A read below the safe point: refused as too old (recommended); served as found | Refused | D514 |
 | 450 | Locks older than the safe point: collection resolves them (recommended); left to readers | Collection resolves them | D515 |
 | 451 | Locks of a transaction across ranges vs. its primary's commit record: two points, resolved locks reported per PG before versions go (recommended); the primary's version keeps its other keys (a format change); a one-hour lag (no guarantee) | Two points, with reports | D516 |
+| 452 | I596's points: the mark's 5-sweep lag, reports riding on `SafePoint`, hold names, `KvHold` open to clients, G74 on the pilot. Hold names: reserved prefixes, `op/` for operators (recommended), or unchecked | Prefixes; the 5-sweep lag and reports on `SafePoint` kept as built; G74 on the pilot after deploy | D517 |
+| 453 | `KvHold` open to any client: a warning for holds older than a day now, restriction to metadata servers later with `FsFloor` and `Blocklist` (recommended); restrict now | Warning now, restriction later | D518 |
 

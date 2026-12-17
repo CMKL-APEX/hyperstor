@@ -13,8 +13,9 @@ D429–D432, taken while drafting, as written on 2026-12-02), D446 (reads
 the primary tracks, §35.4; point 390, 2026-12-02) and D466 (how K2's
 histories are checked; point 402, 2026-12-07), and D512–D516 (K3's
 safe point, holds, refusals and the order of locks before collection;
-points 447–451, 2026-12-17). I538 (K2 as built) and I596 (K3 as built)
-are open for review. Host check G73 is to run; G74 ran scaled down in
+points 447–451, 2026-12-17) and D517–D518 (hold names, old holds;
+points 452–453). I538 (K2 as built) is open for review; I596 (K3 as
+built) was reviewed. Host check G73 is to run; G74 ran scaled down in
 process (02-benchmarks.md), and runs on the pilot next.
 
 ## 35. Key–value transactions
@@ -240,7 +241,10 @@ As built (K3; D512–D516, I596):
 - **Holds** (D513) are names and timestamps, set and released through
   the cluster API (`ListKvHolds`, `SetKvHold`, `ReleaseKvHold`) and
   `hsctl kv holds | hold | release`, and for clients `KvHold` on the map
-  protocol; a hold below where the safe point goes now is refused. An
+  protocol; a hold below where the safe point goes now is refused.
+  Operators' holds are named `op/…` and the API sets and releases only
+  those, clients over the map protocol never those (D517); a hold older
+  than a day is a health warning (D518). An
   hsfs snapshot holds `fs/<filesystem>/<epoch>` at its timestamp before
   its row commits (29-hsfs.md §32.7); deleting one will release it.
 - **Each range has a safe mark** (`safe`, D514): reads below it are
