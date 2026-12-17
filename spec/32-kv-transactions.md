@@ -7,12 +7,15 @@ the outline of 08-engine.md §7.5 (D35). Part of the hyperstor design;
 sections keep their numbers across documents, so `§N` in one document is
 the same section everywhere (see [README.md](README.md)).
 
-Status: **design; K1 and K2 built.** D425–D432 are settled with the
+Status: **design; K1, K2 and K3 built.** D425–D432 are settled with the
 owner (05-decision-log.md points 385–389; D425–D428 on 2026-11-28,
 D429–D432, taken while drafting, as written on 2026-12-02), D446 (reads
 the primary tracks, §35.4; point 390, 2026-12-02) and D466 (how K2's
-histories are checked; point 402, 2026-12-07). I538 (K2 as built) is
-open for review. Host checks G73–G74 are to run.
+histories are checked; point 402, 2026-12-07), and D512–D516 (K3's
+safe point, holds, refusals and the order of locks before collection;
+points 447–451, 2026-12-17). I538 (K2 as built) and I596 (K3 as built)
+are open for review. Host check G73 is to run; G74 ran scaled down in
+process (02-benchmarks.md), and runs on the pilot next.
 
 ## 35. Key–value transactions
 
@@ -224,6 +227,48 @@ so a split between prewrite and commit costs one more hop.
 - **Snapshots** name their timestamps in Raft, so the safe point never
   passes one while it exists. Design of filesystem snapshots themselves
   is H3's (29-hsfs.md §32.10).
+
+As built (K3; D512–D516, I596):
+
+- **The leader** keeps the safe point and the holds in its store
+  (`kv/safe_point`, `kv/holds/NAME`), changed by one thread in order, a
+  new leader's first change after a barrier. It answers `SafePoint` from
+  memory for 5 s, then moves the safe point to 10 minutes ago, no later
+  than the oldest hold, never back (D512). Why one thread: a hold is
+  refused below the safe point and the safe point never passes a hold,
+  so neither overtakes the other.
+- **Holds** (D513) are names and timestamps, set and released through
+  the cluster API (`ListKvHolds`, `SetKvHold`, `ReleaseKvHold`) and
+  `hsctl kv holds | hold | release`, and for clients `KvHold` on the map
+  protocol; a hold below where the safe point goes now is refused. An
+  hsfs snapshot holds `fs/<filesystem>/<epoch>` at its timestamp before
+  its row commits (29-hsfs.md §32.7); deleting one will release it.
+- **Each range has a safe mark** (`safe`, D514): reads below it are
+  refused (`TooOld`, checked against the attributes the read returns, so
+  no sweep comes between), and so are writes, by
+  `AssertAttrAtMost(safe, start)` in the commit's or prewrite's
+  operation. The library aborts the transaction. A mark only rises, and
+  is written apart from the range's other attributes, so no job's stale
+  copy lowers it.
+- **A sweep** of a range, by its primary: raise the mark to the safe
+  point, resolve every lock below it (D515; a live one is left, and the
+  range not reported), then remove versions below the collection point
+  by `txn::collectable`: the newest put or delete at or before it stays
+  unless it deletes, everything older goes, `rollback`s too. Each
+  storage node sweeps its ranges every minute, but only those written
+  since, those whose mark trails the safe point by five sweeps, or those
+  a later collection point may thin.
+- **The collection point** (D516) is the lowest mark reported for any
+  PG of the map: each node's next `SafePoint` names the PGs it swept
+  whole, with the lowest mark among their ranges. A PG unreported in
+  this lead, split since, or of a splitting pool counts as 0. Why: a
+  stray lock asks its primary key what became of its transaction; that
+  commit record must not go before every lock below it is resolved.
+- **New ranges** don't hold a lock below a report that didn't count them:
+  a transactional table's first range is marked at the safe point, and
+  before a split or a merge copies rows, the range they come from is
+  swept at the safe point, and the range they go to takes the higher
+  mark.
 
 ### 35.7 Stages
 

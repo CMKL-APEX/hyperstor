@@ -8,6 +8,7 @@ use crate::store::{self, Db, Origin, Table};
 use crate::tokens::TokenError as Error;
 use glidex_raftstore::store::{StoreError, definition};
 use redb::ReadableTable as _;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// How long a deleted volume or snapshot stays in the trash, by default
@@ -62,6 +63,9 @@ impl Default for Trash {
 pub const DEFAULT_AUDIT_DAYS: u32 = 365;
 
 pub struct Settings(Arc<Db>);
+
+/// The prefix of holds' keys in the settings table (D513).
+const HOLDS: &str = "kv/holds/";
 
 fn key(pool: u32) -> String {
     format!("pool/{pool}/trash")
@@ -165,6 +169,60 @@ impl Settings {
         self.put("timestamps/barrier", n.to_string().as_bytes())
     }
 
+    /// The safe point of key–value transactions (D430, D512): 0 until a
+    /// leader first sets it.
+    pub fn kv_safe_point(&self) -> Result<u64, Error> {
+        Ok(self
+            .get("kv/safe_point")?
+            .and_then(|v| String::from_utf8_lossy(&v).trim().parse().ok())
+            .unwrap_or(0))
+    }
+
+    /// Records the safe point. Only the leader, after a barrier.
+    pub fn set_kv_safe_point(&self, ts: u64) -> Result<(), Error> {
+        self.put("kv/safe_point", ts.to_string().as_bytes())
+    }
+
+    /// Holds on timestamps, by name (D513): the safe point never passes
+    /// the oldest.
+    pub fn kv_holds(&self) -> Result<BTreeMap<String, u64>, Error> {
+        let txn = self
+            .0
+            .begin_read()
+            .map_err(|e| Error::Store(e.to_string()))?;
+        let Ok(t) = txn.open_table(definition::<store::MapSchema>(Table::Settings)) else {
+            return Ok(BTreeMap::new());
+        };
+        let mut out = BTreeMap::new();
+        for r in t.range(HOLDS..).map_err(|e| Error::Store(e.to_string()))? {
+            let (k, v) = r.map_err(|e| Error::Store(e.to_string()))?;
+            let Some(name) = k.value().strip_prefix(HOLDS) else {
+                break;
+            };
+            if let Ok(ts) = String::from_utf8_lossy(v.value()).trim().parse() {
+                out.insert(name.to_string(), ts);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Sets hold `name` at `ts`. Only the leader.
+    pub fn set_kv_hold(&self, name: &str, ts: u64) -> Result<(), Error> {
+        self.put(&format!("{HOLDS}{name}"), ts.to_string().as_bytes())
+    }
+
+    /// Releases hold `name`; whether there was one. Only the leader.
+    pub fn release_kv_hold(&self, name: &str) -> Result<bool, Error> {
+        let k = format!("{HOLDS}{name}");
+        self.0.write(Origin::Leader, |tx| -> Result<bool, Error> {
+            let mut tb = tx
+                .open_table(definition::<store::MapSchema>(Table::Settings))
+                .map_err(StoreError::from)?;
+            let had = tb.remove(k.as_str()).map_err(StoreError::from)?.is_some();
+            Ok(had)
+        })
+    }
+
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
         let txn = self
             .0
@@ -231,6 +289,21 @@ mod tests {
         s.timestamps_barrier().unwrap();
         s.set_timestamps_reserved(1 << 52).unwrap();
         assert_eq!(s.timestamps_reserved().unwrap(), 1 << 52);
+        // The safe point and holds (D512, D513).
+        assert_eq!(s.kv_safe_point().unwrap(), 0);
+        s.set_kv_safe_point(1 << 51).unwrap();
+        assert_eq!(s.kv_safe_point().unwrap(), 1 << 51);
+        assert!(s.kv_holds().unwrap().is_empty());
+        s.set_kv_hold("snap-a", 100).unwrap();
+        s.set_kv_hold("snap-b", 50).unwrap();
+        s.set_member_api("kv/holdz", "not a hold").unwrap();
+        assert_eq!(
+            s.kv_holds().unwrap().into_iter().collect::<Vec<_>>(),
+            [("snap-a".to_string(), 100), ("snap-b".to_string(), 50)]
+        );
+        assert!(s.release_kv_hold("snap-a").unwrap());
+        assert!(!s.release_kv_hold("snap-a").unwrap());
+        assert_eq!(s.kv_holds().unwrap().len(), 1);
         assert_eq!(s.member_api("10.0.0.1:8849").unwrap(), None);
         s.set_member_api("10.0.0.1:8849", "10.0.0.1:8850").unwrap();
         assert_eq!(

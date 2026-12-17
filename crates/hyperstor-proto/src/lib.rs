@@ -40,8 +40,11 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// D483). 18: a fence over a range, [`Msg::FsFence`]'s `end` (a punched
 /// hole, D483). 19: filesystem snapshots (D508): file chunks written under
 /// epochs, [`Msg::FsFloor`], [`Code::Snapshotted`], [`Msg::FsFence`]'s
-/// `epoch`, and the map's format 30 with write floors.
-pub const VERSION: u16 = 19;
+/// `epoch`, and the map's format 30 with write floors. 20: old versions
+/// collected below the safe point (32-kv-transactions.md §35.6):
+/// [`Msg::SafePoint`], [`Msg::KvHold`], [`WireOp::AssertAttrAtMost`] and
+/// [`Code::TooOld`] (D512–D514).
+pub const VERSION: u16 = 20;
 /// The first version whose primaries check a file chunk's write against
 /// its lineage's write floor in the map, keep a fence's older epochs, and
 /// read a map with floors (format 30, D508): what the map service wants of
@@ -70,6 +73,9 @@ pub const RDMA_VERSION: u16 = 14;
 /// The first version whose primaries take transactions' operations and
 /// reads, and whose map service hands out timestamps (D428, D431, D446).
 pub const TXN_VERSION: u16 = 13;
+/// The first version whose primaries decide [`WireOp::AssertAttrAtMost`]
+/// and whose range primaries collect old versions (D512, D514).
+pub const COLLECT_VERSION: u16 = 20;
 /// The version whose storage nodes refuse by certificate role, and
 /// everything unauthenticated in mode `require` (D377), and key their
 /// pings (D379): what the map service wants of every node before it sets
@@ -222,6 +228,10 @@ pub enum Code {
     /// floor in the map: a snapshot closed it (D508). The client asks the
     /// metadata server for the head epoch before writing again.
     Snapshotted = 17,
+    /// A transactional read at a timestamp below the range's safe point:
+    /// its versions may have been collected (D514). The library aborts the
+    /// transaction; a new one starts above it.
+    TooOld = 18,
 }
 
 impl Code {
@@ -243,6 +253,7 @@ impl Code {
             15 => Code::ReadAfter,
             16 => Code::Truncated,
             17 => Code::Snapshotted,
+            18 => Code::TooOld,
             _ => Code::Invalid,
         }
     }
@@ -811,6 +822,33 @@ pub enum Msg {
     TimestampsOk {
         first: u64,
     },
+    /// A storage node to the map service's leader: the safe point
+    /// (32-kv-transactions.md §35.6, D512), with what its last sweep did
+    /// (D516): the PGs it swept whole, as (pool, PG, the pool's PG count),
+    /// whose ranges have no lock below `below`, nor take one.
+    SafePoint {
+        below: u64,
+        pgs: Vec<(u32, u32, u32)>,
+    },
+    /// Answer to `SafePoint`: the safe point `ts`, which ranges' marks are
+    /// raised to and locks below resolved, and `collect`, the lowest mark
+    /// reported for any PG of the map: versions are removed below it only.
+    SafePointOk {
+        ts: u64,
+        collect: u64,
+    },
+    /// A client (hsfs's metadata server, for a snapshot) to the map
+    /// service's leader: hold timestamp `ts` as `name`, so the safe point
+    /// stays at or below it; `ts` 0 releases the hold (D513).
+    KvHold {
+        name: String,
+        ts: u64,
+    },
+    /// Answer to `KvHold`: the safe point. [`Code::TooOld`] for a hold
+    /// below it.
+    KvHoldOk {
+        safe_point: u64,
+    },
     /// Primary `device` to map service: the bytes its copy of each PG
     /// holds (D155), for the PGs whose bytes changed since its last
     /// report, or for all it is primary of if `full`.
@@ -1163,6 +1201,10 @@ mod kind {
     pub const FORMAT_STATE_OK: u16 = 109;
     pub const TIMESTAMPS: u16 = 110;
     pub const TIMESTAMPS_OK: u16 = 111;
+    pub const SAFE_POINT: u16 = 122;
+    pub const SAFE_POINT_OK: u16 = 123;
+    pub const KV_HOLD: u16 = 124;
+    pub const KV_HOLD_OK: u16 = 125;
     pub const LOOKUP_READ: u16 = 112;
     pub const START_RDMA: u16 = 113;
     pub const START_RDMA_OK: u16 = 114;
@@ -1265,6 +1307,8 @@ impl Msg {
             | Msg::DriveStateOk { .. }
             | Msg::FormatStateOk { .. }
             | Msg::TimestampsOk { .. }
+            | Msg::SafePointOk { .. }
+            | Msg::KvHoldOk { .. }
             | Msg::PgUsageOk { .. }
             | Msg::PgSpaceOk { .. }
             | Msg::LeaderStateOk { .. }
@@ -1289,6 +1333,8 @@ impl Msg {
             | Msg::LeaseRenew { .. }
             | Msg::Blocklist { .. }
             | Msg::Timestamps { .. }
+            | Msg::SafePoint { .. }
+            | Msg::KvHold { .. }
             | Msg::CacheRelease { .. }
             | Msg::ReadAt { .. }
             | Msg::Sources { .. }
@@ -1520,6 +1566,10 @@ impl Msg {
             Msg::FormatStateOk { .. } => FORMAT_STATE_OK,
             Msg::Timestamps { .. } => TIMESTAMPS,
             Msg::TimestampsOk { .. } => TIMESTAMPS_OK,
+            Msg::SafePoint { .. } => SAFE_POINT,
+            Msg::SafePointOk { .. } => SAFE_POINT_OK,
+            Msg::KvHold { .. } => KV_HOLD,
+            Msg::KvHoldOk { .. } => KV_HOLD_OK,
             Msg::Noted { .. } => NOTED,
             Msg::PgUsage { .. } => PG_USAGE,
             Msg::PerfReport { .. } => PERF_REPORT,
@@ -1583,6 +1633,8 @@ impl Msg {
                 | Msg::DriveStateOk { .. }
                 | Msg::FormatStateOk { .. }
                 | Msg::TimestampsOk { .. }
+                | Msg::SafePointOk { .. }
+                | Msg::KvHoldOk { .. }
                 | Msg::FetchOk { .. }
                 | Msg::FetchPartOk { .. }
                 | Msg::VersionsOk { .. }
@@ -1962,6 +2014,20 @@ impl Msg {
             }
             Msg::TimestampsOk { first } => {
                 e.u64(*first);
+            }
+            Msg::SafePoint { below, pgs } => {
+                e.u64(*below).seq(pgs, |e, (p, g, n)| {
+                    e.u32(*p).u32(*g).u32(*n);
+                });
+            }
+            Msg::SafePointOk { ts, collect } => {
+                e.u64(*ts).u64(*collect);
+            }
+            Msg::KvHold { name, ts } => {
+                e.str(name).u64(*ts);
+            }
+            Msg::KvHoldOk { safe_point } => {
+                e.u64(*safe_point);
             }
             Msg::PgUsage { device, full, pgs } => {
                 e.u32(*device).bool(*full).seq(pgs, |e, (p, g, b)| {
@@ -2486,6 +2552,21 @@ impl Msg {
             },
             TIMESTAMPS => Msg::Timestamps { count: d.u32()? },
             TIMESTAMPS_OK => Msg::TimestampsOk { first: d.u64()? },
+            SAFE_POINT => Msg::SafePoint {
+                below: d.u64()?,
+                pgs: d.seq(12, |d| Ok((d.u32()?, d.u32()?, d.u32()?)))?,
+            },
+            SAFE_POINT_OK => Msg::SafePointOk {
+                ts: d.u64()?,
+                collect: d.u64()?,
+            },
+            KV_HOLD => Msg::KvHold {
+                name: d.str()?.to_string(),
+                ts: d.u64()?,
+            },
+            KV_HOLD_OK => Msg::KvHoldOk {
+                safe_point: d.u64()?,
+            },
             NOTED => Msg::Noted {
                 map_epoch: d.u64()?,
             },
@@ -2843,6 +2924,15 @@ pub enum WireOp {
     /// the primary, never sent to replicas; a primary from before
     /// [`TXN_VERSION`] served no such reads, so it is left out for one.
     ForgetReads,
+    /// The attribute is absent, or a big-endian u64 at most `max`: a
+    /// transaction's write at its start, against the safe point its range
+    /// collected below (32-kv-transactions.md §35.6, D514). Decided by the
+    /// primary; sent only to one of [`COLLECT_VERSION`] or later, which
+    /// alone collects.
+    AssertAttrAtMost {
+        name: Vec<u8>,
+        max: u64,
+    },
 }
 
 impl WireOp {
@@ -2864,6 +2954,7 @@ impl WireOp {
                 | WireOp::AssertKv { .. }
                 | WireOp::AssertKvEmpty { .. }
                 | WireOp::AssertReadsBefore { .. }
+                | WireOp::AssertAttrAtMost { .. }
         )
     }
 
@@ -2951,6 +3042,9 @@ pub fn encode_ops(ops: &[WireOp]) -> Vec<u8> {
             WireOp::ForgetReads => {
                 e.u8(20);
             }
+            WireOp::AssertAttrAtMost { name, max } => {
+                e.u8(21).bytes(name).u64(*max);
+            }
         }
     }
     e.into_vec()
@@ -3020,6 +3114,10 @@ pub fn decode_ops(b: &[u8]) -> Result<Vec<WireOp>, DecodeError> {
                 token: d.u64()?,
             },
             20 => WireOp::ForgetReads,
+            21 => WireOp::AssertAttrAtMost {
+                name: bytes(&mut d)?,
+                max: d.u64()?,
+            },
             k => {
                 return Err(DecodeError::Invalid {
                     field: "operation",
@@ -3720,6 +3818,21 @@ mod tests {
             },
             Msg::Timestamps { count: 32 },
             Msg::TimestampsOk { first: 1 << 52 },
+            Msg::SafePoint {
+                below: 1 << 51,
+                pgs: vec![(1, 7, 128), (2, 0, 64)],
+            },
+            Msg::SafePointOk {
+                ts: 1 << 52,
+                collect: 1 << 51,
+            },
+            Msg::KvHold {
+                name: "fs/7/3".into(),
+                ts: 1 << 52,
+            },
+            Msg::KvHoldOk {
+                safe_point: 1 << 51,
+            },
             Msg::PgUsage {
                 device: 2000,
                 full: true,
@@ -3989,6 +4102,10 @@ mod tests {
                 token: u64::MAX,
             },
             WireOp::ForgetReads,
+            WireOp::AssertAttrAtMost {
+                name: b"kv.collected".to_vec(),
+                max: 1 << 52,
+            },
             WireOp::WriteCrcs {
                 off: 8192,
                 data: vec![2; 8192],

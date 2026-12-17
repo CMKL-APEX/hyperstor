@@ -2306,3 +2306,16 @@ FUSE over io_uring, with the `fuse` module's `enable_uring` off.
 | 444 | (2026-12-16) How a clone gets its metadata (D366 promised constant time): copied from the snapshot in the background, a long operation, data shared (recommended); an overlay on the origin's table read at the snapshot's timestamp, constant time | Copy in background | D509 |
 | 445 | (2026-12-16) How a filesystem's snapshots are read: mounting `name@snap` read-only first, `.snapshot/` later in H3 (recommended); both now | Mount name@snap first | D510 |
 | 446 | (2026-12-16) What rollback in place does to mounted hosts and VMs: refused while mounted unless `--force` ends the sessions (recommended); sessions always ended; live, clients keep going and see the rolled-back tree, vanished open files `ESTALE` | Live rollback | D511 |
+
+## Key–value transactions, K3: old versions (2026-12-17)
+
+What D430 left open for stage K3 (#680), asked with options before code.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 447 | How a range's primary learns the safe point: ask the leader (recommended); carry it in the map; compute it from its own clock | Ask the leader | D512 |
+| 448 | Holds on timestamps: a named table with the cluster API and `hsctl kv holds` (recommended); the table and calls only; defer to H3 | The table, the calls and `hsctl kv holds` | D513 |
+| 449 | A read below the safe point: refused as too old (recommended); served as found | Refused | D514 |
+| 450 | Locks older than the safe point: collection resolves them (recommended); left to readers | Collection resolves them | D515 |
+| 451 | Locks of a transaction across ranges vs. its primary's commit record: two points, resolved locks reported per PG before versions go (recommended); the primary's version keeps its other keys (a format change); a one-hour lag (no guarantee) | Two points, with reports | D516 |
+

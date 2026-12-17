@@ -1926,6 +1926,117 @@ impl ClusterService for Api {
         }
     }
 
+    async fn list_kv_holds(
+        &self,
+        ctx: RequestContext,
+        _req: ServiceRequest<'_, pb::ListKvHoldsRequest>,
+    ) -> ServiceResult<pb::ListKvHoldsResponse> {
+        self.authorize(&ctx, "ListKvHolds", "kv holds", false)?;
+        let (reply, rx) = oneshot();
+        self.tx
+            .send(Admin::ListKvHolds { reply })
+            .map_err(|_| ConnectError::unavailable("map service stopped"))?;
+        match rx.recv().await {
+            Some(Ok(k)) => Ok(pb::ListKvHoldsResponse {
+                safe_point: k.safe_point,
+                holds: k
+                    .holds
+                    .into_iter()
+                    .map(|(name, ts)| pb::KvHold {
+                        name,
+                        ts,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }
+            .into()),
+            Some(Err(e)) => Err(meta_error(e, ConnectError::unavailable, "unavailable")),
+            None => Err(ConnectError::unavailable("map service stopped")),
+        }
+    }
+
+    async fn set_kv_hold(
+        &self,
+        ctx: RequestContext,
+        req: ServiceRequest<'_, pb::SetKvHoldRequest>,
+    ) -> ServiceResult<pb::SetKvHoldResponse> {
+        let (name, ts) = (req.name.to_string(), req.ts);
+        let target = format!("{name}={ts}");
+        let who = self.authorize(&ctx, "SetKvHold", &target, true)?;
+        let (reply, rx) = oneshot();
+        self.tx
+            .send(Admin::SetKvHold { name, ts, reply })
+            .map_err(|_| ConnectError::unavailable("map service stopped"))?;
+        let r = rx.recv().await;
+        audit(
+            &who,
+            "SetKvHold",
+            &target,
+            &match &r {
+                Some(Ok(sp)) => format!("ok, safe point {sp}"),
+                Some(Err(e)) => format!("failed: {e}"),
+                None => "failed: map service stopped".into(),
+            },
+        );
+        match r {
+            Some(Ok(safe_point)) => Ok(pb::SetKvHoldResponse {
+                safe_point,
+                ..Default::default()
+            }
+            .into()),
+            Some(Err(crate::safe_point::Refused::Store(e))) => {
+                Err(meta_error(e, ConnectError::unavailable, "unavailable"))
+            }
+            Some(Err(e @ crate::safe_point::Refused::Below { .. })) => Err(with_reason(
+                ConnectError::failed_precondition(e.to_string()),
+                "below_safe_point",
+            )),
+            Some(Err(e)) => Err(with_reason(
+                ConnectError::invalid_argument(e.to_string()),
+                "invalid_argument",
+            )),
+            None => Err(ConnectError::unavailable("map service stopped")),
+        }
+    }
+
+    async fn release_kv_hold(
+        &self,
+        ctx: RequestContext,
+        req: ServiceRequest<'_, pb::ReleaseKvHoldRequest>,
+    ) -> ServiceResult<pb::ReleaseKvHoldResponse> {
+        let name = req.name.to_string();
+        let who = self.authorize(&ctx, "ReleaseKvHold", &name, true)?;
+        let (reply, rx) = oneshot();
+        self.tx
+            .send(Admin::ReleaseKvHold {
+                name: name.clone(),
+                reply,
+            })
+            .map_err(|_| ConnectError::unavailable("map service stopped"))?;
+        let r = rx.recv().await;
+        audit(
+            &who,
+            "ReleaseKvHold",
+            &name,
+            &match &r {
+                Some(Ok(true)) => "ok".into(),
+                Some(Ok(false)) => "ok, no such hold".into(),
+                Some(Err(e)) => format!("failed: {e}"),
+                None => "failed: map service stopped".into(),
+            },
+        );
+        match r {
+            Some(Ok(released)) => Ok(pb::ReleaseKvHoldResponse {
+                released,
+                ..Default::default()
+            }
+            .into()),
+            Some(Err(e)) => Err(meta_error(e, ConnectError::unavailable, "unavailable")),
+            None => Err(ConnectError::unavailable("map service stopped")),
+        }
+    }
+
     async fn set_full_ratios(
         &self,
         ctx: RequestContext,

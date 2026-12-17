@@ -24,6 +24,7 @@ pub mod raft_log;
 pub mod realms;
 pub mod replica;
 pub mod s3keys;
+pub mod safe_point;
 pub mod scrubs;
 pub mod sealkeys;
 pub mod settings;
@@ -418,6 +419,19 @@ pub enum Admin {
         reply: hyperstor_reactor::chan::OneSender<
             Result<(u64, ScrubSettings, ScrubSettings), ScrubRefused>,
         >,
+    },
+    /// The safe point and the holds (D513).
+    ListKvHolds {
+        reply: hyperstor_reactor::chan::OneSender<Result<safe_point::Kept, String>>,
+    },
+    SetKvHold {
+        name: String,
+        ts: u64,
+        reply: hyperstor_reactor::chan::OneSender<Result<u64, safe_point::Refused>>,
+    },
+    ReleaseKvHold {
+        name: String,
+        reply: hyperstor_reactor::chan::OneSender<Result<bool, String>>,
     },
     SetFullRatios {
         nearfull: Option<u16>,
@@ -1443,6 +1457,19 @@ pub struct Meta {
     /// reservations; `None` without Raft: reserved in memory only.
     oracle: oracle::Oracle,
     oracle_store: RefCell<Option<std::sync::mpsc::Sender<oracle::Job>>>,
+    /// The safe point and holds (D512, D513): the thread that keeps them in
+    /// the store, else (without Raft) in memory; and the last answer, in a
+    /// lead term, with when.
+    safe_store: RefCell<Option<std::sync::mpsc::Sender<safe_point::Job>>>,
+    safe_mem: RefCell<safe_point::Kept>,
+    safe_last: Cell<Option<(u64, u64, Instant)>>,
+    /// How far the safe point trails the clock: [`safe_point::BEHIND`] but
+    /// in tests.
+    safe_behind: Cell<Duration>,
+    /// Sweeps' reports (D516), in a lead term: per PG, the pool's PG count
+    /// when swept and the lowest mark of its ranges. Memory only: a new
+    /// leader pauses removal until every PG is reported again.
+    safe_reports: RefCell<(u64, safe_point::Reports)>,
     /// The map service's extra addresses (D457): this member's, recorded
     /// when it takes the lead, and the store the leader's are read from
     /// for redirects. `None` without Raft or without extra addresses.
@@ -1810,6 +1837,11 @@ impl Meta {
             scrub_store: RefCell::new(None),
             oracle: oracle::Oracle::default(),
             oracle_store: RefCell::new(None),
+            safe_store: RefCell::new(None),
+            safe_mem: RefCell::default(),
+            safe_last: Cell::new(None),
+            safe_behind: Cell::new(safe_point::BEHIND),
+            safe_reports: RefCell::default(),
             map_addrs: RefCell::new(None),
             scrub_asked: RefCell::new(HashMap::new()),
         })
@@ -1910,7 +1942,179 @@ impl Meta {
     /// Keeps transaction timestamps' reservations (D428) in `db`, the
     /// replicated store, written by a thread of their own.
     pub fn keep_timestamps(&self, db: std::sync::Arc<store::Db>) {
-        *self.oracle_store.borrow_mut() = Some(oracle::spawn_writer(db));
+        *self.oracle_store.borrow_mut() = Some(oracle::spawn_writer(db.clone()));
+        *self.safe_store.borrow_mut() = Some(safe_point::spawn_writer(db));
+    }
+
+    /// Runs `job` on the safe point's thread, in this lead's term; `mem`
+    /// does it in memory without Raft.
+    async fn safe_job<T>(
+        &self,
+        job: impl FnOnce(u64, hyperstor_reactor::chan::OneSender<T>) -> safe_point::Job,
+        mem: impl FnOnce(&mut safe_point::Kept) -> T,
+        lost: impl FnOnce(String) -> T,
+    ) -> T {
+        if !self.leads() {
+            return lost(self.not_leader());
+        }
+        let term = self.lead_gen.get();
+        let tx = self.safe_store.borrow().clone();
+        let Some(tx) = tx else {
+            return mem(&mut self.safe_mem.borrow_mut());
+        };
+        let (reply, rx) = hyperstor_reactor::chan::oneshot();
+        if tx.send(job(term, reply)).is_err() {
+            return lost("the safe point's thread stopped".into());
+        }
+        // Not forever: without a majority a write never ends.
+        match hyperstor_reactor::time::timeout(COMMIT_TIMEOUT, rx.recv()).await {
+            Ok(Some(r)) if self.lead_gen.get() == term => r,
+            Ok(Some(_)) => lost("the lead changed".into()),
+            _ => lost("not committed (does a majority of members answer?)".into()),
+        }
+    }
+
+    /// Notes a sweep's report (D516) and answers the collection point: the
+    /// lowest mark reported for any PG of the published map, at most `ts`.
+    /// A PG unreported in this lead, reported under another PG count, or
+    /// of a pool splitting, counts as 0.
+    fn collection_point(&self, term: u64, below: u64, pgs: &[(u32, u32, u32)], ts: u64) -> u64 {
+        let mut r = self.safe_reports.borrow_mut();
+        if r.0 != term {
+            *r = (term, safe_point::Reports::new());
+        }
+        safe_point::note(&mut r.1, below, pgs);
+        let map = self.published.borrow();
+        let pgs = map.pgs.keys().map(|&(pool, pg)| {
+            // Objects move between PGs while a pool splits (D187).
+            let count = match map.pools.get(&pool) {
+                Some(p) if p.split.is_none() => p.pg_count,
+                _ => 0,
+            };
+            (pool, pg, count)
+        });
+        safe_point::collection_point(&r.1, pgs, ts)
+    }
+
+    /// The safe point (D512), for a range's primary: moved to the clock's
+    /// at most every [`safe_point::FRESH`]; and the collection point, from
+    /// the sweeps' reports, this one's `below` and `pgs` with them (D516).
+    /// Only the leader answers.
+    pub async fn safe_point(
+        self: Rc<Self>,
+        below: u64,
+        pgs: Vec<(u32, u32, u32)>,
+    ) -> hyperstor_proto::Msg {
+        use hyperstor_proto::{Code, Msg};
+        let map_epoch = self.published.borrow().epoch;
+        if !self.leads() {
+            return Msg::Error {
+                code: Code::NotLeader,
+                map_epoch,
+                detail: self.leader_hint(),
+            };
+        }
+        let term = self.lead_gen.get();
+        if let Some((t, ts, at)) = self.safe_last.get()
+            && t == term
+            && at.elapsed() < safe_point::FRESH
+        {
+            let collect = self.collection_point(term, below, &pgs, ts);
+            return Msg::SafePointOk { ts, collect };
+        }
+        let behind = self.safe_behind.get();
+        let r = self
+            .safe_job(
+                |term, reply| safe_point::Job::Advance(term, behind, reply),
+                |k| Ok(k.advance(oracle::now_us(), behind)),
+                Err,
+            )
+            .await;
+        match r {
+            Ok(ts) => {
+                self.safe_last.set(Some((term, ts, Instant::now())));
+                let collect = self.collection_point(term, below, &pgs, ts);
+                Msg::SafePointOk { ts, collect }
+            }
+            Err(detail) => Msg::Error {
+                code: if self.leads() {
+                    Code::Unavailable
+                } else {
+                    Code::NotLeader
+                },
+                map_epoch,
+                detail,
+            },
+        }
+    }
+
+    /// Makes the safe point trail the clock by `behind`, for tests that
+    /// can't wait ten minutes; answered afresh from then on.
+    #[doc(hidden)]
+    pub fn set_safe_behind(&self, behind: Duration) {
+        self.safe_behind.set(behind);
+        self.safe_last.set(None);
+    }
+
+    /// A client's [`hyperstor_proto::Msg::KvHold`]: sets the hold, or
+    /// releases it for `ts` 0.
+    pub async fn kv_hold_msg(self: Rc<Self>, name: String, ts: u64) -> hyperstor_proto::Msg {
+        use hyperstor_proto::{Code, Msg};
+        let map_epoch = self.published.borrow().epoch;
+        let fail = |code, detail| Msg::Error {
+            code,
+            map_epoch,
+            detail,
+        };
+        let not_leader = |e: &str| e.starts_with("this map service member isn't the leader");
+        if ts == 0 {
+            return match self.release_kv_hold(name).await {
+                Ok(_) => Msg::KvHoldOk {
+                    safe_point: self.kv_holds().await.map_or(0, |k| k.safe_point),
+                },
+                Err(e) if not_leader(&e) => fail(Code::NotLeader, self.leader_hint()),
+                Err(e) => fail(Code::Unavailable, e),
+            };
+        }
+        match self.set_kv_hold(name, ts).await {
+            Ok(safe_point) => Msg::KvHoldOk { safe_point },
+            Err(e @ safe_point::Refused::Below { .. }) => fail(Code::TooOld, e.to_string()),
+            Err(e @ safe_point::Refused::Name(_)) => fail(Code::Invalid, e.to_string()),
+            Err(safe_point::Refused::Store(e)) if not_leader(&e) => {
+                fail(Code::NotLeader, self.leader_hint())
+            }
+            Err(safe_point::Refused::Store(e)) => fail(Code::Unavailable, e),
+        }
+    }
+
+    /// The safe point and the holds (D513). Only the leader.
+    pub async fn kv_holds(&self) -> Result<safe_point::Kept, String> {
+        self.safe_job(safe_point::Job::List, |k| Ok(k.clone()), Err)
+            .await
+    }
+
+    /// Sets hold `name` at `ts`; the safe point. Only the leader.
+    pub async fn set_kv_hold(&self, name: String, ts: u64) -> Result<u64, safe_point::Refused> {
+        safe_point::valid_name(&name)?;
+        let n = name.clone();
+        let behind = self.safe_behind.get();
+        self.safe_job(
+            |term, reply| safe_point::Job::Hold(term, name, ts, behind, reply),
+            |k| k.hold_at(&n, ts, oracle::now_us(), behind),
+            |e| Err(safe_point::Refused::Store(e)),
+        )
+        .await
+    }
+
+    /// Releases hold `name`; whether there was one. Only the leader.
+    pub async fn release_kv_hold(&self, name: String) -> Result<bool, String> {
+        let n = name.clone();
+        self.safe_job(
+            |term, reply| safe_point::Job::Release(term, name, reply),
+            |k| Ok(k.holds.remove(&n).is_some()),
+            Err,
+        )
+        .await
     }
 
     /// `count` transaction timestamps (D428; 32-kv-transactions.md
@@ -4174,6 +4378,25 @@ impl Meta {
                         self.set_full_ratios(nearfull, backfillfull, full),
                         |e| e,
                     );
+                }
+                // In tasks: each waits for the store (D513).
+                Admin::ListKvHolds { reply } => {
+                    let me = self.clone();
+                    hyperstor_reactor::spawn(async move {
+                        let _ = reply.send(me.kv_holds().await);
+                    });
+                }
+                Admin::SetKvHold { name, ts, reply } => {
+                    let me = self.clone();
+                    hyperstor_reactor::spawn(async move {
+                        let _ = reply.send(me.set_kv_hold(name, ts).await);
+                    });
+                }
+                Admin::ReleaseKvHold { name, reply } => {
+                    let me = self.clone();
+                    hyperstor_reactor::spawn(async move {
+                        let _ = reply.send(me.release_kv_hold(name).await);
+                    });
                 }
                 // Each in a task of its own: a delete runs through every
                 // chunk of the volume.
@@ -6732,6 +6955,26 @@ pub async fn serve(listener: hyperstor_reactor::net::TcpListener, meta: Rc<Meta>
                     let (meta, tx) = (meta.clone(), tx.clone());
                     spawn(async move {
                         let reply = meta.clone().fs_floor(lineage, branch, epoch).await;
+                        let reply = meta.redirect_for(local, reply);
+                        let _ = tx.send(encode_frame(h.req, &reply, &[]).into());
+                    });
+                    continue;
+                }
+                // Answered later: the store is written first (D513).
+                if let Ok(Msg::KvHold { name, ts }) = msg {
+                    let (meta, tx) = (meta.clone(), tx.clone());
+                    spawn(async move {
+                        let reply = meta.clone().kv_hold_msg(name, ts).await;
+                        let reply = meta.redirect_for(local, reply);
+                        let _ = tx.send(encode_frame(h.req, &reply, &[]).into());
+                    });
+                    continue;
+                }
+                // Answered later: the store may be written first (D512).
+                if let Ok(Msg::SafePoint { below, pgs }) = msg {
+                    let (meta, tx) = (meta.clone(), tx.clone());
+                    spawn(async move {
+                        let reply = meta.clone().safe_point(below, pgs).await;
                         let reply = meta.redirect_for(local, reply);
                         let _ = tx.send(encode_frame(h.req, &reply, &[]).into());
                     });
