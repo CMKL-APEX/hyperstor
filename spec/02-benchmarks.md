@@ -4297,3 +4297,45 @@ QD2 1,751 / 1,803 / 1,751 and 2,457 / 2,534 / 2,541; QD4 2,388 / 2,342
 6. **The p99 at QD1 is worse with queue pairs**, as between the guests:
    4 KiB writes 523 against 441 µs, 4 KiB reads 443 against 295 µs, in
    every round. The medians are half TCP's. Not looked into here.
+
+## 2026-12-17: Old versions collected under steady churn, scaled down (32-kv-transactions.md §35.8 G74, I596)
+
+- **Host:** the development host, AMD EPYC 7742 (2 × 64 cores, 256
+  CPUs, 1 TiB), shared with other sessions' builds; four in-process
+  storage nodes on memory devices, one map service.
+- **Command:** `HS_G74_SECS=180 cargo test --release -p hyperstor-daemon
+  --test cluster g74 -- --ignored --nocapture` (#680, branch
+  `feat/k3-old-versions`): 8 writers, each committing transactions of
+  4 puts of 200 bytes to 2,000 keys of one transactional table in 4
+  ranges, as fast as they go. The safe point trails the clock by 20 s
+  (10 minutes in production), sweeps every 2 s (1 minute), so marks are
+  raised every 10 s (5 minutes). Scaled down from G74's hour at the
+  filesystem's rate, which the pilot run still has to do.
+
+| Seconds | Commits/s | Table bytes |
+|---|---|---|
+| 5 | 2,057 | 9.6 MB |
+| 15 | 1,547 | 25.0 MB |
+| 25 | 1,185 | 36.9 MB |
+| 30 | 1,166 | 35.1 MB |
+| 60 | 1,214 | 32.1 MB |
+| 90 | 1,175 | 29.8 MB |
+| 120 | 1,213 | 32.5 MB |
+| 150 | 1,209 | 32.0 MB |
+| 180 | 1,184 | 30.3 MB |
+
+1. **Bytes stay flat once the collection point passes the first
+   writes:** from 25 s on they move between 28 and 37 MB, with no
+   trend over 155 s. That is about 30 s of writes (1,200 commits/s ×
+   4 versions × some 230 bytes, 1.1 MB/s), the safe point's 20 s plus
+   the marks' 10 s (D516).
+2. **Collection's cost to a primary:** 84 sweeps, 1.3 ranges each, of
+   175 ms on average (330 ms at most), each removing about 9,400
+   versions of an 8 MB range: about 18 µs a version removed, through
+   the primary's own client. At production's 1-minute sweep and
+   10-minute safe point a range is swept a thirtieth as often for the
+   same churn.
+3. **Commits slowed from 2,057/s to about 1,200/s before collection
+   began** (by 25 s, as the table grew from 10 to 37 MB) and held at
+   about 1,200/s after it, so the sweeps cost no visible throughput
+   here. Why the first 25 s slowed wasn't looked into.

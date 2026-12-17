@@ -20,7 +20,8 @@
 
 use crate::keys::*;
 use crate::{
-    ATTEMPTS, KvError, NS_KV, PAGE, Page, Row, Scan, Store, Table, Use, conflict, range_name, shown,
+    ATTEMPTS, KvError, NS_KV, PAGE, Page, Range, Row, Scan, Store, Table, Use, conflict,
+    range_name, shown,
 };
 use hyperstor_client::ClientError;
 use hyperstor_codec::{Dec, Enc};
@@ -351,6 +352,54 @@ enum Status {
 }
 
 /// What an operation on a range came to.
+/// Which of a cell's versions, newest first as (commit timestamp, kind),
+/// a sweep removes at collection point `s` (§35.6, D430): the newest that
+/// puts or deletes at or before `s` stays, unless it deletes; everything
+/// older than `s` but that goes, `rollback`s included. One at `s` exactly
+/// that isn't the newest put or delete stays: a transaction that started
+/// at `s` may still be refused by its `rollback` (I538).
+pub fn collectable(versions: &[(u64, Kind)], s: u64) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut kept = false;
+    for (i, &(c, kind)) in versions.iter().enumerate() {
+        if c > s {
+            continue;
+        }
+        let value = matches!(kind, Kind::Put | Kind::Delete);
+        if value && !kept {
+            kept = true;
+            // A delete at or before `s` reads as no version at all.
+            if kind == Kind::Delete {
+                out.push(i);
+            }
+        } else if c < s {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// What a sweep of one range did (§35.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Swept {
+    /// Its safe mark now.
+    pub safe: u64,
+    /// Locks below the mark resolved.
+    pub resolved: usize,
+    /// Versions and `rollback`s removed.
+    pub removed: usize,
+    /// Whether a later sweep, at a later collection point, may find more:
+    /// a cell kept more than one version, or a lock.
+    pub more: bool,
+    /// A lock below the mark whose transaction still lives (a clock that
+    /// jumped, or a test's short safe point): left, and the range not
+    /// reported swept (D516).
+    pub unresolved: bool,
+}
+
+/// Keys a sweep removes in one operation.
+const SWEEP_DELS: usize = 256;
+
 enum Outcome {
     Applied,
     /// An assertion failed, the range as it was.
@@ -408,6 +457,165 @@ fn transactional(t: &Table) -> Result<(), KvError> {
 }
 
 impl Store {
+    /// Sweeps range `r` of a transactional table (§35.6; D514–D516):
+    /// raises its safe mark to `safe`, resolves every lock below the mark,
+    /// then removes what [`collectable`] says at `collect`, never above the
+    /// mark. `None` if its table isn't transactional (nothing to do) or is
+    /// gone; [`KvError::Conflict`] if the range changed under it (a split,
+    /// a merge, another sweep): swept again later.
+    pub async fn sweep(
+        &self,
+        r: &Range,
+        safe: u64,
+        collect: u64,
+    ) -> Result<Option<Swept>, KvError> {
+        let Some(t) = self.table_by_id(r.table).await? else {
+            return Ok(None);
+        };
+        if !t.transactional || r.state != crate::State::Serving {
+            return Ok(None);
+        }
+        let name = range_name(r.id);
+        let pool = t.index_pool;
+        // 1. The mark first: no transaction below it starts a lock after.
+        let mark = r.safe.max(safe);
+        if mark > r.safe {
+            let mut ops = vec![r.epoch_assertion(), r.safe_assertion()];
+            ops.extend(Range::safe_op(mark));
+            match self.client.exec(pool, NS_KV, &name, &ops).await {
+                Ok(()) => {}
+                Err(e) if conflict(&e) => return Err(KvError::Conflict),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let s = collect.min(mark);
+        let mut done = Swept {
+            safe: mark,
+            resolved: 0,
+            removed: 0,
+            more: false,
+            unresolved: false,
+        };
+        // 2. Every cell, in pages; a cell may span two.
+        let end = r.end_key();
+        let mut from = row_start(&r.start);
+        let mut cell: Vec<u8> = Vec::new();
+        let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut dels: Vec<Vec<u8>> = Vec::new();
+        loop {
+            let Some(l) = self
+                .client
+                .lookup(pool, NS_KV, &name, &from, Some(&end), PAGE)
+                .await?
+            else {
+                return Err(KvError::Conflict);
+            };
+            if crate::Range::from_attrs(r.id, &l.attrs)?.epoch != r.epoch {
+                return Err(KvError::Conflict);
+            }
+            let full = l.kv.len() == PAGE as usize;
+            for (k, v) in l.kv {
+                from = k.clone();
+                from.push(0);
+                if k.len() < 8 || parse(&k).is_none() {
+                    continue;
+                }
+                let c = &k[..k.len() - 8];
+                if c != cell.as_slice() && !entries.is_empty() {
+                    self.sweep_cell(&t, &entries, mark, s, &mut dels, &mut done)
+                        .await?;
+                    entries.clear();
+                }
+                cell = c.to_vec();
+                entries.push((k, v));
+                if dels.len() >= SWEEP_DELS {
+                    self.sweep_dels(pool, &name, r, &mut dels, &mut done)
+                        .await?;
+                }
+            }
+            if !full {
+                break;
+            }
+        }
+        if !entries.is_empty() {
+            self.sweep_cell(&t, &entries, mark, s, &mut dels, &mut done)
+                .await?;
+        }
+        self.sweep_dels(pool, &name, r, &mut dels, &mut done)
+            .await?;
+        Ok(Some(done))
+    }
+
+    /// One cell's part of [`Self::sweep`]: its keys and records in order,
+    /// the lock first.
+    async fn sweep_cell(
+        &self,
+        t: &Table,
+        entries: &[(Vec<u8>, Vec<u8>)],
+        mark: u64,
+        s: u64,
+        dels: &mut Vec<Vec<u8>>,
+        done: &mut Swept,
+    ) -> Result<(), KvError> {
+        let mut versions = Vec::new();
+        for (k, v) in entries {
+            let Some((row, column, slot)) = parse(k) else {
+                continue;
+            };
+            if slot == LOCK {
+                done.more = true;
+                let lock = Lock::decode(v)?;
+                if lock.start < mark {
+                    // Dead long since (D432, D515): what it came to is
+                    // written now; its cell is swept next time.
+                    match self.resolve(t, &row, &column, v, &lock, false).await? {
+                        true => done.resolved += 1,
+                        false => done.unresolved = true,
+                    }
+                    return Ok(());
+                }
+                continue;
+            }
+            versions.push((!slot, Version::decode(v)?.kind));
+        }
+        let gone = collectable(&versions, s);
+        let left = versions.len() - gone.len();
+        if left > 1 || (left == 1 && gone.is_empty() && versions[0].1 != Kind::Put) {
+            done.more = true;
+        }
+        // The lock, if any, came first: versions are the last keys.
+        let first = entries.len() - versions.len();
+        for i in gone {
+            dels.push(entries[first + i].0.clone());
+        }
+        Ok(())
+    }
+
+    /// Removes `dels` from range `r`, under its epoch.
+    async fn sweep_dels(
+        &self,
+        pool: u32,
+        name: &[u8],
+        r: &Range,
+        dels: &mut Vec<Vec<u8>>,
+        done: &mut Swept,
+    ) -> Result<(), KvError> {
+        if dels.is_empty() {
+            return Ok(());
+        }
+        let mut ops = vec![r.epoch_assertion()];
+        let n = dels.len();
+        ops.extend(dels.drain(..).map(WireOp::KvDel));
+        match self.client.exec(pool, NS_KV, name, &ops).await {
+            Ok(()) => {
+                done.removed += n;
+                Ok(())
+            }
+            Err(e) if conflict(&e) => Err(KvError::Conflict),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Begins a transaction: its start timestamp from the leader (D428).
     pub async fn begin(&self) -> Result<Txn<'_>, KvError> {
         let start = self.client.timestamp().await?;
@@ -1180,6 +1388,11 @@ impl<'a> Txn<'a> {
             let mut ops = vec![
                 r.epoch_assertion(),
                 WireOp::AssertReadsBefore { ts: c, token },
+                // Not below the range's safe mark (D514).
+                WireOp::AssertAttrAtMost {
+                    name: crate::attr::SAFE.into(),
+                    max: s,
+                },
             ];
             for ((_, row, column), p) in &self.writes {
                 ops.push(WireOp::AssertKvEmpty {
@@ -1214,6 +1427,7 @@ impl<'a> Txn<'a> {
                     c = store.client.timestamp().await?;
                 }
                 Err(e) if conflict(&e) => match store.read_range(t, r.id).await? {
+                    Some(now) if now.safe > s => return Err(KvError::TooOld),
                     // The range is as it was: a key's assertion, unless
                     // an earlier try applied and its answer was lost.
                     Some(now) if now.epoch == r.epoch => {
@@ -1234,6 +1448,16 @@ impl<'a> Txn<'a> {
             ATTEMPTS,
             "the range kept changing".into(),
         ))
+    }
+
+    /// Whether the range of `t` holding `row` is marked above its start
+    /// (D514).
+    async fn too_old(&self, t: &Table, row: &[u8]) -> Result<bool, KvError> {
+        let r = self.store.range_for(t, row, Use::Read).await?;
+        Ok(match self.store.read_range(t, r.id).await? {
+            Some(now) => now.safe > self.start,
+            None => false,
+        })
     }
 
     /// Whether its first write's version at `c` is there.
@@ -1268,7 +1492,11 @@ impl<'a> Txn<'a> {
             for (_, g) in groups {
                 let t = &self.tables[&g[0].0];
                 let rows: Vec<&[u8]> = g.iter().map(|k| k.1.as_slice()).collect();
-                let mut ops = Vec::new();
+                // Not below the range's safe mark (D514).
+                let mut ops = vec![WireOp::AssertAttrAtMost {
+                    name: crate::attr::SAFE.into(),
+                    max: self.start,
+                }];
                 for k in &g {
                     let (_, row, column) = k;
                     ops.push(WireOp::AssertKvEmpty {
@@ -1283,6 +1511,9 @@ impl<'a> Txn<'a> {
                 match self.store.exec_on(t, &rows, &ops).await? {
                     Outcome::Applied => written.extend(g),
                     Outcome::Moved => todo.extend(g),
+                    Outcome::Failed if self.too_old(t, rows[0]).await? => {
+                        return Err(KvError::TooOld);
+                    }
                     Outcome::Failed => match self.blocked(&g).await? {
                         Blocked::Ours => written.extend(g),
                         Blocked::Retry => todo.extend(g),
@@ -1366,10 +1597,14 @@ impl<'a> Txn<'a> {
             .expect("the primary's range");
         let phase = groups.remove(&first).expect("the primary's range");
         let rest: Vec<Key> = groups.into_values().flatten().collect();
-        if !self.prewrite(phase, &locks, &mut written).await? {
-            let h = held.borrow().clone();
-            self.abort(&primary, &h, &written, &locks).await?;
-            return Err(KvError::Conflict);
+        match self.prewrite(phase, &locks, &mut written).await {
+            Ok(true) => {}
+            r @ (Ok(false) | Err(KvError::TooOld)) => {
+                let h = held.borrow().clone();
+                self.abort(&primary, &h, &written, &locks).await?;
+                return Err(r.err().unwrap_or(KvError::Conflict));
+            }
+            Err(e) => return Err(e),
         }
         hyperstor_reactor::spawn(renew(
             Store::open(self.store.client.clone(), self.store.id),
@@ -1381,11 +1616,11 @@ impl<'a> Txn<'a> {
         ));
         match self.prewrite(rest, &locks, &mut written).await {
             Ok(true) => {}
-            Ok(false) => {
+            r @ (Ok(false) | Err(KvError::TooOld)) => {
                 stop.set(true);
                 let h = held.borrow().clone();
                 self.abort(&primary, &h, &written, &locks).await?;
-                return Err(KvError::Conflict);
+                return Err(r.err().unwrap_or(KvError::Conflict));
             }
             Err(e) => {
                 stop.set(true);
@@ -1483,6 +1718,47 @@ impl<'a> Txn<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sweep_keeps_the_newest_value_at_or_before_the_point_and_whats_after() {
+        use Kind::*;
+        // Newest first.
+        let v = [
+            (90, Put),
+            (60, Put),
+            (50, Lock),
+            (40, Delete),
+            (30, Put),
+            (20, Rollback),
+        ];
+        assert_eq!(collectable(&v, 10), Vec::<usize>::new());
+        assert_eq!(collectable(&v, 35), vec![5], "older than 30's put");
+        assert_eq!(
+            collectable(&v, 45),
+            vec![3, 4, 5],
+            "40 deletes: nothing kept"
+        );
+        assert_eq!(collectable(&v, 55), vec![2, 3, 4, 5]);
+        assert_eq!(
+            collectable(&v, 70),
+            vec![2, 3, 4, 5],
+            "60 stays, 50's lock goes"
+        );
+        assert_eq!(collectable(&v, 100), vec![1, 2, 3, 4, 5]);
+        // A key whose newest version deletes goes entirely.
+        assert_eq!(collectable(&[(40, Delete), (30, Put)], 50), vec![0, 1]);
+        // At the point exactly: the put stays; a rollback there stays too,
+        // for a transaction that started there (I538).
+        assert_eq!(collectable(&[(50, Put), (40, Put)], 50), vec![1]);
+        assert_eq!(
+            collectable(&[(50, Rollback), (40, Put)], 50),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            collectable(&[(50, Rollback), (40, Put), (30, Put)], 50),
+            vec![2]
+        );
+    }
 
     #[test]
     fn keys_sort_by_row_column_then_newest_first() {

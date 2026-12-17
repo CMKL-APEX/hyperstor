@@ -1064,6 +1064,57 @@ fn a_ports_role_is_set_and_returned_to_its_default() {
     });
 }
 
+/// D513, D517: holds on key–value transactions' timestamps, by name:
+/// listed with the safe point, refused below it, moved by setting the
+/// name again, and released; an operator's only (`op/…`). Audited.
+#[test]
+fn a_kv_hold_is_set_listed_and_released() {
+    let c = Cluster::all_in_one("kvhold", 1);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as u64;
+    let empty = c.ctl_again(&["kv", "holds"]).ok();
+    assert!(empty.has("safe point "), "{}", empty.out);
+    let ts = now.to_string();
+    let set = c
+        .ctl(&["kv", "hold", "--name", "op/snap-a", "--ts", &ts])
+        .ok();
+    assert!(set.has(&format!("hold op/snap-a at {ts}")), "{}", set.out);
+    let l = c.ctl(&["kv", "holds"]).ok();
+    assert!(l.has(&format!("{ts}  op/snap-a")), "{}", l.out);
+    let j = c.ctl(&["kv", "holds", "--json"]).ok();
+    assert!(j.has("\"name\":\"op/snap-a\""), "{}", j.out);
+    // An hour ago: below the safe point (ten minutes ago).
+    let old = (now - 3_600_000_000).to_string();
+    let refused = c
+        .ctl(&["kv", "hold", "--name", "op/snap-b", "--ts", &old])
+        .expect(1);
+    assert!(refused.has("below the safe point"), "{}", refused.out);
+    c.ctl(&["kv", "hold", "--name", "op/snap-b"]).expect(2);
+    // Others' holds aren't an operator's (D517): hsfs's are fs/….
+    let theirs = c
+        .ctl(&["kv", "hold", "--name", "fs/1/3", "--ts", &ts])
+        .expect(1);
+    assert!(
+        theirs.has("an operator's holds are named op/"),
+        "{}",
+        theirs.out
+    );
+    c.ctl(&["kv", "release", "--name", "fs/1/3"]).expect(1);
+    c.ctl(&["kv", "release"]).expect(2);
+    let gone = c.ctl(&["kv", "release", "--name", "op/snap-a"]).ok();
+    assert!(gone.has("hold op/snap-a released"), "{}", gone.out);
+    let again = c.ctl(&["kv", "release", "--name", "op/snap-a"]).ok();
+    assert!(again.has("no hold op/snap-a"), "{}", again.out);
+    assert!(!c.ctl(&["kv", "holds"]).ok().has("op/snap-a"));
+    wait_for("the hold in the audit log", 20, || {
+        let set = c.ctl(&["audit", "list", "--op", "SetKvHold"]).ok();
+        let rel = c.ctl(&["audit", "list", "--op", "ReleaseKvHold"]).ok();
+        (set.has("op/snap-a=") && rel.has("op/snap-a")).then_some(())
+    });
+}
+
 /// D164: a pool's class set: refused when its devices span fewer hosts
 /// than the pool's copies; set, its PGs leave devices of other classes;
 /// `any` brings every device back. Audited.

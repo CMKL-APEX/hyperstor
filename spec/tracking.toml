@@ -1284,9 +1284,19 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "K3: old versions collected below the safe point, held back by snapshots"
-spec = ["32-kv-transactions.md §35.6", "D430", "G74"]
-status = "planned"
+what = "K3: old versions collected below the safe point, held back by holds (hsfs snapshots hold their timestamps): the leader's safe point and holds in Raft, holds through the cluster API, hsctl and the map protocol, ranges' safe marks refusing older reads and writes, sweeps by each primary resolving old locks and removing old versions, removal only below the lowest mark every PG reported (D516), new ranges marked at the safe point"
+spec = ["32-kv-transactions.md §35.6", "D430", "D512", "D513", "D514", "D515", "D516", "D517", "D518", "I596", "G74"]
+status = "done"
+tests = [
+    "cluster::kv_old_versions_are_collected_below_the_safe_point",
+    "manage::a_kv_hold_is_set_listed_and_released",
+    "hyperstor_kv::txn::tests::a_sweep_keeps_the_newest_value_at_or_before_the_point_and_whats_after",
+    "hyperstor_meta::safe_point::tests::the_safe_point_trails_the_clock_stops_at_holds_and_never_goes_back",
+    "hyperstor_meta::safe_point::tests::removal_waits_for_every_pg_to_report_its_locks_resolved",
+    "hyperstor_meta::safe_point::tests::hold_names_are_short_and_printable",
+    "hyperstor_meta::safe_point::tests::holds_older_than_a_day_are_named_oldest_first",
+    "hyperstor_meta::api::tests::holds_older_than_a_day_are_a_warning",
+]
 
 [[milestone.item]]
 what = "K4: async commit, if G73 calls for it"
