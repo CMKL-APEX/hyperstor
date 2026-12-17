@@ -228,6 +228,11 @@ pub(crate) enum Route<'a> {
         ns: u8,
         name: &'a [u8],
     },
+    /// A file chunk's version (D508): its name, at `epoch`.
+    File {
+        name: &'a [u8],
+        epoch: u64,
+    },
 }
 
 /// A request's payload: copied into its frame, or `buf[range]` sent as it
@@ -411,6 +416,7 @@ pub fn may_send(
         Sender::Node | Sender::NodeOrMeta => matches!(who.role, Role::Node | Role::Meta),
         Sender::Meta => who.role == Role::Meta,
         Sender::Fsmeta => who.role == Role::Fsmeta,
+        Sender::FsmetaOrMeta => matches!(who.role, Role::Fsmeta | Role::Meta),
     };
     if !allowed {
         return Err(format!(
@@ -1384,6 +1390,11 @@ impl Client {
                     name: name.to_vec(),
                     version: 0,
                 },
+                Route::File { name, epoch } => WireKey {
+                    ns: hyperstor_placement::NS_FS,
+                    name: name.to_vec(),
+                    version: epoch,
+                },
             };
             // By the key sent, as a device splitting the PG goes by it
             // (24-pools-and-devices.md §27.5).
@@ -2102,6 +2113,50 @@ impl Client {
         data: &[u8],
         version: Option<u64>,
     ) -> Result<(), ClientError> {
+        let needs = version.map_or(0, |_| hyperstor_proto::FS_DATA_VERSION);
+        self.write_routed(pool, Route::Object { ns, name }, needs, off, data, version)
+            .await
+    }
+
+    /// Writes `data` (whole blocks) at `off` of file chunk `name`'s
+    /// version at `epoch` (D508) in `pool`, under data version `version`
+    /// (D483): as [`Self::write_object`], and refused
+    /// `Server { code: Snapshotted, .. }` once a snapshot closed `epoch`.
+    /// An epoch other than 0 goes only to a primary of
+    /// [`hyperstor_proto::FS_SNAPSHOT_VERSION`], which checks it.
+    pub async fn write_file(
+        &self,
+        pool: u32,
+        name: &[u8],
+        epoch: u64,
+        off: u64,
+        data: &[u8],
+        version: u64,
+    ) -> Result<(), ClientError> {
+        let needs = match epoch {
+            0 => hyperstor_proto::FS_DATA_VERSION,
+            _ => hyperstor_proto::FS_SNAPSHOT_VERSION,
+        };
+        self.write_routed(
+            pool,
+            Route::File { name, epoch },
+            needs,
+            off,
+            data,
+            Some(version),
+        )
+        .await
+    }
+
+    async fn write_routed(
+        &self,
+        pool: u32,
+        route: Route<'_>,
+        needs: u16,
+        off: u64,
+        data: &[u8],
+        version: Option<u64>,
+    ) -> Result<(), ClientError> {
         if !off.is_multiple_of(BLOCK) || !(data.len() as u64).is_multiple_of(BLOCK) {
             return Err(ClientError::Unaligned);
         }
@@ -2109,9 +2164,9 @@ impl Client {
         let (msg, _) = self
             .send_primary(
                 pool,
-                Route::Object { ns, name },
+                route,
                 0,
-                version.map_or(0, |_| hyperstor_proto::FS_DATA_VERSION),
+                needs,
                 Payload::Copy(data),
                 &|to, key| match version {
                     None => Msg::Write {
@@ -2142,8 +2197,10 @@ impl Client {
     /// data version `version`, the file's bytes in the PG in
     /// `[from, end)` dropped (`end` [`hyperstor_proto::FENCE_TO_END`]
     /// for a truncate; otherwise a punched hole, which needs a primary of
-    /// [`hyperstor_proto::FS_PUNCH_VERSION`]). Done when it returns; safe
-    /// to send again.
+    /// [`hyperstor_proto::FS_PUNCH_VERSION`]). Only chunk versions at
+    /// `epoch` or later are cut, the older ones being snapshots' (D508),
+    /// which needs a primary of [`hyperstor_proto::FS_SNAPSHOT_VERSION`]
+    /// unless `epoch` is 0. Done when it returns; safe to send again.
     pub async fn fence_file(
         &self,
         pool: u32,
@@ -2151,8 +2208,11 @@ impl Client {
         version: u64,
         from: u64,
         end: u64,
+        epoch: u64,
     ) -> Result<(), ClientError> {
-        let needs = if end == hyperstor_proto::FENCE_TO_END {
+        let needs = if epoch != 0 {
+            hyperstor_proto::FS_SNAPSHOT_VERSION
+        } else if end == hyperstor_proto::FENCE_TO_END {
             hyperstor_proto::FS_DATA_VERSION
         } else {
             hyperstor_proto::FS_PUNCH_VERSION
@@ -2173,6 +2233,7 @@ impl Client {
                     version,
                     from,
                     end,
+                    epoch,
                 },
             )
             .await?;
@@ -2243,6 +2304,44 @@ impl Client {
             .await?;
         match msg {
             Msg::ReadOk { crcs } => {
+                verify_crcs(&payload, &crcs).map_err(|_| ClientError::Checksum)?;
+                Ok(payload)
+            }
+            m => Err(ClientError::Rpc(RpcError::Protocol(format!(
+                "unexpected {m:?}"
+            )))),
+        }
+    }
+
+    /// Reads `len` bytes at `off` of file chunk `name` (D508) through
+    /// `layers`, each a branch and the oldest and newest epochs of it to
+    /// read, the first first: each block from the newest version that
+    /// holds it. Both multiples of 4096; a block no layer holds, and a
+    /// chunk with no version, read as zeros.
+    pub async fn read_file(
+        &self,
+        pool: u32,
+        name: &[u8],
+        layers: &[(u32, u64, u64)],
+        off: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, ClientError> {
+        if !off.is_multiple_of(4096) || !len.is_multiple_of(4096) {
+            return Err(ClientError::Unaligned);
+        }
+        let (msg, payload) = self
+            .to_primary(pool, Route::File { name, epoch: 0 }, 0, &[], &|to, key| {
+                Msg::ReadAt {
+                    to,
+                    key,
+                    layers: layers.to_vec(),
+                    off,
+                    len,
+                }
+            })
+            .await?;
+        match msg {
+            Msg::ReadAtOk { crcs, .. } => {
                 verify_crcs(&payload, &crcs).map_err(|_| ClientError::Checksum)?;
                 Ok(payload)
             }

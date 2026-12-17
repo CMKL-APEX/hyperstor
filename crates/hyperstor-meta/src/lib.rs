@@ -1029,6 +1029,13 @@ pub enum FsOp {
     Get(u128),
     /// Deletes it if it holds nothing but its root.
     Delete(u128),
+    /// Takes snapshot `name` of it (D508).
+    Snapshot {
+        id: u128,
+        name: Vec<u8>,
+    },
+    /// Its snapshots, oldest first.
+    Snapshots(u128),
 }
 
 #[derive(Debug)]
@@ -1037,6 +1044,8 @@ pub enum FsDone {
     List(Vec<hyperstor_fsmeta::FsInfo>),
     Got(Option<hyperstor_fsmeta::FsInfo>),
     Deleted,
+    Snapshot(hyperstor_fsmeta::snapshot::Snapshot),
+    Snapshots(Vec<hyperstor_fsmeta::snapshot::Snapshot>),
 }
 
 /// Runs a filesystem operation as a client of the cluster (D474).
@@ -1046,10 +1055,13 @@ async fn run_fs_op(
 ) -> Result<FsDone, (VolumeFault, String)> {
     use hyperstor_fsmeta::{Creds, Errno, Fs, FsError};
     use hyperstor_kv::KvError;
-    let store = hyperstor_kv::Store::open(c, hyperstor_kv::FS_STORE);
+    let store = hyperstor_kv::Store::open(c.clone(), hyperstor_kv::FS_STORE);
     let fault = |e: FsError| {
         let kind = match &e {
             FsError::Errno(Errno::NotEmpty) => VolumeFault::InUse,
+            FsError::Errno(Errno::Exist) => VolumeFault::Exists,
+            FsError::Errno(Errno::Inval) => VolumeFault::Invalid,
+            FsError::Errno(Errno::Again) => VolumeFault::InUse,
             FsError::Kv(KvError::TableExists(_)) => VolumeFault::Exists,
             FsError::Kv(KvError::NoTable(_)) => VolumeFault::NotFound,
             _ => VolumeFault::Unavailable,
@@ -1087,6 +1099,18 @@ async fn run_fs_op(
                 fs.destroy().await.map_err(fault)?;
                 FsDone::Deleted
             }
+            None => {
+                return Err((VolumeFault::NotFound, format!("no filesystem {id:032x}")));
+            }
+        },
+        FsOp::Snapshot { id, name } => match Fs::open(&store, id).await.map_err(fault)? {
+            Some(fs) => FsDone::Snapshot(fs.take_snapshot(&c, &name).await.map_err(fault)?),
+            None => {
+                return Err((VolumeFault::NotFound, format!("no filesystem {id:032x}")));
+            }
+        },
+        FsOp::Snapshots(id) => match Fs::open(&store, id).await.map_err(fault)? {
+            Some(fs) => FsDone::Snapshots(fs.snapshots().await.map_err(fault)?),
             None => {
                 return Err((VolumeFault::NotFound, format!("no filesystem {id:032x}")));
             }
@@ -5299,6 +5323,64 @@ impl Meta {
         Msg::BlocklistOk { map_epoch: epoch }
     }
 
+    /// Closes epochs before `epoch` to writes of file chunks of `lineage`
+    /// in `branch` (a filesystem snapshot's write floor, D508), in one
+    /// published map, answered once every storage node holds a map that
+    /// has it, or has lost its map lease, as [`Self::blocklist`] is.
+    /// Refused until every storage node that is up reads format 30. A
+    /// floor at or above `epoch` already is answered as one set now, once
+    /// held: a snapshot that stopped part way asks again.
+    pub async fn fs_floor(
+        self: Rc<Self>,
+        lineage: u128,
+        branch: u32,
+        epoch: u64,
+    ) -> hyperstor_proto::Msg {
+        use hyperstor_proto::{Code, Msg};
+        let fail = |code: Code, detail: String| Msg::Error {
+            code,
+            map_epoch: self.published.borrow().epoch,
+            detail,
+        };
+        let t = Instant::now();
+        let deadline = 4 * self.lease + Duration::from_secs(2);
+        while !self.may_change_roles() {
+            if !self.leads() {
+                return fail(Code::NotLeader, self.leader_hint());
+            }
+            if t.elapsed() > deadline {
+                return fail(
+                    Code::Unavailable,
+                    "the map service can't change the map".into(),
+                );
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        if let Err(why) = self.nodes_read(hyperstor_proto::FS_SNAPSHOT_VERSION) {
+            return fail(Code::Invalid, format!("filesystem snapshots: {why}"));
+        }
+        let target = {
+            let mut m = self.map.borrow_mut();
+            let at = m.fs_floors.get(&(lineage, branch)).copied().unwrap_or(0);
+            if at < epoch {
+                m.epoch += 1;
+                m.fs_floors.insert((lineage, branch), epoch);
+            }
+            m.epoch
+        };
+        while self.published.borrow().epoch < target {
+            if !self.leads() {
+                return fail(Code::NotLeader, self.leader_hint());
+            }
+            if t.elapsed() > deadline {
+                return fail(Code::Unavailable, "the floor wasn't published".into());
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        self.held_by_nodes(target).await;
+        Msg::FsFloorOk { map_epoch: target }
+    }
+
     /// Returns once every storage node that is up holds the published map
     /// `epoch` (it answered its push), or has lost its map lease: a node
     /// renews its lease only with a map at least as new as the one the
@@ -6476,6 +6558,11 @@ impl Meta {
                 map_epoch: self.map.borrow().epoch,
                 detail: "blocklist requests are answered by `Meta::blocklist`".into(),
             },
+            Ok(Msg::FsFloor { .. }) => Msg::Error {
+                code: Code::Invalid,
+                map_epoch: self.map.borrow().epoch,
+                detail: "write floors are answered by `Meta::fs_floor`".into(),
+            },
             Ok(Msg::Timestamps { .. }) => Msg::Error {
                 code: Code::Invalid,
                 map_epoch: self.map.borrow().epoch,
@@ -6630,6 +6717,21 @@ pub async fn serve(listener: hyperstor_reactor::net::TcpListener, meta: Rc<Meta>
                     let (meta, tx) = (meta.clone(), tx.clone());
                     spawn(async move {
                         let reply = meta.clone().blocklist(ids).await;
+                        let reply = meta.redirect_for(local, reply);
+                        let _ = tx.send(encode_frame(h.req, &reply, &[]).into());
+                    });
+                    continue;
+                }
+                // Answered later too, as a blocklist is.
+                if let Ok(Msg::FsFloor {
+                    lineage,
+                    branch,
+                    epoch,
+                }) = msg
+                {
+                    let (meta, tx) = (meta.clone(), tx.clone());
+                    spawn(async move {
+                        let reply = meta.clone().fs_floor(lineage, branch, epoch).await;
                         let reply = meta.redirect_for(local, reply);
                         let _ = tx.send(encode_frame(h.req, &reply, &[]).into());
                     });

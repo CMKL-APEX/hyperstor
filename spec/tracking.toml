@@ -1616,6 +1616,19 @@ tests = [
     "virtiofs::locks_hold_between_vms_and_across_a_restart",
 ]
 
+[[milestone.item]]
+what = "hsfs H3, part 1: crash-consistent snapshots: file chunks under the filesystem's head epoch, the write floor in the map held by every storage node before a snapshot ends, writers refused below it learning the new head, cuts masking what snapshots keep; snapshots taken and listed through the API, hsctl and hsfs, and mounted read only as NAME@SNAPSHOT. Not yet: deleting a snapshot, live rollback, clones and promote, child datasets"
+spec = ["29-hsfs.md §32.7", "D366", "D508", "D509", "D510", "D511", "I595"]
+status = "partial"
+# Also shown by hyperstor_proto::tests::frames_round_trip (FsFloor, FsFence's epoch)
+# and hyperstor_fsmeta::wire::tests::requests_round_trip (Head, Snapshot, a snapshot's requests).
+tests = [
+    "cluster::hsfs_snapshots_are_crash_consistent_and_mounted_read_only",
+    "hyperstor_fsmeta::snapshot::tests::records_round_trip_and_names_are_checked",
+    "hyperstor_fsmeta::attr::tests::masks_merge_and_show_the_newest",
+    "hyperstor_map::port_tests::write_floors_travel_only_while_set",
+]
+
 [[milestone]]
 id = "HS15"
 title = "Tenancy: quotas and fair share between tenants"

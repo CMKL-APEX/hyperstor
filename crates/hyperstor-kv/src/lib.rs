@@ -81,6 +81,10 @@ pub enum KvError {
     /// A value in a transactional table is at most 64 KiB (D429).
     #[error("a value of {0} bytes; at most {max} in a transactional table", max = txn::MAX_VALUE)]
     TooLarge(usize),
+    /// A write in a transaction that reads at a past timestamp
+    /// (`Store::begin_at`).
+    #[error("a transaction at a past timestamp only reads")]
+    ReadOnly,
 }
 
 impl From<DecodeError> for KvError {

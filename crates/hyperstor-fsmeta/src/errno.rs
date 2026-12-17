@@ -26,6 +26,8 @@ pub enum Errno {
     Exist = 17,
     /// Past the largest offset a file may have.
     FBig = 27,
+    /// A cut would need more masks than an inode keeps (D508).
+    NoSpc = 28,
     /// A rename or link across filesystems.
     XDev = 18,
     NotDir = 20,
@@ -68,6 +70,7 @@ impl Errno {
             Acces,
             Exist,
             FBig,
+            NoSpc,
             XDev,
             NotDir,
             IsDir,

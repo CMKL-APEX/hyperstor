@@ -139,10 +139,103 @@ pub struct Attr {
     /// Where that cut ends: [`CUT_TO_END`] for a truncate's or a
     /// reclaim's, the hole's end for a punch's.
     pub cut_end: u64,
+    /// The filesystem's head epoch when the inode was made (D508): no
+    /// chunk of it is under an older epoch, so its cuts need no masks.
+    pub born: u64,
+    /// Ranges where chunk versions under older epochs are hidden: cut
+    /// after a snapshot (D508), they stay for the snapshot and read as
+    /// zeros here. To the byte: a block a mask's edge splits is read once
+    /// for each side and put together.
+    pub hidden: Vec<Hidden>,
+    /// The head epoch the pending cut was made under (D508): its fences
+    /// cut chunk versions from it on, those before it being snapshots'.
+    pub cut_epoch: u64,
 }
 
 /// [`Attr::cut_end`] for a cut to the file's end.
 pub const CUT_TO_END: u64 = hyperstor_proto::FENCE_TO_END;
+
+/// The most masks an inode keeps ([`Attr::hidden`]); a cut that would
+/// need more is refused (`ENOSPC`).
+pub const HIDDEN_MAX: usize = 1024;
+
+/// Chunk versions under epochs before `epoch` read as zeros in
+/// `[from, end)` (D508).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hidden {
+    pub epoch: u64,
+    pub from: u64,
+    pub end: u64,
+}
+
+impl Hidden {
+    /// Whether it hides at least what `o` does.
+    fn covers(&self, o: &Hidden) -> bool {
+        self.epoch >= o.epoch && self.from <= o.from && self.end >= o.end
+    }
+}
+
+/// Adds `h` to `hidden`, dropping the masks it covers and merging it with
+/// one of the same epoch it touches. False if `hidden` would grow past
+/// [`HIDDEN_MAX`].
+pub fn hide(hidden: &mut Vec<Hidden>, mut h: Hidden) -> bool {
+    if h.from >= h.end || hidden.iter().any(|o| o.covers(&h)) {
+        return true;
+    }
+    loop {
+        let before = hidden.len();
+        hidden.retain(|o| {
+            if h.covers(o) {
+                return false;
+            }
+            if o.epoch == h.epoch && o.from <= h.end && h.from <= o.end {
+                h.from = h.from.min(o.from);
+                h.end = h.end.max(o.end);
+                return false;
+            }
+            true
+        });
+        if hidden.len() == before {
+            break;
+        }
+    }
+    if hidden.len() >= HIDDEN_MAX {
+        return false;
+    }
+    hidden.push(h);
+    hidden.sort_by_key(|o| (o.from, o.epoch));
+    true
+}
+
+/// `[from, to)` cut where masks begin and end, each part with the oldest
+/// epoch whose versions it may be read from: the newest mask's over it,
+/// else 0. Neighbours with the same epoch are one part.
+pub fn shown(hidden: &[Hidden], from: u64, to: u64) -> Vec<(u64, u64, u64)> {
+    let mut edges = vec![from, to];
+    for h in hidden {
+        for e in [h.from, h.end] {
+            if from < e && e < to {
+                edges.push(e);
+            }
+        }
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    let mut out: Vec<(u64, u64, u64)> = Vec::new();
+    for w in edges.windows(2) {
+        let oldest = hidden
+            .iter()
+            .filter(|h| h.from <= w[0] && w[1] <= h.end)
+            .map(|h| h.epoch)
+            .max()
+            .unwrap_or(0);
+        match out.last_mut() {
+            Some(last) if last.2 == oldest => last.1 = w[1],
+            _ => out.push((w[0], w[1], oldest)),
+        }
+    }
+    out
+}
 
 impl Attr {
     /// A new inode of `kind`, its times all `at`.
@@ -165,6 +258,9 @@ impl Attr {
             mark: 0,
             cut: None,
             cut_end: CUT_TO_END,
+            born: 0,
+            hidden: Vec::new(),
+            cut_epoch: 0,
         }
     }
 
@@ -208,6 +304,12 @@ impl Attr {
             Some((version, from)) => e.bool(true).u64(version).u64(from).u64(self.cut_end),
             None => e.bool(false),
         };
+        // H3 (D508): written always, so later fields can follow.
+        e.u64(self.born).u32(self.hidden.len() as u32);
+        for h in &self.hidden {
+            e.u64(h.epoch).u64(h.from).u64(h.end);
+        }
+        e.u64(self.cut_epoch);
         e.into_vec()
     }
 
@@ -252,10 +354,26 @@ impl Attr {
         };
         // A punched hole's cut, written only where there is no truncate's.
         let mut cut_end = CUT_TO_END;
-        if cut.is_none() && d.remaining() > 0 && d.bool()? {
-            cut = Some((d.u64()?, d.u64()?));
-            cut_end = d.u64()?;
+        if d.remaining() > 0 && d.bool()? {
+            let punch = (d.u64()?, d.u64()?);
+            let end = d.u64()?;
+            if cut.is_none() {
+                cut = Some(punch);
+                cut_end = end;
+            }
         }
+        // Inodes written before H3 end here: born at epoch 0, no masks.
+        let (born, mut hidden) = (if d.remaining() > 0 { d.u64()? } else { 0 }, Vec::new());
+        if d.remaining() > 0 {
+            for _ in 0..d.u32()? {
+                hidden.push(Hidden {
+                    epoch: d.u64()?,
+                    from: d.u64()?,
+                    end: d.u64()?,
+                });
+            }
+        }
+        let cut_epoch = if d.remaining() > 0 { d.u64()? } else { 0 };
         // Later fields are appended; a reader ignores those it doesn't know.
         Ok(Attr {
             kind,
@@ -275,6 +393,9 @@ impl Attr {
             mark,
             cut,
             cut_end,
+            born,
+            hidden,
+            cut_epoch,
         })
     }
 }
@@ -316,17 +437,43 @@ mod tests {
         cut.mark = 2 << 36;
         cut.cut = Some((4, 12345));
         assert_eq!(Attr::decode(&cut.encode()).unwrap(), cut);
+        // H3's born epoch, masks and cut epoch (20 bytes with no masks)
+        // end every inode.
         let before = a.encode();
-        assert_eq!(Attr::decode(&before[..before.len() - 10]).unwrap(), a);
-        assert_eq!(Attr::decode(&before[..before.len() - 1]).unwrap(), a);
+        let h2 = before.len() - 20;
+        assert_eq!(Attr::decode(&before[..h2 - 10]).unwrap(), a);
+        assert_eq!(Attr::decode(&before[..h2 - 1]).unwrap(), a);
+        assert_eq!(Attr::decode(&before[..h2]).unwrap(), a);
         // A punch's cut is where a server from before punches doesn't see
         // it: in the truncate's place, it reads none.
         let mut punch = cut.clone();
         punch.cut_end = 1 << 20;
         let b = punch.encode();
         assert_eq!(Attr::decode(&b).unwrap(), punch);
-        assert_eq!(Attr::decode(&b[..b.len() - 25]).unwrap().cut, None);
+        assert_eq!(Attr::decode(&b[..b.len() - 20 - 25]).unwrap().cut, None);
         assert_eq!(b.len(), before.len() + 24);
+        // A truncate's cut, then what H3 adds: the punch's empty slot is
+        // read past, not taken for the next field.
+        let mut snap = cut.clone();
+        snap.born = 7;
+        snap.cut_epoch = 9;
+
+        snap.hidden = vec![
+            Hidden {
+                epoch: 3,
+                from: 4096,
+                end: CUT_TO_END,
+            },
+            Hidden {
+                epoch: 5,
+                from: 0,
+                end: 8192,
+            },
+        ];
+        assert_eq!(Attr::decode(&snap.encode()).unwrap(), snap);
+        let mut snap_punch = punch.clone();
+        snap_punch.born = 2;
+        assert_eq!(Attr::decode(&snap_punch.encode()).unwrap(), snap_punch);
         let mut l = Attr::new(Kind::Symlink, 0o777, 0, 0, Time::now());
         l.target = b"../there".to_vec();
         assert_eq!(Attr::decode(&l.encode()).unwrap(), l);
@@ -342,5 +489,43 @@ mod tests {
         );
         let lay = a.layout.unwrap();
         assert_eq!(Layout::decode(&lay.encode()).unwrap(), lay);
+    }
+
+    /// Masks (D508): one that hides as much as another replaces it, one
+    /// of the same epoch it touches merges with it, and each byte reads
+    /// from the newest mask over it on.
+    #[test]
+    fn masks_merge_and_show_the_newest() {
+        let m = |epoch, from, end| Hidden { epoch, from, end };
+        let mut h = Vec::new();
+        assert!(hide(&mut h, m(2, 8192, CUT_TO_END)));
+        assert!(hide(&mut h, m(2, 4096, 8192)));
+        assert_eq!(h, vec![m(2, 4096, CUT_TO_END)]);
+        // Covered: nothing changes.
+        assert!(hide(&mut h, m(1, 12288, 16384)));
+        assert_eq!(h, vec![m(2, 4096, CUT_TO_END)]);
+        // A newer, smaller one stays beside it; a newer, larger one
+        // replaces both.
+        assert!(hide(&mut h, m(5, 20480, 24576)));
+        assert_eq!(h.len(), 2);
+        assert_eq!(shown(&h, 0, 4096), vec![(0, 4096, 0)]);
+        assert_eq!(
+            shown(&h, 4000, 8192),
+            vec![(4000, 4096, 0), (4096, 8192, 2)]
+        );
+        assert_eq!(
+            shown(&h, 16384, 30000),
+            vec![(16384, 20480, 2), (20480, 24576, 5), (24576, 30000, 2)]
+        );
+        assert!(hide(&mut h, m(6, 0, CUT_TO_END)));
+        assert_eq!(h, vec![m(6, 0, CUT_TO_END)]);
+        // An empty range hides nothing; too many are refused.
+        assert!(hide(&mut h, m(9, 5, 5)));
+        let mut many: Vec<Hidden> = (0..HIDDEN_MAX as u64)
+            .map(|i| m(i + 1, i * 8192, i * 8192 + 4096))
+            .collect();
+        many.sort_by_key(|o| (o.from, o.epoch));
+        assert!(!hide(&mut many, m(10_000, 1 << 40, 1 << 41)));
+        assert_eq!(many.len(), HIDDEN_MAX);
     }
 }

@@ -1131,6 +1131,14 @@ service DatasetService {
   // Deletes a filesystem that holds nothing but its root directory, and
   // frees its name (D474). Write.
   rpc DeleteFilesystem(DeleteFilesystemRequest) returns (DeleteFilesystemResponse);
+
+  // Takes a snapshot of a filesystem (29-hsfs.md §32.7, D508):
+  // crash-consistent, every write acknowledged before it in it and none
+  // after. Write.
+  rpc CreateFilesystemSnapshot(CreateFilesystemSnapshotRequest) returns (CreateFilesystemSnapshotResponse);
+
+  // A filesystem's snapshots, oldest first. Read.
+  rpc ListFilesystemSnapshots(ListFilesystemSnapshotsRequest) returns (ListFilesystemSnapshotsResponse);
 }
 
 message Dataset {
@@ -1660,3 +1668,34 @@ message DeleteFilesystemRequest {
 }
 
 message DeleteFilesystemResponse {}
+
+// A filesystem's snapshot (D366, D508).
+message FilesystemSnapshot {
+  // Unique in its filesystem: `tenant/project/name@snapshot` names it.
+  string name = 1;
+  // The chunk epoch it closed: its identity, ordered as snapshots are.
+  uint64 epoch = 2;
+  // When it was asked for (Unix ms).
+  uint64 created_ms = 3 [json_name = "created_ms"];
+}
+
+message CreateFilesystemSnapshotRequest {
+  // `tenant/project/name` (with `@<id>` where its project has another
+  // dataset of its name), or its id: 32 hexadecimal digits.
+  string dataset = 1;
+  // 1 to 255 bytes, no `/`, `@` or NUL, not `.` or `..`.
+  string name = 2;
+}
+
+message CreateFilesystemSnapshotResponse {
+  FilesystemSnapshot snapshot = 1;
+}
+
+message ListFilesystemSnapshotsRequest {
+  // As CreateFilesystemSnapshotRequest's.
+  string dataset = 1;
+}
+
+message ListFilesystemSnapshotsResponse {
+  repeated FilesystemSnapshot snapshots = 1;
+}
