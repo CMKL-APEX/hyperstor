@@ -1172,6 +1172,8 @@ tests = [
     "hyperstor_fabric::readiness::tests::a_lags_other_member_is_checked_too",
     "hyperstor_install::tests::the_fabric_checks_see_networks_classes_and_this_hosts_roles",
     "hyperstor_install::tests::the_fabric_checks_ask_the_api_where_the_member_serves_it",
+    "hyperstor_install::tests::the_fabric_checks_read_a_ports_partition_key_from_sysfs",
+    "hyperstor_install::tests::the_fabric_checks_read_pfc_from_dcb_or_say_why_not",
 ]
 
 [[milestone.item]]
