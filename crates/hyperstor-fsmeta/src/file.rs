@@ -122,6 +122,11 @@ impl OpenFile {
         if self.closed.get() {
             return Err(Errno::BadF);
         }
+        // A snapshot's mount ends when the snapshot is deleted (D519):
+        // its data may go once every mount had time to learn that.
+        if self.mount.snapshot().is_some() && self.mount.is_gone() {
+            return Err(Errno::Stale);
+        }
         Ok(())
     }
 

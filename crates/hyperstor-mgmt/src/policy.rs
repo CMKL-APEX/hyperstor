@@ -146,6 +146,12 @@ pub const ACTIONS: &[(&str, Group, bool)] = &[
         Group::Store,
         false,
     ),
+    // As a volume's snapshot (D519).
+    (
+        "DatasetService.DeleteFilesystemSnapshot",
+        Group::Store,
+        true,
+    ),
     // Weakening scrub is a deliberate choice (D226): a fresh login.
     ("ClusterService.SetScrubSettings", Group::Store, false),
     ("ClusterService.WeakenScrubSettings", Group::Store, true),
@@ -273,6 +279,7 @@ pub const IN_REALM: &[&str] = &[
     "DatasetService.DeleteFilesystem",
     "DatasetService.CreateFilesystemSnapshot",
     "DatasetService.ListFilesystemSnapshots",
+    "DatasetService.DeleteFilesystemSnapshot",
     // Those on its tenants' volumes and one's own (D283).
     "OperationService.GetOperation",
     "OperationService.ListOperations",
