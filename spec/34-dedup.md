@@ -346,7 +346,7 @@ marked with its decision; the rest is proposed here.
   the content id, the first block's offset in the unit, and each
   block's CRC32C. 48 bytes and 4 a block: 112 for a whole unit, against
   a range entry's 80. Adjacent parts of one unit merge into one entry.
-  Built (DD0, I598).
+  Built (DD0, I603).
 - A reference run reads as the content object's blocks. It owns no
   physical blocks, so D415 holds for the blocks the engine owns: each
   has one owner, a version or a content object.
@@ -518,7 +518,7 @@ those nothing refers to.
 
 | Stage | Built | Shown by |
 |---|---|---|
-| DD0 | Reference runs in the index (format 7, built: I598); read replies carrying references, the client library reading content objects and caching references, the primary's path for older clients; an op that converts a unit (test-only caller) | Engine crash test with reference runs; reads through references across PGs, from a new client and an old one; a leased volume's write drops its cached references |
+| DD0 | Reference runs in the index (format 7, built: I603); read replies carrying references, the client library reading content objects and caching references, the primary's path for older clients; an op that converts a unit (test-only caller) | Engine crash test with reference runs; reads through references across PGs, from a new client and an old one; a leased volume's write drops its cached references |
 | DD1 | Content objects, `lookup`/`store`/`convert`, the pass with cold detection, behind a pool setting | Cluster test: two volumes' cold copies become one content object; a write in between aborts a conversion |
 | DD2 | The sweep, candidates' trim | Randomized test against a model: passes, writes, snapshots, deletes, splits, primary changes and sweeps; no reference ever dangles, unreferenced content goes within two sweeps |
 | DD3 | Accounting, `hsctl` and UI, metrics, docs, `undo` | End-to-end test; a measurement on the pilot against §37.7 |

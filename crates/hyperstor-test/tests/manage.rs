@@ -2656,9 +2656,13 @@ fn scrub_settings_are_set_and_weakening_needs_a_reason() {
         "{}",
         r.out
     );
-    // Published once fenced, as every map change.
+    // Published once fenced, as every map change. Status exits 1 while
+    // health warns, as it may here on a loaded host: a node first heard
+    // just after the wait above is marked down, then up, and every PG
+    // backfills for a while (#690). Only the settings are checked here.
     wait_for("the settings in the published map", 20, || {
-        let s = c.ctl(&["status", "--json"]).ok();
+        let s = c.ctl(&["status", "--json"]);
+        assert!(s.code == 0 || s.code == 1, "{}", s.out);
         (s.has("\"hours\":12") && s.has("\"deep_every\":3")).then_some(())
     });
     // Weaker than the defaults: refused without a reason, saying what.
@@ -2670,7 +2674,8 @@ fn scrub_settings_are_set_and_weakening_needs_a_reason() {
         "{}",
         refused.out
     );
-    assert!(c.ctl(&["status"]).ok().has("health  ok"));
+    // Health ok again before the warning below is looked for.
+    assert!(c.ctl(&["status", "--wait", "60"]).ok().has("health  ok"));
     let r = c
         .ctl_again(&[
             "scrub",
