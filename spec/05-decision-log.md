@@ -2321,3 +2321,13 @@ What D430 left open for stage K3 (#680), asked with options before code.
 | 452 | I596's points: the mark's 5-sweep lag, reports riding on `SafePoint`, hold names, `KvHold` open to clients, G74 on the pilot. Hold names: reserved prefixes, `op/` for operators (recommended), or unchecked | Prefixes; the 5-sweep lag and reports on `SafePoint` kept as built; G74 on the pilot after deploy | D517 |
 | 453 | `KvHold` open to any client: a warning for holds older than a day now, restriction to metadata servers later with `FsFloor` and `Blocklist` (recommended); restrict now | Warning now, restriction later | D518 |
 
+## hsfs H3, part 1b: deleting snapshots (2026-12-18)
+
+What deleting a filesystem's snapshot looks like to operators (#667),
+asked with options before code.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 454 | How a snapshot's deletion is spelled: `snapshot-destroy FS@NAME` (recommended; `destroy FS@NAME` would clash with `FS@ID`, a filesystem by its id); `destroy` with `--snapshot` | `snapshot-destroy` | D519 |
+| 455 | Whether a deletion returns at once, the metadata servers freeing its data in the background (recommended), or waits until every chunk is freed | At once | D519 |
+| 456 | A snapshot mounted when deleted: allowed, its mounts go stale (recommended); refused while mounted | Allowed, mounts go stale | D519 |

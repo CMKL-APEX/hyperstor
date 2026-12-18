@@ -1154,7 +1154,7 @@ impl DatasetService for Api {
         if let Some(Err((crate::VolumeFault::InUse, _))) = r {
             return Err(with_reason(
                 ConnectError::failed_precondition(format!(
-                    "filesystem {} isn't empty",
+                    "filesystem {} isn't empty, or has snapshots",
                     req.dataset
                 )),
                 "filesystem_not_empty",
@@ -1232,6 +1232,51 @@ impl DatasetService for Api {
         };
         Ok(pb::ListFilesystemSnapshotsResponse {
             snapshots: all.iter().map(fs_snapshot).collect(),
+            ..Default::default()
+        }
+        .into())
+    }
+
+    async fn delete_filesystem_snapshot(
+        &self,
+        ctx: RequestContext,
+        req: ServiceRequest<'_, pb::DeleteFilesystemSnapshotRequest>,
+    ) -> ServiceResult<pb::DeleteFilesystemSnapshotResponse> {
+        const OP: &str = "DeleteFilesystemSnapshot";
+        let target = format!("filesystem {}@{}", req.dataset, req.name);
+        let (who, reach) = self.authorize_in(&ctx, OP, &target, true)?;
+        let Some(id) = self.filesystem_in(reach, req.dataset).await? else {
+            let e = not_found(&format!("filesystem {}", req.dataset));
+            super::refused(&who, OP, &target, &e);
+            return Err(e);
+        };
+        let r = self
+            .fs_op_raw(FsOp::DeleteSnapshot {
+                id,
+                name: req.name.as_bytes().to_vec(),
+            })
+            .await?;
+        audit(
+            &who,
+            OP,
+            &target,
+            &match &r {
+                Some(Ok(FsDone::SnapshotDeleted(s))) => format!("ok, epoch {}", s.epoch),
+                Some(Ok(_)) => "ok".into(),
+                Some(Err((_, e))) => format!("failed: {e}"),
+                None => "failed: map service stopped".into(),
+            },
+        );
+        if let Some(Err((crate::VolumeFault::NotFound, _))) = r {
+            return Err(not_found(&format!("snapshot {}@{}", req.dataset, req.name)));
+        }
+        let FsDone::SnapshotDeleted(s) = volume_result(r)? else {
+            return Err(ConnectError::internal(
+                "a snapshot deletion answered otherwise",
+            ));
+        };
+        Ok(pb::DeleteFilesystemSnapshotResponse {
+            snapshot: buffa::MessageField::some(fs_snapshot(&s)),
             ..Default::default()
         }
         .into())

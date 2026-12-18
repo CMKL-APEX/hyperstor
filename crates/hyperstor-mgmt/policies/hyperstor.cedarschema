@@ -226,6 +226,9 @@ namespace Hyperstor {
   action "DatasetService.CreateFilesystemSnapshot" in [Action::"store"] appliesTo {
     principal: [User], resource: [Cluster], context: { "auth": Auth }
   };
+  action "DatasetService.DeleteFilesystemSnapshot" in [Action::"store", Action::"step-up"] appliesTo {
+    principal: [User], resource: [Cluster], context: { "auth": Auth }
+  };
   action "ClusterService.SetScrubSettings" in [Action::"store"] appliesTo {
     principal: [User], resource: [Cluster], context: { "auth": Auth }
   };

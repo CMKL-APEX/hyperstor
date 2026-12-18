@@ -28,6 +28,7 @@ pub mod lock;
 pub mod perm;
 pub mod server;
 pub mod session;
+pub mod snapdel;
 pub mod snapshot;
 pub mod wire;
 
@@ -38,6 +39,7 @@ pub use perm::Creds;
 pub use session::{Session, Written, now_ms};
 
 use attr::{MODE_BITS, decode_entry, encode_entry};
+use hyperstor_client::Client;
 use hyperstor_kv::txn::{MAX_VALUE, StopAfter, Txn};
 use hyperstor_kv::{KvError, Scan, Store, Table};
 use hyperstor_reactor::time::sleep;
@@ -45,6 +47,7 @@ use keys::*;
 use perm::{R, W, X, check, may_remove};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::time::Duration;
 
 /// The root directory's inode.
@@ -313,12 +316,16 @@ impl<'s> Fs<'s> {
     }
 
     /// Whether it holds nothing but its root: no entries, no file kept
-    /// for a session that has it open (F11), and no session.
+    /// for a session that has it open (F11), no session, and no snapshot,
+    /// nor one still being deleted (D519): their data and holds would
+    /// outlive it.
     pub async fn holds_nothing(&self) -> Result<bool> {
         let x = self.begin().await?;
         Ok(self.is_empty(&x, ROOT).await?
             && self.orphans(1).await?.is_empty()
-            && self.sessions().await?.is_empty())
+            && self.sessions().await?.is_empty()
+            && self.snapshots().await?.is_empty()
+            && self.deleting().await?.is_none())
     }
 
     /// Deletes it if it holds nothing ([`Fs::holds_nothing`]), else
@@ -1223,6 +1230,33 @@ impl<'s> Fs<'s> {
             Ok(())
         })
         .await
+    }
+
+    /// Sends the fences of `ino`'s pending cut, as `a` has it, and ends
+    /// the cut once every one is answered (D483). `who` names the server
+    /// in what it logs.
+    pub(crate) async fn fence_cut(
+        &self,
+        c: &Rc<Client>,
+        ino: u64,
+        a: &Attr,
+        who: &str,
+    ) -> Result<()> {
+        let (Some((version, from)), Some(layout)) = (a.cut, a.layout) else {
+            return Ok(());
+        };
+        let Some(data) = data::FileData::new(self.info.lineage, ino, &layout) else {
+            return Err(errno::corrupt("a file with a layout no node places"));
+        };
+        data.fence(c, version, from, a.cut_end, a.mark, a.cut_epoch)
+            .await
+            .map_err(|e| {
+                eprintln!(
+                    "hyperstor-fsmeta: {who}: fencing inode {ino} at data version {version}: {e}"
+                );
+                Errno::Io
+            })?;
+        self.cut_done(ino, version).await
     }
 
     /// Readies orphan `ino`'s data to be reclaimed, unless a live session

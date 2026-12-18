@@ -1050,6 +1050,12 @@ pub enum FsOp {
     },
     /// Its snapshots, oldest first.
     Snapshots(u128),
+    /// Deletes its snapshot `name` (D519): marked, its data freed by the
+    /// metadata servers after.
+    DeleteSnapshot {
+        id: u128,
+        name: Vec<u8>,
+    },
 }
 
 #[derive(Debug)]
@@ -1060,6 +1066,7 @@ pub enum FsDone {
     Deleted,
     Snapshot(hyperstor_fsmeta::snapshot::Snapshot),
     Snapshots(Vec<hyperstor_fsmeta::snapshot::Snapshot>),
+    SnapshotDeleted(hyperstor_fsmeta::snapshot::Snapshot),
 }
 
 /// Runs a filesystem operation as a client of the cluster (D474).
@@ -1076,6 +1083,7 @@ async fn run_fs_op(
             FsError::Errno(Errno::Exist) => VolumeFault::Exists,
             FsError::Errno(Errno::Inval) => VolumeFault::Invalid,
             FsError::Errno(Errno::Again) => VolumeFault::InUse,
+            FsError::Errno(Errno::NoEnt) => VolumeFault::NotFound,
             FsError::Kv(KvError::TableExists(_)) => VolumeFault::Exists,
             FsError::Kv(KvError::NoTable(_)) => VolumeFault::NotFound,
             _ => VolumeFault::Unavailable,
@@ -1125,6 +1133,12 @@ async fn run_fs_op(
         },
         FsOp::Snapshots(id) => match Fs::open(&store, id).await.map_err(fault)? {
             Some(fs) => FsDone::Snapshots(fs.snapshots().await.map_err(fault)?),
+            None => {
+                return Err((VolumeFault::NotFound, format!("no filesystem {id:032x}")));
+            }
+        },
+        FsOp::DeleteSnapshot { id, name } => match Fs::open(&store, id).await.map_err(fault)? {
+            Some(fs) => FsDone::SnapshotDeleted(fs.delete_snapshot(&name).await.map_err(fault)?),
             None => {
                 return Err((VolumeFault::NotFound, format!("no filesystem {id:032x}")));
             }

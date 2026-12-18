@@ -419,6 +419,15 @@ the pNFS export.
   after. Cuts (truncate, punch, reclaim) drop only versions at the head
   epoch; older versions in a cut range are hidden by masks in the
   inode.
+- **Deleting a snapshot (D519–D522)** returns at once: it is gone from
+  lists and new mounts, and its mounts answer `ESTALE` from their next
+  renewal. Once a session's time has passed, a metadata server's sweep
+  frees the chunk versions only it kept: per chunk, those since the next
+  older snapshot are dropped when no newer snapshot nor the file shows
+  them, else merged into newer versions where no mask tells them apart
+  (D104). Then its row and hold go. Once the newest is deleted, cuts
+  remove versions from one past the newest kept (the cut floor), so a
+  truncate frees what no snapshot keeps.
 - **Read by mounting `name@snap` (D510)**, read-only: metadata at the
   snapshot's timestamp, chunks through the layers up to its epoch.
   `.snapshot/` (the `snapdir` property) comes later in H3.
