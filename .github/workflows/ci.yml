@@ -27,13 +27,14 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
-# The tests run on the project's self-hosted runner, labelled hyperstor-ci
-# (#237, #262); the other jobs on GitHub's, so they don't queue behind
-# them. Pull requests from forks test on GitHub's runners too: the
-# repository is public, and a fork's code (build scripts, tests, this
-# file) would otherwise run on the runner's host. The steps for the
-# self-hosted runner (tmpfs scratch, 8 tests at once, Chromium's libraries
-# installed by hand) check runner.environment.
+# Every job runs on GitHub's runners for now: the self-hosted runner
+# (hyperstor-ci) lost the kernel `tls` module at a restart, which the
+# kernel TLS tests need. To turn it back on, set the test job's runs-on to
+# the expression in its comment. Pull requests from forks then still test
+# on GitHub's: the repository is public, and a fork's code (build scripts,
+# tests, this file) would otherwise run on the runner's host. The steps for
+# the self-hosted runner (tmpfs scratch, 8 tests at once, Chromium's
+# libraries installed by hand) check runner.environment and stay in place.
 jobs:
   # Formatting: rustfmt's defaults (rustfmt.toml), checked, not applied.
   fmt:
@@ -134,8 +135,9 @@ jobs:
 
   test:
 
-    # On the self-hosted runner, except for forks' pull requests.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "linux", "X64", "hyperstor-ci"]') || 'ubuntu-26.04' }}
+    # On the self-hosted runner, except for forks' pull requests:
+    # runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "linux", "X64", "hyperstor-ci"]') || 'ubuntu-26.04' }}
+    runs-on: ubuntu-26.04
     # A run takes about 40 minutes (2026-11-27: the build, the tests'
     # build, then the tests and the browser's); a test that hangs (a
     # cluster test waiting on a node) fails the job instead of holding the
