@@ -27,7 +27,7 @@ use crate::data::FileData;
 use crate::errno;
 use crate::lock::Owner;
 use crate::wire::{Answer, Op, READDIR_MAX, Request, encode_answer};
-use crate::{Creds, Errno, Fs, FsError, ROOT, Result, Session, now_ms};
+use crate::{Creds, Errno, Fs, FsError, ROOT, Result, Session, now_ms, snapdel};
 use hyperstor_api::sealing::Sealing;
 use hyperstor_client::Client;
 use hyperstor_client::rpc::{self, Frame, TlsIdentity};
@@ -45,7 +45,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A session's time-to-live (F7): a client renews it every third of it.
 pub const SESSION_TTL: Duration = Duration::from_secs(30);
@@ -56,6 +56,14 @@ pub const SWEEP_GRACE: Duration = Duration::from_secs(2);
 pub const HEARTBEAT: Duration = Duration::from_secs(3);
 /// How often the first reactor sweeps.
 pub const SWEEP: Duration = Duration::from_secs(10);
+/// How long a snapshot's view is served before the server checks again
+/// that the snapshot wasn't deleted (D519).
+const VIEW_CHECK: Duration = Duration::from_secs(2);
+/// How long a server keeps a snapshot's deletion to itself between
+/// renewals (D520): another takes it over after.
+const DELETION_CLAIM: Duration = Duration::from_secs(60);
+/// How long a capability a server seals for itself lasts (D520).
+const OWN_CAPABILITY: Duration = Duration::from_secs(600);
 /// Orphans reclaimed per filesystem per sweep.
 const ORPHANS_PER_SWEEP: usize = 256;
 /// Times a truncate finishes an earlier one's cut before it gives up
@@ -174,6 +182,7 @@ impl Server {
                             store,
                             fss: RefCell::default(),
                             views: RefCell::default(),
+                            deleting: RefCell::default(),
                             sessions: RefCell::default(),
                             o: o.clone(),
                             addr,
@@ -270,13 +279,19 @@ struct Seen {
 struct Local {
     store: &'static Store,
     fss: RefCell<HashMap<u128, Rc<Fs<'static>>>>,
-    /// Snapshots' views, by filesystem and epoch (D510): a snapshot never
-    /// changes.
-    views: RefCell<HashMap<(u128, u64), Rc<Fs<'static>>>>,
+    /// Snapshots' views, by filesystem and epoch (D510), and when each
+    /// was last found not deleted: a snapshot never changes, but may go
+    /// (D519).
+    views: RefCell<HashMap<(u128, u64), View>>,
+    /// Filesystems whose snapshot deletion this reactor is working on.
+    deleting: RefCell<std::collections::HashSet<u128>>,
     sessions: RefCell<HashMap<(u128, u64), Seen>>,
     o: Options,
     addr: SocketAddr,
 }
+
+/// A snapshot's view and when it was last found not deleted.
+type View = (Rc<Fs<'static>>, Instant);
 
 /// Who called, as its connection says.
 #[derive(Clone)]
@@ -309,16 +324,23 @@ impl Local {
         Ok(f)
     }
 
-    /// The view of `fs`'s snapshot `epoch` (D510); `ENOENT` if it has none.
+    /// The view of `fs`'s snapshot `epoch` (D510); `ESTALE` if it has
+    /// none, or it was deleted (D519), which a view kept finds within
+    /// [`VIEW_CHECK`].
     async fn view(&self, fs: &Fs<'static>, fs_id: u128, epoch: u64) -> Result<Rc<Fs<'static>>> {
-        if let Some(v) = self.views.borrow().get(&(fs_id, epoch)) {
+        if let Some((v, at)) = self.views.borrow().get(&(fs_id, epoch))
+            && at.elapsed() < VIEW_CHECK
+        {
             return Ok(v.clone());
         }
         let Some(s) = fs.snapshot_at(epoch).await? else {
-            return Err(Errno::NoEnt.into());
+            self.views.borrow_mut().remove(&(fs_id, epoch));
+            return Err(Errno::Stale.into());
         };
         let v = Rc::new(fs.at_snapshot(&s));
-        self.views.borrow_mut().insert((fs_id, epoch), v.clone());
+        self.views
+            .borrow_mut()
+            .insert((fs_id, epoch), (v.clone(), Instant::now()));
         Ok(v)
     }
 
@@ -515,16 +537,36 @@ impl Local {
         if seen.readonly && r.op.changes() {
             return Err(Errno::RoFs.into());
         }
-        // A snapshot's view: mounted read only (D510).
-        if let Some(epoch) = r.snapshot {
+        // A snapshot's view: mounted read only (D510). Unmounted as any.
+        if let Some(epoch) = r.snapshot
+            && !matches!(r.op, Op::Unmount)
+        {
             if !seen.readonly {
                 return Err(Errno::RoFs.into());
             }
-            let v = self.view(&fs, r.fs, epoch).await?;
-
+            let v = match self.view(&fs, r.fs, epoch).await {
+                Ok(v) => v,
+                // Its snapshot deleted (D519): the session ends at its
+                // next renewal, as an unmount does, not by expiring,
+                // which would blocklist a client other mounts may share.
+                Err(e) if e == Errno::Stale.into() && matches!(r.op, Op::Renew) => {
+                    self.sessions.borrow_mut().remove(&(r.fs, r.session));
+                    fs.end_session(r.session, None).await?;
+                    for ino in fs.drop_session(r.session).await? {
+                        self.reclaim(&fs, ino).await?;
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
             let mut c = r.creds.clone();
             c.checked = seen.checked;
-            if let Some(a) = self.snapshot_call(&v, &c, &r.op).await? {
+            // Deleted while read: its versions may be gone (D519, D514).
+            let gone = |e: FsError| match e {
+                FsError::Kv(hyperstor_kv::KvError::TooOld) => Errno::Stale.into(),
+                e => e,
+            };
+            if let Some(a) = self.snapshot_call(&v, &c, &r.op).await.map_err(gone)? {
                 return Ok(a);
             }
         }
@@ -729,25 +771,76 @@ impl Local {
         })
     }
 
+    /// Finishes deleting `fs`'s snapshot being deleted, if no other
+    /// server holds the work (D519, D520): its data freed, then its row,
+    /// hold and mark removed. Renews its claim before each file, and
+    /// stops if another server took it over.
+    async fn free_deleted(&self, fs: &Fs<'static>) -> Result<()> {
+        let me = self.client().instance;
+        let claim = async || {
+            let now = now_ms();
+            let until = now + DELETION_CLAIM.as_millis() as u64;
+            fs.claim_deletion(me, now, until).await
+        };
+        // Mounts of it learn it is gone at their next renewal, and stop
+        // reading files they have open, before any of its data goes.
+        match fs.deleting().await? {
+            Some(d) if now_ms() >= d.marked_ms + self.o.ttl.as_millis() as u64 => {}
+            _ => return Ok(()),
+        }
+        let Some(d) = claim().await? else {
+            return Ok(());
+        };
+        let s = d.snapshot;
+        if fs.deletion_pending(&s).await? {
+            let expires = std::cell::Cell::new(0u64);
+            let go_on = async || {
+                if claim().await?.is_none_or(|d| d.snapshot.epoch != s.epoch) {
+                    return Ok(false);
+                }
+                // Its own capability for the data, renewed well before
+                // it expires.
+                if expires.get() < now_ms() + OWN_CAPABILITY.as_millis() as u64 / 2 {
+                    let until = now_ms() + OWN_CAPABILITY.as_millis() as u64;
+                    self.show_own_capability(fs, until).await;
+                    expires.set(until);
+                }
+                Ok(true)
+            };
+            if !snapdel::free(fs, self.client(), &s, &self.o.id, go_on).await? {
+                return Ok(());
+            }
+        }
+        fs.end_deletion(&s).await?;
+        eprintln!(
+            "hyperstor-fsmeta: {}: filesystem {}: snapshot {} deleted",
+            self.o.id,
+            fs.info().name,
+            String::from_utf8_lossy(&s.name)
+        );
+        Ok(())
+    }
+
+    /// Shows the storage nodes a capability for `fs`'s data sealed for
+    /// this server's own client, until `until_ms` (D520): what pools
+    /// that require capabilities serve a dataset's chunks to. None
+    /// without a sealing key, as for mounts.
+    async fn show_own_capability(&self, fs: &Fs<'static>, until_ms: u64) {
+        let c = self.client();
+        let who = Caller {
+            instance: c.instance,
+            host: c.host(),
+        };
+        let sealed = self.seal(fs, false, &who, until_ms);
+        if !sealed.is_empty() {
+            c.show_capability(fs.info().lineage, 0, sealed).await;
+        }
+    }
+
     /// Sends the fences of `ino`'s pending cut, as `a` has it, and ends
     /// the cut once every one is answered (D483).
     async fn fence_cut(&self, fs: &Fs<'static>, ino: u64, a: &Attr) -> Result<()> {
-        let (Some((version, from)), Some(layout)) = (a.cut, a.layout) else {
-            return Ok(());
-        };
-        let Some(data) = FileData::new(fs.info().lineage, ino, &layout) else {
-            return Err(errno::corrupt("a file with a layout no node places"));
-        };
-        data.fence(self.client(), version, from, a.cut_end, a.mark, a.cut_epoch)
-            .await
-            .map_err(|e| {
-                eprintln!(
-                    "hyperstor-fsmeta: {}: fencing inode {ino} at data version {version}: {e}",
-                    self.o.id
-                );
-                Errno::Io
-            })?;
-        fs.cut_done(ino, version).await
+        fs.fence_cut(self.client(), ino, a, &self.o.id).await
     }
 
     /// Reclaims orphan `ino` (F11), its data first (D483): fenced from
@@ -1031,7 +1124,7 @@ async fn sweeps(l: Rc<Local>, stop: Arc<AtomicBool>) {
 
 /// One sweep of every filesystem: sessions past their time ended, their
 /// clients blocklisted, their opens dropped; orphans reclaimed.
-async fn sweep(l: &Local) -> std::result::Result<(), String> {
+async fn sweep(l: &Rc<Local>) -> std::result::Result<(), String> {
     let grace = SWEEP_GRACE.as_millis() as u64;
     let e = |e: FsError| e.to_string();
     for info in Fs::list(l.store).await.map_err(e)? {
@@ -1078,6 +1171,22 @@ async fn sweep(l: &Local) -> std::result::Result<(), String> {
         }
         for ino in fs.orphans(ORPHANS_PER_SWEEP).await.map_err(e)? {
             l.reclaim(&fs, ino).await.map_err(e)?;
+        }
+        // A snapshot being deleted: freed on its own task, which may run
+        // for many sweeps (D520).
+        if !l.deleting.borrow().contains(&info.id) && fs.deleting().await.map_err(e)?.is_some() {
+            l.deleting.borrow_mut().insert(info.id);
+            let (l, fs) = (l.clone(), fs.clone());
+            spawn(async move {
+                if let Err(e) = l.free_deleted(&fs).await {
+                    eprintln!(
+                        "hyperstor-fsmeta: {}: filesystem {}: freeing a deleted snapshot: {e}",
+                        l.o.id,
+                        fs.info().name
+                    );
+                }
+                l.deleting.borrow_mut().remove(&fs.info().id);
+            });
         }
     }
     Ok(())

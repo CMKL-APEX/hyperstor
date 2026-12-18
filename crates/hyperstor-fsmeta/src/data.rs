@@ -81,6 +81,11 @@ impl FileData {
         })
     }
 
+    /// Bytes per chunk.
+    pub fn chunk_size(&self) -> u64 {
+        self.chunk
+    }
+
     /// Chunk `chunk`'s name (D482).
     pub fn chunk_name(&self, chunk: u64) -> Vec<u8> {
         self.file_chunk(chunk).name(self.branch)

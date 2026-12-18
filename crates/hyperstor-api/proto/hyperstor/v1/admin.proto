@@ -1139,6 +1139,10 @@ service DatasetService {
 
   // A filesystem's snapshots, oldest first. Read.
   rpc ListFilesystemSnapshots(ListFilesystemSnapshotsRequest) returns (ListFilesystemSnapshotsResponse);
+
+  // Deletes a filesystem's snapshot (D519): gone from lists and mounts
+  // when this answers; the metadata servers free its data after. Write.
+  rpc DeleteFilesystemSnapshot(DeleteFilesystemSnapshotRequest) returns (DeleteFilesystemSnapshotResponse);
 }
 
 message Dataset {
@@ -1698,4 +1702,16 @@ message ListFilesystemSnapshotsRequest {
 
 message ListFilesystemSnapshotsResponse {
   repeated FilesystemSnapshot snapshots = 1;
+}
+
+message DeleteFilesystemSnapshotRequest {
+  // As CreateFilesystemSnapshotRequest's.
+  string dataset = 1;
+  // The snapshot's name.
+  string name = 2;
+}
+
+message DeleteFilesystemSnapshotResponse {
+  // The snapshot deleted.
+  FilesystemSnapshot snapshot = 1;
 }

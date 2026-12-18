@@ -19,6 +19,18 @@
 //! and locks the one for its inode ([`Fs::cut_epoch`]), so it conflicts
 //! with a snapshot ending (which writes them all) and not with other
 //! cuts but one time in [`HEAD_COPIES`].
+//!
+//! A snapshot is deleted in steps too (D519–D522): marked first
+//! ([`Fs::delete_snapshot`]), which hides it from lists and mounts at
+//! once; then a metadata server's sweep frees the chunk versions only it
+//! kept ([`crate::snapdel`]), removes its row, lowers the cut floor if it
+//! was the newest, releases its hold, and removes the mark. A server
+//! that stops part way leaves the mark for the next sweep.
+//!
+//! The cut floor ([`CUT_FLOOR`]) is the oldest epoch a cut may remove
+//! versions from: the head epoch while the newest snapshot is kept, one
+//! past the newest kept snapshot's epoch once a newer one is deleted, so
+//! a truncate or a reclaim then removes data no snapshot keeps.
 
 use hyperstor_client::Client;
 use hyperstor_codec::{Dec, Enc};
@@ -37,6 +49,11 @@ pub const HEAD_COPY: &[u8] = b"h";
 pub const HEAD_COPIES: u64 = 64;
 /// Snapshots' rows begin with this, then the name; their column.
 pub const SNAPSHOT: &[u8] = b"S";
+/// The row (and its column) of the snapshot being deleted, if one is.
+pub const DELETING: &[u8] = b"D";
+/// The row (and its column) of the cut floor: the head epoch it was set
+/// under and the floor, which holds only while that is still the head.
+pub const CUT_FLOOR: &[u8] = b"K";
 /// The longest snapshot name, in bytes.
 pub const NAME_MAX: usize = 255;
 
@@ -113,6 +130,61 @@ impl Snapshot {
     }
 }
 
+/// A snapshot being deleted: its record, when it was deleted (Unix ms),
+/// and the server freeing its data and until when, which another takes
+/// over after.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deleting {
+    pub snapshot: Snapshot,
+    pub marked_ms: u64,
+    pub owner: u64,
+    pub until_ms: u64,
+}
+
+impl Deleting {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut e = Enc::new();
+        e.u8(V1)
+            .bytes(&self.snapshot.encode())
+            .u64(self.marked_ms)
+            .u64(self.owner)
+            .u64(self.until_ms);
+        e.into_vec()
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Deleting> {
+        let mut d = Dec::new(b);
+        if d.u8()? != V1 {
+            return Err(errno::corrupt("a snapshot deletion of an unknown version"));
+        }
+        Ok(Deleting {
+            snapshot: Snapshot::decode(d.bytes()?)?,
+            marked_ms: d.u64()?,
+            owner: d.u64()?,
+            until_ms: d.u64()?,
+        })
+    }
+}
+
+/// The cut floor's value: the head epoch it holds under, then the floor.
+fn encode_floor(head: u64, floor: u64) -> Vec<u8> {
+    let mut v = head.to_be_bytes().to_vec();
+    v.extend_from_slice(&floor.to_be_bytes());
+    v
+}
+
+/// The cut floor `v` holds while the head epoch is `head`; none once the
+/// head has moved on (a snapshot taken since keeps every epoch below).
+fn floor_under(v: &[u8], head: u64) -> Result<Option<u64>> {
+    let (h, f) = v
+        .split_at_checked(8)
+        .filter(|(_, f)| f.len() == 8)
+        .ok_or_else(|| errno::corrupt("a bad cut floor"))?;
+    let h = u64::from_be_bytes(h.try_into().expect("8 bytes"));
+    let f = u64::from_be_bytes(f.try_into().expect("8 bytes"));
+    Ok((h == head).then_some(f.min(head)))
+}
+
 /// Whether `name` may name a snapshot: 1 to [`NAME_MAX`] bytes, no `/`,
 /// `@` or NUL, and not `.` or `..`.
 pub fn valid_name(name: &[u8]) -> bool {
@@ -160,14 +232,160 @@ impl<'s> Fs<'s> {
         self.head_in(&x).await
     }
 
-    /// The head epoch as a cut of `ino` commits (D508), read from its
-    /// copy and locked: a snapshot that ends meanwhile conflicts with the
-    /// cut, which then reads the new one.
+    /// The epoch a cut of `ino` removes versions from as it commits
+    /// (D508, D521): the head epoch, read from its copy and locked, so a
+    /// snapshot that ends meanwhile conflicts with the cut, which then
+    /// reads the new one; or the cut floor, lower, while it holds.
     pub(crate) async fn cut_epoch(&self, x: &mut Txn<'_>, ino: u64) -> Result<u64> {
         let row = head_copy(ino);
         let e = epoch_of(x.get(&self.table, &row, HEAD_COPY).await?)?;
         x.lock(&self.table, &row, HEAD_COPY)?;
-        Ok(e)
+        Ok(self.floor_in(x, e).await?.unwrap_or(e))
+    }
+
+    async fn floor_in(&self, x: &Txn<'_>, head: u64) -> Result<Option<u64>> {
+        match x.get(&self.table, CUT_FLOOR, CUT_FLOOR).await? {
+            Some(v) => floor_under(&v, head),
+            None => Ok(None),
+        }
+    }
+
+    /// The epoch a cut committing now would remove versions from: the
+    /// head's, or the cut floor while it holds (D521). Only a snapshot's
+    /// deletion lowers it, and one deletion runs at a time.
+    pub async fn cut_floor(&self) -> Result<u64> {
+        let x = self.begin().await?;
+        let head = self.head_in(&x).await?.epoch;
+        Ok(self.floor_in(&x, head).await?.unwrap_or(head))
+    }
+
+    async fn deleting_in(&self, x: &Txn<'_>) -> Result<Option<Deleting>> {
+        match x.get(&self.table, DELETING, DELETING).await? {
+            Some(v) => Ok(Some(Deleting::decode(&v)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The snapshot being deleted, if one is.
+    pub async fn deleting(&self) -> Result<Option<Deleting>> {
+        let x = self.begin().await?;
+        self.deleting_in(&x).await
+    }
+
+    /// Deletes snapshot `name` (D519): marked, and gone from lists and
+    /// mounts once this returns; a metadata server's sweep frees its data
+    /// ([`crate::snapdel`]). The same name being deleted already is
+    /// answered again (a retry). `ENOENT` for no snapshot of that name,
+    /// `EAGAIN` while another is being deleted.
+    pub async fn delete_snapshot(&self, name: &[u8]) -> Result<Snapshot> {
+        let now_ms = now_ms();
+        self.run(async |x| {
+            let t = &self.table;
+            let deleting = self.deleting_in(x).await?;
+            if let Some(d) = &deleting
+                && d.snapshot.name == name
+            {
+                return Ok(d.snapshot.clone());
+            }
+            let Some(v) = x.get(t, &snapshot_row(name), SNAPSHOT).await? else {
+                return Err(Errno::NoEnt.into());
+            };
+            if deleting.is_some() {
+                return Err(Errno::Again.into());
+            }
+            let s = Snapshot::decode(&v)?;
+            let d = Deleting {
+                snapshot: s.clone(),
+                marked_ms: now_ms,
+                owner: 0,
+                until_ms: 0,
+            };
+            x.put(t, DELETING, DELETING, &d.encode())?;
+            Ok(s)
+        })
+        .await
+    }
+
+    /// Takes the snapshot being deleted for server `owner` until
+    /// `until_ms`, unless another holds it past `now_ms`: what that
+    /// server is to finish, or None.
+    pub async fn claim_deletion(
+        &self,
+        owner: u64,
+        now_ms: u64,
+        until_ms: u64,
+    ) -> Result<Option<Deleting>> {
+        self.run(async |x| {
+            let Some(mut d) = self.deleting_in(x).await? else {
+                return Ok(None);
+            };
+            if d.owner != owner && d.owner != 0 && d.until_ms > now_ms {
+                return Ok(None);
+            }
+            d.owner = owner;
+            d.until_ms = until_ms;
+            x.put(&self.table, DELETING, DELETING, &d.encode())?;
+            Ok(Some(d))
+        })
+        .await
+    }
+
+    /// Whether the row of snapshot `s` is still there: its data not yet
+    /// all freed ([`Self::end_deletion`] removes it).
+    pub async fn deletion_pending(&self, s: &Snapshot) -> Result<bool> {
+        let x = self.begin().await?;
+        Ok(
+            match x.get(&self.table, &snapshot_row(&s.name), SNAPSHOT).await? {
+                Some(v) => Snapshot::decode(&v)?.epoch == s.epoch,
+                None => false,
+            },
+        )
+    }
+
+    /// Ends deleting snapshot `s`, once its data is freed (D520, D521):
+    /// its row goes, the cut floor drops to one past the newest snapshot
+    /// left if that is below the head, its hold is released, and the
+    /// mark goes. Safe to repeat.
+    pub async fn end_deletion(&self, s: &Snapshot) -> Result<()> {
+        self.run(async |x| {
+            let t = &self.table;
+            let row = snapshot_row(&s.name);
+            if let Some(v) = x.get(t, &row, SNAPSHOT).await?
+                && Snapshot::decode(&v)?.epoch == s.epoch
+            {
+                x.delete(t, &row, SNAPSHOT)?;
+            }
+            let head = self.head_in(x).await?.epoch;
+            let newest = self
+                .snapshot_rows(x)
+                .await?
+                .into_iter()
+                .filter(|o| o.epoch != s.epoch)
+                .map(|o| o.epoch + 1)
+                .max()
+                .unwrap_or(0);
+            // Every snapshot left is below `newest`: a floor there or
+            // lower keeps them all.
+            if newest < head {
+                x.put(t, CUT_FLOOR, CUT_FLOOR, &encode_floor(head, newest))?;
+            } else if x.get(t, CUT_FLOOR, CUT_FLOOR).await?.is_some() {
+                x.delete(t, CUT_FLOOR, CUT_FLOOR)?;
+            }
+            Ok(())
+        })
+        .await?;
+        self.release(s).await?;
+        self.run(async |x| {
+            if self
+                .deleting_in(x)
+                .await?
+                .is_some_and(|d| d.snapshot.epoch == s.epoch)
+            {
+                x.delete(&self.table, DELETING, DELETING)?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// The head epoch as `x` reads it from `ino`'s copy, unlocked: a new
@@ -266,8 +484,18 @@ impl<'s> Fs<'s> {
     /// the filesystem and the epoch. A map service from before holds
     /// collects nothing: nothing to hold.
     async fn hold(&self, s: &Snapshot) -> Result<()> {
+        self.set_hold(s, s.ts).await
+    }
+
+    /// Releases snapshot `s`'s hold (D520): its metadata's versions may
+    /// be collected from then on.
+    async fn release(&self, s: &Snapshot) -> Result<()> {
+        self.set_hold(s, 0).await
+    }
+
+    async fn set_hold(&self, s: &Snapshot, ts: u64) -> Result<()> {
         let name = format!("fs/{:032x}/{}", self.info.id, s.epoch);
-        match self.store.client().kv_hold(&name, s.ts).await {
+        match self.store.client().kv_hold(&name, ts).await {
             Ok(_) => Ok(()),
             Err(hyperstor_client::ClientError::Server {
                 code: hyperstor_proto::Code::Invalid,
@@ -293,13 +521,18 @@ impl<'s> Fs<'s> {
         })
     }
 
-    /// Snapshot `name`, if there is one.
+    /// Snapshot `name`, if there is one and it isn't being deleted.
     pub async fn snapshot(&self, name: &[u8]) -> Result<Option<Snapshot>> {
         let x = self.begin().await?;
-        match x.get(&self.table, &snapshot_row(name), SNAPSHOT).await? {
-            Some(v) => Ok(Some(Snapshot::decode(&v)?)),
-            None => Ok(None),
-        }
+        let Some(v) = x.get(&self.table, &snapshot_row(name), SNAPSHOT).await? else {
+            return Ok(None);
+        };
+        let s = Snapshot::decode(&v)?;
+        let gone = self
+            .deleting_in(&x)
+            .await?
+            .is_some_and(|d| d.snapshot.epoch == s.epoch);
+        Ok((!gone).then_some(s))
     }
 
     /// Snapshot `epoch`, by its epoch: what a request to a snapshot's view
@@ -312,9 +545,18 @@ impl<'s> Fs<'s> {
             .find(|s| s.epoch == epoch))
     }
 
-    /// Every snapshot, oldest first.
+    /// Every snapshot but one being deleted, oldest first.
     pub async fn snapshots(&self) -> Result<Vec<Snapshot>> {
         let x = self.begin().await?;
+        let mut out = self.snapshot_rows(&x).await?;
+        if let Some(d) = self.deleting_in(&x).await? {
+            out.retain(|s| s.epoch != d.snapshot.epoch);
+        }
+        Ok(out)
+    }
+
+    /// Every snapshot's row, one being deleted too, oldest first.
+    async fn snapshot_rows(&self, x: &Txn<'_>) -> Result<Vec<Snapshot>> {
         let mut out = Vec::new();
         let mut from = SNAPSHOT.to_vec();
         loop {
@@ -363,6 +605,19 @@ mod tests {
             created_ms: 1_700_000_000_000,
         };
         assert_eq!(Snapshot::decode(&s.encode()).unwrap(), s);
+        let d = Deleting {
+            snapshot: s.clone(),
+            marked_ms: 5,
+            owner: 0xabc,
+            until_ms: 6,
+        };
+        assert_eq!(Deleting::decode(&d.encode()).unwrap(), d);
+        // The floor holds only under the head it was set for, never above.
+        let f = encode_floor(9, 4);
+        assert_eq!(floor_under(&f, 9).unwrap(), Some(4));
+        assert_eq!(floor_under(&f, 10).unwrap(), None);
+        assert_eq!(floor_under(&encode_floor(3, 7), 3).unwrap(), Some(3));
+        assert!(floor_under(&[0; 9], 0).is_err());
         assert!(Head::decode(&[2]).is_err());
         for ok in [&b"a"[..], b"2026-12-16.daily", &[b'x'; NAME_MAX]] {
             assert!(valid_name(ok));

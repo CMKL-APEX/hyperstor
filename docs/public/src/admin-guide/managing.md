@@ -683,6 +683,10 @@ hsfs inherit pool acme/ml           # back to the tenant's
 hsfs create acme/ml/home            # a filesystem, its layout inherited
 hsfs destroy acme/ml/home           # only while it holds nothing
 hsfs mount acme/ml/home /home/shared  # as root, for every user of the host
+hsfs snapshot acme/ml/home@monday   # hsctl dataset snapshot --dataset acme/ml/home --name monday
+hsfs snapshots acme/ml/home         # oldest first
+hsfs mount acme/ml/home@monday /mnt/monday  # read only, as it was
+hsfs snapshot-destroy acme/ml/home@monday   # its space freed in the background
 ```
 
 - **Filesystems** are made with `hsfs create` (`hsctl dataset create`)
@@ -696,10 +700,24 @@ hsfs mount acme/ml/home /home/shared  # as root, for every user of the host
   --capabilities on`) and only the cluster's own services reach the
   metadata on storage nodes, while mounts reach their files' data with
   the capabilities their metadata server gives them. `hsfs destroy`
-  deletes one only while it holds nothing (`filesystem_not_empty`).
+  deletes one only while it holds nothing and has no snapshots
+  (`filesystem_not_empty`).
   `hsfs mount` mounts one on a host, as root, for all its users:
   [mount.fuse.hsfs](../reference/mount.fuse.hsfs.md) has what it needs
   (FUSE over io_uring, Linux 6.14 and later) and its options.
+- **Filesystem snapshots** are crash-consistent: every write
+  acknowledged before `hsfs snapshot` is in it, and none after. Taking
+  one is constant time; its names are unique in the filesystem. Mount
+  one as `NAME@SNAPSHOT`, read only, to read its files as they were.
+  `hsfs snapshot-destroy` (`hsctl dataset snapshot-destroy`, a fresh
+  login through mgmt) deletes one at once: it is gone from the list,
+  and its mounts answer `ESTALE` within seconds. About half a minute
+  later the metadata servers start freeing the data only it kept, in
+  the background; a big filesystem takes a while, and one snapshot of a
+  filesystem is deleted at a time (`in_use` until the last is freed).
+  Once the newest snapshot is gone, truncating or deleting files frees
+  their old data at once. Snapshots aren't in the trash, and there is
+  no rollback, clone or `.snapshot/` directory for filesystems yet.
 
 - **Names** are unique in a project: a volume, clone, copy or bucket may
   not take a name another dataset of its project has
