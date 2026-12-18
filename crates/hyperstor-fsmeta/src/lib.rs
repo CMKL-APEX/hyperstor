@@ -28,6 +28,7 @@ pub mod lock;
 pub mod perm;
 pub mod server;
 pub mod session;
+pub mod snapshot;
 pub mod wire;
 
 pub use attr::{Attr, Kind, Layout, S_ISGID, S_ISUID, S_ISVTX, Time};
@@ -118,6 +119,10 @@ pub struct Fs<'s> {
     ids: Cell<(u64, u64)>,
     /// Where the next commit stops short, for tests of D473.
     stop: Cell<Option<StopAfter>>,
+    /// The commit timestamp it reads at, for a snapshot's view (D510):
+    /// its transactions read only and refuse to write. `None` for the
+    /// filesystem as it is.
+    at: Option<u64>,
 }
 
 /// The inodes one attempt at an operation read and changed: each read
@@ -214,6 +219,29 @@ impl<'s> Fs<'s> {
             info,
             ids: Cell::new((0, 0)),
             stop: Cell::new(None),
+            at: None,
+        }
+    }
+
+    /// The filesystem as snapshot `s` holds it (D510): read only, its
+    /// metadata as of the snapshot's timestamp.
+    pub fn at_snapshot(&self, s: &snapshot::Snapshot) -> Fs<'s> {
+        Fs {
+            at: Some(s.ts),
+            ..Fs::with(self.store, self.table.clone(), self.info.clone())
+        }
+    }
+
+    /// A snapshot's view, not the filesystem as it is.
+    pub fn is_snapshot(&self) -> bool {
+        self.at.is_some()
+    }
+
+    /// A transaction: at the snapshot's timestamp for its view, read only.
+    async fn begin(&self) -> std::result::Result<Txn<'s>, KvError> {
+        match self.at {
+            Some(at) => Ok(self.store.begin_at(at)),
+            None => self.store.begin().await,
         }
     }
 
@@ -287,7 +315,7 @@ impl<'s> Fs<'s> {
     /// Whether it holds nothing but its root: no entries, no file kept
     /// for a session that has it open (F11), and no session.
     pub async fn holds_nothing(&self) -> Result<bool> {
-        let x = self.store.begin().await?;
+        let x = self.begin().await?;
         Ok(self.is_empty(&x, ROOT).await?
             && self.orphans(1).await?.is_empty()
             && self.sessions().await?.is_empty())
@@ -329,7 +357,7 @@ impl<'s> Fs<'s> {
     /// answering (D473): `f`'s answer if it committed, else `f` again.
     async fn run<T>(&self, mut f: impl AsyncFnMut(&mut Txn<'s>) -> Result<T>) -> Result<T> {
         for i in 0..ATTEMPTS {
-            let mut x = self.store.begin().await?;
+            let mut x = self.begin().await?;
             let v = f(&mut x).await?;
             if let Some(at) = self.stop.take() {
                 x.stop_after(at);
@@ -476,7 +504,7 @@ impl<'s> Fs<'s> {
 
     /// Inode `ino`'s attributes.
     pub async fn getattr(&self, ino: u64) -> Result<Attr> {
-        let x = self.store.begin().await?;
+        let x = self.begin().await?;
         self.attr_in(&x, ino).await?.ok_or(Errno::NoEnt.into())
     }
 
@@ -489,7 +517,7 @@ impl<'s> Fs<'s> {
     /// The entry `name` in `parent`: its inode and attributes. `.` and
     /// `..` are the directory and its parent.
     pub async fn lookup(&self, c: &Creds, parent: u64, name: &[u8]) -> Result<(u64, Attr)> {
-        let x = self.store.begin().await?;
+        let x = self.begin().await?;
         let mut w = Work::default();
         let p = w.dir(self, &x, parent).await?;
         check(c, &p, X)?;
@@ -604,7 +632,10 @@ impl<'s> Fs<'s> {
                         a.perm |= S_ISGID;
                     }
                 }
-                Kind::File => a.layout = Some(self.info.layout),
+                Kind::File => {
+                    a.layout = Some(self.info.layout);
+                    a.born = self.born_epoch(x, ino).await?;
+                }
                 Kind::Char | Kind::Block => a.rdev = rdev,
                 Kind::Symlink => {
                     a.target = target.to_vec();
@@ -832,7 +863,7 @@ impl<'s> Fs<'s> {
         cursor: Option<&[u8]>,
         limit: usize,
     ) -> Result<(Vec<DirEntry>, bool)> {
-        let x = self.store.begin().await?;
+        let x = self.begin().await?;
         let d = Work::default().dir(self, &x, ino).await?;
         check(c, &d, R)?;
         let prefix = entries(ino);
@@ -933,9 +964,8 @@ impl<'s> Fs<'s> {
                     // the chunks past the lower size are cut (D483).
                     a.data_version += 1;
                     if a.layout.is_some() {
-                        a.cut = Some((a.data_version, old.min(size)));
-                        a.cut_end = attr::CUT_TO_END;
-                        x.put(&self.table, &cut(ino), CUT, &[])?;
+                        self.begin_cut(x, ino, &mut a, old.min(size), attr::CUT_TO_END, true)
+                            .await?;
                     }
                 }
                 a.mtime = at;
@@ -992,9 +1022,7 @@ impl<'s> Fs<'s> {
                 // Caches of the range are stale, and writes made under
                 // the older version are refused once fenced (D483).
                 a.data_version += 1;
-                a.cut = Some((a.data_version, off));
-                a.cut_end = end;
-                x.put(&self.table, &cut(ino), CUT, &[])?;
+                self.begin_cut(x, ino, &mut a, off, end, true).await?;
             }
             a.mtime = at;
             a.ctime = at;
@@ -1039,7 +1067,7 @@ impl<'s> Fs<'s> {
     }
 
     pub async fn getxattr(&self, c: &Creds, ino: u64, name: &[u8]) -> Result<Vec<u8>> {
-        let x = self.store.begin().await?;
+        let x = self.begin().await?;
         let a = Work::default().get(self, &x, ino).await?;
         Self::xattr_allowed(c, &a, name, false)?;
         x.get(&self.table, &inode(ino), &xattr(name))
@@ -1049,7 +1077,7 @@ impl<'s> Fs<'s> {
 
     /// The names of `ino`'s extended attributes that `c` may see.
     pub async fn listxattr(&self, c: &Creds, ino: u64) -> Result<Vec<Vec<u8>>> {
-        let x = self.store.begin().await?;
+        let x = self.begin().await?;
         let mut names = Vec::new();
         for (column, _) in x.row(&self.table, &inode(ino)).await? {
             if column.first() == Some(&XATTR) {
@@ -1111,7 +1139,7 @@ impl<'s> Fs<'s> {
 
     /// Up to `limit` files without links, kept until reclaimed (F11).
     pub async fn orphans(&self, limit: usize) -> Result<Vec<u64>> {
-        let x = self.store.begin().await?;
+        let x = self.begin().await?;
         let scan = Scan {
             from: b"o",
             to: None,
@@ -1129,7 +1157,7 @@ impl<'s> Fs<'s> {
     /// Files with a truncate whose fences aren't all answered (D483), up
     /// to `limit`: what a sweep fences again.
     pub async fn cuts(&self, limit: usize) -> Result<Vec<u64>> {
-        let x = self.store.begin().await?;
+        let x = self.begin().await?;
         let scan = Scan {
             from: CUT,
             to: None,
@@ -1142,6 +1170,36 @@ impl<'s> Fs<'s> {
             .iter()
             .filter_map(|r| orphan_ino(&r.row))
             .collect())
+    }
+
+    /// Notes a cut of `a`'s `[from, end)` under its data version, which
+    /// the caller has just raised (D483): pending until fenced, the head
+    /// epoch its fences cut from, and with `mask`, where the inode may
+    /// have chunks under older epochs, a mask over the range (D508).
+    /// `ENOSPC` if the inode would keep too many masks.
+    async fn begin_cut(
+        &self,
+        x: &mut Txn<'s>,
+        ino: u64,
+        a: &mut Attr,
+        from: u64,
+        end: u64,
+        mask: bool,
+    ) -> Result<()> {
+        let e = self.cut_epoch(x, ino).await?;
+        a.cut = Some((a.data_version, from));
+        a.cut_end = end;
+        a.cut_epoch = e;
+        let hidden = attr::Hidden {
+            epoch: e,
+            from,
+            end,
+        };
+        if mask && a.born < e && !attr::hide(&mut a.hidden, hidden) {
+            return Err(Errno::NoSpc.into());
+        }
+        x.put(&self.table, &cut(ino), CUT, &[])?;
+        Ok(())
     }
 
     /// Ends `ino`'s cut made at data version `version`, once its fences
@@ -1191,9 +1249,9 @@ impl<'s> Fs<'s> {
             if a.cut.is_none() {
                 a.data_version += 1;
                 a.size = 0;
-                a.cut = Some((a.data_version, 0));
-                a.cut_end = attr::CUT_TO_END;
-                x.put(t, &cut(ino), CUT, &[])?;
+                // No mask: the inode goes once its data is cut.
+                self.begin_cut(x, ino, &mut a, 0, attr::CUT_TO_END, false)
+                    .await?;
                 w.set(ino, a.clone());
                 w.flush(self, x).await?;
             }

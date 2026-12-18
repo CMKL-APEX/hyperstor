@@ -27,6 +27,10 @@ use crate::{DirEntry, RenameFlags, SetAttr, SetTime, XattrSet};
 use hyperstor_codec::{Dec, DecodeError, Enc};
 
 const V1: u8 = 1;
+/// A request to a snapshot's view (D510): V1's, the snapshot's epoch
+/// after the filesystem's id. Only those requests are sent so, so servers
+/// from before snapshots refuse them and still take every other.
+const V2: u8 = 2;
 /// The most groups a request carries: Linux's `NGROUPS_MAX`.
 pub const GROUPS_MAX: usize = 65536;
 /// The most entries one `readdir` answers with.
@@ -184,6 +188,15 @@ pub enum Op {
         off: u64,
         len: u64,
     },
+    /// The filesystem's head epoch, the one its files are written under
+    /// (D508), once a pending snapshot is ended: what a write refused
+    /// `Snapshotted` asks. Answered [`Answer::Epoch`].
+    Head,
+    /// The epoch of snapshot `name` (D510), for a mount of it to name in
+    /// its requests: answered [`Answer::Epoch`], `ENOENT` if none.
+    Snapshot {
+        name: Vec<u8>,
+    },
 }
 
 /// A lock call's own part; its session is the request's.
@@ -244,6 +257,8 @@ impl Op {
             Op::Unlock { .. } => "unlock",
             Op::HeldLocks => "held_locks",
             Op::Deallocate { .. } => "deallocate",
+            Op::Head => "head",
+            Op::Snapshot { .. } => "snapshot",
         }
     }
 }
@@ -252,6 +267,9 @@ impl Op {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     pub fs: u128,
+    /// The epoch of the snapshot whose view it reads (D510); none for the
+    /// filesystem as it is.
+    pub snapshot: Option<u64>,
     /// 0 for [`Op::Mount`].
     pub session: u64,
     pub creds: Creds,
@@ -289,6 +307,8 @@ pub enum Answer {
     Lock(Option<Lock>),
     /// Locks, by file.
     Locks(Vec<(u64, Lock)>),
+    /// The head epoch (D508), or a snapshot's.
+    Epoch(u64),
 }
 
 fn want_code(w: Want) -> u8 {
@@ -432,9 +452,11 @@ fn get_written(d: &mut Dec) -> Result<Written, DecodeError> {
 impl Request {
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Enc::new();
-        e.u8(V1)
-            .u128(self.fs)
-            .u64(self.session)
+        match self.snapshot {
+            None => e.u8(V1).u128(self.fs),
+            Some(s) => e.u8(V2).u128(self.fs).u64(s),
+        };
+        e.u64(self.session)
             .u32(self.creds.uid)
             .u32(self.creds.gid)
             .seq(&self.creds.groups, |e, g| {
@@ -548,6 +570,8 @@ impl Request {
             Op::Unlock { ino, owner, flock } => e.u16(28).u64(*ino).u64(*owner).bool(*flock),
             Op::HeldLocks => e.u16(29),
             Op::Deallocate { ino, off, len } => e.u16(30).u64(*ino).u64(*off).u64(*len),
+            Op::Head => e.u16(31),
+            Op::Snapshot { name } => e.u16(32).bytes(name),
             Op::Close {
                 ino,
                 writing,
@@ -572,13 +596,14 @@ impl Request {
     pub fn decode(b: &[u8]) -> Result<Request, DecodeError> {
         let mut d = Dec::new(b);
         let v = d.u8()?;
-        if v != V1 {
+        if v != V1 && v != V2 {
             return Err(DecodeError::Invalid {
                 field: "metadata request version",
                 value: v as u64,
             });
         }
         let fs = d.u128()?;
+        let snapshot = if v == V2 { Some(d.u64()?) } else { None };
         let session = d.u64()?;
         let uid = d.u32()?;
         let gid = d.u32()?;
@@ -751,6 +776,10 @@ impl Request {
                 off: d.u64()?,
                 len: d.u64()?,
             },
+            31 => Op::Head,
+            32 => Op::Snapshot {
+                name: name(&mut d)?,
+            },
             v => {
                 return Err(DecodeError::Invalid {
                     field: "metadata operation",
@@ -761,6 +790,7 @@ impl Request {
         d.finish()?;
         Ok(Request {
             fs,
+            snapshot,
             session,
             creds,
             op,
@@ -779,6 +809,11 @@ pub fn encode_answer(a: &FsResult<Answer>) -> Vec<u8> {
         }
         Err(crate::FsError::Errno(n)) => {
             e.u32(n.code() as u32);
+            return e.into_vec();
+        }
+        // A write to a snapshot's view (D510).
+        Err(crate::FsError::Kv(hyperstor_kv::KvError::ReadOnly)) => {
+            e.u32(Errno::RoFs.code() as u32);
             return e.into_vec();
         }
         Err(crate::FsError::Kv(_)) => {
@@ -832,6 +867,7 @@ pub fn encode_answer(a: &FsResult<Answer>) -> Vec<u8> {
             e.u64(*ino);
             lock(e, l);
         }),
+        Answer::Epoch(epoch) => e.u8(11).u64(*epoch),
     };
     e.into_vec()
 }
@@ -895,6 +931,7 @@ pub fn decode_answer(b: &[u8]) -> Result<std::result::Result<Answer, Errno>, Dec
             false => None,
         }),
         10 => Answer::Locks(d.seq(46, |d| Ok((d.u64()?, get_lock(d)?)))?),
+        11 => Answer::Epoch(d.u64()?),
         v => {
             return Err(DecodeError::Invalid {
                 field: "metadata answer",
@@ -1078,6 +1115,10 @@ mod tests {
                 off: 4096,
                 len: 1 << 20,
             },
+            Op::Head,
+            Op::Snapshot {
+                name: b"monday".to_vec(),
+            },
         ]
     }
 
@@ -1086,6 +1127,7 @@ mod tests {
         for op in every_op() {
             let r = Request {
                 fs: 0xfeed << 64 | 9,
+                snapshot: (op != Op::Renew).then_some(5),
                 session: 77,
                 creds: Creds {
                     uid: 1000,
@@ -1100,6 +1142,7 @@ mod tests {
         // Damaged: refused, not misread.
         let mut b = Request {
             fs: 1,
+            snapshot: None,
             session: 0,
             creds: Creds::root(),
             op: Op::Renew,
@@ -1143,6 +1186,7 @@ mod tests {
                 expires_ms: 9,
                 capability: Vec::new(),
             },
+            Answer::Epoch(12),
             Answer::Done,
             Answer::Attr(attr.clone()),
             Answer::Entry(12, attr),

@@ -5,7 +5,8 @@
 
 Hyperstor is built in milestones. This page lists what each one
 delivers and what is available today; every item marked done is
-covered by tests that run on every change.
+covered by tests that run on every change or, where it is a
+measurement, by a recorded run.
 
 | Milestone | Status |
 |---|---|
@@ -186,8 +187,8 @@ covered by tests that run on every change.
 | Payloads: inline SENDs for small messages, headers from registered buffers, data by RDMA reads and writes that only the server starts; no server rkey leaves the server | Done |
 | Transports per network in the map (`tcp`, `roce`, `ib`), RDMA to a peer when both have it on a common network, TCP otherwise | In progress |
 | A traffic class per network set on every queue pair: DSCP and PFC priority on RoCE, a service level on InfiniBand | In progress |
-| Fabric readiness checks: no separate traffic class on a converged or compute port, a PFC priority that isn't lossless, a service level equal to NCCL's or SHARP's | Planned |
-| Measured on InfiniBand between two hosts against the perftest baseline: QD1 latency, and throughput per port | Planned |
+| Fabric readiness checks: no separate traffic class on a converged or compute port, a PFC priority that isn't lossless, a service level equal to NCCL's or SHARP's | Done |
+| Measured on InfiniBand between two hosts against the perftest baseline: QD1 latency, and throughput per port | Done |
 
 ## HS11: Key-value ranges
 
@@ -205,7 +206,7 @@ covered by tests that run on every change.
 |---|---|
 | K1: transactional tables (plain batches and reads refused on them), versions per key by commit timestamp, AssertKvEmpty, the leader's timestamp oracle (reserved through Raft, a new leader above the last reservation, clients batching and waiting through elections), transactions that read a snapshot with their own writes, scan across ranges at one timestamp, lock what they read, and commit in one operation on one range, with the primary's read marks (AssertReadsBefore, ForgetReads at a merge) | Done |
 | K2: transactions across ranges and tables: prewrite by range, the primary's commit, the rest in the background; readers resolving locks (roll forward, undo, wait), writers resolving finished ones and conflicting on live ones; time-to-live renewed by the client, the 10-minute bound; locks on reads; histories under node, network and client faults checked against the timestamp model on both index layouts (D466) | Done |
-| K3: old versions collected below the safe point, held back by snapshots | Planned |
+| K3: old versions collected below the safe point, held back by holds (hsfs snapshots hold their timestamps): the leader's safe point and holds in Raft, holds through the cluster API, hsctl and the map protocol, ranges' safe marks refusing older reads and writes, sweeps by each primary resolving old locks and removing old versions, removal only below the lowest mark every PG reported (D516), new ranges marked at the safe point | Done |
 | K4: async commit, if G73 calls for it | Planned |
 
 ## HS12: S3 gateway
@@ -244,6 +245,7 @@ covered by tests that run on every change.
 | hsfs through each distribution's mount(8): mount -t fuse.hsfs, fstab lines by hand, with mount -a, through systemd and at boot, on Ubuntu 26.04, Fedora 45 and Debian 13 with its backports kernel (its own kernel refused); mount.fuse.hsfs retries while the cluster starts (VMs, HS_VM=1) | Done |
 | hsfs H2e: filesystems served to VMs over virtio-fs by hyperstor-vhost: a mount per VM attached through the control socket (fs_attach, fs_detach, list), the guest's FUSE requests on its rings, its ids as they are and its kernel's permission checks trusted, mounts kept across restarts with the guest's open files opened again | Done |
 | hsfs advisory locks across hosts and VMs: fcntl byte ranges and flock kept by the metadata servers per session, waits retried by the client and ended by INTERRUPT, released at close, release and a session's end; hyperstor-vhost resumes a mount's session after a restart, keeping its locks | Done |
+| hsfs H3, part 1: crash-consistent snapshots: file chunks under the filesystem's head epoch, the write floor in the map held by every storage node before a snapshot ends, writers refused below it learning the new head, cuts masking what snapshots keep; snapshots taken and listed through the API, hsctl and hsfs, and mounted read only as NAME@SNAPSHOT. Not yet: deleting a snapshot, live rollback, clones and promote, child datasets | In progress |
 
 ## HS15: Tenancy: quotas and fair share between tenants
 

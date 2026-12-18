@@ -281,6 +281,17 @@ service ClusterService {
   // Moves a group's snapshots to the trash; the group goes with the last
   // of them. Write.
   rpc DeleteGroupSnapshot(DeleteGroupSnapshotRequest) returns (DeleteGroupSnapshotResponse);
+
+  // Key–value transactions' safe point and the holds on timestamps that
+  // keep it back (32-kv-transactions.md §35.6, D513). Read.
+  rpc ListKvHolds(ListKvHoldsRequest) returns (ListKvHoldsResponse);
+
+  // Holds a timestamp by name, so old versions it reads stay; refused
+  // below the safe point. Setting a held name moves it. Write.
+  rpc SetKvHold(SetKvHoldRequest) returns (SetKvHoldResponse);
+
+  // Releases a hold. Write.
+  rpc ReleaseKvHold(ReleaseKvHoldRequest) returns (ReleaseKvHoldResponse);
 }
 
 // The trash (19-administration.md §23.9.3, 04-decisions.md D54, D115):
@@ -658,6 +669,40 @@ message SetDeviceWeightResponse {
   // The weight now: as set, or the capacity last reported (unchanged
   // until the device reports).
   double weight = 2;
+}
+
+message ListKvHoldsRequest {}
+
+message KvHold {
+  string name = 1;
+  // A transaction timestamp: microseconds since the Unix epoch.
+  uint64 ts = 2;
+}
+
+message ListKvHoldsResponse {
+  // Versions older than the newest at or before it are collected; reads
+  // below it are refused. 0 before the first collection.
+  uint64 safe_point = 1 [json_name = "safe_point"];
+  repeated KvHold holds = 2;
+}
+
+message SetKvHoldRequest {
+  // 1 to 128 printable characters (`fs/7/snap-3`).
+  string name = 1;
+  uint64 ts = 2;
+}
+
+message SetKvHoldResponse {
+  uint64 safe_point = 1 [json_name = "safe_point"];
+}
+
+message ReleaseKvHoldRequest {
+  string name = 1;
+}
+
+message ReleaseKvHoldResponse {
+  // False when no hold had the name.
+  bool released = 1;
 }
 
 message SetFullRatiosRequest {

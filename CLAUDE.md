@@ -41,7 +41,8 @@ design is split by topic, with section numbers kept across files.
   25-kv-ranges.md §28); HS11b K1 and K2, transactions in one range and
   across ranges (the leader's timestamp oracle, primaries' read marks,
   prewrite and the primary's commit, resolving locks; 32-kv-transactions.md
-  §35, D446, D466); HS14 H2a, hsfs's metadata core (`hyperstor-fsmeta`,
+  §35, D446, D466), and K3, old versions collected below the safe point,
+  held back by named holds (D512–D516, I596); HS14 H2a, hsfs's metadata core (`hyperstor-fsmeta`,
   a library on those transactions: every namespace operation and POSIX's
   permissions; 29-hsfs.md §32.4, D467–D471), and the first part of H2b,
   filesystems as datasets made by the map service (D472–D474, I545),
@@ -51,15 +52,15 @@ design is split by topic, with section numbers kept across files.
   file data, mounts over FUSE over io_uring and `mount.fuse.hsfs` (I569–I574); H2e, hsfs for VMs over virtio-fs from `hyperstor-vhost`
   (D487–D490, I579); advisory locks across hosts and VMs
   (F7, D498–D502, I585), and fallocate's punched holes through fences
-  (D507, I588). `spec/01-implementation-notes.md` has
+  (D507, I588); in H3, crash-consistent filesystem snapshots, listed and mounted read only (D508, D510, I595). `spec/01-implementation-notes.md` has
   what was built, the decisions taken while building it (I1…), what to
   discuss with the owner, and bugs the tests found;
   `spec/02-benchmarks.md` has the measurements.
-- **Settled with the project owner:** D1–D19, D38–D55, D61–D68, D69–D126, D127–D144, D147–D149, D150–D153, D154–D202, D214, D218–D230, D234, D235, D243–D275, D283, D286, D359–D404, D420, D421, D423, D424, D425–D432, D446, D465, D466, D467–D476, D478–D490, D498–D507 and D27 in 04-decisions.md, and the
-  choices behind D28–D31 and D34–D37; I427 and I430 (I425 retired by
+- **Settled with the project owner:** D1–D19, D38–D55, D61–D68, D69–D126, D127–D144, D147–D149, D150–D153, D154–D202, D214, D218–D230, D234, D235, D243–D275, D283, D286, D359–D404, D420, D421, D423, D424, D425–D432, D446, D465, D466, D467–D476, D478–D490, D498–D511, D512–D518 and D27 in 04-decisions.md, and the
+  choices behind D28–D31 and D34–D37; I427, I430 and I596 (I425 retired by
   D355) and host checks G60 and G61.
 - **Open for the owner's review:** D20–D26, D28–D37, D56–D60 and D66's merge
-  rule, D145, D146, D477, D508, F1–F12 in detail, I1–I78, I80–I243, I246, I247, I249, I253, I254, I255, I256, I257, I259, I260, I261, I262, I263, I264, I265, I267, I268, I269, I271, I272, I279, I280, I292, I416, I439, I440, I441, I442, I443, I444, I445, I495, I538, I541, I545, I546, I566, I567, I569, I570, I571, I572, I573, I574, I579, I585, I588, I520 (format 6 as built: the whole index rebuilt on conversion, index scrub; D452, D453), every host check (G1–G46, G62–G69,
+  rule, D145, D146, D477, D519, F1–F12 in detail, I1–I78, I80–I243, I246, I247, I249, I253, I254, I255, I256, I257, I259, I260, I261, I262, I263, I264, I265, I267, I268, I269, I271, I272, I279, I280, I292, I416, I439, I440, I441, I442, I443, I444, I445, I495, I538, I541, I545, I546, I566, I567, I569, I570, I571, I572, I573, I574, I579, I585, I588, I595, I520 (format 6 as built: the whole index rebuilt on conversion, index scrub; D452, D453), every host check (G1–G46, G62–G69,
   FG1–FG2), and points 97–103 (the engine's layout and AI workloads) and
   128–137 (S3 sooner) of `spec/05-decision-log.md`. Pools and devices at
   run time (`spec/24-pools-and-devices.md`, D163–D176, D184, D186–D188)
@@ -118,6 +119,8 @@ design is split by topic, with section numbers kept across files.
   their status (`done`, `partial`, `planned`) and the tests that show them
   working. CI fails when a tracked test is renamed, removed or failing,
   or when a `done` item has no test; untracked tests are only listed.
+  An item that is a measurement names its section of
+  `spec/02-benchmarks.md` instead (`measured`).
   After changing it, regenerate the public status page
   (`scripts/tracking.py status > docs/public/src/status.md`).
 - **User-facing changes update `docs/public/`** (docs/README.md): a new

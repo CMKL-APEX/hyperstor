@@ -238,7 +238,7 @@ impl<'s> Fs<'s> {
     /// process is told only to its own session: another host's is no
     /// process here.
     pub async fn test_lock(&self, sid: u64, ino: u64, r: &Request) -> Result<Option<Lock>> {
-        let x = self.store.begin().await?;
+        let x = self.begin().await?;
         self.live_session(&x, sid, now_ms()).await?;
         let c = conflict(&self.locks_in(&x, ino).await?, r);
         Ok(c.map(|l| Lock {
@@ -290,7 +290,7 @@ impl<'s> Fs<'s> {
 
     /// The locks session `sid` holds, by file.
     pub async fn held_locks(&self, sid: u64) -> Result<Vec<(u64, Lock)>> {
-        let x = self.store.begin().await?;
+        let x = self.begin().await?;
         let prefix = locked_by(sid);
         let mut from = prefix.clone();
         let mut out = Vec::new();

@@ -38,14 +38,25 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// and the map's format 29 that lists them. 17: file data versions at
 /// primaries ([`Msg::FsWrite`], [`Msg::FsFence`], [`Code::Truncated`];
 /// D483). 18: a fence over a range, [`Msg::FsFence`]'s `end` (a punched
-/// hole, D483). 19: dedup's references ([`Msg::ReadRefsOk`] answering a
-/// read, [`WireOp::Refer`] in operation lists; 34-dedup.md §37.10.4,
-/// D505).
-pub const VERSION: u16 = 19;
+/// hole, D483). 19: filesystem snapshots (D508): file chunks written under
+/// epochs, [`Msg::FsFloor`], [`Code::Snapshotted`], [`Msg::FsFence`]'s
+/// `epoch`, and the map's format 30 with write floors. 20: old versions
+/// collected below the safe point (32-kv-transactions.md §35.6):
+/// [`Msg::SafePoint`], [`Msg::KvHold`], [`WireOp::AssertAttrAtMost`] and
+/// [`Code::TooOld`] (D512–D514). 21: dedup's
+/// references ([`Msg::ReadRefsOk`] answering a read, [`WireOp::Refer`] in
+/// operation lists; 34-dedup.md §37.10.4, D505).
+pub const VERSION: u16 = 21;
+/// The first version whose primaries check a file chunk's write against
+/// its lineage's write floor in the map, keep a fence's older epochs, and
+/// read a map with floors (format 30, D508): what the map service wants of
+/// every storage node that is up before it sets a floor, and what a client
+/// wants of a primary before it writes under an epoch other than 0.
+pub const FS_SNAPSHOT_VERSION: u16 = 19;
 /// The first version a primary answers with [`Msg::ReadRefsOk`], whose
 /// clients read content objects themselves, and that takes
 /// [`WireOp::Refer`] (D505).
-pub const REFS_VERSION: u16 = 19;
+pub const REFS_VERSION: u16 = 21;
 /// The first version whose primaries take a [`Msg::FsFence`] with an
 /// `end`: a fence over a range, not to the file's end (D483).
 pub const FS_PUNCH_VERSION: u16 = 18;
@@ -68,6 +79,9 @@ pub const RDMA_VERSION: u16 = 14;
 /// The first version whose primaries take transactions' operations and
 /// reads, and whose map service hands out timestamps (D428, D431, D446).
 pub const TXN_VERSION: u16 = 13;
+/// The first version whose primaries decide [`WireOp::AssertAttrAtMost`]
+/// and whose range primaries collect old versions (D512, D514).
+pub const COLLECT_VERSION: u16 = 20;
 /// The version whose storage nodes refuse by certificate role, and
 /// everything unauthenticated in mode `require` (D377), and key their
 /// pings (D379): what the map service wants of every node before it sets
@@ -216,6 +230,14 @@ pub enum Code {
     /// fence in the PG: a truncate cut it (D483). The client re-reads the
     /// inode before writing again.
     Truncated = 16,
+    /// A file chunk's write under an epoch older than its lineage's write
+    /// floor in the map: a snapshot closed it (D508). The client asks the
+    /// metadata server for the head epoch before writing again.
+    Snapshotted = 17,
+    /// A transactional read at a timestamp below the range's safe point:
+    /// its versions may have been collected (D514). The library aborts the
+    /// transaction; a new one starts above it.
+    TooOld = 18,
 }
 
 impl Code {
@@ -236,6 +258,8 @@ impl Code {
             14 => Code::Denied,
             15 => Code::ReadAfter,
             16 => Code::Truncated,
+            17 => Code::Snapshotted,
+            18 => Code::TooOld,
             _ => Code::Invalid,
         }
     }
@@ -561,13 +585,32 @@ pub enum Msg {
     /// sent only when it isn't [`FENCE_TO_END`], and then only to a
     /// primary of [`FS_PUNCH_VERSION`] or later. An older version than the fence's is answered
     /// at once; the same version again cuts again only until one has
-    /// finished. Answered `ExecOk`.
+    /// finished. Only chunk versions at `epoch` or later are cut, those
+    /// before it being snapshots' (D508); `epoch` is sent only when it
+    /// isn't 0, with `end`, and then only to a primary of
+    /// [`FS_SNAPSHOT_VERSION`] or later. Answered `ExecOk`.
     FsFence {
         to: Target,
         key: WireKey,
         version: u64,
         from: u64,
         end: u64,
+        epoch: u64,
+    },
+    /// Metadata server or map service to map service: file chunks of
+    /// `lineage` in `branch` may no longer be written under an epoch
+    /// before `epoch` (a snapshot's, D508). Answered `FsFloorOk` once every
+    /// storage node that is up holds a map that has it, or has lost its
+    /// map lease; refused `Invalid` until every one speaks
+    /// [`FS_SNAPSHOT_VERSION`]. A floor never goes down; one lower than
+    /// the map's is answered at once.
+    FsFloor {
+        lineage: u128,
+        branch: u32,
+        epoch: u64,
+    },
+    FsFloorOk {
+        map_epoch: u64,
     },
     /// Storage device to map service: the addresses whose connections it
     /// served without a certificate in the last minutes, with how many
@@ -800,6 +843,33 @@ pub enum Msg {
     /// above every timestamp handed out before.
     TimestampsOk {
         first: u64,
+    },
+    /// A storage node to the map service's leader: the safe point
+    /// (32-kv-transactions.md §35.6, D512), with what its last sweep did
+    /// (D516): the PGs it swept whole, as (pool, PG, the pool's PG count),
+    /// whose ranges have no lock below `below`, nor take one.
+    SafePoint {
+        below: u64,
+        pgs: Vec<(u32, u32, u32)>,
+    },
+    /// Answer to `SafePoint`: the safe point `ts`, which ranges' marks are
+    /// raised to and locks below resolved, and `collect`, the lowest mark
+    /// reported for any PG of the map: versions are removed below it only.
+    SafePointOk {
+        ts: u64,
+        collect: u64,
+    },
+    /// A client (hsfs's metadata server, for a snapshot) to the map
+    /// service's leader: hold timestamp `ts` as `name`, so the safe point
+    /// stays at or below it; `ts` 0 releases the hold (D513).
+    KvHold {
+        name: String,
+        ts: u64,
+    },
+    /// Answer to `KvHold`: the safe point. [`Code::TooOld`] for a hold
+    /// below it.
+    KvHoldOk {
+        safe_point: u64,
     },
     /// Primary `device` to map service: the bytes its copy of each PG
     /// holds (D155), for the PGs whose bytes changed since its last
@@ -1164,6 +1234,10 @@ mod kind {
     pub const FORMAT_STATE_OK: u16 = 109;
     pub const TIMESTAMPS: u16 = 110;
     pub const TIMESTAMPS_OK: u16 = 111;
+    pub const SAFE_POINT: u16 = 122;
+    pub const SAFE_POINT_OK: u16 = 123;
+    pub const KV_HOLD: u16 = 124;
+    pub const KV_HOLD_OK: u16 = 125;
     pub const LOOKUP_READ: u16 = 112;
     pub const START_RDMA: u16 = 113;
     pub const START_RDMA_OK: u16 = 114;
@@ -1172,9 +1246,11 @@ mod kind {
     pub const FS_REPLY: u16 = 117;
     pub const FS_WRITE: u16 = 118;
     pub const FS_FENCE: u16 = 119;
-    pub const READ_REFS_OK: u16 = 120;
-    pub const DEDUP_LOOKUP: u16 = 121;
-    pub const DEDUP_LOOKUP_OK: u16 = 122;
+    pub const FS_FLOOR: u16 = 120;
+    pub const FS_FLOOR_OK: u16 = 121;
+    pub const READ_REFS_OK: u16 = 126;
+    pub const DEDUP_LOOKUP: u16 = 127;
+    pub const DEDUP_LOOKUP_OK: u16 = 128;
 }
 
 /// [`Msg::DedupLookupOk`]'s answers.
@@ -1259,6 +1335,9 @@ pub enum Sender {
     NodeOrMeta,
     /// An hsfs metadata server (D476): its heartbeats.
     Fsmeta,
+    /// An hsfs metadata server or the map service: a snapshot's write
+    /// floor (D508), which either may take.
+    FsmetaOrMeta,
 }
 
 /// Whom a storage node's report says it is from (D377): what must be the
@@ -1318,12 +1397,15 @@ impl Msg {
             | Msg::LeaseHeld { .. }
             | Msg::LeaseRenewOk { .. }
             | Msg::BlocklistOk { .. }
+            | Msg::FsFloorOk { .. }
             | Msg::ScrubAgesOk { .. }
             | Msg::ScrubNowOk { .. }
             | Msg::StuckStateOk { .. }
             | Msg::DriveStateOk { .. }
             | Msg::FormatStateOk { .. }
             | Msg::TimestampsOk { .. }
+            | Msg::SafePointOk { .. }
+            | Msg::KvHoldOk { .. }
             | Msg::PgUsageOk { .. }
             | Msg::PgSpaceOk { .. }
             | Msg::LeaderStateOk { .. }
@@ -1349,6 +1431,8 @@ impl Msg {
             | Msg::LeaseRenew { .. }
             | Msg::Blocklist { .. }
             | Msg::Timestamps { .. }
+            | Msg::SafePoint { .. }
+            | Msg::KvHold { .. }
             | Msg::CacheRelease { .. }
             | Msg::ReadAt { .. }
             | Msg::Sources { .. }
@@ -1363,6 +1447,7 @@ impl Msg {
             | Msg::FsWrite { .. }
             | Msg::Release { .. } => Sender::Client,
             Msg::FsHeartbeat { .. } | Msg::FsFence { .. } => Sender::Fsmeta,
+            Msg::FsFloor { .. } => Sender::FsmetaOrMeta,
             Msg::Repl { .. }
             | Msg::ReplExec { .. }
             | Msg::Push { .. }
@@ -1547,6 +1632,8 @@ impl Msg {
             Msg::FsReply => FS_REPLY,
             Msg::FsWrite { .. } => FS_WRITE,
             Msg::FsFence { .. } => FS_FENCE,
+            Msg::FsFloor { .. } => FS_FLOOR,
+            Msg::FsFloorOk { .. } => FS_FLOOR_OK,
             Msg::Unauthenticated { .. } => UNAUTHENTICATED,
             Msg::Lease { .. } => LEASE,
             Msg::LeaseOk { .. } => LEASE_OK,
@@ -1582,6 +1669,10 @@ impl Msg {
             Msg::FormatStateOk { .. } => FORMAT_STATE_OK,
             Msg::Timestamps { .. } => TIMESTAMPS,
             Msg::TimestampsOk { .. } => TIMESTAMPS_OK,
+            Msg::SafePoint { .. } => SAFE_POINT,
+            Msg::SafePointOk { .. } => SAFE_POINT_OK,
+            Msg::KvHold { .. } => KV_HOLD,
+            Msg::KvHoldOk { .. } => KV_HOLD_OK,
             Msg::Noted { .. } => NOTED,
             Msg::PgUsage { .. } => PG_USAGE,
             Msg::PerfReport { .. } => PERF_REPORT,
@@ -1635,6 +1726,7 @@ impl Msg {
                 | Msg::LeaseHeld { .. }
                 | Msg::LeaseRenewOk { .. }
                 | Msg::BlocklistOk { .. }
+                | Msg::FsFloorOk { .. }
                 | Msg::Noted { .. }
                 | Msg::StartTlsOk
                 | Msg::StartTlsEncrypted
@@ -1645,6 +1737,8 @@ impl Msg {
                 | Msg::DriveStateOk { .. }
                 | Msg::FormatStateOk { .. }
                 | Msg::TimestampsOk { .. }
+                | Msg::SafePointOk { .. }
+                | Msg::KvHoldOk { .. }
                 | Msg::FetchOk { .. }
                 | Msg::FetchPartOk { .. }
                 | Msg::VersionsOk { .. }
@@ -2036,6 +2130,20 @@ impl Msg {
             Msg::TimestampsOk { first } => {
                 e.u64(*first);
             }
+            Msg::SafePoint { below, pgs } => {
+                e.u64(*below).seq(pgs, |e, (p, g, n)| {
+                    e.u32(*p).u32(*g).u32(*n);
+                });
+            }
+            Msg::SafePointOk { ts, collect } => {
+                e.u64(*ts).u64(*collect);
+            }
+            Msg::KvHold { name, ts } => {
+                e.str(name).u64(*ts);
+            }
+            Msg::KvHoldOk { safe_point } => {
+                e.u64(*safe_point);
+            }
             Msg::PgUsage { device, full, pgs } => {
                 e.u32(*device).bool(*full).seq(pgs, |e, (p, g, b)| {
                     e.u32(*p).u32(*g).u64(*b);
@@ -2075,13 +2183,27 @@ impl Msg {
                 version,
                 from,
                 end,
+                epoch,
             } => {
                 to.enc(e);
                 key.enc(e);
                 e.u64(*version).u64(*from);
-                if *end != FENCE_TO_END {
+                if *end != FENCE_TO_END || *epoch != 0 {
                     e.u64(*end);
                 }
+                if *epoch != 0 {
+                    e.u64(*epoch);
+                }
+            }
+            Msg::FsFloor {
+                lineage,
+                branch,
+                epoch,
+            } => {
+                e.u128(*lineage).u32(*branch).u64(*epoch);
+            }
+            Msg::FsFloorOk { map_epoch } => {
+                e.u64(*map_epoch);
             }
             Msg::LeaderStateOk {
                 heard,
@@ -2419,6 +2541,15 @@ impl Msg {
                 } else {
                     FENCE_TO_END
                 },
+                epoch: if d.remaining() > 0 { d.u64()? } else { 0 },
+            },
+            FS_FLOOR => Msg::FsFloor {
+                lineage: d.u128()?,
+                branch: d.u32()?,
+                epoch: d.u64()?,
+            },
+            FS_FLOOR_OK => Msg::FsFloorOk {
+                map_epoch: d.u64()?,
             },
             UNAUTHENTICATED => Msg::Unauthenticated {
                 device: d.u32()?,
@@ -2557,6 +2688,21 @@ impl Msg {
             },
             TIMESTAMPS => Msg::Timestamps { count: d.u32()? },
             TIMESTAMPS_OK => Msg::TimestampsOk { first: d.u64()? },
+            SAFE_POINT => Msg::SafePoint {
+                below: d.u64()?,
+                pgs: d.seq(12, |d| Ok((d.u32()?, d.u32()?, d.u32()?)))?,
+            },
+            SAFE_POINT_OK => Msg::SafePointOk {
+                ts: d.u64()?,
+                collect: d.u64()?,
+            },
+            KV_HOLD => Msg::KvHold {
+                name: d.str()?.to_string(),
+                ts: d.u64()?,
+            },
+            KV_HOLD_OK => Msg::KvHoldOk {
+                safe_point: d.u64()?,
+            },
             NOTED => Msg::Noted {
                 map_epoch: d.u64()?,
             },
@@ -2919,6 +3065,15 @@ pub enum WireOp {
     /// the primary, never sent to replicas; a primary from before
     /// [`TXN_VERSION`] served no such reads, so it is left out for one.
     ForgetReads,
+    /// The attribute is absent, or a big-endian u64 at most `max`: a
+    /// transaction's write at its start, against the safe point its range
+    /// collected below (32-kv-transactions.md §35.6, D514). Decided by the
+    /// primary; sent only to one of [`COLLECT_VERSION`] or later, which
+    /// alone collects.
+    AssertAttrAtMost {
+        name: Vec<u8>,
+        max: u64,
+    },
     /// The object's revision at its primary is this one: dedup's
     /// conversion, on the revision its pass hashed (34-dedup.md §37.10.3).
     /// Only a primary of [`REFS_VERSION`] decodes it.
@@ -2956,6 +3111,7 @@ impl WireOp {
                 | WireOp::AssertKvEmpty { .. }
                 | WireOp::AssertReadsBefore { .. }
                 | WireOp::AssertRevision(_)
+                | WireOp::AssertAttrAtMost { .. }
         )
     }
 
@@ -3043,8 +3199,11 @@ pub fn encode_ops(ops: &[WireOp]) -> Vec<u8> {
             WireOp::ForgetReads => {
                 e.u8(20);
             }
+            WireOp::AssertAttrAtMost { name, max } => {
+                e.u8(21).bytes(name).u64(*max);
+            }
             WireOp::AssertRevision(r) => {
-                e.u8(22).u64(*r);
+                e.u8(23).u64(*r);
             }
             WireOp::Refer {
                 off,
@@ -3053,7 +3212,7 @@ pub fn encode_ops(ops: &[WireOp]) -> Vec<u8> {
                 offset,
                 crcs,
             } => {
-                e.u8(21)
+                e.u8(22)
                     .u64(*off)
                     .u64(*domain)
                     .raw(content)
@@ -3131,8 +3290,12 @@ pub fn decode_ops(b: &[u8]) -> Result<Vec<WireOp>, DecodeError> {
                 token: d.u64()?,
             },
             20 => WireOp::ForgetReads,
-            22 => WireOp::AssertRevision(d.u64()?),
-            21 => WireOp::Refer {
+            21 => WireOp::AssertAttrAtMost {
+                name: bytes(&mut d)?,
+                max: d.u64()?,
+            },
+            23 => WireOp::AssertRevision(d.u64()?),
+            22 => WireOp::Refer {
                 off: d.u64()?,
                 domain: d.u64()?,
                 content: d.raw(32)?.try_into().expect("32 bytes"),
@@ -3494,6 +3657,7 @@ mod tests {
                 version: 6,
                 from: 12345,
                 end: FENCE_TO_END,
+                epoch: 0,
             },
             Msg::FsFence {
                 to,
@@ -3501,7 +3665,30 @@ mod tests {
                 version: 7,
                 from: 4096,
                 end: 1 << 20,
+                epoch: 0,
             },
+            Msg::FsFence {
+                to,
+                key: key.clone(),
+                version: 8,
+                from: 0,
+                end: FENCE_TO_END,
+                epoch: 3,
+            },
+            Msg::FsFence {
+                to,
+                key: key.clone(),
+                version: 9,
+                from: 8192,
+                end: 1 << 21,
+                epoch: 4,
+            },
+            Msg::FsFloor {
+                lineage: u128::MAX - 5,
+                branch: 2,
+                epoch: 11,
+            },
+            Msg::FsFloorOk { map_epoch: 12 },
             Msg::StartTls,
             Msg::StartTlsOk,
             Msg::StartTlsOffer { encrypt: true },
@@ -3835,6 +4022,21 @@ mod tests {
             },
             Msg::Timestamps { count: 32 },
             Msg::TimestampsOk { first: 1 << 52 },
+            Msg::SafePoint {
+                below: 1 << 51,
+                pgs: vec![(1, 7, 128), (2, 0, 64)],
+            },
+            Msg::SafePointOk {
+                ts: 1 << 52,
+                collect: 1 << 51,
+            },
+            Msg::KvHold {
+                name: "fs/7/3".into(),
+                ts: 1 << 52,
+            },
+            Msg::KvHoldOk {
+                safe_point: 1 << 51,
+            },
             Msg::PgUsage {
                 device: 2000,
                 full: true,
@@ -4123,6 +4325,10 @@ mod tests {
                 token: u64::MAX,
             },
             WireOp::ForgetReads,
+            WireOp::AssertAttrAtMost {
+                name: b"kv.collected".to_vec(),
+                max: 1 << 52,
+            },
             WireOp::AssertRevision(42),
             WireOp::Refer {
                 off: 65536,

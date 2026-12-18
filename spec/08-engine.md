@@ -446,7 +446,7 @@ is designed, not built; the measurements behind each choice are in
   its domain, content id, the first block's place in the 64 KiB unit,
   and each block's CRC32C. It is a zeros entry with a flag bit in its
   count; zeros entries count fewer than 2^29 blocks. Only devices with
-  format 7's flag hold them (I589).
+  format 7's flag hold them (I598).
 - **Commit and checkpoint** (D410). Commits go to the log as now
   (§7.3) and change pages only in memory. A checkpoint writes the dirty
   leaves, CRC pages and their ancestors to new places, then the new root

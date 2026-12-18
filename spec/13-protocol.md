@@ -119,10 +119,10 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   storage node greets its peers with `Hello` too, so a primary sends
   replicas of version 3 plain writes, and a client whose primary
   refuses the list as malformed (version 3) sends it once more plain.
-- **Dedup's references** (version 19, D505, I591; 34-dedup.md
-  §37.10.4). A `Read` or `ReadAt` from a client that said version 19
+- **Dedup's references** (version 21, D505, I599; 34-dedup.md
+  §37.10.4). A `Read` or `ReadAt` from a client that said version 21
   in its `Hello`, whose blocks include some in content objects, is
-  answered `ReadRefsOk { crcs, sources, refs }` (kind 120): as
+  answered `ReadRefsOk { crcs, sources, refs }` (kind 126): as
   `ReadOk` or `ReadAtOk` (`sources` empty for a `Read`), the referenced
   blocks zeros in the payload and their CRCs the references', and each
   reference `{ at, domain, content, offset, crcs }`: from block `at` of
@@ -131,14 +131,14 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   there and checks them against the CRCs. Any other reader, and a
   client of an older version, gets the data: its node reads the content
   objects for it. `Refer { off, domain, content, offset, crcs }` (op
-  21) in an operation list converts blocks to a reference, and
-  `AssertRevision(r)` (op 22) holds it to the revision a dedup pass
-  read; only a primary of version 19 is sent them. `DedupLookup { to,
-  domain, ids }` (kind 121), node to node: a pass asks the primary of
+  22) in an operation list converts blocks to a reference, and
+  `AssertRevision(r)` (op 23) holds it to the revision a dedup pass
+  read; only a primary of version 21 is sent them. `DedupLookup { to,
+  domain, ids }` (kind 127), node to node: a pass asks the primary of
   the PG holding content objects what it knows of each content id, with
   a hash of where its unit is; answered `DedupLookupOk { answers }`
-  (kind 122), per id `new` (0), `seen` (1, a unit elsewhere was) or
-  `present` (2) (I593). The map's format 30 carries pools' dedup
+  (kind 128), per id `new` (0), `seen` (1, a unit elsewhere was) or
+  `present` (2) (I601). The map's format 31 carries pools' dedup
   setting, only while a pool has it on.
 - **Security** per D25.
 
@@ -227,7 +227,13 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
     instead of the GPU's PCIe switch;
   - the readiness check warns when a `converged` or `compute` port has
     no separate traffic class for hyperstor, or when the class's PFC
-    priority isn't lossless on the NIC.
+    priority isn't lossless on the NIC. As built (I589): the `class`
+    and `pfc` lines of `hyperstor-install check`
+    (19-administration.md §23.4.1), for each of the host's RDMA ports
+    that is on a network listing `ib` or `roce`. A class is the
+    network's own when it isn't the default one: a service level other
+    than 0, or a DSCP value or PFC priority other than 0. PFC is read
+    with `dcb pfc show`.
 - **NVIDIA SHARP.** Hyperstor doesn't use in-network reduction:
   - SHARP's operations (sums, minimum and maximum, bitwise operations)
     can't compute Reed–Solomon parity, which needs Galois-field
@@ -245,7 +251,10 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   host can't read the switches' SL-to-VL tables, so this is an
   installation step, with a readiness warning when hyperstor's service
   level equals the one in the host's NCCL or SHARP configuration
-  (`NCCL_IB_SL`, `SHARP_COLL_*`).
+  (`NCCL_IB_SL`, `SHARP_COLL_*`). As built (I589): the `class` line
+  warns when the level equals `NCCL_IB_SL`, or a `SHARP_COLL_…_SL`
+  setting, in the checker's environment, `/etc/nccl.conf`, the file
+  `NCCL_CONF_FILE` names, or `/etc/environment`.
 - **Fabric requirements** (RoCEv2): a lossless traffic class (PFC) or
   ECN with DCQCN congestion control, consistently on NICs and switches.
   The node's readiness check (as in host-topology §5) reports, per RDMA
@@ -253,4 +262,7 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   trust settings of the NIC, and whether ECN is on. A mismatch is a
   warning, not a refusal, since switches can't be checked from the host.
   On InfiniBand it checks the port state, the subnet manager and the
-  partition key.
+  partition key. As built (I589): the `rdma` line gives each device's
+  link layer and state, with the netdev's MTU on Ethernet and the
+  subnet manager's LID and the first partition key on InfiniBand.
+  Not yet: the RoCE mode and GID table, the trust settings and ECN.
