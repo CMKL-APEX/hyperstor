@@ -77,6 +77,12 @@ pub struct Mount {
     capability: RefCell<Vec<u8>>,
     /// Unmounted, or the session ended: `ESTALE` from now on.
     gone: Cell<bool>,
+    /// The head epoch its files are written under, as it last learned it
+    /// (D508): asked at mount, and again when a write is refused.
+    epoch: Cell<u64>,
+    /// The epoch of the snapshot it shows (D510); none for the filesystem
+    /// as it is.
+    snapshot: Option<u64>,
 }
 
 /// Why a mount failed.
@@ -198,6 +204,7 @@ impl Mount {
     ) -> Result<Mount, MountError> {
         let req = Request {
             fs,
+            snapshot: None,
             session: 0,
             creds: Creds::root(),
             op: Op::Mount {
@@ -230,10 +237,15 @@ impl Mount {
                     server: Cell::new(Some(at)),
                     capability: RefCell::new(capability.clone()),
                     gone: Cell::new(false),
+                    epoch: Cell::new(0),
+                    snapshot: None,
                 };
                 // Shown to every storage node (D363): pools that require
                 // capabilities serve the filesystem's chunks from then on.
                 m.hold(Some((expires_ms, capability))).await;
+                // A server from before snapshots doesn't know the head:
+                // its files are all under epoch 0.
+                let _ = m.learn_epoch().await;
                 Ok(m)
             }
             a => Err(MountError::Unreachable(format!(
@@ -244,6 +256,59 @@ impl Mount {
 
     pub fn session(&self) -> u64 {
         self.session
+    }
+
+    /// Shows snapshot `name` from now on (D510): a mount made read only,
+    /// turned to the snapshot before it is used. `ENOENT` if the
+    /// filesystem has no snapshot of that name, `EROFS` for a mount that
+    /// writes.
+    pub async fn into_snapshot(mut self, name: &[u8]) -> Result<Mount, Errno> {
+        if !self.readonly {
+            return Err(Errno::RoFs);
+        }
+        let epoch = match self
+            .call(
+                &Creds::root(),
+                Op::Snapshot {
+                    name: name.to_vec(),
+                },
+            )
+            .await?
+        {
+            Answer::Epoch(e) => e,
+            _ => return Err(Errno::Io),
+        };
+        self.snapshot = Some(epoch);
+        match self
+            .call(&Creds::root(), Op::Getattr { ino: crate::ROOT })
+            .await?
+        {
+            Answer::Attr(a) => self.root = a,
+            _ => return Err(Errno::Io),
+        }
+        Ok(self)
+    }
+
+    /// The epoch of the snapshot it shows, if it shows one (D510).
+    pub fn snapshot(&self) -> Option<u64> {
+        self.snapshot
+    }
+
+    /// The head epoch its files' writes go under, as last learned (D508).
+    pub fn epoch(&self) -> u64 {
+        self.epoch.get()
+    }
+
+    /// Asks the server for the head epoch, a pending snapshot ended
+    /// first, and keeps it: after a write refused `Snapshotted`.
+    pub async fn learn_epoch(&self) -> Result<u64, Errno> {
+        match self.call(&Creds::root(), Op::Head).await? {
+            Answer::Epoch(e) => {
+                self.epoch.set(self.epoch.get().max(e));
+                Ok(self.epoch.get())
+            }
+            _ => Err(Errno::Io),
+        }
     }
 
     pub fn info(&self) -> &FsInfo {
@@ -282,6 +347,7 @@ impl Mount {
         }
         let req = Request {
             fs: self.fs,
+            snapshot: self.snapshot,
             session: self.session,
             creds: creds.clone(),
             op,

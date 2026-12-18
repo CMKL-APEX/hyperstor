@@ -409,13 +409,29 @@ the pNFS export.
 - **Snapshot:** one `hyperstor-kv` timestamp for the metadata and one
   epoch for the chunks, taken in one transaction. Constant time. `-r`
   takes the same timestamp for every child.
-- **Clone:** a new branch of the same lineage, reading metadata at the
-  snapshot's timestamp. A clone's unwritten chunks are its parent's
-  versions in the same PG on the same devices, so reading through never
-  crosses the network. Inode numbers are handed out per lineage (F3), so
-  branches never collide.
-- **Rollback** to the newest snapshot in place; **promote** swaps a
-  clone with its origin.
+- **Crash-consistent (D508).** File chunks carry the head epoch as
+  their version, as a volume's do. A snapshot is noted as pending,
+  its new epoch published as the lineage's write floor in the map and
+  held by every storage node, then committed with the new head epoch
+  in one transaction. Writes under the old epoch are refused from the
+  floor on, and their clients ask for the head epoch and write again:
+  a write acknowledged under the old epoch is in the snapshot, and none
+  after. Cuts (truncate, punch, reclaim) drop only versions at the head
+  epoch; older versions in a cut range are hidden by masks in the
+  inode.
+- **Read by mounting `name@snap` (D510)**, read-only: metadata at the
+  snapshot's timestamp, chunks through the layers up to its epoch.
+  `.snapshot/` (the `snapdir` property) comes later in H3.
+- **Clone (D509):** a new branch of the same lineage. Its metadata is
+  the origin's table as of the snapshot's timestamp, copied into its own
+  table as a long operation; it mounts once the copy is done. A clone's
+  unwritten chunks are its parent's versions in the same PG on the same
+  devices, so reading through never crosses the network. Chunk names
+  carry the branch (D482), so inode numbers that repeat across branches
+  never collide.
+- **Rollback** to the newest snapshot in place, live (D511): mounts
+  stay, every session drops its caches, and an open file whose inode is
+  gone answers `ESTALE`. **Promote** swaps a clone with its origin.
 - **Send and receive** are the interface to `hyperstor-sync` (D64):
   `send -i` is the versions between two snapshot epochs. Within a
   federation a `sync` policy does it continuously; `hsfs send` to a

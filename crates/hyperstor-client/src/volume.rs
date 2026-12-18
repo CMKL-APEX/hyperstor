@@ -1651,6 +1651,36 @@ impl Client {
         }
     }
 
+    /// Closes epochs before `epoch` to writes of file chunks of `lineage`
+    /// in `branch` (a filesystem snapshot's write floor, D508): returns
+    /// once every storage node refuses them, and this client's map has
+    /// the floor. Only metadata servers and the map service may.
+    pub async fn fs_floor(
+        &self,
+        lineage: u128,
+        branch: u32,
+        epoch: u64,
+    ) -> Result<(), ClientError> {
+        let msg = Msg::FsFloor {
+            lineage,
+            branch,
+            epoch,
+        };
+        match self.call_meta(&msg).await? {
+            (Msg::FsFloorOk { map_epoch }, _) => {
+                while self.map().epoch < map_epoch {
+                    self.refresh_map().await?;
+                    if self.map().epoch < map_epoch {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                }
+                Ok(())
+            }
+            (Msg::Error { code, detail, .. }, _) => Err(ClientError::Server { code, detail }),
+            (m, _) => Err(unexpected(m)),
+        }
+    }
+
     async fn acquire(
         self: &Rc<Self>,
         id: u128,

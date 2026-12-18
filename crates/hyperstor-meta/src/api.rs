@@ -750,6 +750,45 @@ fn domain(d: Domain) -> String {
 /// epoch not yet published, or whose primary can't peer with its members.
 /// Either refuses the PG's writes, so it is an error, as a PG below
 /// `min` is.
+/// Refuses a hold an operator may not set or release (D517): only those
+/// named `op/…`; hsfs's snapshots hold `fs/…`.
+fn operators_hold(name: &str) -> Result<(), ConnectError> {
+    if name.starts_with(crate::safe_point::OPERATOR) {
+        return Ok(());
+    }
+    Err(with_reason(
+        ConnectError::invalid_argument(format!(
+            "hold {name:?}: an operator's holds are named {}…; others belong to their clients (hsfs's snapshots hold fs/…)",
+            crate::safe_point::OPERATOR
+        )),
+        "invalid_argument",
+    ))
+}
+
+/// Health's warning for holds older than a day (D518): they keep every
+/// transactional table's old versions.
+pub fn old_holds(s: &mut pb::GetStatusResponse, old: &[(String, u64)]) {
+    if old.is_empty() {
+        return;
+    }
+    let mut names: Vec<String> = old.iter().take(8).map(|(n, _)| n.clone()).collect();
+    if old.len() > 8 {
+        names.push(format!("and {} more", old.len() - 8));
+    }
+    s.reasons.push(pb::Reason {
+        level: pb::Health::HEALTH_WARN.into(),
+        text: format!(
+            "{} key-value hold(s) older than a day keep old versions of every transactional table: {} (hsctl kv holds)",
+            old.len(),
+            names.join(", ")
+        ),
+        ..Default::default()
+    });
+    if health_of(s) < Health::Warn {
+        s.health = pb::Health::HEALTH_WARN.into();
+    }
+}
+
 /// Health's warning for drives that aren't answering (#369): a controller
 /// not `live`, or readings that stopped coming. The device may still be in
 /// (its I/O can stall without failing), so it is said apart from devices
@@ -1496,6 +1535,14 @@ impl ClusterService for Api {
         };
         let records = self.scrub_records().await?;
         scrub_health(&mut s, &map, &records, crate::unix_now());
+        // The leader's holds; a follower's status goes without (D518).
+        let (reply, rx) = oneshot();
+        if self.tx.send(Admin::ListKvHolds { reply }).is_ok()
+            && let Some(Ok(k)) = rx.recv().await
+        {
+            let now = crate::oracle::now_us();
+            old_holds(&mut s, &crate::safe_point::old_holds(&k.holds, now));
+        }
         if let Some(d) = uncommitted {
             stalled(&mut s, d);
         }
@@ -1922,6 +1969,119 @@ impl ClusterService for Api {
             }
             .into()),
             Some(Err(e)) => Err(meta_error(e, ConnectError::not_found, "not_found")),
+            None => Err(ConnectError::unavailable("map service stopped")),
+        }
+    }
+
+    async fn list_kv_holds(
+        &self,
+        ctx: RequestContext,
+        _req: ServiceRequest<'_, pb::ListKvHoldsRequest>,
+    ) -> ServiceResult<pb::ListKvHoldsResponse> {
+        self.authorize(&ctx, "ListKvHolds", "kv holds", false)?;
+        let (reply, rx) = oneshot();
+        self.tx
+            .send(Admin::ListKvHolds { reply })
+            .map_err(|_| ConnectError::unavailable("map service stopped"))?;
+        match rx.recv().await {
+            Some(Ok(k)) => Ok(pb::ListKvHoldsResponse {
+                safe_point: k.safe_point,
+                holds: k
+                    .holds
+                    .into_iter()
+                    .map(|(name, ts)| pb::KvHold {
+                        name,
+                        ts,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }
+            .into()),
+            Some(Err(e)) => Err(meta_error(e, ConnectError::unavailable, "unavailable")),
+            None => Err(ConnectError::unavailable("map service stopped")),
+        }
+    }
+
+    async fn set_kv_hold(
+        &self,
+        ctx: RequestContext,
+        req: ServiceRequest<'_, pb::SetKvHoldRequest>,
+    ) -> ServiceResult<pb::SetKvHoldResponse> {
+        let (name, ts) = (req.name.to_string(), req.ts);
+        let target = format!("{name}={ts}");
+        let who = self.authorize(&ctx, "SetKvHold", &target, true)?;
+        operators_hold(&name)?;
+        let (reply, rx) = oneshot();
+        self.tx
+            .send(Admin::SetKvHold { name, ts, reply })
+            .map_err(|_| ConnectError::unavailable("map service stopped"))?;
+        let r = rx.recv().await;
+        audit(
+            &who,
+            "SetKvHold",
+            &target,
+            &match &r {
+                Some(Ok(sp)) => format!("ok, safe point {sp}"),
+                Some(Err(e)) => format!("failed: {e}"),
+                None => "failed: map service stopped".into(),
+            },
+        );
+        match r {
+            Some(Ok(safe_point)) => Ok(pb::SetKvHoldResponse {
+                safe_point,
+                ..Default::default()
+            }
+            .into()),
+            Some(Err(crate::safe_point::Refused::Store(e))) => {
+                Err(meta_error(e, ConnectError::unavailable, "unavailable"))
+            }
+            Some(Err(e @ crate::safe_point::Refused::Below { .. })) => Err(with_reason(
+                ConnectError::failed_precondition(e.to_string()),
+                "below_safe_point",
+            )),
+            Some(Err(e)) => Err(with_reason(
+                ConnectError::invalid_argument(e.to_string()),
+                "invalid_argument",
+            )),
+            None => Err(ConnectError::unavailable("map service stopped")),
+        }
+    }
+
+    async fn release_kv_hold(
+        &self,
+        ctx: RequestContext,
+        req: ServiceRequest<'_, pb::ReleaseKvHoldRequest>,
+    ) -> ServiceResult<pb::ReleaseKvHoldResponse> {
+        let name = req.name.to_string();
+        let who = self.authorize(&ctx, "ReleaseKvHold", &name, true)?;
+        operators_hold(&name)?;
+        let (reply, rx) = oneshot();
+        self.tx
+            .send(Admin::ReleaseKvHold {
+                name: name.clone(),
+                reply,
+            })
+            .map_err(|_| ConnectError::unavailable("map service stopped"))?;
+        let r = rx.recv().await;
+        audit(
+            &who,
+            "ReleaseKvHold",
+            &name,
+            &match &r {
+                Some(Ok(true)) => "ok".into(),
+                Some(Ok(false)) => "ok, no such hold".into(),
+                Some(Err(e)) => format!("failed: {e}"),
+                None => "failed: map service stopped".into(),
+            },
+        );
+        match r {
+            Some(Ok(released)) => Ok(pb::ReleaseKvHoldResponse {
+                released,
+                ..Default::default()
+            }
+            .into()),
+            Some(Err(e)) => Err(meta_error(e, ConnectError::unavailable, "unavailable")),
             None => Err(ConnectError::unavailable("map service stopped")),
         }
     }
@@ -5308,6 +5468,27 @@ mod tests {
         // A device not heard from: the pool's fullness isn't known.
         space.remove(&ids[0]);
         assert_eq!(pool(&status(&space)), (String::new(), None));
+    }
+
+    /// D518: holds older than a day are one warning, naming them.
+    #[test]
+    fn holds_older_than_a_day_are_a_warning() {
+        let mut s = super::pb::GetStatusResponse {
+            health: super::pb::Health::HEALTH_OK.into(),
+            ..Default::default()
+        };
+        super::old_holds(&mut s, &[]);
+        assert_eq!(s.health, super::pb::Health::HEALTH_OK);
+        assert!(s.reasons.is_empty());
+        super::old_holds(&mut s, &[("fs/1/3".into(), 1), ("op/x".into(), 2)]);
+        assert_eq!(s.health, super::pb::Health::HEALTH_WARN);
+        assert_eq!(
+            s.reasons[0].text,
+            "2 key-value hold(s) older than a day keep old versions of every transactional table: fs/1/3, op/x (hsctl kv holds)"
+        );
+        s.health = super::pb::Health::HEALTH_ERROR.into();
+        super::old_holds(&mut s, &[("op/x".into(), 2)]);
+        assert_eq!(s.health, super::pb::Health::HEALTH_ERROR, "never lowered");
     }
 
     /// D227, D228: a pool's scrub from its PGs' records, and health's

@@ -27,14 +27,14 @@ use crate::data::FileData;
 use crate::errno;
 use crate::lock::Owner;
 use crate::wire::{Answer, Op, READDIR_MAX, Request, encode_answer};
-use crate::{Errno, Fs, FsError, ROOT, Result, Session, now_ms};
+use crate::{Creds, Errno, Fs, FsError, ROOT, Result, Session, now_ms};
 use hyperstor_api::sealing::Sealing;
 use hyperstor_client::Client;
 use hyperstor_client::rpc::{self, Frame, TlsIdentity};
 use hyperstor_kv::Store;
 use hyperstor_map::{ClusterMap, DataTls};
 use hyperstor_pki::seal::{Access, Capability};
-use hyperstor_proto::{Code, Msg};
+use hyperstor_proto::{Code, FS_PUNCH_VERSION, Msg};
 use hyperstor_reactor::chan::{Sender, channel};
 use hyperstor_reactor::net::TcpStream;
 use hyperstor_reactor::spawn;
@@ -173,6 +173,7 @@ impl Server {
                         let local = Rc::new(Local {
                             store,
                             fss: RefCell::default(),
+                            views: RefCell::default(),
                             sessions: RefCell::default(),
                             o: o.clone(),
                             addr,
@@ -269,6 +270,9 @@ struct Seen {
 struct Local {
     store: &'static Store,
     fss: RefCell<HashMap<u128, Rc<Fs<'static>>>>,
+    /// Snapshots' views, by filesystem and epoch (D510): a snapshot never
+    /// changes.
+    views: RefCell<HashMap<(u128, u64), Rc<Fs<'static>>>>,
     sessions: RefCell<HashMap<(u128, u64), Seen>>,
     o: Options,
     addr: SocketAddr,
@@ -303,6 +307,60 @@ impl Local {
         let f = Rc::new(f);
         self.fss.borrow_mut().insert(id, f.clone());
         Ok(f)
+    }
+
+    /// The view of `fs`'s snapshot `epoch` (D510); `ENOENT` if it has none.
+    async fn view(&self, fs: &Fs<'static>, fs_id: u128, epoch: u64) -> Result<Rc<Fs<'static>>> {
+        if let Some(v) = self.views.borrow().get(&(fs_id, epoch)) {
+            return Ok(v.clone());
+        }
+        let Some(s) = fs.snapshot_at(epoch).await? else {
+            return Err(Errno::NoEnt.into());
+        };
+        let v = Rc::new(fs.at_snapshot(&s));
+        self.views.borrow_mut().insert((fs_id, epoch), v.clone());
+        Ok(v)
+    }
+
+    /// Answers `op` from snapshot view `v` (D510), read only; `None` for
+    /// those of the session, answered as for the filesystem as it is.
+    /// Locks are taken and given back with nothing kept: nothing in a
+    /// snapshot changes for them to guard.
+    async fn snapshot_call(&self, v: &Fs<'static>, c: &Creds, op: &Op) -> Result<Option<Answer>> {
+        Ok(Some(match op {
+            Op::Renew | Op::Unmount | Op::HeldLocks | Op::Head | Op::Snapshot { .. } => {
+                return Ok(None);
+            }
+            Op::Getattr { ino } => Answer::Attr(v.getattr(*ino).await?),
+            Op::Access { ino, mask } => {
+                v.access(c, *ino, *mask).await?;
+                Answer::Done
+            }
+            Op::Lookup { parent, name } => {
+                let (ino, a) = v.lookup(c, *parent, name).await?;
+                Answer::Entry(ino, a)
+            }
+            Op::Readdir { ino, cursor, limit } => {
+                let limit = (*limit).clamp(1, READDIR_MAX) as usize;
+                let (entries, more) = v.readdir(c, *ino, cursor.as_deref(), limit).await?;
+                Answer::Entries(entries, more)
+            }
+            Op::Readlink { ino } => Answer::Bytes(v.readlink(*ino).await?),
+            Op::Getxattr { ino, name } => Answer::Bytes(v.getxattr(c, *ino, name).await?),
+            Op::Listxattr { ino } => Answer::Names(v.listxattr(c, *ino).await?),
+            Op::Open {
+                ino,
+                read: _,
+                write: false,
+            } => {
+                v.access(c, *ino, 4).await?;
+                Answer::Attr(v.getattr(*ino).await?)
+            }
+            Op::Close { ino, .. } => Answer::Attr(v.getattr(*ino).await?),
+            Op::TestLock { .. } => Answer::Lock(None),
+            Op::SetLock { .. } | Op::Unlock { .. } => Answer::Done,
+            _ => return Err(Errno::RoFs.into()),
+        }))
     }
 
     /// Session `sid` of filesystem `fs_id`, live and `who`'s; `ESTALE`
@@ -457,6 +515,19 @@ impl Local {
         if seen.readonly && r.op.changes() {
             return Err(Errno::RoFs.into());
         }
+        // A snapshot's view: mounted read only (D510).
+        if let Some(epoch) = r.snapshot {
+            if !seen.readonly {
+                return Err(Errno::RoFs.into());
+            }
+            let v = self.view(&fs, r.fs, epoch).await?;
+
+            let mut c = r.creds.clone();
+            c.checked = seen.checked;
+            if let Some(a) = self.snapshot_call(&v, &c, &r.op).await? {
+                return Ok(a);
+            }
+        }
         // The session's, never the request's (D490).
         let mut r = r;
         r.creds.checked = seen.checked;
@@ -575,7 +646,7 @@ impl Local {
                         .ok_or_else(|| errno::corrupt("a file with a layout no node places"))?;
                     if off < end
                         && !data
-                            .punch_served(self.client(), off, end, a.mark)
+                            .cut_served(self.client(), off, end, a.mark, FS_PUNCH_VERSION)
                             .await
                             .map_err(|_| Errno::Io)?
                     {
@@ -615,6 +686,11 @@ impl Local {
                 Answer::Done
             }
             Op::HeldLocks => Answer::Locks(fs.held_locks(sid).await?),
+            Op::Head => Answer::Epoch(fs.settle_snapshot(self.client()).await?.epoch),
+            Op::Snapshot { name } => match fs.snapshot(&name).await? {
+                Some(s) => Answer::Epoch(s.epoch),
+                None => return Err(Errno::NoEnt.into()),
+            },
             Op::Getxattr { ino, name } => Answer::Bytes(fs.getxattr(c, ino, &name).await?),
             Op::Listxattr { ino } => Answer::Names(fs.listxattr(c, ino).await?),
             Op::Setxattr {
@@ -662,7 +738,7 @@ impl Local {
         let Some(data) = FileData::new(fs.info().lineage, ino, &layout) else {
             return Err(errno::corrupt("a file with a layout no node places"));
         };
-        data.fence(self.client(), version, from, a.cut_end, a.mark)
+        data.fence(self.client(), version, from, a.cut_end, a.mark, a.cut_epoch)
             .await
             .map_err(|e| {
                 eprintln!(

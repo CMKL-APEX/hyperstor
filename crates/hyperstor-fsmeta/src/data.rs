@@ -5,13 +5,17 @@
 //! blocks at a time: a write that starts or ends inside a block reads the
 //! block, merges and writes it whole, so a block is never torn and the
 //! last writer of a block wins (D365).
+//!
+//! Each chunk is versioned by epoch, as a volume's (D508): writes go
+//! under the filesystem's head epoch, a snapshot keeps the versions under
+//! older ones, and reads go through the versions newest first, from the
+//! oldest epoch the inode's masks still show ([`crate::attr::Hidden`]).
 
 use hyperstor_client::{Client, ClientError};
-use hyperstor_placement::{FileChunk, NS_FS};
-use hyperstor_proto::Code;
+use hyperstor_placement::FileChunk;
 use std::rc::Rc;
 
-use crate::attr::Layout;
+use crate::attr::{Hidden, Layout, shown};
 
 /// The unit nodes write and check: 4 KiB.
 const BLOCK: u64 = 4096;
@@ -28,6 +32,14 @@ pub struct FileData {
     /// as the writer opened it. A primary refuses a write once a
     /// truncate's fence is newer.
     pub version: u64,
+    /// The epoch it is written under (D508): the filesystem's head epoch
+    /// as its mount last learned it; a write under an older one is
+    /// refused, and the mount asks again.
+    pub epoch: u64,
+    /// The newest epoch it reads: every one ([`u64::MAX`]) for a live
+    /// mount, since others may write under a newer head than it knows;
+    /// a snapshot's for a snapshot's mount (D510).
+    pub upto: u64,
     /// Bytes per chunk, a power of two from 4 KiB to 64 MiB.
     chunk: u64,
     stripe: u16,
@@ -61,6 +73,8 @@ impl FileData {
             inode,
             branch: 0,
             version: 0,
+            epoch: 0,
+            upto: u64::MAX,
             chunk,
             stripe,
             shift: chunk.trailing_zeros() as u8,
@@ -69,6 +83,10 @@ impl FileData {
 
     /// Chunk `chunk`'s name (D482).
     pub fn chunk_name(&self, chunk: u64) -> Vec<u8> {
+        self.file_chunk(chunk).name(self.branch)
+    }
+
+    fn file_chunk(&self, chunk: u64) -> FileChunk {
         FileChunk {
             lineage: self.lineage,
             inode: self.inode,
@@ -76,7 +94,6 @@ impl FileData {
             stripe: self.stripe,
             shift: self.shift,
         }
-        .name(self.branch)
     }
 
     /// The fences' names of a cut of `[from, end)` (D483), for every
@@ -109,7 +126,9 @@ impl FileData {
     /// (D483; `end` [`hyperstor_proto::FENCE_TO_END`] for a truncate or
     /// a reclaim), sent at once to every PG the cut's segments up to the
     /// high-water mark `mark` place. Done when it returns: the file's
-    /// bytes there are gone, and writes under older versions refused.
+    /// bytes there are gone from versions at `epoch` or later, those
+    /// before it kept for snapshots (D508), and writes under older
+    /// versions refused.
     pub async fn fence(
         &self,
         c: &Rc<Client>,
@@ -117,12 +136,13 @@ impl FileData {
         from: u64,
         end: u64,
         mark: u64,
+        epoch: u64,
     ) -> Result<(), ClientError> {
         let mut handles = Vec::new();
         for name in self.fence_names(from, end, mark) {
             let (pool, c) = (self.pool, c.clone());
             handles.push(hyperstor_reactor::spawn(async move {
-                c.fence_file(pool, &name, version, from, end).await
+                c.fence_file(pool, &name, version, from, end, epoch).await
             }));
         }
         for h in handles {
@@ -131,22 +151,23 @@ impl FileData {
         Ok(())
     }
 
-    /// Whether every primary a hole punched in `[from, end)` would fence
-    /// takes a fence over a range (protocol
-    /// [`hyperstor_proto::FS_PUNCH_VERSION`]): checked before the punch
-    /// commits, since an older primary could never finish its cut.
-    pub async fn punch_served(
+    /// Whether every primary a cut of `[from, end)` would fence speaks
+    /// protocol `needs` or later: a hole punched needs
+    /// [`hyperstor_proto::FS_PUNCH_VERSION`]. Checked before the cut
+    /// commits, since an older primary could never finish it.
+    pub async fn cut_served(
         &self,
         c: &Rc<Client>,
         from: u64,
         end: u64,
         mark: u64,
+        needs: u16,
     ) -> Result<bool, ClientError> {
         for name in self.fence_names(from, end, mark) {
             let v = c
                 .primary_version(self.pool, hyperstor_placement::NS_FS, &name)
                 .await?;
-            if v < hyperstor_proto::FS_PUNCH_VERSION {
+            if v < needs {
                 return Ok(false);
             }
         }
@@ -173,41 +194,66 @@ impl FileData {
         out
     }
 
-    /// Reads whole blocks `[at, at + len)` of chunk `chunk`; a chunk never
-    /// written reads as zeros, as a hole does.
+    /// Reads whole blocks `[at, at + len)` of chunk `chunk` through its
+    /// versions from epoch `oldest` to [`Self::upto`], newest first; a
+    /// chunk never written reads as zeros, as a hole does.
     async fn read_blocks(
         &self,
         c: &Client,
         chunk: u64,
         at: u64,
         len: u64,
+        oldest: u64,
     ) -> Result<Vec<u8>, ClientError> {
-        match c
-            .read_object(self.pool, NS_FS, &self.chunk_name(chunk), at, len)
-            .await
-        {
-            Err(ClientError::Server {
-                code: Code::NotFound,
-                ..
-            }) => Ok(vec![0; len as usize]),
-            r => r,
-        }
+        let layers = [(self.branch, oldest, self.upto)];
+        let name = self.file_chunk(chunk).name(0);
+        c.read_file(self.pool, &name, &layers, at, len).await
     }
 
-    /// Reads `len` bytes at `off`; what was never written reads as zeros.
-    /// The caller stops at the file's size.
-    pub async fn read(&self, c: &Rc<Client>, off: u64, len: u64) -> Result<Vec<u8>, ClientError> {
+    /// Reads bytes `[at, at + len)` of chunk `chunk`, any alignment, as
+    /// the masks `hidden` show them: each part between masks' edges from
+    /// its own oldest epoch, a block split by an edge read once for each
+    /// side.
+    async fn read_span(
+        &self,
+        c: &Client,
+        chunk: u64,
+        at: u64,
+        len: u64,
+        hidden: &[Hidden],
+    ) -> Result<Vec<u8>, ClientError> {
+        let base = chunk * self.chunk;
+        let mut out = vec![0; len as usize];
+        for (f, t, oldest) in shown(hidden, base + at, base + at + len) {
+            let (lf, lt) = (f - base, t - base);
+            let from = lf / BLOCK * BLOCK;
+            let to = lt.div_ceil(BLOCK) * BLOCK;
+            let got = self.read_blocks(c, chunk, from, to - from, oldest).await?;
+            out[(lf - at) as usize..(lt - at) as usize]
+                .copy_from_slice(&got[(lf - from) as usize..(lt - from) as usize]);
+        }
+        Ok(out)
+    }
+
+    /// Reads `len` bytes at `off` as the masks `hidden` show them; what
+    /// was never written reads as zeros. The caller stops at the file's
+    /// size.
+    pub async fn read(
+        &self,
+        c: &Rc<Client>,
+        off: u64,
+        len: u64,
+        hidden: &[Hidden],
+    ) -> Result<Vec<u8>, ClientError> {
         let pieces = self.pieces(off, len);
+        let hidden: Rc<[Hidden]> = hidden.into();
         let handles: Vec<_> = pieces
             .into_iter()
             .map(|p| {
-                let (me, c) = (*self, c.clone());
+                let (me, c, hidden) = (*self, c.clone(), hidden.clone());
                 hyperstor_reactor::spawn(async move {
-                    let from = p.at / BLOCK * BLOCK;
-                    let to = (p.at + p.len).div_ceil(BLOCK) * BLOCK;
-                    let got = me.read_blocks(&c, p.chunk, from, to - from).await?;
-                    let skip = (p.at - from) as usize;
-                    Ok::<_, ClientError>((p, got[skip..skip + p.len as usize].to_vec()))
+                    let got = me.read_span(&c, p.chunk, p.at, p.len, &hidden).await?;
+                    Ok::<_, ClientError>((p, got))
                 })
             })
             .collect();
@@ -219,18 +265,28 @@ impl FileData {
         Ok(out)
     }
 
-    /// Writes `data` at `off`. Each chunk's piece goes to its primary as
-    /// whole blocks: a partial first or last block is read and merged
-    /// first. Pieces in different chunks go at once; on an error, some
-    /// may have landed.
-    pub async fn write(&self, c: &Rc<Client>, off: u64, data: &[u8]) -> Result<(), ClientError> {
+    /// Writes `data` at `off` under this data's epoch, a partial block
+    /// merged with what the masks `hidden` show of it. Each chunk's piece
+    /// goes to its primary as whole blocks: a partial first or last block
+    /// is read and merged first. Pieces in different chunks go at once;
+    /// on an error, some may have landed.
+    pub async fn write(
+        &self,
+        c: &Rc<Client>,
+        off: u64,
+        data: &[u8],
+        hidden: &[Hidden],
+    ) -> Result<(), ClientError> {
         let pieces = self.pieces(off, data.len() as u64);
+        let hidden: Rc<[Hidden]> = hidden.into();
         let handles: Vec<_> = pieces
             .into_iter()
             .map(|p| {
-                let (me, c) = (*self, c.clone());
+                let (me, c, hidden) = (*self, c.clone(), hidden.clone());
                 let bytes = data[p.buf as usize..(p.buf + p.len) as usize].to_vec();
-                hyperstor_reactor::spawn(async move { me.write_piece(&c, p, &bytes).await })
+                hyperstor_reactor::spawn(
+                    async move { me.write_piece(&c, p, &bytes, &hidden).await },
+                )
             })
             .collect();
         for h in handles {
@@ -239,14 +295,19 @@ impl FileData {
         Ok(())
     }
 
-    async fn write_piece(&self, c: &Client, p: Piece, bytes: &[u8]) -> Result<(), ClientError> {
+    async fn write_piece(
+        &self,
+        c: &Client,
+        p: Piece,
+        bytes: &[u8],
+        hidden: &[Hidden],
+    ) -> Result<(), ClientError> {
         let from = p.at / BLOCK * BLOCK;
         let to = (p.at + p.len).div_ceil(BLOCK) * BLOCK;
         let name = self.chunk_name(p.chunk);
+        let (pool, epoch, version) = (self.pool, self.epoch, self.version);
         if from == p.at && to == p.at + p.len {
-            return c
-                .write_object(self.pool, NS_FS, &name, from, bytes, Some(self.version))
-                .await;
+            return c.write_file(pool, &name, epoch, from, bytes, version).await;
         }
         // Partial blocks at either end: merged into what they hold. Read
         // once when one block holds both ends.
@@ -254,17 +315,19 @@ impl FileData {
         let head = from != p.at;
         let tail = to != p.at + p.len;
         if head {
-            let b = self.read_blocks(c, p.chunk, from, BLOCK).await?;
+            let b = self.read_span(c, p.chunk, from, BLOCK, hidden).await?;
             whole[..BLOCK as usize].copy_from_slice(&b);
         }
         if tail && !(head && to - from == BLOCK) {
-            let b = self.read_blocks(c, p.chunk, to - BLOCK, BLOCK).await?;
+            let b = self
+                .read_span(c, p.chunk, to - BLOCK, BLOCK, hidden)
+                .await?;
             let n = whole.len();
             whole[n - BLOCK as usize..].copy_from_slice(&b);
         }
         let skip = (p.at - from) as usize;
         whole[skip..skip + bytes.len()].copy_from_slice(bytes);
-        c.write_object(self.pool, NS_FS, &name, from, &whole, Some(self.version))
+        c.write_file(pool, &name, epoch, from, &whole, version)
             .await
     }
 }

@@ -73,10 +73,15 @@ pub const ACTIONS: &[(&str, Group, bool)] = &[
     ("TenantService.ListTenants", Group::Read, false),
     ("DatasetService.ListDatasets", Group::Read, false),
     ("DatasetService.GetDatasetProperties", Group::Read, false),
+    ("DatasetService.ListFilesystemSnapshots", Group::Read, false),
     ("Dashboard.Read", Group::Read, false),
     ("ClusterService.SetDeviceIn", Group::Operate, false),
     ("ClusterService.SetDeviceWeight", Group::Operate, false),
     ("ClusterService.SetFullRatios", Group::Operate, false),
+    ("ClusterService.ListKvHolds", Group::Read, false),
+    // A hold keeps old versions; a release lets them be collected (D513).
+    ("ClusterService.SetKvHold", Group::Operate, false),
+    ("ClusterService.ReleaseKvHold", Group::Operate, false),
     ("ClusterService.AddDevice", Group::Operate, false),
     ("ClusterService.SetDeviceClass", Group::Operate, false),
     // One-way (D274): a converted device can't go back to older builds.
@@ -136,6 +141,11 @@ pub const ACTIONS: &[(&str, Group, bool)] = &[
     // Filesystems (D474): only an empty one is deleted.
     ("DatasetService.CreateFilesystem", Group::Store, false),
     ("DatasetService.DeleteFilesystem", Group::Store, false),
+    (
+        "DatasetService.CreateFilesystemSnapshot",
+        Group::Store,
+        false,
+    ),
     // Weakening scrub is a deliberate choice (D226): a fresh login.
     ("ClusterService.SetScrubSettings", Group::Store, false),
     ("ClusterService.WeakenScrubSettings", Group::Store, true),
@@ -261,6 +271,8 @@ pub const IN_REALM: &[&str] = &[
     "DatasetService.InheritDatasetProperty",
     "DatasetService.CreateFilesystem",
     "DatasetService.DeleteFilesystem",
+    "DatasetService.CreateFilesystemSnapshot",
+    "DatasetService.ListFilesystemSnapshots",
     // Those on its tenants' volumes and one's own (D283).
     "OperationService.GetOperation",
     "OperationService.ListOperations",
