@@ -9,7 +9,7 @@
 use super::*;
 use hyperstor_kv::jobs::{self, Done};
 use hyperstor_kv::keys::{COUNTS, QUEUE, now_secs, queue_due_end};
-use hyperstor_kv::{NS_KV, Range, State};
+use hyperstor_kv::{NS_KV, Range, State, Store};
 
 /// How often the sweep runs.
 pub(crate) const SWEEP: Duration = Duration::from_secs(10);
@@ -19,6 +19,22 @@ pub(crate) const LEFTOVER: Duration = Duration::from_secs(3600);
 /// Jobs one reactor runs at a time, so that copies don't crowd out its
 /// clients' I/O.
 const JOBS: usize = 2;
+/// How often a primary sweeps its transactional tables' ranges
+/// (32-kv-transactions.md §35.6).
+pub(crate) const COLLECT: Duration = Duration::from_secs(60);
+/// A range's safe mark is raised once it trails the safe point by this
+/// many sweeps: one small write per range that often (5 minutes at
+/// [`COLLECT`]), and the collection point trails the safe point by about
+/// that (D516).
+const RAISE: u32 = 5;
+
+/// What a range's last sweep left: its mark, the collection point it
+/// swept at, and whether a later point may find more.
+#[derive(Clone, Copy)]
+struct Swept {
+    collect: u64,
+    more: bool,
+}
 
 enum Job {
     Check(jobs::Limits),
@@ -45,7 +61,149 @@ impl ShardState {
             && key.name.len() == 16
             && let Ok(k) = engine_key(to, key)
         {
+            if let Ok(id) = key.name.as_slice().try_into().map(u128::from_be_bytes) {
+                self.kv_dirty.borrow_mut().insert(id);
+            }
             self.kv_written.borrow_mut().insert(k);
+        }
+    }
+
+    /// Sweeps the transactional ranges this device is primary of, every
+    /// `every` (§35.6; D512–D516): asks the leader for the safe point and
+    /// the collection point, telling it which PGs the last round swept
+    /// whole and their lowest mark; then raises each range's mark that
+    /// trails the safe point by [`RAISE`] sweeps, resolves its locks below it, and
+    /// removes old versions below the collection point. A range is swept
+    /// again only when written since, when its mark trails, or when a
+    /// later collection point may find more in it.
+    pub(crate) async fn kv_sweeps(self: Rc<Self>, every: Duration) {
+        // By range: `None` for a table that isn't transactional.
+        let mut known: HashMap<u128, Option<Swept>> = HashMap::new();
+        let mut stores: HashMap<u64, Rc<Store>> = HashMap::new();
+        let mut report: (u64, Vec<(u32, u32, u32)>) = (0, Vec::new());
+        let raise = (every * RAISE).as_micros() as u64;
+        loop {
+            sleep(every).await;
+            let (below, pgs) = std::mem::take(&mut report);
+            // A map service from before K3, or none now: nothing collected.
+            let Ok((safe, collect)) = self.client.safe_point(below, pgs).await else {
+                continue;
+            };
+            if safe == 0 {
+                continue;
+            }
+            let started = std::time::Instant::now();
+            let mine: Vec<(u32, u32, u32)> = {
+                let map = self.map();
+                map.pgs
+                    .iter()
+                    .filter(|(_, i)| i.primary() == Some(self.me))
+                    .filter_map(|((pool, pg), _)| {
+                        let p = map.pools.get(pool)?;
+                        // Objects move between PGs while a pool splits.
+                        p.split.is_none().then_some((*pool, *pg, p.pg_count))
+                    })
+                    .collect()
+            };
+            let (mut low, mut whole) = (safe, Vec::new());
+            let (mut swept, mut removed, mut resolved) = (0usize, 0usize, 0usize);
+            let mut seen = HashMap::new();
+            for (pool, pg, count) in mine {
+                let keys: Vec<ObjKey> = {
+                    let sh = self.shard.get().await;
+                    let from = ObjKey::new(pool, pg, Namespace::Kv, Vec::new(), 0);
+                    let to = ObjKey::new(pool, pg, Namespace::S3, Vec::new(), 0);
+                    sh.list(&from, &to)
+                        .into_iter()
+                        .filter(|k| k.name.len() == 16)
+                        .collect()
+                };
+                let (mut whole_pg, mut pg_low) = (true, safe);
+                for k in keys {
+                    if !self.primary_of(&k) {
+                        whole_pg = false;
+                        break;
+                    }
+                    let Some(l) = self.kv_local(&k).await else {
+                        continue;
+                    };
+                    let r = l.range;
+                    let dirty = self.kv_dirty.borrow_mut().remove(&r.id);
+                    let last = known.get(&r.id).copied();
+                    if let Some(None) = last {
+                        seen.insert(r.id, None);
+                        continue;
+                    }
+                    let need = match last {
+                        Some(Some(s)) => {
+                            dirty
+                                || r.safe.saturating_add(raise) < safe
+                                || (s.more && collect > s.collect)
+                        }
+                        _ => true,
+                    };
+                    if !need {
+                        pg_low = pg_low.min(r.safe);
+                        seen.insert(r.id, last.flatten());
+                        continue;
+                    }
+                    if r.state != State::Serving {
+                        // Mid-job: swept once the job is done.
+                        whole_pg = false;
+                        self.kv_dirty.borrow_mut().insert(r.id);
+                        continue;
+                    }
+                    let store = stores
+                        .entry(r.store)
+                        .or_insert_with(|| Rc::new(Store::open(self.client.clone(), r.store)))
+                        .clone();
+                    match store.sweep(&r, safe, collect).await {
+                        Ok(Some(s)) => {
+                            if s.unresolved {
+                                whole_pg = false;
+                                self.kv_dirty.borrow_mut().insert(r.id);
+                            }
+                            pg_low = pg_low.min(s.safe);
+                            swept += 1;
+                            removed += s.removed;
+                            resolved += s.resolved;
+                            seen.insert(
+                                r.id,
+                                Some(Swept {
+                                    collect,
+                                    more: s.more,
+                                }),
+                            );
+                        }
+                        Ok(None) => {
+                            seen.insert(r.id, None);
+                        }
+                        Err(e) => {
+                            whole_pg = false;
+                            self.kv_dirty.borrow_mut().insert(r.id);
+                            if !matches!(e, hyperstor_kv::KvError::Conflict) {
+                                eprintln!(
+                                    "hyperstord: device {}: range {:032x}: sweep: {e}",
+                                    self.me, r.id
+                                );
+                            }
+                        }
+                    }
+                }
+                if whole_pg {
+                    whole.push((pool, pg, count));
+                    low = low.min(pg_low);
+                }
+            }
+            known = seen;
+            report = (low, whole);
+            if removed + resolved > 0 {
+                eprintln!(
+                    "hyperstord: device {}: swept {swept} ranges in {} ms: {removed} old versions removed, {resolved} locks resolved",
+                    self.me,
+                    started.elapsed().as_millis()
+                );
+            }
         }
     }
 

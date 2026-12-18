@@ -112,7 +112,7 @@ who carries what is on GitHub:
 
 | File | Keep it current | Why |
 |---|---|---|
-| `spec/tracking.toml` | Each milestone's items, their status (`done`, `partial`, `planned`) and the tests that show them working. After changing it, regenerate the [Status](../status.md) page: `scripts/tracking.py status > docs/public/src/status.md` | A `done` item needs a test, and a tracked test that is renamed, removed or failing fails CI, so the status page can't claim more than is built |
+| `spec/tracking.toml` | Each milestone's items, their status (`done`, `partial`, `planned`) and the tests that show them working. After changing it, regenerate the [Status](../status.md) page: `scripts/tracking.py status > docs/public/src/status.md` | A `done` item needs a test (a measurement names its recorded run in `spec/02-benchmarks.md` instead), and a tracked test that is renamed, removed or failing fails CI, so the status page can't claim more than is built |
 | The [Hyperstor project](https://github.com/orgs/CMKL-APEX/projects/1) | One issue per workstream, on the project: its Status (*In progress*, *Blocked*, *In review*, *Merged*, *Deployed*), Owner and Spec milestone. Pull requests say `Part of #N` or `Closes #N`; *Deployed* gets the commit and date | Several people and agents work at once; an issue each means no file to conflict on, and everyone sees who carries what and what runs on the pilot |
 
 ### Rules that shape the code
