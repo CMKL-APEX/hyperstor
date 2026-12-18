@@ -533,9 +533,11 @@ those nothing refers to.
   before stay valid, since they name their domain.
 - **Encryption at rest** (D160, not built): a dedup pool encrypts
   content objects under the domain's key, not a branch's; per-branch
-  erase isn't available in it (§37.5). Proposed in D519, open for
-  review: erasing one volume there is a delete and then the sweep
-  (§37.10.6), while erasing a tenant by key still works.
+  erase isn't available in it (§37.5). Settled in D519: erasing one
+  volume there is a delete and then the sweep (§37.10.6), and a purge
+  says erased only once the sweep has freed it; erasing a tenant by
+  key still works. A per-volume `dedup=off` keeps a volume's own key
+  inside a dedup pool (DD3, if asked for).
 
 #### 37.10.8 What it costs and what it saves
 
