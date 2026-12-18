@@ -2320,5 +2320,19 @@ What D430 left open for stage K3 (#680), asked with options before code.
 | 451 | Locks of a transaction across ranges vs. its primary's commit record: two points, resolved locks reported per PG before versions go (recommended); the primary's version keeps its other keys (a format change); a one-hour lag (no guarantee) | Two points, with reports | D516 |
 | 452 | I596's points: the mark's 5-sweep lag, reports riding on `SafePoint`, hold names, `KvHold` open to clients, G74 on the pilot. Hold names: reserved prefixes, `op/` for operators (recommended), or unchecked | Prefixes; the 5-sweep lag and reports on `SafePoint` kept as built; G74 on the pilot after deploy | D517 |
 | 453 | `KvHold` open to any client: a warning for holds older than a day now, restriction to metadata servers later with `FsFloor` and `Blocklist` (recommended); restrict now | Warning now, restriction later | D518 |
-| 460 | (2026-12-18) Encrypted pools with dedup on: content objects under the domain's key, so deleting a volume's key no longer erases the units it shares at once (they go with the sweep), a tenant's key still erases everything. As proposed, plus a purge reported erased only after the sweep and a per-volume `dedup=off` noted for DD3 (recommended); as proposed only; per-volume opt-out in the design now; leave open | As proposed, plus both | D519 |
 
+## hsfs H3, part 1b: deleting snapshots (2026-12-18)
+
+What deleting a filesystem's snapshot looks like to operators (#667),
+asked with options before code.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 454 | How a snapshot's deletion is spelled: `snapshot-destroy FS@NAME` (recommended; `destroy FS@NAME` would clash with `FS@ID`, a filesystem by its id); `destroy` with `--snapshot` | `snapshot-destroy` | D519 |
+| 455 | Whether a deletion returns at once, the metadata servers freeing its data in the background (recommended), or waits until every chunk is freed | At once | D519 |
+| 456 | A snapshot mounted when deleted: allowed, its mounts go stale (recommended); refused while mounted | Allowed, mounts go stale | D519 |
+| 457 | D520, how a deleted snapshot's data is freed: by the metadata servers, one deletion per filesystem at a time, a session's time after the delete (recommended); a longer grace; several deletions at once | As built | D520 |
+| 458 | D521, the cut floor: cuts remove versions from one past the newest snapshot kept once the newest is deleted (recommended); always from the head epoch | As built | D521 |
+| 459 | D522, which versions are freed: dropped when nobody shows them, else merged without copying except across a mask (recommended); also copy what a mask separates | As built | D522 |
+| 460 | I603's untrimmed masks (up to 1024 a file): later, tracked (recommended); trimmed by deletion now | Later, #688 | I603 |
+| 461 | (2026-12-18) Encrypted pools with dedup on: content objects under the domain's key, so deleting a volume's key no longer erases the units it shares at once (they go with the sweep), a tenant's key still erases everything. As proposed, plus a purge reported erased only after the sweep and a per-volume `dedup=off` noted for DD3 (recommended); as proposed only; per-volume opt-out in the design now; leave open | As proposed, plus both | D523 |

@@ -897,6 +897,12 @@ impl Client {
             .unwrap_or_default()
     }
 
+    /// The host this client names at each connection (D261): what a
+    /// capability sealed for it must name.
+    pub fn host(&self) -> String {
+        self.host.borrow().clone()
+    }
+
     /// The host this client names at each connection from now on (D261),
     /// for realm bindings (D259), cut to [`hyperstor_proto::LABEL_MAX`]
     /// bytes. Connections already open keep the name they gave.
@@ -2608,6 +2614,69 @@ impl Client {
             buf[at..end].copy_from_slice(&data);
         }
         Ok(())
+    }
+
+    /// The epochs of file chunk `name`'s versions in `pool` (D508),
+    /// oldest first; none for a chunk never written.
+    pub async fn file_versions(&self, pool: u32, name: &[u8]) -> Result<Vec<u64>, ClientError> {
+        let (msg, _) = self
+            .to_primary(pool, Route::File { name, epoch: 0 }, 0, &[], &|to, key| {
+                Msg::Versions { to, key }
+            })
+            .await?;
+        match msg {
+            Msg::VersionsOk { versions } => Ok(versions),
+            m => Err(ClientError::Rpc(RpcError::Protocol(format!(
+                "unexpected {m:?}"
+            )))),
+        }
+    }
+
+    /// Deletes file chunk `name`'s versions with epochs from `from` to
+    /// `upto`, both included (D519). Safe to send again.
+    pub async fn drop_file_versions(
+        &self,
+        pool: u32,
+        name: &[u8],
+        from: u64,
+        upto: u64,
+    ) -> Result<(), ClientError> {
+        let (msg, _) = self
+            .to_primary(pool, Route::File { name, epoch: 0 }, 0, &[], &|to, key| {
+                Msg::DropVersions {
+                    to,
+                    key,
+                    from,
+                    upto,
+                }
+            })
+            .await?;
+        match msg {
+            Msg::ExecOk => Ok(()),
+            m => Err(ClientError::Rpc(RpcError::Protocol(format!(
+                "unexpected {m:?}"
+            )))),
+        }
+    }
+
+    /// Merges file chunk `name`'s versions `from` into its version at
+    /// `into` without copying (D104, D519): each block `into` lacks is
+    /// taken from the first of `from` that holds it, so list them newest
+    /// first; then they are gone. One already gone is passed over, so it
+    /// is safe to send again.
+    pub async fn absorb_file_versions(
+        &self,
+        pool: u32,
+        name: &[u8],
+        into: u64,
+        from: &[u64],
+    ) -> Result<(), ClientError> {
+        let ops: Vec<hyperstor_proto::WireOp> = from
+            .iter()
+            .map(|e| hyperstor_proto::WireOp::Absorb(*e))
+            .collect();
+        self.exec_at(pool, Route::File { name, epoch: into }, &ops)
+            .await
     }
 
     /// Reads `len` bytes at `off` of file chunk `name` (D508) through

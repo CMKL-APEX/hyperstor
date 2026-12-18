@@ -119,7 +119,7 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   storage node greets its peers with `Hello` too, so a primary sends
   replicas of version 3 plain writes, and a client whose primary
   refuses the list as malformed (version 3) sends it once more plain.
-- **Dedup's references** (version 21, D505, I604; 34-dedup.md
+- **Dedup's references** (version 21, D505, I605; 34-dedup.md
   §37.10.4). A `Read` or `ReadAt` from a client that said version 21
   in its `Hello`, whose blocks include some in content objects, is
   answered `ReadRefsOk { crcs, sources, refs }` (kind 126): as
@@ -138,7 +138,7 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   the PG holding content objects what it knows of each content id, with
   a hash of where its unit is; answered `DedupLookupOk { answers }`
   (kind 128), per id `new` (0), `seen` (1, a unit elsewhere was) or
-  `present` (2) (I606). The map's format 31 carries pools' dedup
+  `present` (2) (I607). The map's format 31 carries pools' dedup
   setting, only while a pool has it on.
 - **Security** per D25.
 

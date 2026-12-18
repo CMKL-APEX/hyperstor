@@ -18239,6 +18239,255 @@ fn hsfs_snapshots_are_crash_consistent_and_mounted_read_only() {
     .unwrap();
 }
 
+/// Deleting a filesystem's snapshots (D519–D522): one deleted is gone
+/// from lists at once, its mounts go stale before any of its data goes,
+/// and a metadata server's sweep frees the chunk versions only it kept,
+/// merging them into newer ones the newer snapshots and the files read,
+/// dropping those of files gone since or hidden by a truncate after it;
+/// what the other snapshots and the files read stays as it was. Once the
+/// newest is deleted, a truncate removes the data no snapshot keeps.
+#[test]
+fn hsfs_snapshots_are_deleted_and_their_data_freed() {
+    use hyperstor_fsmeta::client::Mount;
+    use hyperstor_fsmeta::data::FileData;
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::wire::{Answer, Op};
+    use hyperstor_fsmeta::{Creds, Errno, Fs, FsError, ROOT};
+    use hyperstor_kv::Store;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+    const STORE: u64 = 32;
+    const FS: u128 = 0xfa;
+    const BIG: usize = 5 << 20;
+    let c = Cluster::start(4, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    let mut o = Options::new("fs-snapdel", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+    o.store = STORE;
+    // Also how long a deleted snapshot's data waits for its mounts.
+    o.ttl = Duration::from_secs(3);
+    o.heartbeat = Duration::from_millis(200);
+    o.sweep = Duration::from_millis(300);
+    std::thread::spawn(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            let fs = Fs::make(&s, &hsfs_info(FS, "snapdel"), POOL, &Creds::root(), 0o777)
+                .await
+                .unwrap();
+            let _server = Server::start(o).unwrap();
+            let cl = Client::connect(meta, 6).await.unwrap();
+            cl.set_host("host-1");
+            let until = Instant::now() + Duration::from_secs(20);
+            while cl.map().fsmeta.is_empty() {
+                assert!(Instant::now() < until);
+                hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+                cl.refresh_map().await.unwrap();
+            }
+            // Every mount renewed: one that expired would have the client
+            // blocklisted.
+            let m = Rc::new(Mount::mount(cl.clone(), FS, false).await.unwrap());
+            hyperstor_reactor::spawn(m.clone().keep_alive());
+            let user = Creds::user(1000, 1000);
+            let create = async |name: &[u8]| match m
+                .call(
+                    &user,
+                    Op::Create {
+                        parent: ROOT,
+                        name: name.to_vec(),
+                        perm: 0o644,
+                    },
+                )
+                .await
+            {
+                Ok(Answer::Entry(ino, _)) => ino,
+                a => panic!("{a:?}"),
+            };
+            let setsize = async |ino: u64, size: u64| match m
+                .call(
+                    &user,
+                    Op::Setattr {
+                        ino,
+                        set: hyperstor_fsmeta::SetAttr {
+                            size: Some(size),
+                            ..Default::default()
+                        },
+                    },
+                )
+                .await
+            {
+                Ok(Answer::Attr(a)) => a,
+                a => panic!("{a:?}"),
+            };
+            let lookup = async |v: &Mount, name: &[u8]| match v
+                .call(
+                    &user,
+                    Op::Lookup {
+                        parent: ROOT,
+                        name: name.to_vec(),
+                    },
+                )
+                .await
+            {
+                Ok(Answer::Entry(ino, _)) => ino,
+                a => panic!("{a:?}"),
+            };
+            // Each chunk's versions, as the storage nodes have them.
+            let versions = async |ino: u64, chunk: u64| {
+                let d = FileData::new(FS, ino, &HSFS_LAYOUT).unwrap();
+                cl.file_versions(d.pool, &d.chunk_name(chunk))
+                    .await
+                    .unwrap()
+            };
+            let gone = async || {
+                let until = Instant::now() + Duration::from_secs(60);
+                while fs.deleting().await.unwrap().is_some() {
+                    assert!(Instant::now() < until, "the deletion never ended");
+                    hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+
+            // Epoch 0: `a`, two chunks, and `c`.
+            let a = create(b"a").await;
+            let fa = m.open(&user, a, true, true).await.unwrap();
+            let one = pattern(1, BIG);
+            fa.write(0, &one).await.unwrap();
+            fa.sync().await.unwrap();
+            let cc = create(b"c").await;
+            let fc = m.open(&user, cc, true, true).await.unwrap();
+            let four = pattern(4, 100_000);
+            fc.write(0, &four).await.unwrap();
+            fc.close().await.unwrap();
+            let s1 = fs.take_snapshot(&cl, b"one").await.unwrap();
+            // Epoch 1: `a` written again whole, and `b`.
+            let two = pattern(2, BIG);
+            fa.write(0, &two).await.unwrap();
+            fa.sync().await.unwrap();
+            let b = create(b"b").await;
+            let fb = m.open(&user, b, true, true).await.unwrap();
+            let three = pattern(3, 100_000);
+            fb.write(0, &three).await.unwrap();
+            fb.close().await.unwrap();
+            let s2 = fs.take_snapshot(&cl, b"two").await.unwrap();
+            assert_eq!((s1.epoch, s2.epoch), (0, 1));
+            // Epoch 2: `b` removed, `c` cut to nothing.
+            m.call(
+                &user,
+                Op::Unlink {
+                    parent: ROOT,
+                    name: b"b".to_vec(),
+                },
+            )
+            .await
+            .unwrap();
+            setsize(cc, 0).await;
+            assert_eq!(versions(a, 0).await, vec![0, 1]);
+            assert_eq!(versions(a, 1).await, vec![0, 1]);
+            assert_eq!(versions(cc, 0).await, vec![0]);
+            assert_eq!(versions(b, 0).await, vec![1]);
+            let until = Instant::now() + Duration::from_secs(20);
+            while fs.getattr(b).await.is_ok() {
+                assert!(Instant::now() < until, "b was never reclaimed");
+                hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(!fs.holds_nothing().await.unwrap());
+
+            // Snapshot `one`, mounted and a file of it open.
+            let v1 = Mount::mount(cl.clone(), FS, true).await.unwrap();
+            let v1 = Rc::new(v1.into_snapshot(b"one").await.unwrap());
+            hyperstor_reactor::spawn(v1.clone().keep_alive());
+            let v1a = v1
+                .open(&user, lookup(&v1, b"a").await, true, false)
+                .await
+                .unwrap();
+            assert!(v1a.read(0, BIG as u64).await.unwrap() == one);
+
+            // Deleted: gone from the list at once; asked again, the same;
+            // another waits for it.
+            assert_eq!(fs.delete_snapshot(b"one").await.unwrap(), s1);
+            assert_eq!(fs.delete_snapshot(b"one").await.unwrap(), s1);
+            assert_eq!(
+                fs.delete_snapshot(b"two").await.err(),
+                Some(FsError::Errno(Errno::Again))
+            );
+            assert_eq!(
+                fs.delete_snapshot(b"none").await.err(),
+                Some(FsError::Errno(Errno::NoEnt))
+            );
+            assert_eq!(fs.snapshots().await.unwrap(), vec![s2.clone()]);
+            assert_eq!(fs.snapshot(b"one").await.unwrap(), None);
+            // (Its session left to expire: on a client of its own.)
+            let other = Client::connect(meta, 7).await.unwrap();
+            let ro = Mount::mount(other, FS, true).await.unwrap();
+            assert_eq!(ro.into_snapshot(b"one").await.err(), Some(Errno::NoEnt));
+            // Its mount goes stale, the open file too, before its data
+            // goes.
+            let until = Instant::now() + Duration::from_secs(20);
+            loop {
+                match v1a.read(0, BIG as u64).await {
+                    Err(Errno::Stale) => break,
+                    Ok(got) => assert!(got == one, "read changed before the mount went stale"),
+                    Err(e) => panic!("{e:?}"),
+                }
+                assert!(
+                    Instant::now() < until,
+                    "the snapshot's mount never went stale"
+                );
+                hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(matches!(
+                v1.call(&user, Op::Getattr { ino: ROOT }).await,
+                Err(Errno::Stale)
+            ));
+            gone().await;
+
+            // `a`'s old versions went into the newer ones; `c`'s and `b`'s
+            // stay for `two`, which reads as it did.
+            assert_eq!(versions(a, 0).await, vec![1]);
+            assert_eq!(versions(a, 1).await, vec![1]);
+            assert_eq!(versions(cc, 0).await, vec![0]);
+            assert_eq!(versions(b, 0).await, vec![1]);
+            let v2 = Mount::mount(cl.clone(), FS, true).await.unwrap();
+            let v2 = Rc::new(v2.into_snapshot(b"two").await.unwrap());
+            hyperstor_reactor::spawn(v2.clone().keep_alive());
+            for (name, want) in [(&b"a"[..], &two), (b"b", &three), (b"c", &four)] {
+                let f = v2
+                    .open(&user, lookup(&v2, name).await, true, false)
+                    .await
+                    .unwrap();
+                assert!(
+                    f.read(0, BIG as u64).await.unwrap() == *want,
+                    "{}",
+                    String::from_utf8_lossy(name)
+                );
+            }
+            assert!(fa.read(0, BIG as u64).await.unwrap() == two);
+
+            // The newest deleted: what nobody reads goes, what the files
+            // read stays, and cuts may now remove every version.
+            fs.delete_snapshot(b"two").await.unwrap();
+            gone().await;
+            assert_eq!(fs.snapshots().await.unwrap(), vec![]);
+            assert_eq!(versions(a, 0).await, vec![1]);
+            assert_eq!(versions(b, 0).await, Vec::<u64>::new());
+            assert_eq!(versions(cc, 0).await, Vec::<u64>::new());
+            assert!(fa.read(0, BIG as u64).await.unwrap() == two);
+            assert_eq!(fs.cut_floor().await.unwrap(), 0);
+            let cut = setsize(a, 4096).await;
+            assert!(cut.hidden.is_empty(), "{:?}", cut.hidden);
+            fa.learn(cut);
+            assert!(fa.read(0, 4096).await.unwrap() == two[..4096]);
+            assert_eq!(versions(a, 1).await, Vec::<u64>::new());
+            // A new snapshot keeps its epochs again.
+            let s3 = fs.take_snapshot(&cl, b"three").await.unwrap();
+            assert_eq!(fs.cut_floor().await.unwrap(), s3.epoch + 1);
+        });
+    })
+    .join()
+    .unwrap();
+}
+
 /// H2b (D363, D476): a metadata server with sealing keys seals each mount
 /// a capability for its filesystem's data, bound to the client instance
 /// and host, read-write or read-only as the mount, until the session's

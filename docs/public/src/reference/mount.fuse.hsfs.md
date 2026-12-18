@@ -13,7 +13,8 @@ usage: mount.fuse.hsfs FILESYSTEM MOUNTPOINT [-o OPTIONS] [-f]
 `FILESYSTEM` is the filesystem's id, as `hsfs list` shows it (32
 hexadecimal digits, with or without `fs-` before them). With
 `@SNAPSHOT` after it, one of its snapshots is mounted instead, read
-only (`rw` is refused): the files as they were when it was taken. It
+only (`rw` is refused): the files as they were when it was taken. Once
+the snapshot is deleted, its mount answers `ESTALE`. It
 returns once the mount serves, and serves it in the background until it is unmounted
 (`umount MOUNTPOINT`); `-f` serves in the foreground.
 
