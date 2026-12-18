@@ -119,7 +119,7 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   storage node greets its peers with `Hello` too, so a primary sends
   replicas of version 3 plain writes, and a client whose primary
   refuses the list as malformed (version 3) sends it once more plain.
-- **Dedup's references** (version 21, D505, I599; 34-dedup.md
+- **Dedup's references** (version 21, D505, I604; 34-dedup.md
   §37.10.4). A `Read` or `ReadAt` from a client that said version 21
   in its `Hello`, whose blocks include some in content objects, is
   answered `ReadRefsOk { crcs, sources, refs }` (kind 126): as
@@ -138,7 +138,7 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   the PG holding content objects what it knows of each content id, with
   a hash of where its unit is; answered `DedupLookupOk { answers }`
   (kind 128), per id `new` (0), `seen` (1, a unit elsewhere was) or
-  `present` (2) (I601). The map's format 31 carries pools' dedup
+  `present` (2) (I606). The map's format 31 carries pools' dedup
   setting, only while a pool has it on.
 - **Security** per D25.
 
@@ -251,10 +251,11 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   host can't read the switches' SL-to-VL tables, so this is an
   installation step, with a readiness warning when hyperstor's service
   level equals the one in the host's NCCL or SHARP configuration
-  (`NCCL_IB_SL`, `SHARP_COLL_*`). As built (I589): the `class` line
-  warns when the level equals `NCCL_IB_SL`, or a `SHARP_COLL_…_SL`
-  setting, in the checker's environment, `/etc/nccl.conf`, the file
-  `NCCL_CONF_FILE` names, or `/etc/environment`.
+  (`NCCL_IB_SL`, `SHARP_COLL_*`). As built (I589, I600): the `class`
+  line warns when the level equals `NCCL_IB_SL` in the checker's
+  environment, `/etc/nccl.conf`, the file `NCCL_CONF_FILE` names, or
+  `/etc/environment`. SHARP's level isn't read: its documentation names
+  no setting for it on a host, so comparing it stays a step by hand.
 - **Fabric requirements** (RoCEv2): a lossless traffic class (PFC) or
   ECN with DCQCN congestion control, consistently on NICs and switches.
   The node's readiness check (as in host-topology §5) reports, per RDMA
@@ -263,6 +264,7 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   warning, not a refusal, since switches can't be checked from the host.
   On InfiniBand it checks the port state, the subnet manager and the
   partition key. As built (I589): the `rdma` line gives each device's
-  link layer and state, with the netdev's MTU on Ethernet and the
-  subnet manager's LID and the first partition key on InfiniBand.
+  link layer and state, with the netdev's MTU on Ethernet (the RDMA
+  path's is smaller) and the subnet manager's LID and the first
+  partition key on InfiniBand.
   Not yet: the RoCE mode and GID table, the trust settings and ECN.

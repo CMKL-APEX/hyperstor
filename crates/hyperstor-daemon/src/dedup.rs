@@ -5,7 +5,7 @@
 //! is seen, and converts units whose content object exists to references,
 //! in one list per chunk version on the revision it hashed.
 //!
-//! As built in DD1 (I601): domains are tenants (D492's default); the
+//! As built in DD1 (I606): domains are tenants (D492's default); the
 //! cold-tracking table and the content PGs' candidates are kept in memory,
 //! so a node that restarts starts its clocks and candidates again (the
 //! design keeps both in the PG's key–value table); and a candidate isn't
