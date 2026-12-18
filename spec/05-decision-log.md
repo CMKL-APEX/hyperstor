@@ -2334,4 +2334,4 @@ asked with options before code.
 | 457 | D520, how a deleted snapshot's data is freed: by the metadata servers, one deletion per filesystem at a time, a session's time after the delete (recommended); a longer grace; several deletions at once | As built | D520 |
 | 458 | D521, the cut floor: cuts remove versions from one past the newest snapshot kept once the newest is deleted (recommended); always from the head epoch | As built | D521 |
 | 459 | D522, which versions are freed: dropped when nobody shows them, else merged without copying except across a mask (recommended); also copy what a mask separates | As built | D522 |
-| 460 | I600's untrimmed masks (up to 1024 a file): later, tracked (recommended); trimmed by deletion now | Later, #688 | I600 |
+| 460 | I603's untrimmed masks (up to 1024 a file): later, tracked (recommended); trimmed by deletion now | Later, #688 | I603 |

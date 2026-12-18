@@ -1459,10 +1459,12 @@ fn local_nodes(s: &Settings) -> Vec<u32> {
     }
 }
 
-type FabricView = (
-    Vec<hyperstor_fabric::model::Network>,
-    BTreeMap<String, hyperstor_fabric::model::Role>,
-);
+/// A port's roles, by netdev: one from each of this host's nodes that
+/// lists it, so more than one where the nodes of an all-in-one host give
+/// a netdev different roles.
+type Roles = BTreeMap<String, std::collections::BTreeSet<hyperstor_fabric::model::Role>>;
+
+type FabricView = (Vec<hyperstor_fabric::model::Network>, Roles);
 
 /// The cluster's networks and this host's ports' roles in effect, by
 /// netdev, for the fabric checks, and where they came from, said in the
@@ -1631,21 +1633,14 @@ fn leaders_api(api: &str, tls: hyperstor_pki::ClientConfig) -> Option<String> {
 }
 
 /// This host's ports' roles, by netdev, from the ports the map lists.
-fn roles_listed(
-    listed: &hyperstor_api::ListPortsResponse,
-    nodes: &[u32],
-) -> BTreeMap<String, hyperstor_fabric::model::Role> {
-    listed
-        .ports
-        .iter()
-        .filter(|p| nodes.contains(&p.node))
-        .filter_map(|p| {
-            Some((
-                p.name.clone(),
-                hyperstor_fabric::model::Role::from_name(&p.role)?,
-            ))
-        })
-        .collect()
+fn roles_listed(listed: &hyperstor_api::ListPortsResponse, nodes: &[u32]) -> Roles {
+    let mut roles = Roles::new();
+    for p in listed.ports.iter().filter(|p| nodes.contains(&p.node)) {
+        if let Some(role) = hyperstor_fabric::model::Role::from_name(&p.role) {
+            roles.entry(p.name.to_string()).or_default().insert(role);
+        }
+    }
+    roles
 }
 
 /// [`fabric_view`] from a cluster file's text: its networks, and the
@@ -1674,45 +1669,107 @@ fn filed_fabric(text: &str, nodes: &[u32]) -> FabricView {
             )
         })
         .collect();
-    let roles = map
-        .ports
-        .keys()
-        .filter_map(|id| {
-            let (node, netdev) = id.split_once('/')?;
-            nodes
-                .contains(&node.parse().ok()?)
-                .then(|| (netdev.to_string(), map.port_role(id)))
-        })
-        .collect();
+    let mut roles = Roles::new();
+    for id in map.ports.keys() {
+        let Some((node, netdev)) = id.split_once('/') else {
+            continue;
+        };
+        if node.parse().is_ok_and(|n| nodes.contains(&n)) {
+            roles
+                .entry(netdev.to_string())
+                .or_default()
+                .insert(map.port_role(id));
+        }
+    }
     (networks, roles)
 }
 
+/// An RDMA port's first partition key, as sysfs gives it (`0xffff`).
+fn partition_key(sys: &Path, device: &str, port: u32) -> Option<u16> {
+    let file = sys.join(format!("class/infiniband/{device}/ports/{port}/pkeys/0"));
+    let text = fs::read_to_string(file).ok()?;
+    u16::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
+}
+
+/// How long `dcb` may take over one port. It asks the driver over
+/// netlink and answers at once; one that doesn't mustn't hold the whole
+/// check.
+const DCB_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Which priorities are lossless on `netdev`, as `dcb pfc show dev`
+/// prints them, or why that couldn't be read: no `dcb`, no answer within
+/// `wait`, or what it said instead. `command` is `dcb`, or a test's
+/// stand-in for it. Its answer is a few lines, so it is read once the
+/// command has ended.
+fn pfc_shown(
+    command: &[&str],
+    netdev: &str,
+    wait: std::time::Duration,
+) -> Result<[bool; 8], String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = Command::new(command[0])
+        .args(&command[1..])
+        .args(["pfc", "show", "dev", netdev])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| "dcb, of iproute2, isn't installed".to_string())?;
+    let until = std::time::Instant::now() + wait;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("dcb didn't answer within {wait:?}"));
+            }
+        }
+    }
+    let read = |pipe: Option<&mut dyn Read>| {
+        let mut bytes = Vec::new();
+        if let Some(p) = pipe {
+            let _ = p.read_to_end(&mut bytes);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let out = read(child.stdout.as_mut().map(|p| p as &mut dyn Read));
+    let err = read(child.stderr.as_mut().map(|p| p as &mut dyn Read));
+    hyperstor_fabric::readiness::pfc(&out).ok_or_else(|| {
+        let said = err + &out;
+        let said = said.lines().next().unwrap_or("").trim().to_string();
+        if said.is_empty() {
+            "dcb shows no priorities for it".into()
+        } else {
+            format!("dcb: {said}")
+        }
+    })
+}
+
 /// What this host says of itself for the fabric checks: its InfiniBand
-/// ports' partition keys, the service levels NCCL and SHARP are set to
-/// use (this environment, `/etc/nccl.conf`, the file `NCCL_CONF_FILE`
+/// ports' partition keys, the service level NCCL is set to use (this
+/// environment, `/etc/nccl.conf`, the file `NCCL_CONF_FILE`
 /// names, `/etc/environment`), and PFC on the ports a RoCE network's
 /// sessions may move to, as `dcb` shows it.
 fn fabric_seen(
     root: &Path,
     ports: &[glidex_topology::net::NetPort],
     networks: &[hyperstor_fabric::model::Network],
-    roles: BTreeMap<String, hyperstor_fabric::model::Role>,
+    roles: Roles,
 ) -> hyperstor_fabric::readiness::Seen {
-    use hyperstor_fabric::readiness::{carried, levels, pfc};
+    use hyperstor_fabric::readiness::{carried, levels};
     let mut seen = hyperstor_fabric::readiness::Seen {
         roles,
         ..Default::default()
     };
     for r in ports.iter().filter_map(|p| p.rdma.as_ref()) {
         // From the host's own /sys, as its ports are.
-        let file = format!(
-            "/sys/class/infiniband/{}/ports/{}/pkeys/0",
-            r.device, r.port
-        );
-        let key = fs::read_to_string(file)
-            .ok()
-            .and_then(|t| u16::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok());
-        if let Some(k) = key.filter(|_| r.link_layer == glidex_topology::net::LinkLayer::Infiniband)
+        if r.link_layer == glidex_topology::net::LinkLayer::Infiniband
+            && let Some(k) = partition_key(Path::new("/sys"), &r.device, r.port)
         {
             seen.pkeys.insert((r.device.clone(), r.port), k);
         }
@@ -1736,23 +1793,8 @@ fn fabric_seen(
         if !matches!(n.class, hyperstor_fabric::model::Class::Roce { .. }) {
             continue;
         }
-        let read = match Command::new("dcb")
-            .args(["pfc", "show", "dev", &p.name])
-            .output()
-        {
-            Ok(o) => pfc(&String::from_utf8_lossy(&o.stdout)).ok_or_else(|| {
-                let said = String::from_utf8_lossy(&o.stderr).into_owned()
-                    + &String::from_utf8_lossy(&o.stdout);
-                let said = said.lines().next().unwrap_or("").trim().to_string();
-                if said.is_empty() {
-                    "dcb shows no priorities for it".into()
-                } else {
-                    format!("dcb: {said}")
-                }
-            }),
-            Err(_) => Err("dcb, of iproute2, isn't installed".into()),
-        };
-        seen.pfc.insert(p.name.clone(), read);
+        seen.pfc
+            .insert(p.name.clone(), pfc_shown(&["dcb"], &p.name, DCB_WAIT));
     }
     seen
 }
@@ -7304,20 +7346,114 @@ mod tests {
             }
         );
         assert_eq!(class("mgmt"), Class::None);
+        let are = |roles: &[(&str, &[Role])]| -> Roles {
+            roles
+                .iter()
+                .map(|(port, r)| (port.to_string(), r.iter().copied().collect()))
+                .collect()
+        };
         assert_eq!(
             roles,
-            [
-                ("ens1".to_string(), Role::Compute),
-                ("ib0".to_string(), Role::Converged)
-            ]
-            .into()
+            are(&[("ens1", &[Role::Compute]), ("ib0", &[Role::Converged])])
         );
         assert_eq!(
             filed_fabric(file, &[1]).1,
-            [("ib0".to_string(), Role::Storage)].into()
+            are(&[("ib0", &[Role::Storage])])
         );
+        // An all-in-one host has both nodes, and their `ib0` is one
+        // netdev: it keeps the role each gives it.
+        let both = are(&[
+            ("ens1", &[Role::Compute]),
+            ("ib0", &[Role::Storage, Role::Converged]),
+        ]);
+        assert_eq!(filed_fabric(file, &[0, 1]).1, both);
+        let port = |node, name: &str, role: &str| hyperstor_api::Port {
+            node,
+            name: name.into(),
+            role: role.into(),
+            ..Default::default()
+        };
+        let listed = hyperstor_api::ListPortsResponse {
+            ports: vec![
+                port(0, "ib0", "converged"),
+                port(0, "ens1", "compute"),
+                port(1, "ib0", "storage"),
+                port(2, "ib0", "vm"),
+                port(1, "ens2", "a role from a newer map"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(roles_listed(&listed, &[0, 1]), both);
         assert!(filed_fabric(file, &[]).1.is_empty());
         assert!(filed_fabric("not a cluster file", &[0]).0.is_empty());
+    }
+
+    /// The fabric checks read a port's first partition key from the
+    /// host's sysfs: a full member's, a limited member's, an empty entry,
+    /// and none where there is no such port or no key to read.
+    #[test]
+    fn the_fabric_checks_read_a_ports_partition_key_from_sysfs() {
+        let sys = tempfile::tempdir().unwrap();
+        let s = sys.path();
+        let keys = s.join("class/infiniband/mlx5_0/ports/1/pkeys");
+        fs::create_dir_all(&keys).unwrap();
+        for (text, want) in [
+            ("0xffff\n", Some(0xffff)),
+            ("0x7fff\n", Some(0x7fff)),
+            ("0x0000\n", Some(0)),
+            ("", None),
+            ("none\n", None),
+        ] {
+            fs::write(keys.join("0"), text).unwrap();
+            assert_eq!(partition_key(s, "mlx5_0", 1), want, "{text:?}");
+        }
+        assert_eq!(partition_key(s, "mlx5_0", 2), None);
+        assert_eq!(partition_key(s, "mlx5_1", 1), None);
+    }
+
+    /// A RoCE port's PFC settings come from `dcb`, and where they can't
+    /// be read the check says why and goes on: what `dcb` said instead, a
+    /// `dcb` that doesn't answer, or none installed.
+    #[test]
+    fn the_fabric_checks_read_pfc_from_dcb_or_say_why_not() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        // A stand-in for dcb: a script the shell reads, given dcb's
+        // arguments.
+        let shown = |script: &str, netdev: &str, wait| {
+            let path = dir.path().join("dcb");
+            fs::write(&path, script).unwrap();
+            pfc_shown(&["/bin/sh", &path.to_string_lossy()], netdev, wait)
+        };
+        let wait = Duration::from_secs(30);
+        let prints = "[ \"$*\" = 'pfc show dev ens1' ] || exit 2\n\
+                      echo 'pfc-cap 8 macsec-bypass off delay 4096'\n\
+                      echo 'prio-pfc 0:off 1:off 2:off 3:on 4:off 5:off 6:off 7:off'\n";
+        assert_eq!(
+            shown(prints, "ens1", wait),
+            Ok([false, false, false, true, false, false, false, false])
+        );
+        assert_eq!(
+            shown(prints, "ens2", wait),
+            Err("dcb shows no priorities for it".into())
+        );
+        // As on a bond, whose members have the settings.
+        let refuses = "echo 'Attribute read: Operation not supported' >&2\nexit 1\n";
+        assert_eq!(
+            shown(refuses, "bond0", wait),
+            Err("dcb: Attribute read: Operation not supported".into())
+        );
+        // One that doesn't answer is stopped, and the check goes on.
+        let began = Instant::now();
+        assert_eq!(
+            shown("exec sleep 60\n", "ens1", Duration::from_millis(200)),
+            Err("dcb didn't answer within 200ms".into())
+        );
+        assert!(began.elapsed() < Duration::from_secs(30));
+        assert_eq!(
+            pfc_shown(&["/nonexistent/dcb"], "ens1", wait),
+            Err("dcb, of iproute2, isn't installed".into())
+        );
     }
 
     /// #528: an `AddDevice` the map service couldn't confirm yet is asked
