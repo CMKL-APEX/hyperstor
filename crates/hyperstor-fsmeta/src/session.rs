@@ -218,7 +218,7 @@ impl<'s> Fs<'s> {
 
     /// Session `id`, if there is one.
     pub async fn session(&self, id: u64) -> Result<Option<Session>> {
-        let x = self.store.begin().await?;
+        let x = self.begin().await?;
         self.session_in(&x, id).await
     }
 
@@ -242,7 +242,7 @@ impl<'s> Fs<'s> {
 
     /// Every session, ended or not.
     pub async fn sessions(&self) -> Result<Vec<Session>> {
-        let x = self.store.begin().await?;
+        let x = self.begin().await?;
         let mut out = Vec::new();
         let mut from = SESSIONS.to_vec();
         loop {
@@ -366,7 +366,7 @@ impl<'s> Fs<'s> {
 
     /// Whether a live session has `ino` open.
     pub async fn open_anywhere(&self, ino: u64) -> Result<bool> {
-        let x = self.store.begin().await?;
+        let x = self.begin().await?;
         self.is_open(&x, ino).await
     }
 

@@ -24,6 +24,7 @@ fn main() {
                 kind: NetworkKind::Data,
                 trusted: true,
                 transports: vec![Transport::Tcp],
+                class: hyperstor_fabric::model::Class::None,
                 matches,
             });
         }

@@ -2,7 +2,7 @@
 //!               [--json | -o json|yaml] COMMAND
 //!               [--wait SECS] [--pool P] [--pg N] [--mib N] [--networks NAME[,NAME...]|none] [--device D] [--weight W|auto] [--nearfull PCT] [--backfillfull PCT] [--full PCT] [--node N] [--address A] [--class C] [--endpoints NET=ADDR[,NET=ADDR...]|none] [--classes C,C...|any] [--kind K] [--copies N] [--min N] [--pgs N] [--autoscale on|off] [--cache-grace SECS] [--capabilities on|off] [--chunk B] [--domain D] [--size S] [--name N] [--id ID]
 //!               [--force] [--role R|default] [--ttl SECS] [--dry-run] [--serial S] [--file F] [--out FILE] [--raft ADDR] [--map ADDR[,ADDR...]]
-//!               [--epoch E] [--ids ID,ID...] [--group G] [--new-id ID] [--grace SECS] [--on-full keep|purge]
+//!               [--epoch E] [--ts T] [--ids ID,ID...] [--group G] [--new-id ID] [--grace SECS] [--on-full keep|purge]
 //!               [--since AGO] [--principal P] [--op OP] [--limit N] [--retention-days N]`
 //!
 //! Manages a cluster through the cluster API, `hyperstor.v1`
@@ -26,6 +26,9 @@
 //! - `full-ratios [--nearfull PCT] [--backfillfull PCT] [--full PCT]`:
 //!   the fullness thresholds every device is held to, as percentages
 //!   (D27, D182), or set one or more of them;
+//! - `kv holds`, `kv hold --name N --ts T`, `kv release --name N`: key–value
+//!   transactions' safe point and the holds on timestamps that keep it
+//!   back; hold one (refused below the safe point) or release it (D513);
 //! - `pool create --name N --classes C[,C...] [--kind replicated|cache]
 //!   [--copies N] [--min N] [--pgs N] [--chunk BYTES] [--domain
 //!   device|host|rack] [--autoscale on|off] [--cache-grace SECS]
@@ -255,7 +258,7 @@ use hyperstor_ctl::*;
 mod login;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] status|nodes|pools|pgs|pg-grid|pg promote|pg objects|perf|top-volumes|advise|volumes|space|create-volume|delete-volume|io-test|out|in|weight|full-ratios|device add|device remove|device class|device endpoints|device upgrade|port list|port role|port lending|network list|network set|network remove|claim list|claim port|claim renew|claim release|pool create|pool set|pool copies|pool add-device|pool remove-device|pool delete|drain|token create|token list|token revoke|op list|op get|op watch|op cancel|cert list|cert revoke|cert show|cert renew|sealing-key list|sealing-key rotate|data-tls status|data-tls set|map backup|member list|member add|member remove|snapshot list|snapshot create|snapshot delete|snapshot group|snapshot group-delete|clone-volume|rollback-volume|flatten-volume|copy-volume|move-volume|expand-volume|write-volume|read-volume|dedup-estimate|enroll|trash list|trash restore|trash purge|trash settings|audit list|audit settings|scrub status|scrub pgs|scrub start|scrub set|s3 key create|s3 key list|s3 key revoke|s3 placement set|s3 placement list|s3 placement delete|s3 bucket list|s3 bucket show|s3 bucket delete|realm create|realm list|realm delete|realm tenant|realm pool|realm host|realm client|realm client-tokens|tenant create|tenant list|tenant rename|tenant delete|project create|project list|project rename|project delete|project move|dataset list|dataset get|dataset set|dataset inherit|dataset create|dataset destroy|dataset mount|admission offer|admission list|admission revoke|admission directories|admission end|admission staleness|admission pending|admission approve|admission reject|admission directory|cluster set-operator|auth login [--wait SECS] [--pool P] [--pg N] [--mib N] [--networks NAME[,NAME...]|none] [--device D] [--weight W|auto] [--nearfull PCT] [--backfillfull PCT] [--full PCT] [--node N] [--address A] [--class C] [--endpoints NET=ADDR[,NET=ADDR...]|none] [--classes C,C...|any] [--kind K] [--copies N] [--min N] [--pgs N] [--autoscale on|off] [--cache-grace SECS] [--capabilities on|off] [--chunk B] [--domain D] [--size S] [--name N] [--id ID] [--force] [--role R] [--ttl SECS] [--holder H] [--host H] [--client C] [--exclusive] [--all] [--lending off|idle|always|default] [--mode off|allow|require] [--encrypt on|off] [--match subnet CIDR|ib PREFIX] [--trusted] [--transports tcp[,ib|,roce]] [--service-level N] [--dscp N] [--pfc-priority N] [--dry-run] [--serial S] [--file F] [--out FILE] [--raft ADDR] [--map ADDR[,ADDR...]] [--epoch E] [--ids ID,ID...] [--group G] [--new-id ID] [--grace SECS] [--on-full keep|purge] [--since AGO] [--principal P] [--op OP] [--limit N] [--retention-days N] [--offset O] [--sparse] [--sample N] [--rate MIB] [--index runs|tree] [--usage] [--overdue] [--differing] [--deep] [--heat read|write] [--hours N] [--deep-every N] [--hole-repair repair|report] [--deep-rate MIB] [--reason TEXT] [--tenant N] [--project N] [--directory-project ID] [--to N] [--realm R[,R...]|any] [--description TEXT] [--data-pool NAME] [--index-pool NAME] [--directory ISSUER] [--url URL] [--pin SHA256] [--ui URL] [--days N] [--minutes N] [--admit open|approval] [--cap POOL=BYTES[,POOL=BYTES...]|none] [--directory-pin SHA256] [--dataset D] [--property P[=V]]... [--under TENANT[/PROJECT]] [--mountpoint DIR] [--mount-option O]...";
+const USAGE: &str = "usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] status|nodes|pools|pgs|pg-grid|pg promote|pg objects|perf|top-volumes|advise|volumes|space|create-volume|delete-volume|io-test|out|in|weight|full-ratios|device add|device remove|device class|device endpoints|device upgrade|port list|port role|port lending|network list|network set|network remove|claim list|claim port|claim renew|claim release|pool create|pool set|pool copies|pool add-device|pool remove-device|pool delete|drain|token create|token list|token revoke|op list|op get|op watch|op cancel|cert list|cert revoke|cert show|cert renew|sealing-key list|sealing-key rotate|data-tls status|data-tls set|map backup|member list|member add|member remove|snapshot list|snapshot create|snapshot delete|snapshot group|snapshot group-delete|clone-volume|rollback-volume|flatten-volume|copy-volume|move-volume|expand-volume|write-volume|read-volume|dedup-estimate|enroll|trash list|trash restore|trash purge|trash settings|audit list|audit settings|kv holds|kv hold|kv release|scrub status|scrub pgs|scrub start|scrub set|s3 key create|s3 key list|s3 key revoke|s3 placement set|s3 placement list|s3 placement delete|s3 bucket list|s3 bucket show|s3 bucket delete|realm create|realm list|realm delete|realm tenant|realm pool|realm host|realm client|realm client-tokens|tenant create|tenant list|tenant rename|tenant delete|project create|project list|project rename|project delete|project move|dataset list|dataset get|dataset set|dataset inherit|dataset create|dataset destroy|dataset mount|dataset snapshot|dataset snapshots|admission offer|admission list|admission revoke|admission directories|admission end|admission staleness|admission pending|admission approve|admission reject|admission directory|cluster set-operator|auth login [--wait SECS] [--pool P] [--pg N] [--mib N] [--networks NAME[,NAME...]|none] [--device D] [--weight W|auto] [--nearfull PCT] [--backfillfull PCT] [--full PCT] [--node N] [--address A] [--class C] [--endpoints NET=ADDR[,NET=ADDR...]|none] [--classes C,C...|any] [--kind K] [--copies N] [--min N] [--pgs N] [--autoscale on|off] [--cache-grace SECS] [--capabilities on|off] [--chunk B] [--domain D] [--size S] [--name N] [--id ID] [--force] [--role R] [--ttl SECS] [--holder H] [--host H] [--client C] [--exclusive] [--all] [--lending off|idle|always|default] [--mode off|allow|require] [--encrypt on|off] [--match subnet CIDR|ib PREFIX] [--trusted] [--transports tcp[,ib|,roce]] [--service-level N] [--dscp N] [--pfc-priority N] [--dry-run] [--serial S] [--file F] [--out FILE] [--raft ADDR] [--map ADDR[,ADDR...]] [--epoch E] [--ts T] [--ids ID,ID...] [--group G] [--new-id ID] [--grace SECS] [--on-full keep|purge] [--since AGO] [--principal P] [--op OP] [--limit N] [--retention-days N] [--offset O] [--sparse] [--sample N] [--rate MIB] [--index runs|tree] [--usage] [--overdue] [--differing] [--deep] [--heat read|write] [--hours N] [--deep-every N] [--hole-repair repair|report] [--deep-rate MIB] [--reason TEXT] [--tenant N] [--project N] [--directory-project ID] [--to N] [--realm R[,R...]|any] [--description TEXT] [--data-pool NAME] [--index-pool NAME] [--directory ISSUER] [--url URL] [--pin SHA256] [--ui URL] [--days N] [--minutes N] [--admit open|approval] [--cap POOL=BYTES[,POOL=BYTES...]|none] [--directory-pin SHA256] [--dataset D] [--property P[=V]]... [--under TENANT[/PROJECT]] [--mountpoint DIR] [--mount-option O]...";
 
 /// Prints with `ok` on success; a refusal the caller can act on (not
 /// found, invalid, claimed) as a message and exit 1. Not being allowed
@@ -415,6 +418,7 @@ struct Args {
     id: Option<String>,
     force: bool,
     epoch: Option<u64>,
+    ts: Option<u64>,
     ids: Vec<String>,
     group: Option<String>,
     new_id: Option<String>,
@@ -625,6 +629,7 @@ fn main() {
         name: String::new(),
         id: None,
         force: false,
+        ts: None,
         holder: None,
         host: None,
         client: None,
@@ -929,6 +934,13 @@ fn main() {
                         .unwrap_or_else(|| usage()),
                 );
             }
+            "--ts" => {
+                a.ts = Some(
+                    it.next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or_else(|| usage()),
+                )
+            }
             "--epoch" => {
                 a.epoch = Some(
                     it.next()
@@ -1006,7 +1018,7 @@ fn main() {
             "token" | "op" | "cert" | "map" | "member" | "snapshot" | "trash" | "audit"
             | "device" | "pool" | "scrub" | "port" | "claim" | "realm" | "network" | "tenant"
             | "project" | "admission" | "cluster" | "auth" | "pg" | "sealing-key" | "data-tls"
-            | "dataset"
+            | "dataset" | "kv"
                 if cmd.is_none() =>
             {
                 let sub = it.next().map(String::as_str);
@@ -1018,7 +1030,17 @@ fn main() {
                     "data-tls" => matches!(sub, Some("status" | "set")),
                     "dataset" => matches!(
                         sub,
-                        Some("list" | "get" | "set" | "inherit" | "create" | "destroy" | "mount")
+                        Some(
+                            "list"
+                                | "get"
+                                | "set"
+                                | "inherit"
+                                | "create"
+                                | "destroy"
+                                | "mount"
+                                | "snapshot"
+                                | "snapshots"
+                        )
                     ),
                     "pg" => matches!(sub, Some("promote" | "objects")),
                     "member" => matches!(sub, Some("list" | "add" | "remove")),
@@ -1028,6 +1050,7 @@ fn main() {
                     ),
                     "trash" => matches!(sub, Some("list" | "restore" | "purge" | "settings")),
                     "audit" => matches!(sub, Some("list" | "settings")),
+                    "kv" => matches!(sub, Some("holds" | "hold" | "release")),
                     "scrub" => matches!(sub, Some("set" | "status" | "pgs" | "start")),
                     "device" => {
                         matches!(
@@ -1158,6 +1181,8 @@ fn main() {
             | "dataset create"
             | "dataset destroy"
             | "dataset mount"
+            | "dataset snapshot"
+            | "dataset snapshots"
     );
     if dataset_one != a.dataset.is_some()
         || (cmd == "dataset set"
@@ -1181,6 +1206,10 @@ fn main() {
                 n.windows(2).any(|w| w[0] == w[1])
             }))
         || (cmd == "dataset destroy" && !a.properties.is_empty())
+        // Snapshots (D508): one is named, the list takes nothing more.
+        || (matches!(cmd.as_str(), "dataset snapshot" | "dataset snapshots")
+            && !a.properties.is_empty())
+        || (cmd == "dataset snapshot" && a.name.is_empty())
         || ((cmd == "dataset mount") != a.mountpoint.is_some())
         || (cmd != "dataset mount" && !a.mount_options.is_empty())
         || (cmd == "dataset mount" && !a.properties.is_empty())
@@ -1491,6 +1520,9 @@ fn main() {
     );
     if (needs_epoch != a.epoch.is_some() && !may_epoch)
         || ((a.grace.is_some() || a.on_full.is_some()) && cmd != "trash settings")
+        // A hold's timestamp, and its name (D513).
+        || (a.ts.is_some() != (cmd == "kv hold"))
+        || (matches!(cmd.as_str(), "kv hold" | "kv release") && a.name.is_empty())
         || ((a.since.is_some() || a.principal.is_some() || a.op.is_some()) && cmd != "audit list")
         || (a.limit.is_some()
             && !matches!(cmd.as_str(), "audit list" | "top-volumes" | "pg objects"))
@@ -2981,6 +3013,49 @@ where
                 }
             })?
         }
+        "kv holds" => {
+            let r = client
+                .list_kv_holds(pb::ListKvHoldsRequest::default())
+                .await?
+                .into_owned();
+            show(a, &r, || {
+                let mut s = format!("safe point {}\n", r.safe_point);
+                for h in &r.holds {
+                    s += &format!("{}  {}\n", h.ts, h.name);
+                }
+                s
+            });
+            Next::Exit(0)
+        }
+        "kv hold" => {
+            let ts = a.ts.expect("checked");
+            let r = client
+                .set_kv_hold(pb::SetKvHoldRequest {
+                    name: a.name.clone(),
+                    ts,
+                    ..Default::default()
+                })
+                .await;
+            refused_or(r, |r| {
+                println!(
+                    "hold {} at {ts} (safe point {})",
+                    a.name,
+                    r.into_owned().safe_point
+                )
+            })?
+        }
+        "kv release" => {
+            let r = client
+                .release_kv_hold(pb::ReleaseKvHoldRequest {
+                    name: a.name.clone(),
+                    ..Default::default()
+                })
+                .await;
+            refused_or(r, |r| match r.into_owned().released {
+                true => println!("hold {} released", a.name),
+                false => println!("no hold {}", a.name),
+            })?
+        }
         "claim release" => {
             let node = a.node.expect("checked");
             let r = client
@@ -3876,13 +3951,25 @@ where
         "dataset mount" => {
             // A filesystem's id as it is, or its name looked up in its
             // project: the helper takes ids, since names live in the map
-            // service alone (D484).
+            // service alone (D484). `@SNAPSHOT` after either shows one
+            // of its snapshots (D510); the name as a whole is tried
+            // first, since one may end with its own `@<id>`.
             let d = dataset();
-            let bare = d.strip_prefix("fs-").unwrap_or(&d);
-            let id = if bare.len() == 32 && bare.bytes().all(|b| b.is_ascii_hexdigit()) {
-                bare.to_ascii_lowercase()
-            } else {
-                let under = d
+            let mut tries = vec![(d.clone(), None)];
+            if let Some((fs, snap)) = d.rsplit_once('@')
+                && !fs.is_empty()
+                && !snap.is_empty()
+            {
+                tries.push((fs.to_string(), Some(snap.to_string())));
+            }
+            let mut found = None;
+            for (name, snap) in tries {
+                let bare = name.strip_prefix("fs-").unwrap_or(&name);
+                if bare.len() == 32 && bare.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    found = Some((bare.to_ascii_lowercase(), snap));
+                    break;
+                }
+                let under = name
                     .rsplit_once('/')
                     .map(|x| x.0)
                     .unwrap_or_default()
@@ -3895,13 +3982,14 @@ where
                     })
                     .await?
                     .into_owned();
-                match r.datasets.iter().find(|x| x.name == d) {
-                    Some(x) => x.id.clone(),
-                    None => {
-                        eprintln!("hsctl: no filesystem {d}");
-                        return Ok(Next::Exit(1));
-                    }
+                if let Some(x) = r.datasets.iter().find(|x| x.name == name) {
+                    found = Some((x.id.clone(), snap));
+                    break;
                 }
+            }
+            let Some((id, snap)) = found else {
+                eprintln!("hsctl: no filesystem {d}");
+                return Ok(Next::Exit(1));
             };
             // The helper beside this binary, as the installer puts it,
             // else on the path.
@@ -3911,8 +3999,11 @@ where
                 .filter(|p| p.exists())
                 .unwrap_or_else(|| "hyperstor-fuse".into());
             let mut c = std::process::Command::new(helper);
-            c.arg(format!("fs-{id}"))
-                .arg(a.mountpoint.as_deref().expect("checked"));
+            let source = match snap {
+                Some(s) => format!("fs-{id}@{s}"),
+                None => format!("fs-{id}"),
+            };
+            c.arg(source).arg(a.mountpoint.as_deref().expect("checked"));
             if !a.mount_options.is_empty() {
                 c.args(["-o", &a.mount_options.join(",")]);
             }
@@ -3933,6 +4024,34 @@ where
                 .await?
                 .into_owned();
             show(a, &r, || format!("filesystem {} deleted\n", dataset()));
+        }
+        "dataset snapshot" => {
+            let name = a.name.clone();
+            let r = client
+                .create_filesystem_snapshot(pb::CreateFilesystemSnapshotRequest {
+                    dataset: dataset(),
+                    name: name.clone(),
+                    ..Default::default()
+                })
+                .await?
+                .into_owned();
+            show(a, &r, || {
+                format!(
+                    "snapshot {}@{name} taken, epoch {}\n",
+                    dataset(),
+                    r.snapshot.epoch
+                )
+            });
+        }
+        "dataset snapshots" => {
+            let r = client
+                .list_filesystem_snapshots(pb::ListFilesystemSnapshotsRequest {
+                    dataset: dataset(),
+                    ..Default::default()
+                })
+                .await?
+                .into_owned();
+            show(a, &r, || hyperstor_ctl::fs_snapshots_text(&r));
         }
         _ => unreachable!("checked with the arguments"),
     }

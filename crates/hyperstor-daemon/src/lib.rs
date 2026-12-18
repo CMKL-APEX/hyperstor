@@ -293,6 +293,10 @@ pub struct KvJobs {
     /// How long a range nothing names stays before it is deleted; zero:
     /// [`kv::LEFTOVER`].
     pub leftover: Duration,
+    /// How often a primary sweeps its transactional tables' ranges for old
+    /// versions and locks (32-kv-transactions.md §35.6); zero:
+    /// [`kv::COLLECT`].
+    pub collect: Duration,
 }
 
 /// Objects digested or compared between two yields (I183): digests of
@@ -782,6 +786,9 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
         if kv_jobs.leftover.is_zero() {
             kv_jobs.leftover = kv::LEFTOVER;
         }
+        if kv_jobs.collect.is_zero() {
+            kv_jobs.collect = kv::COLLECT;
+        }
         let ping_faults = cfg.pings.clone();
         let older = cfg.older.clone();
         let sealing = cfg.sealing.clone();
@@ -931,6 +938,7 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
                         }
                         if !kv_jobs.off {
                             spawn(st.clone().kv_ranges(kv_jobs));
+                            spawn(st.clone().kv_sweeps(kv_jobs.collect));
                         }
                         // A payload region is registered now, before
                         // the reactor serves: not by its first session.
@@ -1128,6 +1136,8 @@ struct ShardState {
     kv_written: RefCell<HashSet<ObjKey>>,
     /// Key–value ranges with a job running here.
     kv_jobs: RefCell<HashSet<u128>>,
+    /// Key–value ranges written since they were last swept (§35.6).
+    kv_dirty: RefCell<HashSet<u128>>,
     /// Volume leases of the headers this device is primary of (06-metadata.md
     /// §9, D75): the holder, until when it holds the lease, and the PG
     /// epoch that was decided at. The holder is in the header too; the
@@ -1743,6 +1753,7 @@ fn engine_op(key: &ObjKey, op: WireOp) -> Option<Op> {
         | WireOp::AssertKv { .. }
         | WireOp::AssertKvEmpty { .. }
         | WireOp::AssertReadsBefore { .. }
+        | WireOp::AssertAttrAtMost { .. }
         | WireOp::ForgetReads
         | WireOp::ZeroRange { .. } => return None,
         WireOp::Touch => Op::Touch,
@@ -2113,6 +2124,7 @@ impl ShardState {
             exec_locks: RefCell::new(HashSet::new()),
             read_marks: RefCell::default(),
             kv_written: RefCell::new(HashSet::new()),
+            kv_dirty: RefCell::new(HashSet::new()),
             kv_jobs: RefCell::new(HashSet::new()),
             leases: RefCell::new(HashMap::new()),
             slow_reported: RefCell::new(HashSet::new()),
@@ -3567,6 +3579,7 @@ impl ShardState {
                                 0,
                             ),
                             version,
+                            floor: (c.lineage, branch),
                         },
                         _ => {
                             reply(&err(Code::Invalid, &self.map(), "not a file chunk"), &[]);
@@ -3592,10 +3605,13 @@ impl ShardState {
                     version,
                     from,
                     end,
+                    epoch,
                 } => {
                     let (me, tx, req) = (self.clone(), tx.clone(), h.req);
                     spawn(async move {
-                        let m = me.fs_fence(instance, to, key, version, from, end).await;
+                        let m = me
+                            .fs_fence(instance, to, key, version, from, end, epoch)
+                            .await;
                         let _ = tx.send(Frame::new(req, &m, &[]));
                     });
                 }
@@ -4024,6 +4040,21 @@ impl ShardState {
         // comes after the map that blocklists its sender.
         if let Some(m) = fenced(&self.map(), instance, to.lease) {
             return send(m);
+        }
+        // A file's write under an epoch a snapshot closed, by the same map
+        // and with no wait from here to its queueing (D508): one that
+        // passes is queued before this node takes the map with the floor,
+        // so before the map service hears it holds it and the snapshot
+        // ends.
+        if let Some(f) = &file {
+            let floor = self.map().fs_floors.get(&f.floor).copied().unwrap_or(0);
+            if key.version < floor {
+                return send(err(
+                    Code::Snapshotted,
+                    &self.map(),
+                    format!("epoch {} is closed: the floor is {floor}", key.version),
+                ));
+            }
         }
         if let Err(m) = self.replicas_current(&to, &fills) {
             return send(m);
@@ -4478,7 +4509,10 @@ impl ShardState {
     /// for a truncate (the chunk holding `from` cut there) or a punched
     /// hole's end (its blocks dropped, partial ones zeroed), and marks
     /// the cut done.
+    /// Only chunk versions at `epoch` or later are cut: those before it
+    /// are snapshots' (D508).
     /// The answer: `ExecOk`, or why not; any step may be retried.
+    #[allow(clippy::too_many_arguments)]
     async fn fs_fence(
         self: &Rc<Self>,
         instance: u64,
@@ -4487,6 +4521,7 @@ impl ShardState {
         version: u64,
         from: u64,
         end: u64,
+        epoch: u64,
     ) -> Msg {
         let Some((fence, branch)) = (key.ns == hyperstor_placement::NS_FS)
             .then(|| FileChunk::parse_fence(&key.name))
@@ -4540,7 +4575,11 @@ impl ShardState {
                 continue;
             };
             let start = c.chunk.saturating_mul(size);
-            if b != branch || start.saturating_add(size) <= from || start >= end {
+            if b != branch
+                || k.version < epoch
+                || start.saturating_add(size) <= from
+                || start >= end
+            {
                 continue;
             }
             let wk = WireKey {
@@ -5851,6 +5890,20 @@ impl ShardState {
                     if have != value.as_ref() {
                         return Err(format!(
                             "attribute {} is not as asserted",
+                            String::from_utf8_lossy(name)
+                        ));
+                    }
+                }
+                WireOp::AssertAttrAtMost { name, max } => {
+                    let have = sh.attrs(key).and_then(|a| a.get(name)).map(|v| {
+                        let mut b = [0u8; 8];
+                        let n = v.len().min(8);
+                        b[8 - n..].copy_from_slice(&v[v.len() - n..]);
+                        u64::from_be_bytes(b)
+                    });
+                    if have.is_some_and(|h| h > *max) {
+                        return Err(format!(
+                            "attribute {} is above {max}",
                             String::from_utf8_lossy(name)
                         ));
                     }
@@ -9713,10 +9766,12 @@ async fn punch_effects(
 const FENCE_DONE: &[u8] = b"done";
 
 /// The data version a file chunk's write is made under, checked against
-/// its fence (D483): the fence's key and the version.
+/// its fence (D483): the fence's key and the version; and its lineage and
+/// branch, whose write floor its epoch is checked against (D508).
 struct FileWrite {
     fence: ObjKey,
     version: u64,
+    floor: (u128, u32),
 }
 
 impl Drop for InflightGuard {

@@ -5,8 +5,9 @@
 //! run it, as `SOURCE TARGET -o OPTIONS` (G64).
 //!
 //! FILESYSTEM is the filesystem's id, as `hsfs list` shows it (32 hex
-//! digits, `fs-` before them allowed); `hsfs mount NAME PATH` finds it
-//! by name. Root only (D485). It returns once the mount serves, and keeps
+//! digits, `fs-` before them allowed), with `@SNAPSHOT` after it for one
+//! of its snapshots, mounted read only (D510); `hsfs mount NAME PATH`
+//! finds it by name. Root only (D485). It returns once the mount serves, and keeps
 //! serving from the background until it is unmounted; `-f` serves in the
 //! foreground.
 //!
@@ -41,6 +42,8 @@ const CONF: &str = "/etc/hyperstor/hsfs.conf";
 struct Opts {
     source: String,
     fs: u128,
+    /// The snapshot shown, by name (D510): a read-only mount.
+    snapshot: Option<String>,
     target: PathBuf,
     meta: Vec<SocketAddr>,
     identity: Option<PathBuf>,
@@ -160,14 +163,20 @@ fn parse() -> Opts {
         i += 1;
     }
     let [source, target] = <[String; 2]>::try_from(pos).unwrap_or_else(|_| usage());
-    let fs = fs_id(&source).unwrap_or_else(|| {
+    let (id, snapshot) = match source.split_once('@') {
+        Some((id, s)) if !s.is_empty() => (id, Some(s.to_string())),
+        Some(_) => fail(format!("{source}: a snapshot is named FILESYSTEM@SNAPSHOT")),
+        None => (source.as_str(), None),
+    };
+    let fs = fs_id(id).unwrap_or_else(|| {
         fail(format!(
             "{source}: a filesystem's id (32 hex digits); `hsfs mount NAME PATH` finds it by name"
         ))
     });
     let mut o = Opts {
-        source,
+        source: source.clone(),
         fs,
+        snapshot,
         target: PathBuf::from(target),
         meta: Vec::new(),
         identity: None,
@@ -191,6 +200,13 @@ fn parse() -> Opts {
     if o.meta.is_empty() {
         fail(format!("no map service address: meta= in {CONF} or -o"));
     }
+    // A snapshot never changes (D510).
+    if o.snapshot.is_some() {
+        if given.iter().any(|g| g == "rw") {
+            fail("a snapshot is mounted read only");
+        }
+        o.readonly = true;
+    }
     o
 }
 
@@ -205,6 +221,7 @@ fn run(o: &Opts, ready: impl FnOnce() + 'static) -> Result<(), String> {
         );
     }
     let (meta, fs, ro, host) = (o.meta.clone(), o.fs, o.readonly, o.host.clone());
+    let snapshot = o.snapshot.clone();
     let (source, target, depth) = (o.source.clone(), o.target.clone(), o.depth);
     let retry = o.retry;
     hyperstor_reactor::block_on(async move {
@@ -241,6 +258,14 @@ fn run(o: &Opts, ready: impl FnOnce() + 'static) -> Result<(), String> {
                 }
                 Err(e) => return Err(format!("filesystem {fs:032x}: {e}")),
             }
+        };
+        let mount = match &snapshot {
+            Some(s) => match mount.into_snapshot(s.as_bytes()).await {
+                Ok(m) => m,
+                // The session made for it is left to expire.
+                Err(e) => return Err(format!("filesystem {fs:032x} snapshot {s}: {e:?}")),
+            },
+            None => mount,
         };
         let mount = Rc::new(mount);
         hyperstor_reactor::spawn(mount.clone().keep_alive());
@@ -331,6 +356,7 @@ mod tests {
         Opts {
             source: String::new(),
             fs: 0,
+            snapshot: None,
             target: PathBuf::new(),
             meta: Vec::new(),
             identity: None,

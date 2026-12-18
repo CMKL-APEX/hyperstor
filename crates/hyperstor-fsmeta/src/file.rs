@@ -7,7 +7,10 @@
 //! (D483). One refused as `Truncated` (another client truncated the file)
 //! learns the new version with a getattr and goes again: the data lands
 //! under the new version, as a write after the truncate. A write that
-//! ends past the file's high-water mark raises it first.
+//! ends past the file's high-water mark raises it first. Writes go under
+//! the mount's head epoch; one refused as `Snapshotted` (a snapshot closed
+//! that epoch) asks for the new head and goes again (D508). Reads go
+//! through every epoch, from the oldest the inode's masks show.
 
 use crate::attr::{Attr, Kind, Time};
 use crate::client::Mount;
@@ -79,6 +82,12 @@ impl Mount {
             return Err(Errno::Inval);
         };
         data.version = a.data_version;
+        data.epoch = self.epoch();
+        // A snapshot's data: the versions up to its epoch (D510).
+        if let Some(s) = self.snapshot() {
+            data.upto = s;
+        }
+
         Ok(OpenFile {
             mount: self.clone(),
             creds: creds.clone(),
@@ -154,7 +163,12 @@ impl OpenFile {
             return Ok(Vec::new());
         }
         let client = self.mount.client();
-        self.data.get().read(client, off, len).await.map_err(io)
+        let hidden = self.attr.borrow().hidden.clone();
+        self.data
+            .get()
+            .read(client, off, len, &hidden)
+            .await
+            .map_err(io)
     }
 
     /// Writes `data` at `off`.
@@ -174,8 +188,10 @@ impl OpenFile {
                 let a = attr(self.mount.call(&self.creds, Op::Mark { ino, end }).await)?;
                 self.learn(a);
             }
-            let d = self.data.get();
-            match d.write(client, off, data).await {
+            let mut d = self.data.get();
+            d.epoch = self.mount.epoch();
+            let hidden = self.attr.borrow().hidden.clone();
+            match d.write(client, off, data, &hidden).await {
                 Ok(()) => {
                     let mut w = self.written.get().unwrap_or(Written {
                         end: 0,
@@ -194,6 +210,12 @@ impl OpenFile {
                     let ino = self.ino;
                     let a = attr(self.mount.call(&self.creds, Op::Getattr { ino }).await)?;
                     self.learn(a);
+                }
+                Err(ClientError::Server {
+                    code: Code::Snapshotted,
+                    ..
+                }) => {
+                    self.mount.learn_epoch().await?;
                 }
                 Err(e) => return Err(io(e)),
             }

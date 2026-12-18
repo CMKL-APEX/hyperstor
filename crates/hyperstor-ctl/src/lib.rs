@@ -1155,6 +1155,9 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("ClusterService.SetDeviceIn", "out, in"),
     ("ClusterService.SetDeviceWeight", "weight"),
     ("ClusterService.SetFullRatios", "full-ratios"),
+    ("ClusterService.ListKvHolds", "kv holds"),
+    ("ClusterService.SetKvHold", "kv hold"),
+    ("ClusterService.ReleaseKvHold", "kv release"),
     ("ClusterService.AddDevice", "device add"),
     ("ClusterService.RemoveDevice", "device remove"),
     ("ClusterService.PromotePgs", "pg promote"),
@@ -1289,6 +1292,14 @@ pub const COMMANDS: &[(&str, &str)] = &[
     (
         "DatasetService.DeleteFilesystem",
         "dataset destroy, hsfs destroy",
+    ),
+    (
+        "DatasetService.CreateFilesystemSnapshot",
+        "dataset snapshot, hsfs snapshot",
+    ),
+    (
+        "DatasetService.ListFilesystemSnapshots",
+        "dataset snapshots, hsfs snapshots",
     ),
     (
         "DatasetService.InheritDatasetProperty",
@@ -1920,6 +1931,15 @@ pub fn datasets_text(r: &pb::ListDatasetsResponse) -> String {
     o
 }
 
+/// `dataset snapshots` (D508): a filesystem's snapshots, oldest first.
+pub fn fs_snapshots_text(r: &pb::ListFilesystemSnapshotsResponse) -> String {
+    let mut o = format!("{:<40}  {:>10}  {}\n", "NAME", "EPOCH", "CREATED_MS");
+    for s in &r.snapshots {
+        let _ = writeln!(o, "{:<40}  {:>10}  {}", s.name, s.epoch, s.created_ms);
+    }
+    o
+}
+
 /// `dataset get` (29-hsfs.md §32.3, D360): each property, its value and
 /// where it comes from; one nothing acts on yet is marked.
 pub fn dataset_properties_text(r: &pb::GetDatasetPropertiesResponse) -> String {
@@ -1943,7 +1963,7 @@ pub fn dataset_properties_text(r: &pb::GetDatasetPropertiesResponse) -> String {
 }
 
 /// `hsfs`'s usage line (29-hsfs.md §32.4, D361).
-pub const HSFS_USAGE: &str = "usage: hsfs [--api ADDR] [--tls DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] list [-t volume|filesystem|bucket] [TENANT[/PROJECT]] | get all|PROPERTY[,PROPERTY...] DATASET | set PROPERTY=VALUE... DATASET | inherit PROPERTY... DATASET | create [-o pool=P] [-o chunk=B] [-o stripe=N] TENANT/PROJECT/NAME | destroy DATASET | mount [-o OPTION[,OPTION...]] FILESYSTEM MOUNTPOINT";
+pub const HSFS_USAGE: &str = "usage: hsfs [--api ADDR] [--tls DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] list [-t volume|filesystem|bucket] [TENANT[/PROJECT]] | get all|PROPERTY[,PROPERTY...] DATASET | set PROPERTY=VALUE... DATASET | inherit PROPERTY... DATASET | create [-o pool=P] [-o chunk=B] [-o stripe=N] TENANT/PROJECT/NAME | destroy DATASET | snapshot FILESYSTEM@NAME | snapshots FILESYSTEM | mount [-o OPTION[,OPTION...]] FILESYSTEM MOUNTPOINT";
 
 /// Options of `hsfs` that take a value, passed to `hsctl` as they
 /// are.
@@ -2047,6 +2067,19 @@ pub fn hsfs_args(argv: &[String]) -> Result<Vec<String>, String> {
             out.extend(made);
         }
         ("destroy", [dataset]) => out.extend(["--dataset".to_string(), dataset.to_string()]),
+        // As `zfs snapshot fs@name` (D508); the filesystem's own `@<id>`
+        // qualifier, if any, comes before the snapshot's.
+        ("snapshot", [named]) => {
+            let Some((fs, snap)) = named
+                .rsplit_once('@')
+                .filter(|(f, s)| !f.is_empty() && !s.is_empty())
+            else {
+                return Err(format!("{named}: a snapshot is named FILESYSTEM@NAME"));
+            };
+            out.extend(["--dataset".to_string(), fs.to_string()]);
+            out.extend(["--name".to_string(), snap.to_string()]);
+        }
+        ("snapshots", [fs]) => out.extend(["--dataset".to_string(), fs.to_string()]),
         ("mount", [fs, dir]) => {
             out.extend(["--dataset".to_string(), fs.to_string()]);
             out.extend(["--mountpoint".to_string(), dir.to_string()]);
@@ -2054,7 +2087,11 @@ pub fn hsfs_args(argv: &[String]) -> Result<Vec<String>, String> {
                 out.extend(["--mount-option".to_string(), o]);
             }
         }
-        ("list" | "get" | "set" | "inherit" | "create" | "destroy" | "mount", _) => {
+        (
+            "list" | "get" | "set" | "inherit" | "create" | "destroy" | "mount" | "snapshot"
+            | "snapshots",
+            _,
+        ) => {
             return Err(format!("wrong arguments for `hsfs {verb}`"));
         }
         _ => return Err(format!("no such command: {verb}")),
@@ -2990,12 +3027,23 @@ mod tests {
             "dataset destroy --dataset acme/ml/home"
         );
         assert_eq!(
+            ok("snapshot acme/ml/home@monday"),
+            "dataset snapshot --dataset acme/ml/home --name monday"
+        );
+        assert_eq!(
+            ok("-o json snapshots acme/ml/home"),
+            "-o json dataset snapshots --dataset acme/ml/home"
+        );
+        assert_eq!(
             ok("mount -o ro,meta=127.0.0.1:7000 -o json acme/ml/home /mnt/h"),
             "-o json dataset mount --dataset acme/ml/home --mountpoint /mnt/h \
              --mount-option ro --mount-option meta=127.0.0.1:7000"
         );
         for bad in [
             "",
+            "snapshot acme/ml/home",
+            "snapshot acme/ml/home@",
+            "snapshots",
             "destroy",
             "destroy a b",
             "mount acme/ml/home",

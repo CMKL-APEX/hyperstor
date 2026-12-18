@@ -81,6 +81,15 @@ pub enum KvError {
     /// A value in a transactional table is at most 64 KiB (D429).
     #[error("a value of {0} bytes; at most {max} in a transactional table", max = txn::MAX_VALUE)]
     TooLarge(usize),
+    /// A write in a transaction that reads at a past timestamp
+    /// (`Store::begin_at`).
+    #[error("a transaction at a past timestamp only reads")]
+    ReadOnly,
+    /// The transaction's start is below a range's safe mark (D514): the
+    /// versions it reads may be collected. A new transaction starts above
+    /// it.
+    #[error("the transaction is older than the safe point")]
+    TooOld,
 }
 
 impl From<DecodeError> for KvError {
@@ -256,6 +265,13 @@ pub struct Range {
     /// For a range a split made: the range it was split from, by which a
     /// range not yet in the root is known not to be left over (§28.5).
     pub parent: Option<u128>,
+    /// Its safe mark (32-kv-transactions.md §35.6, D514, D516): no
+    /// transaction below it reads or writes it, so no lock below it is
+    /// left once its sweep resolved them, and versions below the
+    /// collection point, never above this, may be gone. 0: none yet. Only
+    /// rises; written apart from the other attributes ([`Range::set_ops`]
+    /// leaves it), so that no job's stale copy lowers it.
+    pub safe: u64,
 }
 
 /// Attribute names of a range object.
@@ -269,6 +285,7 @@ pub mod attr {
     pub const NEXT: &[u8] = b"next";
     pub const MERGED: &[u8] = b"merged";
     pub const PARENT: &[u8] = b"parent";
+    pub const SAFE: &[u8] = b"safe";
 }
 
 fn be<const N: usize>(name: &[u8], v: Option<&Vec<u8>>) -> Result<[u8; N], KvError> {
@@ -329,7 +346,25 @@ impl Range {
                 Some(_) => Some(u128::from_be_bytes(be(attr::PARENT, get(attr::PARENT))?)),
                 None => None,
             },
+            safe: match get(attr::SAFE) {
+                Some(_) => u64::from_be_bytes(be(attr::SAFE, get(attr::SAFE))?),
+                None => 0,
+            },
         })
+    }
+
+    /// Asserts its safe mark is still as read: a job that copies its rows
+    /// elsewhere, or a sweep, carries it.
+    pub fn safe_assertion(&self) -> WireOp {
+        WireOp::AssertAttr {
+            name: attr::SAFE.into(),
+            value: (self.safe != 0).then(|| self.safe.to_be_bytes().into()),
+        }
+    }
+
+    /// Sets its safe mark to `safe`, if any.
+    pub fn safe_op(safe: u64) -> Option<WireOp> {
+        (safe != 0).then(|| WireOp::SetAttr(attr::SAFE.into(), safe.to_be_bytes().into()))
     }
 
     /// The assertion every write to the range carries (§28.2).
@@ -739,6 +774,19 @@ impl Store {
             .await
     }
 
+    /// The safe point now (D512), or 0 from a map service from before it:
+    /// then nothing is collected.
+    pub(crate) async fn safe_now(&self) -> Result<u64, KvError> {
+        match self.client.safe_point(0, Vec::new()).await {
+            Ok((ts, _)) => Ok(ts),
+            Err(ClientError::Server {
+                code: hyperstor_proto::Code::Invalid,
+                ..
+            }) => Ok(0),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     async fn make_table(
         &self,
         name: &[u8],
@@ -766,9 +814,16 @@ impl Store {
             next: None,
             merged: None,
             parent: None,
+            // A new range is marked at the safe point (D516): its PG's last
+            // report didn't count it, so it takes no lock below that.
+            safe: match transactional {
+                true => self.safe_now().await?,
+                false => 0,
+            },
         };
         let mut ops = vec![WireOp::AssertAbsent];
         ops.extend(first.set_ops());
+        ops.extend(Range::safe_op(first.safe));
         self.client
             .exec(index_pool, NS_KV, &range_name(first.id), &ops)
             .await?;
@@ -1088,6 +1143,11 @@ impl Store {
                 continue;
             };
             let now = self.remember(r.id, &l)?;
+            // Its versions may be gone (D514): checked with the read, so
+            // no sweep comes between.
+            if read_ts != 0 && read_ts < now.safe {
+                return Err(KvError::TooOld);
+            }
             // Bounds and state change only with the epoch.
             if now.epoch == r.epoch {
                 return Ok((now, to, l.kv));

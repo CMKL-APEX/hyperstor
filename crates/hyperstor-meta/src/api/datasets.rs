@@ -255,6 +255,30 @@ impl Api {
         )))
     }
 
+    /// The filesystem `dataset` names (`tenant/project/name`, maybe with
+    /// `@<id>`, or its id in hex) within `reach`: none for one outside,
+    /// which answers as one that doesn't exist (D244).
+    async fn filesystem_in(
+        &self,
+        reach: Option<Vec<String>>,
+        dataset: &str,
+    ) -> Result<Option<u128>, ConnectError> {
+        let scope = self.scope(reach).await?;
+        let tenancy = self.tenancy().await?;
+        let entries = self.datasets(&tenancy).await?;
+        let hex = dataset.len() == 32 && dataset.bytes().all(|b| b.is_ascii_hexdigit());
+        let id = match datasets::resolve(&tenancy, &entries, dataset) {
+            Ok(Path::Dataset(Id::Filesystem(id))) => Some(id),
+            _ if hex => u128::from_str_radix(dataset, 16).ok(),
+            _ => None,
+        };
+        Ok(id.filter(|id| {
+            entries
+                .iter()
+                .any(|e| e.id == Id::Filesystem(*id) && scope.container(e.tenant, e.project))
+        }))
+    }
+
     async fn fs_op(&self, op: FsOp) -> Result<FsDone, ConnectError> {
         volume_result(self.fs_op_raw(op).await?)
     }
@@ -1105,25 +1129,8 @@ impl DatasetService for Api {
             super::refused(&who, OP, &target, &e);
             Err(e)
         };
-        let scope = self.scope(reach).await?;
-        let tenancy = self.tenancy().await?;
-        let entries = self.datasets(&tenancy).await?;
-        let hex = req.dataset.len() == 32 && req.dataset.bytes().all(|b| b.is_ascii_hexdigit());
-        let id = match datasets::resolve(&tenancy, &entries, req.dataset) {
-            Ok(Path::Dataset(Id::Filesystem(id))) => Some(id),
-            _ if hex => u128::from_str_radix(req.dataset, 16).ok(),
-            _ => None,
-        };
-        // One outside answers as one that doesn't exist (D244).
-        let Some(e) = id.and_then(|id| {
-            entries
-                .iter()
-                .find(|e| e.id == Id::Filesystem(id) && scope.container(e.tenant, e.project))
-        }) else {
+        let Some(id) = self.filesystem_in(reach, req.dataset).await? else {
             return refuse(not_found(&format!("filesystem {}", req.dataset)));
-        };
-        let Id::Filesystem(id) = e.id else {
-            unreachable!("found as a filesystem")
         };
         let FsDone::Got(found) = self.fs_op(FsOp::Get(id)).await? else {
             return Err(ConnectError::internal(
@@ -1157,5 +1164,86 @@ impl DatasetService for Api {
         self.release_name(info.tenant, info.project, &info.name, Owner::Filesystem(id))
             .await;
         Ok(pb::DeleteFilesystemResponse::default().into())
+    }
+
+    async fn create_filesystem_snapshot(
+        &self,
+        ctx: RequestContext,
+        req: ServiceRequest<'_, pb::CreateFilesystemSnapshotRequest>,
+    ) -> ServiceResult<pb::CreateFilesystemSnapshotResponse> {
+        const OP: &str = "CreateFilesystemSnapshot";
+        let target = format!("filesystem {}@{}", req.dataset, req.name);
+        let (who, reach) = self.authorize_in(&ctx, OP, &target, true)?;
+        let refuse = |e: ConnectError| {
+            super::refused(&who, OP, &target, &e);
+            Err(e)
+        };
+        if !hyperstor_fsmeta::snapshot::valid_name(req.name.as_bytes()) {
+            return refuse(invalid(format!(
+                "{:?}: a snapshot's name is 1 to 255 bytes, with no /, @ or NUL, and not . or ..",
+                req.name
+            )));
+        }
+        let Some(id) = self.filesystem_in(reach, req.dataset).await? else {
+            return refuse(not_found(&format!("filesystem {}", req.dataset)));
+        };
+        let r = self
+            .fs_op_raw(FsOp::Snapshot {
+                id,
+                name: req.name.as_bytes().to_vec(),
+            })
+            .await?;
+        audit(
+            &who,
+            OP,
+            &target,
+            &match &r {
+                Some(Ok(FsDone::Snapshot(s))) => format!("ok, epoch {}", s.epoch),
+                Some(Ok(_)) => "ok".into(),
+                Some(Err((_, e))) => format!("failed: {e}"),
+                None => "failed: map service stopped".into(),
+            },
+        );
+        let FsDone::Snapshot(s) = volume_result(r)? else {
+            return Err(ConnectError::internal("a snapshot answered otherwise"));
+        };
+        Ok(pb::CreateFilesystemSnapshotResponse {
+            snapshot: buffa::MessageField::some(fs_snapshot(&s)),
+            ..Default::default()
+        }
+        .into())
+    }
+
+    async fn list_filesystem_snapshots(
+        &self,
+        ctx: RequestContext,
+        req: ServiceRequest<'_, pb::ListFilesystemSnapshotsRequest>,
+    ) -> ServiceResult<pb::ListFilesystemSnapshotsResponse> {
+        const OP: &str = "ListFilesystemSnapshots";
+        let target = format!("filesystem {}", req.dataset);
+        let (who, reach) = self.authorize_in(&ctx, OP, &target, false)?;
+        let Some(id) = self.filesystem_in(reach, req.dataset).await? else {
+            let e = not_found(&format!("filesystem {}", req.dataset));
+            super::refused(&who, OP, &target, &e);
+            return Err(e);
+        };
+        let FsDone::Snapshots(all) = self.fs_op(FsOp::Snapshots(id)).await? else {
+            return Err(ConnectError::internal("a snapshot list answered otherwise"));
+        };
+        Ok(pb::ListFilesystemSnapshotsResponse {
+            snapshots: all.iter().map(fs_snapshot).collect(),
+            ..Default::default()
+        }
+        .into())
+    }
+}
+
+/// A filesystem's snapshot as the API shows it.
+fn fs_snapshot(s: &hyperstor_fsmeta::snapshot::Snapshot) -> pb::FilesystemSnapshot {
+    pb::FilesystemSnapshot {
+        name: String::from_utf8_lossy(&s.name).into_owned(),
+        epoch: s.epoch,
+        created_ms: s.created_ms,
+        ..Default::default()
     }
 }
