@@ -1142,8 +1142,8 @@ tests = [
 
 [[milestone.item]]
 what = "Transports per network in the map (`tcp`, `roce`, `ib`), RDMA to a peer when both have it on a common network, TCP otherwise"
-spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "I525", "I575"]
-status = "partial"
+spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "I525", "I575", "I599"]
+status = "done"
 tests = [
     "hyperstor_map::network_tests::a_networks_transports_say_which_sessions_may_move_to_rdma",
     "hyperstor_map::network_tests::a_network_that_lists_roce_moves_its_sessions_there",
@@ -1991,8 +1991,8 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "Path choice per I/O with warm paths, health per network, fencing independent of the path (stage 2; built: a device's endpoints chosen per request by outstanding requests; health per network, with endpoints marked down on peer reports and damped; fencing shown on two networks; warm paths wait for RDMA)"
-spec = ["26-networks.md §29.6", "26-networks.md §29.7", "26-networks.md §29.11", "D208", "D210", "G53", "I258"]
+what = "Path choice per I/O with warm paths, health per network, fencing independent of the path (stage 2; built: a device's endpoints chosen per request by outstanding requests; health per network, with endpoints marked down on peer reports and damped; fencing shown on two networks; not built: the tie-breaks by round-trip time and by RDMA credits, and warm paths, which wait for G53)"
+spec = ["26-networks.md §29.6", "26-networks.md §29.7", "26-networks.md §29.11", "D208", "D210", "G53", "I258", "I599"]
 status = "partial"
 tests = [
     "hyperstor_fabric::tests::a_path_without_weight_is_never_chosen",
@@ -2051,7 +2051,7 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "RDMA endpoints and GPU-direct pairing on bare metal and in VMs (stage 5)"
+what = "RDMA endpoints with a transport per endpoint (until then a network's transports cover its endpoints), and GPU-direct pairing on bare metal and in VMs (stage 5)"
 spec = ["26-networks.md §29.10", "D211", "D212", "G50", "G51"]
 status = "planned"
 
