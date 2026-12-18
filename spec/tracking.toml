@@ -1644,7 +1644,7 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "hsfs H3, part 1: crash-consistent snapshots: file chunks under the filesystem's head epoch, the write floor in the map held by every storage node before a snapshot ends, writers refused below it learning the new head, cuts masking what snapshots keep; snapshots taken and listed through the API, hsctl and hsfs, and mounted read only as NAME@SNAPSHOT. Not yet: deleting a snapshot, live rollback, clones and promote, child datasets"
+what = "hsfs H3, part 1: crash-consistent snapshots: file chunks under the filesystem's head epoch, the write floor in the map held by every storage node before a snapshot ends, writers refused below it learning the new head, cuts masking what snapshots keep; snapshots taken and listed through the API, hsctl and hsfs, and mounted read only as NAME@SNAPSHOT. Not yet: live rollback, clones and promote, child datasets"
 spec = ["29-hsfs.md §32.7", "D366", "D508", "D509", "D510", "D511", "I595"]
 status = "partial"
 # Also shown by hyperstor_proto::tests::frames_round_trip (FsFloor, FsFence's epoch)
@@ -1654,6 +1654,16 @@ tests = [
     "hyperstor_fsmeta::snapshot::tests::records_round_trip_and_names_are_checked",
     "hyperstor_fsmeta::attr::tests::masks_merge_and_show_the_newest",
     "hyperstor_map::port_tests::write_floors_travel_only_while_set",
+]
+
+[[milestone.item]]
+what = "hsfs H3, part 1b: deleting a filesystem's snapshot: marked and gone from lists and mounts at once, its mounts stale and their sessions ended as unmounts; the metadata servers free its data after a session's time (versions dropped where no newer snapshot nor the file shows them, else merged into newer ones where no mask tells them apart), then its row and hold go; the cut floor lets truncates free what no snapshot keeps once the newest is deleted; through the API, hsctl and hsfs; a filesystem with snapshots isn't destroyed"
+spec = ["29-hsfs.md §32.7", "D519", "D520", "D521", "D522", "I603"]
+status = "done"
+tests = [
+    "cluster::hsfs_snapshots_are_deleted_and_their_data_freed",
+    "hyperstor_fsmeta::snapdel::tests::deleting_snapshots_keeps_every_reader_and_frees_the_rest",
+    "hyperstor_fsmeta::snapdel::tests::plans_by_case",
 ]
 
 [[milestone]]
