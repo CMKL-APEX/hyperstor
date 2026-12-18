@@ -230,7 +230,7 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   host can't read the switches' SL-to-VL tables, so this is an
   installation step, with a readiness warning when hyperstor's service
   level equals the one in the host's NCCL or SHARP configuration
-  (`NCCL_IB_SL`, `SHARP_COLL_*`). As built (I589, I596): the `class`
+  (`NCCL_IB_SL`, `SHARP_COLL_*`). As built (I589, I600): the `class`
   line warns when the level equals `NCCL_IB_SL` in the checker's
   environment, `/etc/nccl.conf`, the file `NCCL_CONF_FILE` names, or
   `/etc/environment`. SHARP's level isn't read: its documentation names

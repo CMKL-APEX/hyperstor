@@ -6,7 +6,7 @@
 use crate::endpoints::fabric;
 use crate::model::{Class, Network, Role, Transport};
 use glidex_topology::net::{LinkLayer, NetPort};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
@@ -27,9 +27,11 @@ pub struct Finding {
 /// What a host says of itself, beyond its ports.
 #[derive(Debug, Default)]
 pub struct Seen {
-    /// Its ports' roles in effect, by netdev (D237). A port the map
-    /// doesn't know has none.
-    pub roles: BTreeMap<String, Role>,
+    /// Its ports' roles in effect, by netdev (D237): one from each of
+    /// the host's nodes that lists the port, so more than one where the
+    /// nodes of an all-in-one host give a netdev different roles. A port
+    /// the map doesn't know has none.
+    pub roles: BTreeMap<String, BTreeSet<Role>>,
     /// The first partition key of an InfiniBand port, by RDMA device and
     /// port number.
     pub pkeys: BTreeMap<(String, u32), u16>,
@@ -97,7 +99,7 @@ pub fn carried<'a>(
 /// `NCCL_IB_SL`. A line may start with `export`, and what follows a `#`
 /// is a comment. Each with `from`, where the text was read. SHARP has
 /// no documented setting for its level on a host, so none is read
-/// (I596).
+/// (I600).
 pub fn levels(text: &str, from: &str) -> Vec<(String, u8)> {
     text.lines()
         .filter_map(|l| {
@@ -135,8 +137,13 @@ pub fn pfc(text: &str) -> Option<[bool; 8]> {
     any.then_some(on)
 }
 
-fn role_of(seen: &Seen, port: &NetPort) -> Option<Role> {
-    seen.roles.get(&port.name).copied()
+fn roles_of(seen: &Seen, port: &NetPort) -> Vec<Role> {
+    seen.roles
+        .get(&port.name)
+        .into_iter()
+        .flatten()
+        .copied()
+        .collect()
 }
 
 /// One line for each RDMA port: its link layer and state and, on
@@ -223,7 +230,7 @@ fn devices(ports: &[NetPort], seen: &Seen, on: &[(&NetPort, &Network)]) -> Vec<F
 fn classes(seen: &Seen, on: &[(&NetPort, &Network)]) -> Vec<Finding> {
     let mut found = Vec::new();
     for (p, n) in on {
-        let role = role_of(seen, p);
+        let roles = roles_of(seen, p);
         let class = match n.class {
             Class::Ib { service_level } => format!("service level {service_level}"),
             Class::Roce { dscp, priority } => format!("DSCP {dscp}, PFC priority {priority}"),
@@ -233,7 +240,11 @@ fn classes(seen: &Seen, on: &[(&NetPort, &Network)]) -> Vec<Finding> {
             continue;
         };
         let mut wrong = Vec::new();
-        if matches!(role, Some(Role::Converged | Role::Compute)) && !n.class.own() {
+        // Shared when any of the host's nodes has it so.
+        let shared = roles
+            .iter()
+            .any(|r| matches!(r, Role::Converged | Role::Compute));
+        if shared && !n.class.own() {
             wrong.push(format!(
                 "the port carries other traffic too, and the network has no class of its own: its sessions share the default class ({set})"
             ));
@@ -247,7 +258,12 @@ fn classes(seen: &Seen, on: &[(&NetPort, &Network)]) -> Vec<Finding> {
                 }
             }
         }
-        let role = role.map_or("no role in the map", Role::name);
+        let role = if roles.is_empty() {
+            "no role set".to_string()
+        } else {
+            let names: Vec<_> = roles.iter().map(|r| r.name()).collect();
+            names.join(" and ")
+        };
         let mut detail = format!("{} on {} ({role}): {class}", n.name, p.name);
         let level = if wrong.is_empty() {
             Level::Ok
@@ -395,7 +411,7 @@ mod tests {
 
     fn seen(port: &str, role: Role) -> Seen {
         Seen {
-            roles: [(port.to_string(), role)].into(),
+            roles: [(port.to_string(), [role].into())].into(),
             ..Default::default()
         }
     }
@@ -458,10 +474,20 @@ mod tests {
             ),
             "{found:?}"
         );
-        // A port the map gives no role says so, and doesn't warn.
+        // A port with no role says so, and doesn't warn.
         let found = check(&ports, &[roce_net(0, 0)], &Seen::default());
         assert_eq!(levels_of(&found, "class"), [Level::Ok]);
-        assert!(found[1].detail.contains("no role in the map"), "{found:?}");
+        assert!(found[1].detail.contains("(no role set)"), "{found:?}");
+        // The nodes of an all-in-one host may give one netdev different
+        // roles: the port is shared when any of them has it so.
+        let mut both = seen("ens1", Role::Storage);
+        both.roles.get_mut("ens1").unwrap().insert(Role::Compute);
+        let found = check(&ports, &[roce_net(0, 0)], &both);
+        assert_eq!(levels_of(&found, "class"), [Level::Warn]);
+        assert!(
+            found[1].detail.contains("(storage and compute)"),
+            "{found:?}"
+        );
     }
 
     /// A LAG's second member, which sysfs gives no RDMA device, is

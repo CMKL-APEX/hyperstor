@@ -78,6 +78,10 @@ pub const ACTIONS: &[(&str, Group, bool)] = &[
     ("ClusterService.SetDeviceIn", Group::Operate, false),
     ("ClusterService.SetDeviceWeight", Group::Operate, false),
     ("ClusterService.SetFullRatios", Group::Operate, false),
+    ("ClusterService.ListKvHolds", Group::Read, false),
+    // A hold keeps old versions; a release lets them be collected (D513).
+    ("ClusterService.SetKvHold", Group::Operate, false),
+    ("ClusterService.ReleaseKvHold", Group::Operate, false),
     ("ClusterService.AddDevice", Group::Operate, false),
     ("ClusterService.SetDeviceClass", Group::Operate, false),
     // One-way (D274): a converted device can't go back to older builds.

@@ -7,9 +7,10 @@
                                        (docs/public/src/status.md)
 
 `check` fails if a tracked test didn't run or didn't pass, if an item's
-tests don't fit its status, or if the milestones don't match
-spec/17-milestones.md §21. Tests that ran but aren't tracked are listed, not
-errors: new tests land before the file catches up.
+tests don't fit its status, if a measurement an item names (`measured`)
+isn't a section of spec/02-benchmarks.md, or if the milestones don't
+match spec/17-milestones.md §21. Tests that ran but aren't tracked are
+listed, not errors: new tests land before the file catches up.
 """
 
 import re
@@ -25,6 +26,12 @@ LABEL = {"done": "Done", "partial": "In progress", "planned": "Planned"}
 def load():
     with open(ROOT / "spec" / "tracking.toml", "rb") as f:
         return tomllib.load(f)["milestone"]
+
+
+def sections():
+    """The headings of spec/02-benchmarks.md's sections, without the `## `."""
+    text = (ROOT / "spec" / "02-benchmarks.md").read_text(encoding="utf-8")
+    return {line[3:].strip() for line in text.splitlines() if line.startswith("## ")}
 
 
 def milestone_status(m):
@@ -85,16 +92,25 @@ def check(paths):
             errors.append(f"milestone {i} is not in 17-milestones.md §21")
 
     tracked = set()
+    recorded = sections()
     for m in milestones:
         for item in m.get("item", []):
             where = f"{m['id']}: {item['what']}"
             status, tests = item.get("status"), item.get("tests", [])
             if status not in STATUSES:
                 errors.append(f"{where}: status must be one of {', '.join(STATUSES)}")
-            if status == "done" and not tests:
-                errors.append(f"{where}: done, but names no test")
+            # What an item delivers may be a measurement, which no test
+            # can show: it names the sections that record it instead.
+            measured = item.get("measured", [])
+            if status == "done" and not tests and not measured:
+                errors.append(f"{where}: done, but names no test or measurement")
             if status == "planned" and tests:
                 errors.append(f"{where}: planned, but names tests")
+            if status == "planned" and measured:
+                errors.append(f"{where}: planned, but names measurements")
+            for s in measured:
+                if s not in recorded:
+                    errors.append(f"{where}: 02-benchmarks.md has no section \"{s}\"")
             for t in tests:
                 if t in tracked:
                     errors.append(f"{where}: {t} is tracked twice")
@@ -132,9 +148,11 @@ def check(paths):
         for i in items:
             tests = i.get("tests", [])
             ok = sum(1 for t in tests if results.get(t) == "ok")
+            measured = ["measured"] if i.get("measured") else []
+            shown = ", ".join(([] if measured and not tests else [f"{ok}/{len(tests)}"]) + measured)
             out.append(
                 f"| {i['what']} | {', '.join(i.get('spec', []))} "
-                f"| {LABEL.get(i['status'], i['status'])} | {ok}/{len(tests)} |"
+                f"| {LABEL.get(i['status'], i['status'])} | {shown} |"
             )
     untracked = sorted(set(results) - tracked)
     if untracked:
@@ -155,7 +173,8 @@ def status():
         "",
         "Hyperstor is built in milestones. This page lists what each one",
         "delivers and what is available today; every item marked done is",
-        "covered by tests that run on every change.",
+        "covered by tests that run on every change or, where it is a",
+        "measurement, by a recorded run.",
         "",
         "| Milestone | Status |",
         "|---|---|",

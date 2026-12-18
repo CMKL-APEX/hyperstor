@@ -5,7 +5,8 @@
 
 Hyperstor is built in milestones. This page lists what each one
 delivers and what is available today; every item marked done is
-covered by tests that run on every change.
+covered by tests that run on every change or, where it is a
+measurement, by a recorded run.
 
 | Milestone | Status |
 |---|---|
@@ -184,10 +185,10 @@ covered by tests that run on every change.
 | Connection setup over the authenticated TCP session: queue pair numbers, GIDs and credits exchanged, the session kept for a clean close and a dead peer | Done |
 | A shared receive queue per reactor, and flow control by credits returned in every reply | Done |
 | Payloads: inline SENDs for small messages, headers from registered buffers, data by RDMA reads and writes that only the server starts; no server rkey leaves the server | Done |
-| Transports per network in the map (`tcp`, `roce`, `ib`), RDMA to a peer when both have it on a common network, TCP otherwise | In progress |
+| Transports per network in the map (`tcp`, `roce`, `ib`), RDMA to a peer when both have it on a common network, TCP otherwise | Done |
 | A traffic class per network set on every queue pair: DSCP and PFC priority on RoCE, a service level on InfiniBand | In progress |
 | Fabric readiness checks: no separate traffic class on a converged or compute port, a PFC priority that isn't lossless, a service level equal to NCCL's | Done |
-| Measured on InfiniBand between two hosts against the perftest baseline: QD1 latency, and throughput per port | In progress |
+| Measured on InfiniBand between two hosts against the perftest baseline: QD1 latency, and throughput per port | Done |
 
 ## HS11: Key-value ranges
 
@@ -205,7 +206,7 @@ covered by tests that run on every change.
 |---|---|
 | K1: transactional tables (plain batches and reads refused on them), versions per key by commit timestamp, AssertKvEmpty, the leader's timestamp oracle (reserved through Raft, a new leader above the last reservation, clients batching and waiting through elections), transactions that read a snapshot with their own writes, scan across ranges at one timestamp, lock what they read, and commit in one operation on one range, with the primary's read marks (AssertReadsBefore, ForgetReads at a merge) | Done |
 | K2: transactions across ranges and tables: prewrite by range, the primary's commit, the rest in the background; readers resolving locks (roll forward, undo, wait), writers resolving finished ones and conflicting on live ones; time-to-live renewed by the client, the 10-minute bound; locks on reads; histories under node, network and client faults checked against the timestamp model on both index layouts (D466) | Done |
-| K3: old versions collected below the safe point, held back by snapshots | Planned |
+| K3: old versions collected below the safe point, held back by holds (hsfs snapshots hold their timestamps): the leader's safe point and holds in Raft, holds through the cluster API, hsctl and the map protocol, ranges' safe marks refusing older reads and writes, sweeps by each primary resolving old locks and removing old versions, removal only below the lowest mark every PG reported (D516), new ranges marked at the safe point | Done |
 | K4: async commit, if G73 calls for it | Planned |
 
 ## HS12: S3 gateway
@@ -289,13 +290,13 @@ covered by tests that run on every change.
 | Feature | Status |
 |---|---|
 | Networks in the cluster file, endpoints per reactor ranked by closeness, control apart from data, on glidex's topology crate (stage 1; built: networks and endpoints in the cluster file and the map, nodes and clients using them; the installer proposing endpoints from the host's topology and keeping them in the map) | In progress |
-| Path choice per I/O with warm paths, health per network, fencing independent of the path (stage 2; built: a device's endpoints chosen per request by outstanding requests; health per network, with endpoints marked down on peer reports and damped; fencing shown on two networks; warm paths wait for RDMA) | In progress |
+| Path choice per I/O with warm paths, health per network, fencing independent of the path (stage 2; built: a device's endpoints chosen per request by outstanding requests; health per network, with endpoints marked down on peer reports and damped; fencing shown on two networks; not built: the tie-breaks by round-trip time and by RDMA credits, and warm paths, which wait for G53) | In progress |
 | #620: a host's identity passes over an expired certificate for a later good one, the installer reads the map as the node's own certificate first, and keeps each node's endpoints and networks when it can't read the map | Done |
 | A host that joined as a storage host is recorded in install.conf, so a promoted host runs without node.crt | Done |
 | Storage nodes, VM hosts and ublk hosts take a renewed certificate in without a restart | Done |
 | The fabric reconciler in the map service's leader: port roles as leases, weights from counters, dwell and revocation (stage 3; built: nodes' port reports with hyperstor's own bytes, the reconciler every 10 s in the leader, leases and weights in the map, senders weighting endpoints by their ports, roles set by the operator; G52 to tune it) | Done |
 | Claims by orchestrators and the orchestrator role; lending policies; glidex's scheduler as the first client (stage 4; built: claims on ports, the orchestrator role, lending per cluster and per port; VFs with stage 5, glidex's scheduler in glidex) | Done |
-| RDMA endpoints and GPU-direct pairing on bare metal and in VMs (stage 5) | Planned |
+| RDMA endpoints with a transport per endpoint (until then a network's transports cover its endpoints), and GPU-direct pairing on bare metal and in VMs (stage 5) | Planned |
 | Networks set on a running cluster (also on the web UI's Networks page), nodes serving the endpoints the map has for their devices, and a host's clients (VM disks, S3, hsctl's volume commands) on its storage's networks | Done |
 
 ## HS20: Data-path mutual TLS

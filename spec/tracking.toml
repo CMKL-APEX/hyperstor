@@ -8,6 +8,10 @@
 #   means updating this file;
 # - an item that is `done` names at least one test; `partial` may name
 #   some; `planned` names none;
+# - an item whose delivery is a measurement, which no test can show,
+#   names the sections of 02-benchmarks.md that record it instead
+#   (`measured`, each a section's heading without the `## `), and may be
+#   `done` by them: every section named exists;
 # - citations in `spec` exist (scripts/spec-check.py).
 #
 # Tests are `<test binary>::<path>` as `cargo test` prints them: the
@@ -1138,8 +1142,8 @@ tests = [
 
 [[milestone.item]]
 what = "Transports per network in the map (`tcp`, `roce`, `ib`), RDMA to a peer when both have it on a common network, TCP otherwise"
-spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "I525", "I575"]
-status = "partial"
+spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "I525", "I575", "I599"]
+status = "done"
 tests = [
     "hyperstor_map::network_tests::a_networks_transports_say_which_sessions_may_move_to_rdma",
     "hyperstor_map::network_tests::a_network_that_lists_roce_moves_its_sessions_there",
@@ -1172,12 +1176,17 @@ tests = [
     "hyperstor_fabric::readiness::tests::a_lags_other_member_is_checked_too",
     "hyperstor_install::tests::the_fabric_checks_see_networks_classes_and_this_hosts_roles",
     "hyperstor_install::tests::the_fabric_checks_ask_the_api_where_the_member_serves_it",
+    "hyperstor_install::tests::the_fabric_checks_read_a_ports_partition_key_from_sysfs",
+    "hyperstor_install::tests::the_fabric_checks_read_pfc_from_dcb_or_say_why_not",
 ]
 
 [[milestone.item]]
 what = "Measured on InfiniBand between two hosts against the perftest baseline: QD1 latency, and throughput per port"
 spec = ["02-benchmarks.md"]
-status = "partial"
+status = "done"
+measured = [
+    "2026-12-16: HS6 on InfiniBand against plain verbs, on bare metal (HS6)",
+]
 
 [[milestone]]
 id = "HS6b"
@@ -1277,9 +1286,19 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "K3: old versions collected below the safe point, held back by snapshots"
-spec = ["32-kv-transactions.md §35.6", "D430", "G74"]
-status = "planned"
+what = "K3: old versions collected below the safe point, held back by holds (hsfs snapshots hold their timestamps): the leader's safe point and holds in Raft, holds through the cluster API, hsctl and the map protocol, ranges' safe marks refusing older reads and writes, sweeps by each primary resolving old locks and removing old versions, removal only below the lowest mark every PG reported (D516), new ranges marked at the safe point"
+spec = ["32-kv-transactions.md §35.6", "D430", "D512", "D513", "D514", "D515", "D516", "D517", "D518", "I596", "G74"]
+status = "done"
+tests = [
+    "cluster::kv_old_versions_are_collected_below_the_safe_point",
+    "manage::a_kv_hold_is_set_listed_and_released",
+    "hyperstor_kv::txn::tests::a_sweep_keeps_the_newest_value_at_or_before_the_point_and_whats_after",
+    "hyperstor_meta::safe_point::tests::the_safe_point_trails_the_clock_stops_at_holds_and_never_goes_back",
+    "hyperstor_meta::safe_point::tests::removal_waits_for_every_pg_to_report_its_locks_resolved",
+    "hyperstor_meta::safe_point::tests::hold_names_are_short_and_printable",
+    "hyperstor_meta::safe_point::tests::holds_older_than_a_day_are_named_oldest_first",
+    "hyperstor_meta::api::tests::holds_older_than_a_day_are_a_warning",
+]
 
 [[milestone.item]]
 what = "K4: async commit, if G73 calls for it"
@@ -1972,8 +1991,8 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "Path choice per I/O with warm paths, health per network, fencing independent of the path (stage 2; built: a device's endpoints chosen per request by outstanding requests; health per network, with endpoints marked down on peer reports and damped; fencing shown on two networks; warm paths wait for RDMA)"
-spec = ["26-networks.md §29.6", "26-networks.md §29.7", "26-networks.md §29.11", "D208", "D210", "G53", "I258"]
+what = "Path choice per I/O with warm paths, health per network, fencing independent of the path (stage 2; built: a device's endpoints chosen per request by outstanding requests; health per network, with endpoints marked down on peer reports and damped; fencing shown on two networks; not built: the tie-breaks by round-trip time and by RDMA credits, and warm paths, which wait for G53)"
+spec = ["26-networks.md §29.6", "26-networks.md §29.7", "26-networks.md §29.11", "D208", "D210", "G53", "I258", "I599"]
 status = "partial"
 tests = [
     "hyperstor_fabric::tests::a_path_without_weight_is_never_chosen",
@@ -2032,7 +2051,7 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "RDMA endpoints and GPU-direct pairing on bare metal and in VMs (stage 5)"
+what = "RDMA endpoints with a transport per endpoint (until then a network's transports cover its endpoints), and GPU-direct pairing on bare metal and in VMs (stage 5)"
 spec = ["26-networks.md §29.10", "D211", "D212", "G50", "G51"]
 status = "planned"
 

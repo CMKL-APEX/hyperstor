@@ -1118,6 +1118,80 @@ impl Client {
         Err(last.expect("at least one try"))
     }
 
+    /// The safe point of key–value transactions and the collection point,
+    /// from the map service's leader (32-kv-transactions.md §35.6; D512,
+    /// D516), told what this node's last sweep did: the PGs it swept whole
+    /// (pool, PG, the pool's PG count), none of whose ranges has or takes
+    /// a lock below `below`. A leader from before it refuses the message
+    /// ([`Code::Invalid`]); a range's primary then collects nothing.
+    pub async fn safe_point(
+        &self,
+        below: u64,
+        pgs: Vec<(u32, u32, u32)>,
+    ) -> Result<(u64, u64), ClientError> {
+        let t = std::time::Instant::now();
+        let ask = Msg::SafePoint { below, pgs };
+        loop {
+            let r = match self.call_meta(&ask).await {
+                Ok((Msg::SafePointOk { ts, collect }, _)) => Ok((ts, collect)),
+                Ok((Msg::Error { code, detail, .. }, _)) => {
+                    Err(ClientError::Server { code, detail })
+                }
+                Ok((m, _)) => Err(ClientError::Rpc(RpcError::Protocol(format!(
+                    "unexpected {m:?}"
+                )))),
+                Err(e) => Err(e),
+            };
+            let pause = matches!(
+                &r,
+                Err(ClientError::Server {
+                    code: Code::NotLeader | Code::Unavailable,
+                    ..
+                } | ClientError::Rpc(_))
+            );
+            if !pause || t.elapsed() >= TIMESTAMP_WAIT {
+                return r;
+            }
+            hyperstor_reactor::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Holds timestamp `ts` as `name` at the map service's leader, so old
+    /// versions read at it stay (32-kv-transactions.md §35.6, D513); `ts`
+    /// 0 releases it. The safe point; [`Code::TooOld`] below it, and
+    /// [`Code::Invalid`] from a leader from before holds (which collects
+    /// nothing).
+    pub async fn kv_hold(&self, name: &str, ts: u64) -> Result<u64, ClientError> {
+        let t = std::time::Instant::now();
+        let ask = Msg::KvHold {
+            name: name.into(),
+            ts,
+        };
+        loop {
+            let r = match self.call_meta(&ask).await {
+                Ok((Msg::KvHoldOk { safe_point }, _)) => Ok(safe_point),
+                Ok((Msg::Error { code, detail, .. }, _)) => {
+                    Err(ClientError::Server { code, detail })
+                }
+                Ok((m, _)) => Err(ClientError::Rpc(RpcError::Protocol(format!(
+                    "unexpected {m:?}"
+                )))),
+                Err(e) => Err(e),
+            };
+            let pause = matches!(
+                &r,
+                Err(ClientError::Server {
+                    code: Code::NotLeader | Code::Unavailable,
+                    ..
+                } | ClientError::Rpc(_))
+            );
+            if !pause || t.elapsed() >= TIMESTAMP_WAIT {
+                return r;
+            }
+            hyperstor_reactor::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// A transaction timestamp from the map service's leader (D428;
     /// 32-kv-transactions.md §35.3), above every one handed out before.
     /// Callers at once share requests: one is in flight at a time, and it
@@ -1933,7 +2007,12 @@ impl Client {
     ) -> Result<(), ClientError> {
         let send = async |ops: &[hyperstor_proto::WireOp]| {
             // Only a primary that decodes them is sent transactions' ops.
-            let version = if ops.iter().any(|o| o.is_transactional()) {
+            let at_most = |o: &hyperstor_proto::WireOp| {
+                matches!(o, hyperstor_proto::WireOp::AssertAttrAtMost { .. })
+            };
+            let version = if ops.iter().any(at_most) {
+                hyperstor_proto::COLLECT_VERSION
+            } else if ops.iter().any(|o| o.is_transactional()) {
                 hyperstor_proto::TXN_VERSION
             } else {
                 0
@@ -1958,7 +2037,17 @@ impl Client {
         };
         let crcs =
             |o: &hyperstor_proto::WireOp| matches!(o, hyperstor_proto::WireOp::WriteCrcs { .. });
+        let at_most = |o: &hyperstor_proto::WireOp| {
+            matches!(o, hyperstor_proto::WireOp::AssertAttrAtMost { .. })
+        };
         match send(ops).await {
+            // A primary from before collection collected nothing: its
+            // range's versions are all there, so no safe point to check
+            // (D514). Once more without.
+            Err(ClientError::OldPeer { .. }) if ops.iter().any(at_most) => {
+                let without: Vec<_> = ops.iter().filter(|o| !at_most(o)).cloned().collect();
+                send(&without).await
+            }
             // A primary from before transactions served none of their
             // reads: it has no marks to forget (D446).
             Err(ClientError::OldPeer { .. })

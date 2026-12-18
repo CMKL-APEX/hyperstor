@@ -292,6 +292,10 @@ pub struct KvJobs {
     /// How long a range nothing names stays before it is deleted; zero:
     /// [`kv::LEFTOVER`].
     pub leftover: Duration,
+    /// How often a primary sweeps its transactional tables' ranges for old
+    /// versions and locks (32-kv-transactions.md §35.6); zero:
+    /// [`kv::COLLECT`].
+    pub collect: Duration,
 }
 
 /// Objects digested or compared between two yields (I183): digests of
@@ -781,6 +785,9 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
         if kv_jobs.leftover.is_zero() {
             kv_jobs.leftover = kv::LEFTOVER;
         }
+        if kv_jobs.collect.is_zero() {
+            kv_jobs.collect = kv::COLLECT;
+        }
         let ping_faults = cfg.pings.clone();
         let older = cfg.older.clone();
         let sealing = cfg.sealing.clone();
@@ -930,6 +937,7 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
                         }
                         if !kv_jobs.off {
                             spawn(st.clone().kv_ranges(kv_jobs));
+                            spawn(st.clone().kv_sweeps(kv_jobs.collect));
                         }
                         // A payload region is registered now, before
                         // the reactor serves: not by its first session.
@@ -1127,6 +1135,8 @@ struct ShardState {
     kv_written: RefCell<HashSet<ObjKey>>,
     /// Key–value ranges with a job running here.
     kv_jobs: RefCell<HashSet<u128>>,
+    /// Key–value ranges written since they were last swept (§35.6).
+    kv_dirty: RefCell<HashSet<u128>>,
     /// Volume leases of the headers this device is primary of (06-metadata.md
     /// §9, D75): the holder, until when it holds the lease, and the PG
     /// epoch that was decided at. The holder is in the header too; the
@@ -1733,6 +1743,7 @@ fn engine_op(key: &ObjKey, op: WireOp) -> Option<Op> {
         | WireOp::AssertKv { .. }
         | WireOp::AssertKvEmpty { .. }
         | WireOp::AssertReadsBefore { .. }
+        | WireOp::AssertAttrAtMost { .. }
         | WireOp::ForgetReads
         | WireOp::ZeroRange { .. } => return None,
         WireOp::Touch => Op::Touch,
@@ -2086,6 +2097,7 @@ impl ShardState {
             exec_locks: RefCell::new(HashSet::new()),
             read_marks: RefCell::default(),
             kv_written: RefCell::new(HashSet::new()),
+            kv_dirty: RefCell::new(HashSet::new()),
             kv_jobs: RefCell::new(HashSet::new()),
             leases: RefCell::new(HashMap::new()),
             slow_reported: RefCell::new(HashSet::new()),
@@ -5796,6 +5808,20 @@ impl ShardState {
                     if have != value.as_ref() {
                         return Err(format!(
                             "attribute {} is not as asserted",
+                            String::from_utf8_lossy(name)
+                        ));
+                    }
+                }
+                WireOp::AssertAttrAtMost { name, max } => {
+                    let have = sh.attrs(key).and_then(|a| a.get(name)).map(|v| {
+                        let mut b = [0u8; 8];
+                        let n = v.len().min(8);
+                        b[8 - n..].copy_from_slice(&v[v.len() - n..]);
+                        u64::from_be_bytes(b)
+                    });
+                    if have.is_some_and(|h| h > *max) {
+                        return Err(format!(
+                            "attribute {} is above {max}",
                             String::from_utf8_lossy(name)
                         ));
                     }

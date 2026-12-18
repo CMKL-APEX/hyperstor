@@ -221,6 +221,9 @@ impl<'s> Fs<'s> {
                 ts: x.start(),
                 created_ms: at,
             };
+            // Held before the snapshot exists, so its metadata's versions
+            // stay (D513); a retry moves the hold to its own start.
+            self.hold(&s).await?;
             head.epoch += 1;
             x.put(t, &snapshot_row(&s.name), SNAPSHOT, &s.encode())?;
             x.put(t, HEAD, HEAD, &head.encode())?;
@@ -257,6 +260,27 @@ impl<'s> Fs<'s> {
         self.floor(c, head.epoch + 1).await?;
         self.finish_snapshot().await?;
         self.head().await
+    }
+
+    /// Holds snapshot `s`'s timestamp at the map service (D513), named by
+    /// the filesystem and the epoch. A map service from before holds
+    /// collects nothing: nothing to hold.
+    async fn hold(&self, s: &Snapshot) -> Result<()> {
+        let name = format!("fs/{:032x}/{}", self.info.id, s.epoch);
+        match self.store.client().kv_hold(&name, s.ts).await {
+            Ok(_) => Ok(()),
+            Err(hyperstor_client::ClientError::Server {
+                code: hyperstor_proto::Code::Invalid,
+                ..
+            }) => Ok(()),
+            Err(e) => {
+                eprintln!(
+                    "hyperstor-fsmeta: filesystem {:032x}: hold for snapshot {}: {e}",
+                    self.info.id, s.epoch
+                );
+                Err(Errno::Io.into())
+            }
+        }
     }
 
     async fn floor(&self, c: &Client, epoch: u64) -> Result<()> {

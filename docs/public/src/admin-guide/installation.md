@@ -151,7 +151,12 @@ warn  class     fast on ibp12s0 (converged): service level 0: the port carries o
 - **`pfc`** says whether a RoCE network's PFC priority is lossless on
   the port, as `dcb pfc show dev NETDEV` prints it. Where it isn't, turn
   it on with `dcb pfc set dev NETDEV prio-pfc N:on`, and on the switches
-  too. It is information where the port's settings can't be read.
+  too. It is information where the port's settings can't be read, or
+  where `dcb` gives no answer in 5 seconds.
+
+On a host that runs several nodes, a port has the role each node gives
+it, and the `class` line names them all: the port counts as carrying
+other traffic when any of them is `converged` or `compute`.
 
 
 ### Host checks for tools

@@ -244,6 +244,12 @@ and never waits on the control plane.
   others' speed. Why not automatic: speed alone doesn't say whether a
   slow host is acceptable for a pool, and moving PGs on a link change
   would cause backfill storms.
+- **As built** (I240, I525, I599): the two weighted choices are made
+  per request, by requests outstanding on each endpoint's connection
+  (`hyperstor_fabric::path::choose`). A network's transports cover all
+  its endpoints (13-protocol.md §13.2); an endpoint has none of its
+  own. Not built: the tie-breaks by RTT and by RDMA credits, and warm
+  paths (stage 2, after G53); a transport per endpoint (stage 5).
 
 ### 29.7 Health per network (D210)
 
