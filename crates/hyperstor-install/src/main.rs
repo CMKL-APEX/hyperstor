@@ -1751,8 +1751,8 @@ fn pfc_shown(
 }
 
 /// What this host says of itself for the fabric checks: its InfiniBand
-/// ports' partition keys, the service levels NCCL and SHARP are set to
-/// use (this environment, `/etc/nccl.conf`, the file `NCCL_CONF_FILE`
+/// ports' partition keys, the service level NCCL is set to use (this
+/// environment, `/etc/nccl.conf`, the file `NCCL_CONF_FILE`
 /// names, `/etc/environment`), and PFC on the ports a RoCE network's
 /// sessions may move to, as `dcb` shows it.
 fn fabric_seen(

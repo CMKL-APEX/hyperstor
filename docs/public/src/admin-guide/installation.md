@@ -132,19 +132,22 @@ warn  class     fast on ibp12s0 (converged): service level 0: the port carries o
 - **`rdma`** names each port (both members of a bonded pair whose card
   has one RDMA device over the two) and, for a port that a network's sessions
   may move to, warns when it isn't active, when no subnet manager
-  answers on its subnet, or when it is only a limited member of its
-  partition.
+  answers on its subnet, when it is only a limited member of its
+  partition, or when its partition table has no key at index 0. On
+  Ethernet the MTU shown is the netdev's; the RDMA path's is smaller.
 - **`class`** gives the traffic class of each such network. It warns:
   - when the port's role is `converged` or `compute` and the network has
-    no class of its own, so storage shares the default class with the
-    port's other traffic. Give it one with the `hsctl network set` the
+    no class of its own (service level 0 on InfiniBand, PFC priority 0
+    on RoCE), so storage shares the default class with the port's other
+    traffic. Give it one with the `hsctl network set` the
     line ends with, `N` filled in: it repeats the network's kind, match
     and trust, which `network set` takes as given;
-  - when an InfiniBand network's service level is the one NCCL or SHARP
-    is set to use on the host (`NCCL_IB_SL` in the environment,
+  - when an InfiniBand network's service level is the one NCCL is set
+    to use on the host (`NCCL_IB_SL` in the environment,
     `/etc/nccl.conf`, the file `NCCL_CONF_FILE` names or
     `/etc/environment`). Choose another level, and map it to its own
-    virtual lane in the subnet manager.
+    virtual lane in the subnet manager. SHARP's level isn't read from
+    the host: where SHARP runs on the fabric, compare it by hand.
 - **`pfc`** says whether a RoCE network's PFC priority is lossless on
   the port, as `dcb pfc show dev NETDEV` prints it. Where it isn't, turn
   it on with `dcb pfc set dev NETDEV prio-pfc N:on`, and on the switches
@@ -193,7 +196,7 @@ them; `detail` is for people and may change.
 | `routing` | on a storage host with endpoints: each endpoint address leaves by its own port |
 | `fabric` | on a host with an RDMA port: where the networks and the ports' roles the next lines judge by were read from, the map or the installed cluster file |
 | `rdma` | on a host with an RDMA port, one line a port: its link layer and state; on InfiniBand its subnet manager and partition key |
-| `class` | one line for each port a network that lists `ib` or `roce` is on: the network's traffic class; warn on a `converged` or `compute` port without a class of its own, or a service level that NCCL or SHARP is set to use |
+| `class` | one line for each port a network that lists `ib` or `roce` is on: the network's traffic class; warn on a `converged` or `compute` port without a class of its own, or a service level that NCCL is set to use |
 | `pfc` | one line for each port a network that lists `roce` is on: whether the network's PFC priority is lossless there |
 | `libblkid` | libblkid knows Hyperstor's devices, and apt is whole; may appear twice |
 

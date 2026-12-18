@@ -82,12 +82,14 @@ pub enum Class {
 
 impl Class {
     /// Whether the class is the network's own: any but the default one,
-    /// which a port's other traffic is in too.
+    /// which a port's other traffic is in too. On RoCE the priority
+    /// decides: at priority 0 the packets queue with that traffic,
+    /// whatever their DSCP value.
     pub fn own(self) -> bool {
         match self {
             Class::None => false,
             Class::Ib { service_level } => service_level != 0,
-            Class::Roce { dscp, priority } => dscp != 0 || priority != 0,
+            Class::Roce { priority, .. } => priority != 0,
         }
     }
 }

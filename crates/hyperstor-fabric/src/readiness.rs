@@ -94,21 +94,24 @@ pub fn carried<'a>(
     found
 }
 
-/// The service levels a configuration text sets for NCCL or SHARP, as
-/// lines of `NAME=VALUE` (`/etc/nccl.conf`, `/etc/environment`, an
-/// environment): `NCCL_IB_SL`, and any `SHARP_COLL_…_SL`. Each with
-/// `from`, where the text was read.
+/// The service levels a configuration text sets for NCCL, as lines of
+/// `NAME=VALUE` (`/etc/nccl.conf`, `/etc/environment`, an environment):
+/// `NCCL_IB_SL`. A line may start with `export`, and what follows a `#`
+/// is a comment. Each with `from`, where the text was read. SHARP has
+/// no documented setting for its level on a host, so none is read
+/// (I600).
 pub fn levels(text: &str, from: &str) -> Vec<(String, u8)> {
     text.lines()
         .filter_map(|l| {
-            let l = l.trim();
-            let l = l.strip_prefix("export ").unwrap_or(l);
+            let l = l.split('#').next()?.trim();
+            let l = l
+                .strip_prefix("export")
+                .filter(|rest| rest.starts_with(char::is_whitespace))
+                .map_or(l, str::trim_start);
             let (name, value) = l.split_once('=')?;
             let name = name.trim();
-            let ours =
-                name == "NCCL_IB_SL" || (name.starts_with("SHARP_COLL_") && name.ends_with("_SL"));
             let level: u8 = value.trim().trim_matches(['"', '\'']).parse().ok()?;
-            (ours && level <= 15).then(|| (format!("{name} in {from}"), level))
+            (name == "NCCL_IB_SL" && level <= 15).then(|| (format!("{name} in {from}"), level))
         })
         .collect()
 }
@@ -146,8 +149,9 @@ fn roles_of(seen: &Seen, port: &NetPort) -> Vec<Role> {
 /// One line for each RDMA port: its link layer and state and, on
 /// InfiniBand, its subnet manager and partition key. A port that
 /// carries a network warns when it isn't active, when it has no subnet
-/// manager, or when it is only a limited member of its partition; one
-/// that carries none is information.
+/// manager, when it is only a limited member of its partition, or when
+/// its partition table is empty at index 0, which hyperstor's queue
+/// pairs use; one that carries none is information.
 fn devices(ports: &[NetPort], seen: &Seen, on: &[(&NetPort, &Network)]) -> Vec<Finding> {
     let mut found = Vec::new();
     for p in ports {
@@ -167,16 +171,30 @@ fn devices(ports: &[NetPort], seen: &Seen, on: &[(&NetPort, &Network)]) -> Vec<F
                     Some(l) => detail += &format!(", subnet manager at LID {l}"),
                     None => wrong.push("no subnet manager answers on its subnet".into()),
                 }
-                if let Some(k) = seen.pkeys.get(&(r.device.clone(), r.port)) {
-                    detail += &format!(", partition key {k:#06x}");
-                    if k & 0x8000 == 0 {
+                match seen.pkeys.get(&(r.device.clone(), r.port)) {
+                    // An empty entry, as on some virtual functions: not
+                    // a key with the membership bit clear.
+                    Some(0) => {
+                        detail += ", no partition key at index 0";
                         wrong.push(
-                            "it is a limited member of its partition, and limited members can't reach each other".into(),
+                            "its partition table is empty at index 0, which hyperstor's queue pairs use".into(),
                         );
                     }
+                    Some(k) => {
+                        detail += &format!(", partition key {k:#06x}");
+                        if k & 0x8000 == 0 {
+                            wrong.push(
+                                "it is a limited member of its partition, and limited members can't reach each other".into(),
+                            );
+                        }
+                    }
+                    None => {}
                 }
             }
-            LinkLayer::Ethernet => detail += &format!("Ethernet, {}, MTU {}", r.state, p.mtu),
+            // The netdev's MTU: the RDMA path's is smaller, 4096 at most.
+            LinkLayer::Ethernet => {
+                detail += &format!("Ethernet, {}, netdev MTU {}", r.state, p.mtu);
+            }
             LinkLayer::Other => detail += &r.state,
         }
         let nets: Vec<&str> = on
@@ -208,7 +226,7 @@ fn devices(ports: &[NetPort], seen: &Seen, on: &[(&NetPort, &Network)]) -> Vec<F
 /// One line for each port a network's sessions may move to: the class
 /// they send in. A warning where the port is `converged` or `compute`
 /// and the network has no class of its own, and where its service level
-/// is one NCCL or SHARP is set to use on the host.
+/// is one NCCL is set to use on the host.
 fn classes(seen: &Seen, on: &[(&NetPort, &Network)]) -> Vec<Finding> {
     let mut found = Vec::new();
     for (p, n) in on {
@@ -416,12 +434,13 @@ mod tests {
             assert_eq!(levels_of(&found, "rdma"), [Level::Ok]);
             assert!(levels_of(&found, "pfc").is_empty());
         }
-        // On RoCE the class is the DSCP value and the priority: either
-        // makes it the network's own.
+        // On RoCE the priority makes the class the network's own: at
+        // priority 0 its packets queue with the port's other traffic,
+        // whatever their DSCP value.
         let ports = [eth_port("ens1", "198.51.100.7", true)];
         for (dscp, priority, want) in [
             (0, 0, Level::Warn),
-            (26, 0, Level::Ok),
+            (26, 0, Level::Warn),
             (0, 3, Level::Ok),
             (26, 3, Level::Ok),
         ] {
@@ -508,10 +527,11 @@ mod tests {
         assert!(found[1].detail.contains("(ens1f1)"), "{found:?}");
     }
 
-    /// 13-protocol.md §13.2: a service level that NCCL or SHARP is set to
-    /// use on the host warns, wherever the setting is read from.
+    /// 13-protocol.md §13.2: a service level that NCCL is set to use on
+    /// the host warns, wherever the setting is read from. A `SHARP_COLL_`
+    /// option isn't taken for one: none is documented as a service level.
     #[test]
-    fn a_service_level_that_nccl_or_sharp_uses_warns() {
+    fn a_service_level_that_nccl_uses_warns() {
         let conf = "# NCCL\nNCCL_DEBUG=WARN\nNCCL_IB_SL=3\nNCCL_IB_TC=106\n";
         assert_eq!(
             levels(conf, "/etc/nccl.conf"),
@@ -520,12 +540,19 @@ mod tests {
         let env = "export NCCL_IB_SL=\"5\"\nSHARP_COLL_JOB_PRIORITY=1\nSHARP_COLL_IB_SL = 2\nNCCL_IB_SL=16\nNCCL_IB_SL=x\n";
         assert_eq!(
             levels(env, "the environment"),
-            [
-                ("NCCL_IB_SL in the environment".to_string(), 5),
-                ("SHARP_COLL_IB_SL in the environment".to_string(), 2),
-            ]
+            [("NCCL_IB_SL in the environment".to_string(), 5)]
         );
         assert!(levels("", "nowhere").is_empty());
+        // A comment after the value, `export` before a tab, and a line
+        // that is commented out or only starts like `export`.
+        let file = "NCCL_IB_SL=3 # storage has 4\nexport\tNCCL_IB_SL = '7'\n#NCCL_IB_SL=9\nexported NCCL_IB_SL=10\nexportNCCL_IB_SL=11\n";
+        assert_eq!(
+            levels(file, "a file"),
+            [
+                ("NCCL_IB_SL in a file".to_string(), 3),
+                ("NCCL_IB_SL in a file".to_string(), 7),
+            ]
+        );
 
         let ports = [ib_port("ib0", "ACTIVE", Some(7))];
         let mut s = seen("ib0", Role::Storage);
@@ -596,8 +623,8 @@ mod tests {
 
     /// Ports are matched to the networks whose sessions may move to
     /// them, and each RDMA port is reported: one that carries a network
-    /// warns when it is down, has no subnet manager, or is a limited
-    /// member of its partition.
+    /// warns when it is down, has no subnet manager, is a limited
+    /// member of its partition, or has no partition key at index 0.
     #[test]
     fn rdma_ports_are_reported_with_the_networks_they_carry() {
         let tcp = Network::from_parts("slow", "data", true, "subnet 198.51.100.0/24").unwrap();
@@ -632,13 +659,20 @@ mod tests {
             "{}",
             found[0].detail
         );
-        assert!(found[1].detail.contains("MTU 9000"), "{}", found[1].detail);
+        assert!(
+            found[1]
+                .detail
+                .contains("Ethernet, ACTIVE, netdev MTU 9000"),
+            "{}",
+            found[1].detail
+        );
 
         for (state, sm, pkey, why) in [
             ("DOWN", Some(7), 0xffff, "isn't active"),
             ("ACTIVE", None, 0xffff, "no subnet manager"),
             ("ACTIVE", Some(0), 0xffff, "no subnet manager"),
             ("ACTIVE", Some(7), 0x7fff, "limited member"),
+            ("ACTIVE", Some(7), 0x0000, "empty at index 0"),
         ] {
             let ports = [ib_port("ib0", state, sm)];
             let mut s = Seen::default();
@@ -646,6 +680,13 @@ mod tests {
             let found = check(&ports, &[ib_net(0)], &s);
             assert_eq!(levels_of(&found, "rdma"), [Level::Warn], "{why}");
             assert!(found[0].detail.contains(why), "{}", found[0].detail);
+            // An empty entry isn't called a limited member.
+            assert_eq!(
+                found[0].detail.contains("limited member"),
+                pkey == 0x7fff,
+                "{}",
+                found[0].detail
+            );
             // The same port on no network that lists `ib` is information.
             let found = check(&ports, &[], &s);
             assert_eq!(levels_of(&found, "rdma"), [Level::Info], "{why}");
