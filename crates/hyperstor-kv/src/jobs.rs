@@ -19,6 +19,7 @@ use hyperstor_client::{Client, ClientError};
 use hyperstor_map::META_POOL;
 use hyperstor_proto::WireOp;
 use std::cell::Cell;
+use std::rc::Rc;
 
 /// When a range splits or merges (D202).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,7 +115,7 @@ pub fn unfinished(r: &Range) -> bool {
 /// A primary's look at range `id`: splits it or merges it with its right
 /// neighbour by size (D202). A range in the middle of a job is left to
 /// that job, or to [`resume`].
-pub async fn check(cl: &Client, pool: u32, id: u128, limits: &Limits) -> Result<Done, KvError> {
+pub async fn check(cl: &Rc<Client>, pool: u32, id: u128, limits: &Limits) -> Result<Done, KvError> {
     let Some((r, bytes)) = read(cl, pool, id).await? else {
         return Ok(Done::Nothing);
     };
@@ -122,6 +123,9 @@ pub async fn check(cl: &Client, pool: u32, id: u128, limits: &Limits) -> Result<
         return Ok(Done::Nothing);
     }
     if bytes > limits.split_bytes {
+        let Some(r) = prepare(cl, pool, &r).await? else {
+            return Ok(Done::Nothing);
+        };
         return Ok(match split(cl, pool, &r, &Steps::all()).await? {
             Some(n) => Done::Split(n),
             None => Done::Nothing,
@@ -130,11 +134,31 @@ pub async fn check(cl: &Client, pool: u32, id: u128, limits: &Limits) -> Result<
     if bytes < limits.merge_bytes
         && let Some((n, more)) = right_neighbour(cl, pool, &r).await?
         && bytes + more < limits.merge_bytes
+        && let Some(n) = prepare(cl, pool, &n).await?
+        && let Some((r, _)) = read(cl, pool, id).await?
         && merge(cl, pool, &r, &n, &Steps::all()).await?
     {
         return Ok(Done::Merged(n.id));
     }
     Ok(Done::Nothing)
+}
+
+/// Readies range `r`, whose rows a split or a merge is about to copy
+/// into a range its PG's last sweep report didn't count (D516): sweeps it
+/// at the safe point, so it has no lock below it and takes none, and the
+/// range the rows go to is marked at least there. `r` as it is then;
+/// `None` if it changed meanwhile.
+async fn prepare(cl: &Rc<Client>, pool: u32, r: &Range) -> Result<Option<Range>, KvError> {
+    let store = crate::Store::open(cl.clone(), r.store);
+    let safe = store.safe_now().await?;
+    if safe > r.safe {
+        match store.sweep(r, safe, 0).await {
+            Ok(_) => {}
+            Err(KvError::Conflict) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(read(cl, pool, r.id).await?.map(|(r, _)| r))
 }
 
 /// The root's name of store `store`.
@@ -442,7 +466,8 @@ pub async fn split_at(
         },
         ..r.clone()
     };
-    let mut ops = vec![r.epoch_assertion()];
+    // Its safe mark as read: the upper range takes it (D516).
+    let mut ops = vec![r.epoch_assertion(), r.safe_assertion()];
     ops.extend(frozen.set_ops());
     if !steps.take() || !went(exec(cl, pool, r.id, &ops).await)? {
         return Ok(None);
@@ -460,6 +485,7 @@ pub async fn split_at(
     };
     let mut ops = vec![WireOp::AssertAbsent];
     ops.extend(upper.set_ops());
+    ops.extend(Range::safe_op(upper.safe));
     if !steps.take() || !went(exec(cl, pool, into, &ops).await)? {
         return Ok(Some(into));
     }
@@ -584,7 +610,7 @@ pub async fn merge(
         state: State::Absorbing { from: n.id },
         ..l.clone()
     };
-    let mut ops = vec![l.epoch_assertion()];
+    let mut ops = vec![l.epoch_assertion(), l.safe_assertion()];
     ops.extend(absorbing.set_ops());
     if !steps.take() || !went(exec(cl, pool, l.id, &ops).await)? {
         return Ok(false);
@@ -597,6 +623,7 @@ pub async fn merge(
     };
     let mut ops = vec![
         n.epoch_assertion(),
+        n.safe_assertion(),
         WireOp::AssertAttr {
             name: attr::START.into(),
             value: l.end.clone(),
@@ -640,15 +667,21 @@ pub async fn merge(
         }
     }
     // 4. Extend the left range over them.
+    // The higher safe mark of the two (D516): its rows were swept below
+    // it, and neither took a lock below its own.
     let extended = Range {
         end: n.end.clone(),
         epoch: absorbing.epoch + 1,
         state: State::Serving,
         merged: Some(n.id),
+        safe: absorbing.safe.max(merging.safe),
         ..absorbing.clone()
     };
     let mut ops = vec![absorbing.epoch_assertion()];
     ops.extend(extended.set_ops());
+    if extended.safe > absorbing.safe {
+        ops.extend(Range::safe_op(extended.safe));
+    }
     // Its primary didn't serve the right range's reads: a transaction's
     // commit here must take a timestamp past them (D446).
     ops.push(WireOp::ForgetReads);
