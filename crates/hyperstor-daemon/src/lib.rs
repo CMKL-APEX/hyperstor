@@ -4905,6 +4905,33 @@ impl ShardState {
             Ok(p) => p,
             Err(m) => return (m, IoBuf::default()),
         };
+        // A file's read by a reader whose head epoch a snapshot or a
+        // rollback has since closed (D526): it learns the new head, and
+        // the epochs a rollback skips, and reads again. Decided by the
+        // map that holds the floor, with no wait to the read, so a read
+        // that passes is one before the rollback that moved the floor.
+        if primary
+            && key.ns == hyperstor_placement::NS_FS
+            && key.version != 0
+            && let Some((c, branch)) = FileChunk::parse(&key.name)
+        {
+            let floor = self
+                .map()
+                .fs_floors
+                .get(&(c.lineage, branch))
+                .copied()
+                .unwrap_or(0);
+            if key.version <= floor {
+                return (
+                    err(
+                        Code::Snapshotted,
+                        &self.map(),
+                        format!("head {} is closed: the floor is {floor}", key.version - 1),
+                    ),
+                    IoBuf::default(),
+                );
+            }
+        }
         self.shard.idle().await;
         let Ok(keyed) = self.layer_keys(&to, &key, &layers) else {
             return (

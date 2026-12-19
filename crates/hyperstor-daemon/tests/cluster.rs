@@ -13688,6 +13688,10 @@ async fn hsfs_consistent(
                 b'q' => {
                     opened.insert((keys::second(&r.row).unwrap(), be(&r.row[1..])));
                 }
+                // Snapshots' and rollbacks' rows (D508, D519, D523): the
+                // head and its copies, snapshots, a deletion, the cut
+                // floor, a rollback, skipped epochs and files to free.
+                b'E' | b'h' | b'S' | b'D' | b'K' | b'R' | b'J' | b'g' => {}
                 _ => panic!("a stray row {:?}", r.row),
             }
         }
@@ -14480,7 +14484,7 @@ fn hsfs_sessions_keep_open_files_and_end() {
 
 /// A filesystem's names and inodes, as POSIX says operations change
 /// them: what the metadata is checked against.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct FsModel {
     nodes: std::collections::BTreeMap<u64, FsNode>,
     /// Each directory's entries.
@@ -14716,12 +14720,203 @@ fn hsfs_metadata_matches_a_model() {
     drop(c);
 }
 
+/// One random operation by `fs`'s owner, its answer checked against
+/// the model `m`, which follows it: operation `i` of a run.
+async fn hsfs_model_step(
+    fs: &hyperstor_fsmeta::Fs<'_>,
+    m: &mut FsModel,
+    rng: &mut SmallRng,
+    i: usize,
+) {
+    use hyperstor_fsmeta::{Creds, Errno, FsError, Kind, RenameFlags, SetAttr, XattrSet};
+    const NAMES: [&[u8]; 4] = [b"a", b"b", b"c", b"d"];
+    let root = Creds::root();
+    let ok = |r: Result<(), Errno>| r.map_err(FsError::Errno);
+    let dirs: Vec<u64> = m.dirs.keys().copied().collect();
+    let dir = dirs[rng.random_range(0..dirs.len())];
+    let name = NAMES[rng.random_range(0..NAMES.len())];
+    let exists = m.child(dir, name);
+    let op = rng.random_range(0..13);
+    match op {
+        // Making something.
+        0..=3 => {
+            let kind = [Kind::File, Kind::Dir, Kind::Symlink, Kind::Fifo][op];
+            let perm = [0o644, 0o2755, 0o700][rng.random_range(0..3)];
+            let got = match kind {
+                Kind::File => fs.create(&root, dir, name, perm).await,
+                Kind::Dir => fs.mkdir(&root, dir, name, perm).await,
+                Kind::Symlink => fs.symlink(&root, dir, name, b"some/target").await,
+                _ => fs.mknod(&root, dir, name, kind, perm, 0).await,
+            };
+            match exists {
+                Some(_) => assert_eq!(got, Err(FsError::Errno(Errno::Exist))),
+                None => {
+                    let (ino, a) = got.unwrap();
+                    let mut perm = match kind {
+                        Kind::Symlink => 0o777,
+                        _ => perm,
+                    };
+                    if kind == Kind::Dir && m.nodes[&dir].perm & 0o2000 != 0 {
+                        perm |= 0o2000;
+                    }
+                    let size = if kind == Kind::Symlink { 11 } else { 0 };
+                    assert_eq!((a.kind, a.perm, a.size), (kind, perm, size));
+                    m.add(ino, kind, perm, size, dir);
+                    m.dirs.get_mut(&dir).unwrap().insert(name.to_vec(), ino);
+                }
+            }
+        }
+        4 => {
+            let got = fs.unlink(&root, dir, name).await;
+            let want = match exists {
+                None => Err(Errno::NoEnt),
+                Some(c) if m.nodes[&c].kind == Kind::Dir => Err(Errno::IsDir),
+                Some(c) => {
+                    m.dirs.get_mut(&dir).unwrap().remove(name);
+                    m.unlinked(c);
+                    Ok(())
+                }
+            };
+            assert_eq!(got, ok(want), "unlink");
+        }
+        5 => {
+            let got = fs.rmdir(&root, dir, name).await;
+            let want = match exists {
+                None => Err(Errno::NoEnt),
+                Some(c) if m.nodes[&c].kind != Kind::Dir => Err(Errno::NotDir),
+                Some(c) if !m.dirs[&c].is_empty() => Err(Errno::NotEmpty),
+                Some(c) => {
+                    m.dirs.get_mut(&dir).unwrap().remove(name);
+                    m.remove_dir(c);
+                    Ok(())
+                }
+            };
+            assert_eq!(got, ok(want), "rmdir");
+        }
+        6..=8 => {
+            let to = dirs[rng.random_range(0..dirs.len())];
+            let to_name = NAMES[rng.random_range(0..NAMES.len())];
+            let flags = match rng.random_range(0..6) {
+                0 => RenameFlags {
+                    no_replace: true,
+                    exchange: false,
+                },
+                1 => RenameFlags {
+                    no_replace: false,
+                    exchange: true,
+                },
+                _ => RenameFlags::default(),
+            };
+            let got = fs.rename(&root, dir, name, to, to_name, flags).await;
+            let want = m.rename(dir, name, to, to_name, flags);
+            assert_eq!(
+                got,
+                ok(want),
+                "rename {dir}/{name:?} to {to}/{to_name:?} {flags:?}"
+            );
+        }
+        9 => {
+            // A link to some inode, which may be a directory or an
+            // orphan.
+            let inos: Vec<u64> = m.nodes.keys().copied().collect();
+            let ino = inos[rng.random_range(0..inos.len())];
+            let got = fs.link(&root, ino, dir, name).await;
+            let want = if exists.is_some() {
+                Err(Errno::Exist)
+            } else if m.nodes[&ino].kind == Kind::Dir {
+                Err(Errno::Perm)
+            } else if m.orphans.contains(&ino) {
+                Err(Errno::NoEnt)
+            } else {
+                m.dirs.get_mut(&dir).unwrap().insert(name.to_vec(), ino);
+                Ok(())
+            };
+            assert_eq!(got.map(|_| ()), ok(want), "link");
+        }
+        10 => {
+            let inos: Vec<u64> = m.nodes.keys().copied().collect();
+            let ino = inos[rng.random_range(0..inos.len())];
+            let n = m.nodes.get_mut(&ino).unwrap();
+            if rng.random_bool(0.5) {
+                let mode = [0o600, 0o755, 0o2775][rng.random_range(0..3)];
+                let set = SetAttr {
+                    mode: Some(mode),
+                    ..Default::default()
+                };
+                assert_eq!(fs.setattr(&root, ino, &set).await.unwrap().perm, mode);
+                n.perm = mode;
+            } else {
+                let size = rng.random_range(0..3u64) * 1000;
+                let set = SetAttr {
+                    size: Some(size),
+                    ..Default::default()
+                };
+                let got = fs.setattr(&root, ino, &set).await.map(|a| a.size);
+                let want = match n.kind {
+                    Kind::File => {
+                        if n.size != size {
+                            n.size = size;
+                            n.data_version += 1;
+                        }
+                        Ok(size)
+                    }
+                    Kind::Dir => Err(FsError::Errno(Errno::IsDir)),
+                    _ => Err(FsError::Errno(Errno::Inval)),
+                };
+                assert_eq!(got, want, "truncate");
+            }
+        }
+        11 => {
+            let inos: Vec<u64> = m.nodes.keys().copied().collect();
+            let ino = inos[rng.random_range(0..inos.len())];
+            let key = format!("user.{}", rng.random_range(0..3)).into_bytes();
+            let n = m.nodes.get_mut(&ino).unwrap();
+            let has = n.xattrs.contains_key(&key);
+            let xattrs_ok = matches!(n.kind, Kind::File | Kind::Dir);
+            if rng.random_bool(0.6) {
+                let how =
+                    [XattrSet::Either, XattrSet::Create, XattrSet::Replace][rng.random_range(0..3)];
+                let value = format!("v{i}").into_bytes();
+                let got = fs.setxattr(&root, ino, &key, &value, how).await;
+                let want = if !xattrs_ok {
+                    Err(Errno::Perm)
+                } else if has && how == XattrSet::Create {
+                    Err(Errno::Exist)
+                } else if !has && how == XattrSet::Replace {
+                    Err(Errno::NoData)
+                } else {
+                    n.xattrs.insert(key, value);
+                    Ok(())
+                };
+                assert_eq!(got, ok(want), "setxattr");
+            } else {
+                let got = fs.removexattr(&root, ino, &key).await;
+                let want = if !xattrs_ok {
+                    Err(Errno::Perm)
+                } else if n.xattrs.remove(&key).is_none() {
+                    Err(Errno::NoData)
+                } else {
+                    Ok(())
+                };
+                assert_eq!(got, ok(want), "removexattr");
+            }
+        }
+        _ => {
+            if let Some(&o) = m.orphans.iter().next() {
+                assert!(fs.reclaim(o).await.unwrap());
+                m.orphans.remove(&o);
+                m.nodes.remove(&o);
+                m.gone.insert(o);
+            }
+        }
+    }
+}
+
 async fn hsfs_model_run(meta: SocketAddr, seed: u64) {
-    use hyperstor_fsmeta::{Creds, Errno, Fs, FsError, Kind, ROOT, RenameFlags, SetAttr, XattrSet};
+    use hyperstor_fsmeta::{Creds, Fs, ROOT};
     use hyperstor_kv::Store;
     const STORE: u64 = 16;
     const OPS: usize = 400;
-    const NAMES: [&[u8]; 4] = [b"a", b"b", b"c", b"d"];
     let mut rng = SmallRng::seed_from_u64(seed);
     let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
     let name = format!("model{seed}");
@@ -14735,188 +14930,9 @@ async fn hsfs_model_run(meta: SocketAddr, seed: u64) {
     .await
     .unwrap();
     hsfs_split(s.client(), STORE, fs.table()).await;
-    let root = Creds::root();
     let mut m = FsModel::new();
-    let ok = |r: Result<(), Errno>| r.map_err(FsError::Errno);
     for i in 0..OPS {
-        let dirs: Vec<u64> = m.dirs.keys().copied().collect();
-        let dir = dirs[rng.random_range(0..dirs.len())];
-        let name = NAMES[rng.random_range(0..NAMES.len())];
-        let exists = m.child(dir, name);
-        let op = rng.random_range(0..13);
-        match op {
-            // Making something.
-            0..=3 => {
-                let kind = [Kind::File, Kind::Dir, Kind::Symlink, Kind::Fifo][op];
-                let perm = [0o644, 0o2755, 0o700][rng.random_range(0..3)];
-                let got = match kind {
-                    Kind::File => fs.create(&root, dir, name, perm).await,
-                    Kind::Dir => fs.mkdir(&root, dir, name, perm).await,
-                    Kind::Symlink => fs.symlink(&root, dir, name, b"some/target").await,
-                    _ => fs.mknod(&root, dir, name, kind, perm, 0).await,
-                };
-                match exists {
-                    Some(_) => assert_eq!(got, Err(FsError::Errno(Errno::Exist))),
-                    None => {
-                        let (ino, a) = got.unwrap();
-                        let mut perm = match kind {
-                            Kind::Symlink => 0o777,
-                            _ => perm,
-                        };
-                        if kind == Kind::Dir && m.nodes[&dir].perm & 0o2000 != 0 {
-                            perm |= 0o2000;
-                        }
-                        let size = if kind == Kind::Symlink { 11 } else { 0 };
-                        assert_eq!((a.kind, a.perm, a.size), (kind, perm, size));
-                        m.add(ino, kind, perm, size, dir);
-                        m.dirs.get_mut(&dir).unwrap().insert(name.to_vec(), ino);
-                    }
-                }
-            }
-            4 => {
-                let got = fs.unlink(&root, dir, name).await;
-                let want = match exists {
-                    None => Err(Errno::NoEnt),
-                    Some(c) if m.nodes[&c].kind == Kind::Dir => Err(Errno::IsDir),
-                    Some(c) => {
-                        m.dirs.get_mut(&dir).unwrap().remove(name);
-                        m.unlinked(c);
-                        Ok(())
-                    }
-                };
-                assert_eq!(got, ok(want), "unlink");
-            }
-            5 => {
-                let got = fs.rmdir(&root, dir, name).await;
-                let want = match exists {
-                    None => Err(Errno::NoEnt),
-                    Some(c) if m.nodes[&c].kind != Kind::Dir => Err(Errno::NotDir),
-                    Some(c) if !m.dirs[&c].is_empty() => Err(Errno::NotEmpty),
-                    Some(c) => {
-                        m.dirs.get_mut(&dir).unwrap().remove(name);
-                        m.remove_dir(c);
-                        Ok(())
-                    }
-                };
-                assert_eq!(got, ok(want), "rmdir");
-            }
-            6..=8 => {
-                let to = dirs[rng.random_range(0..dirs.len())];
-                let to_name = NAMES[rng.random_range(0..NAMES.len())];
-                let flags = match rng.random_range(0..6) {
-                    0 => RenameFlags {
-                        no_replace: true,
-                        exchange: false,
-                    },
-                    1 => RenameFlags {
-                        no_replace: false,
-                        exchange: true,
-                    },
-                    _ => RenameFlags::default(),
-                };
-                let got = fs.rename(&root, dir, name, to, to_name, flags).await;
-                let want = m.rename(dir, name, to, to_name, flags);
-                assert_eq!(
-                    got,
-                    ok(want),
-                    "rename {dir}/{name:?} to {to}/{to_name:?} {flags:?}"
-                );
-            }
-            9 => {
-                // A link to some inode, which may be a directory or an
-                // orphan.
-                let inos: Vec<u64> = m.nodes.keys().copied().collect();
-                let ino = inos[rng.random_range(0..inos.len())];
-                let got = fs.link(&root, ino, dir, name).await;
-                let want = if exists.is_some() {
-                    Err(Errno::Exist)
-                } else if m.nodes[&ino].kind == Kind::Dir {
-                    Err(Errno::Perm)
-                } else if m.orphans.contains(&ino) {
-                    Err(Errno::NoEnt)
-                } else {
-                    m.dirs.get_mut(&dir).unwrap().insert(name.to_vec(), ino);
-                    Ok(())
-                };
-                assert_eq!(got.map(|_| ()), ok(want), "link");
-            }
-            10 => {
-                let inos: Vec<u64> = m.nodes.keys().copied().collect();
-                let ino = inos[rng.random_range(0..inos.len())];
-                let n = m.nodes.get_mut(&ino).unwrap();
-                if rng.random_bool(0.5) {
-                    let mode = [0o600, 0o755, 0o2775][rng.random_range(0..3)];
-                    let set = SetAttr {
-                        mode: Some(mode),
-                        ..Default::default()
-                    };
-                    assert_eq!(fs.setattr(&root, ino, &set).await.unwrap().perm, mode);
-                    n.perm = mode;
-                } else {
-                    let size = rng.random_range(0..3u64) * 1000;
-                    let set = SetAttr {
-                        size: Some(size),
-                        ..Default::default()
-                    };
-                    let got = fs.setattr(&root, ino, &set).await.map(|a| a.size);
-                    let want = match n.kind {
-                        Kind::File => {
-                            if n.size != size {
-                                n.size = size;
-                                n.data_version += 1;
-                            }
-                            Ok(size)
-                        }
-                        Kind::Dir => Err(FsError::Errno(Errno::IsDir)),
-                        _ => Err(FsError::Errno(Errno::Inval)),
-                    };
-                    assert_eq!(got, want, "truncate");
-                }
-            }
-            11 => {
-                let inos: Vec<u64> = m.nodes.keys().copied().collect();
-                let ino = inos[rng.random_range(0..inos.len())];
-                let key = format!("user.{}", rng.random_range(0..3)).into_bytes();
-                let n = m.nodes.get_mut(&ino).unwrap();
-                let has = n.xattrs.contains_key(&key);
-                let xattrs_ok = matches!(n.kind, Kind::File | Kind::Dir);
-                if rng.random_bool(0.6) {
-                    let how = [XattrSet::Either, XattrSet::Create, XattrSet::Replace]
-                        [rng.random_range(0..3)];
-                    let value = format!("v{i}").into_bytes();
-                    let got = fs.setxattr(&root, ino, &key, &value, how).await;
-                    let want = if !xattrs_ok {
-                        Err(Errno::Perm)
-                    } else if has && how == XattrSet::Create {
-                        Err(Errno::Exist)
-                    } else if !has && how == XattrSet::Replace {
-                        Err(Errno::NoData)
-                    } else {
-                        n.xattrs.insert(key, value);
-                        Ok(())
-                    };
-                    assert_eq!(got, ok(want), "setxattr");
-                } else {
-                    let got = fs.removexattr(&root, ino, &key).await;
-                    let want = if !xattrs_ok {
-                        Err(Errno::Perm)
-                    } else if n.xattrs.remove(&key).is_none() {
-                        Err(Errno::NoData)
-                    } else {
-                        Ok(())
-                    };
-                    assert_eq!(got, ok(want), "removexattr");
-                }
-            }
-            _ => {
-                if let Some(&o) = m.orphans.iter().next() {
-                    assert!(fs.reclaim(o).await.unwrap());
-                    m.orphans.remove(&o);
-                    m.nodes.remove(&o);
-                    m.gone.insert(o);
-                }
-            }
-        }
+        hsfs_model_step(&fs, &mut m, &mut rng, i).await;
         if i % 50 == 49 {
             hsfs_matches(&fs, &m).await;
         }
@@ -14928,6 +14944,119 @@ async fn hsfs_model_run(meta: SocketAddr, seed: u64) {
         "a tree too small to show much"
     );
     assert!(fs.getattr(ROOT).await.is_ok());
+}
+
+/// H3 (D511, D523): random operations, a snapshot, more random
+/// operations, then a rollback to the snapshot, the metadata rewritten
+/// across split ranges: the tree is the model's at the snapshot, every
+/// inode made since gone, every file's data version past all before it
+/// (D524), and operations after go on from there. A refused rollback to
+/// a snapshot with newer ones names them. `HS_SEED` picks one seed; by
+/// default two run.
+#[test]
+fn hsfs_rollback_matches_the_model_at_its_snapshot() {
+    let seeds: Vec<u64> = match std::env::var("HS_SEED") {
+        Ok(s) => vec![s.parse().unwrap()],
+        Err(_) => vec![1, 2],
+    };
+    let c = Cluster::start(4, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(std::time::Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    spawn_big(move || {
+        block_on(async move {
+            for seed in seeds {
+                hsfs_rollback_run(meta, seed).await;
+            }
+        })
+    })
+    .join()
+    .unwrap();
+    drop(c);
+}
+
+async fn hsfs_rollback_run(meta: SocketAddr, seed: u64) {
+    use hyperstor_fsmeta::rollback::{Begun, restored_version};
+    use hyperstor_fsmeta::{Creds, Fs, Kind};
+    use hyperstor_kv::Store;
+    const STORE: u64 = 18;
+    const OPS: usize = 200;
+    let mut rng = SmallRng::seed_from_u64(seed);
+    let cl = Client::connect(meta, 5).await.unwrap();
+    let s = Store::open(cl.clone(), STORE);
+    let fs = Fs::make(
+        &s,
+        &hsfs_info(200 + seed as u128, &format!("rollback{seed}")),
+        POOL,
+        &Creds::root(),
+        0o755,
+    )
+    .await
+    .unwrap();
+    hsfs_split(s.client(), STORE, fs.table()).await;
+    let mut m = FsModel::new();
+    for i in 0..OPS {
+        hsfs_model_step(&fs, &mut m, &mut rng, i).await;
+    }
+    // Until the map service has heard which protocol the devices speak.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while let Err(e) = fs.take_snapshot(&cl, b"older").await {
+        assert!(std::time::Instant::now() < until, "{e:?}");
+        hyperstor_reactor::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    for i in OPS..OPS + 20 {
+        hsfs_model_step(&fs, &mut m, &mut rng, i).await;
+    }
+    fs.take_snapshot(&cl, b"then").await.unwrap();
+    let then = m.clone();
+    for i in OPS + 20..2 * OPS {
+        hsfs_model_step(&fs, &mut m, &mut rng, i).await;
+    }
+    assert!(
+        matches!(fs.begin_rollback(b"older").await.unwrap(), Begun::Newer(n) if n == vec![b"then".to_vec()])
+    );
+    assert!(fs.rolling().await.unwrap().is_none());
+    let Begun::Started(r) = fs.begin_rollback(b"then").await.unwrap() else {
+        panic!("not started");
+    };
+    // Asked again, the same.
+    assert!(matches!(fs.begin_rollback(b"then").await.unwrap(), Begun::Started(a) if a == r));
+    let r = fs.claim_rollback(1, 0, u64::MAX).await.unwrap().unwrap();
+    assert!(fs.roll_back(&cl, r.clone(), 1, 60_000).await.unwrap());
+    assert!(fs.rolling().await.unwrap().is_none());
+    assert_eq!(fs.head().await.unwrap().epoch, r.head);
+    assert!(!fs.skipped().await.unwrap().is_empty());
+
+    let mut want = then;
+    for ino in m.nodes.keys().chain(&m.gone) {
+        if !want.nodes.contains_key(ino) {
+            want.gone.insert(*ino);
+        }
+    }
+    for n in want.nodes.values_mut() {
+        if n.kind != Kind::Dir {
+            n.data_version = restored_version(r.head);
+        }
+    }
+    hsfs_matches(&fs, &want).await;
+    hsfs_consistent(&s, fs.table()).await;
+    // Another server's view of it reads the same.
+    let s2 = Store::open(Client::connect(meta, 6).await.unwrap(), STORE);
+    let other = Fs::open(&s2, fs.info().id).await.unwrap().unwrap();
+    hsfs_matches(&other, &want).await;
+    for i in 2 * OPS..2 * OPS + 100 {
+        hsfs_model_step(&fs, &mut want, &mut rng, i).await;
+    }
+    hsfs_matches(&fs, &want).await;
+    hsfs_consistent(&s, fs.table()).await;
+    // Its skipped epochs are forgotten once their data is dropped.
+    let mut rounds = 0;
+    while !fs.free_skipped(&cl).await.unwrap() {
+        rounds += 1;
+        assert!(rounds < 1000, "the skipped epochs were never forgotten");
+    }
+    assert!(fs.skipped().await.unwrap().is_empty());
 }
 
 /// Clients changing one tree at once (29-hsfs.md §32.4, D425, D471):
@@ -18497,6 +18626,192 @@ fn hsfs_snapshots_are_deleted_and_their_data_freed() {
             // A new snapshot keeps its epochs again.
             let s3 = fs.take_snapshot(&cl, b"three").await.unwrap();
             assert_eq!(fs.cut_floor().await.unwrap(), s3.epoch + 1);
+        });
+    })
+    .join()
+    .unwrap();
+}
+
+/// H3 (D511, D523–D526): a filesystem rolled back live to its newest
+/// snapshot by a metadata server while mounted. The mount stays: names
+/// are the snapshot's, a file open across it reads the snapshot's data
+/// (the epochs since skipped) and writes on, one made since answers
+/// ESTALE, and one removed since and reclaimed is back with its data. A
+/// mount made after reads the same. The versions written in the skipped
+/// epochs are dropped after, and the skipped epochs forgotten.
+#[test]
+fn hsfs_rolls_back_live_to_its_newest_snapshot() {
+    use hyperstor_fsmeta::client::Mount;
+    use hyperstor_fsmeta::data::FileData;
+    use hyperstor_fsmeta::rollback::Begun;
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::wire::{Answer, Op};
+    use hyperstor_fsmeta::{Creds, Errno, Fs, ROOT};
+    use hyperstor_kv::Store;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+    const STORE: u64 = 33;
+    const FS: u128 = 0xfb;
+    const BIG: usize = 5 << 20;
+    let c = Cluster::start(4, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    let mut o = Options::new("fs-rollback", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+    o.store = STORE;
+    o.ttl = Duration::from_secs(3);
+    o.heartbeat = Duration::from_millis(200);
+    o.sweep = Duration::from_millis(300);
+    std::thread::spawn(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            let fs = Fs::make(&s, &hsfs_info(FS, "rollback"), POOL, &Creds::root(), 0o777)
+                .await
+                .unwrap();
+            let _server = Server::start(o).unwrap();
+            let cl = Client::connect(meta, 6).await.unwrap();
+            cl.set_host("host-1");
+            let until = Instant::now() + Duration::from_secs(20);
+            while cl.map().fsmeta.is_empty() {
+                assert!(Instant::now() < until);
+                hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+                cl.refresh_map().await.unwrap();
+            }
+            let m = Rc::new(Mount::mount(cl.clone(), FS, false).await.unwrap());
+            hyperstor_reactor::spawn(m.clone().keep_alive());
+            let user = Creds::user(1000, 1000);
+            let create = async |name: &[u8]| match m
+                .call(
+                    &user,
+                    Op::Create {
+                        parent: ROOT,
+                        name: name.to_vec(),
+                        perm: 0o644,
+                    },
+                )
+                .await
+            {
+                Ok(Answer::Entry(ino, _)) => ino,
+                a => panic!("{a:?}"),
+            };
+            let lookup = async |v: &Mount, name: &[u8]| match v
+                .call(
+                    &user,
+                    Op::Lookup {
+                        parent: ROOT,
+                        name: name.to_vec(),
+                    },
+                )
+                .await
+            {
+                Ok(Answer::Entry(ino, _)) => Ok(ino),
+                Err(e) => Err(e),
+                a => panic!("{a:?}"),
+            };
+            let versions = async |ino: u64, chunk: u64| {
+                let d = FileData::new(FS, ino, &HSFS_LAYOUT).unwrap();
+                cl.file_versions(d.pool, &d.chunk_name(chunk))
+                    .await
+                    .unwrap()
+            };
+
+            // Epoch 0: `a`, two chunks, and `c`.
+            let a = create(b"a").await;
+            let fa = m.open(&user, a, true, true).await.unwrap();
+            let one = pattern(1, BIG);
+            fa.write(0, &one).await.unwrap();
+            fa.sync().await.unwrap();
+            let cc = create(b"c").await;
+            let fc = m.open(&user, cc, true, true).await.unwrap();
+            let four = pattern(4, 100_000);
+            fc.write(0, &four).await.unwrap();
+            fc.close().await.unwrap();
+            let s1 = fs.take_snapshot(&cl, b"one").await.unwrap();
+            // Epoch 1: `a` written again whole, `b` made and left open,
+            // `c` removed and reclaimed.
+            let two = pattern(2, BIG);
+            fa.write(0, &two).await.unwrap();
+            fa.sync().await.unwrap();
+            let b = create(b"b").await;
+            let fb = m.open(&user, b, true, true).await.unwrap();
+            let three = pattern(3, 100_000);
+            fb.write(0, &three).await.unwrap();
+            fb.sync().await.unwrap();
+            m.call(
+                &user,
+                Op::Unlink {
+                    parent: ROOT,
+                    name: b"c".to_vec(),
+                },
+            )
+            .await
+            .unwrap();
+            let until = Instant::now() + Duration::from_secs(20);
+            while fs.getattr(cc).await.is_ok() {
+                assert!(Instant::now() < until, "c was never reclaimed");
+                hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(versions(a, 0).await, vec![0, 1]);
+            assert_eq!(versions(b, 0).await, vec![1]);
+            assert_eq!(m.rollbacks(), 0);
+
+            // Rolled back by the server: the call returns at once, mounts
+            // pause until it ends.
+            let Begun::Started(r) = fs.begin_rollback(b"one").await.unwrap() else {
+                panic!("not started");
+            };
+            assert_eq!((r.from, r.head), (1, 2));
+            let until = Instant::now() + Duration::from_secs(30);
+            while fs.rolling().await.unwrap().is_some() {
+                assert!(Instant::now() < until, "the rollback never ended");
+                hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(fs.snapshots().await.unwrap(), vec![s1]);
+
+            // The open file reads the snapshot's data; the file made since
+            // is stale; the names are the snapshot's.
+            assert!(fa.read(0, BIG as u64).await.unwrap() == one);
+            assert_eq!(fb.read(0, 100).await.err(), Some(Errno::Stale));
+            assert_eq!(fb.write(0, b"x").await.err(), Some(Errno::Stale));
+            // Closed all the same: its open record goes.
+            assert_eq!(fb.close().await.err(), Some(Errno::Stale));
+            assert_eq!(lookup(&m, b"b").await, Err(Errno::NoEnt));
+            assert_eq!(lookup(&m, b"a").await, Ok(a));
+            assert_eq!(lookup(&m, b"c").await, Ok(cc));
+            let fc = m.open(&user, cc, true, false).await.unwrap();
+            assert!(fc.read(0, 100_000).await.unwrap() == four);
+            assert_eq!(m.rollbacks(), 1);
+            assert_eq!(&*m.skipped(), &[(1, 1)]);
+
+            // Written on: the new data over the snapshot's.
+            fa.write(0, &pattern(5, 4096)).await.unwrap();
+            fa.sync().await.unwrap();
+            let mut want = one.clone();
+            want[..4096].copy_from_slice(&pattern(5, 4096));
+            assert!(fa.read(0, BIG as u64).await.unwrap() == want);
+            // A mount made after reads the same.
+            let other = Client::connect(meta, 7).await.unwrap();
+            other.set_host("host-2");
+            let m2 = Rc::new(Mount::mount(other, FS, false).await.unwrap());
+            hyperstor_reactor::spawn(m2.clone().keep_alive());
+            let fa2 = m2.open(&user, a, true, false).await.unwrap();
+            assert!(fa2.read(0, BIG as u64).await.unwrap() == want);
+
+            // The skipped epoch's versions dropped, then forgotten.
+            let until = Instant::now() + Duration::from_secs(30);
+            while !fs.skipped().await.unwrap().is_empty() {
+                assert!(
+                    Instant::now() < until,
+                    "the skipped epochs were never freed"
+                );
+                hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(versions(a, 0).await, vec![0, 2]);
+            assert_eq!(versions(a, 1).await, vec![0]);
+            assert_eq!(versions(b, 0).await, Vec::<u64>::new());
+            assert!(fa.read(0, BIG as u64).await.unwrap() == want);
+            assert!(fa2.read(0, BIG as u64).await.unwrap() == want);
         });
     })
     .join()

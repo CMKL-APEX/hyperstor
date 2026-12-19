@@ -43,8 +43,15 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// `epoch`, and the map's format 30 with write floors. 20: old versions
 /// collected below the safe point (32-kv-transactions.md §35.6):
 /// [`Msg::SafePoint`], [`Msg::KvHold`], [`WireOp::AssertAttrAtMost`] and
-/// [`Code::TooOld`] (D512–D514).
-pub const VERSION: u16 = 20;
+/// [`Code::TooOld`] (D512–D514). 22: a file chunk's read refused
+/// [`Code::Snapshotted`] when its `key.version`, the reader's head epoch
+/// plus one, is at or below the lineage's write floor (D526).
+pub const VERSION: u16 = 22;
+/// The first version whose primaries check a file chunk's read against
+/// its lineage's write floor, when the read carries the reader's head
+/// epoch (D526): what the map service wants of every storage node that
+/// is up before a filesystem is rolled back.
+pub const FS_ROLLBACK_VERSION: u16 = 22;
 /// The first version whose primaries check a file chunk's write against
 /// its lineage's write floor in the map, keep a fence's older epochs, and
 /// read a map with floors (format 30, D508): what the map service wants of
@@ -226,7 +233,9 @@ pub enum Code {
     Truncated = 16,
     /// A file chunk's write under an epoch older than its lineage's write
     /// floor in the map: a snapshot closed it (D508). The client asks the
-    /// metadata server for the head epoch before writing again.
+    /// metadata server for the head epoch before writing again. Also a
+    /// checked read by a reader whose head is below the floor: a snapshot
+    /// or a rollback since (D526).
     Snapshotted = 17,
     /// A transactional read at a timestamp below the range's safe point:
     /// its versions may have been collected (D514). The library aborts the
@@ -986,7 +995,10 @@ pub enum Msg {
         next: Option<Vec<u8>>,
     },
     /// Client to primary: read a volume chunk at an epoch (08-engine.md
-    /// §7.2). `key.name` is the chunk without a branch; each layer is a
+    /// §7.2). For a file chunk (D508), a `key.version` other than 0 is the
+    /// reader's head epoch plus one, refused [`Code::Snapshotted`] at or
+    /// below the lineage's write floor (D526).
+    /// `key.name` is the chunk without a branch; each layer is a
     /// branch and the range of epochs read from it (both ends included),
     /// the volume's own first, then its clone parents'. Each block comes
     /// from the newest version that holds it in the first layer that has

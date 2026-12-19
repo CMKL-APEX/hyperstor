@@ -1281,6 +1281,104 @@ impl DatasetService for Api {
         }
         .into())
     }
+
+    async fn rollback_filesystem(
+        &self,
+        ctx: RequestContext,
+        req: ServiceRequest<'_, pb::RollbackFilesystemRequest>,
+    ) -> ServiceResult<pb::RollbackFilesystemResponse> {
+        use hyperstor_fsmeta::rollback::Begun;
+        const OP: &str = "RollbackFilesystem";
+        /// How often the answer looks whether the rollback ended.
+        const LOOK: std::time::Duration = std::time::Duration::from_millis(200);
+        /// How long a rollback may wait for a metadata server to take it
+        /// before the answer says none did.
+        const UNTAKEN: std::time::Duration = std::time::Duration::from_secs(60);
+        let target = format!("filesystem {}@{}", req.dataset, req.snapshot);
+        let (who, reach) = self.authorize_in(&ctx, OP, &target, true)?;
+        let refuse = |e: ConnectError| {
+            super::refused(&who, OP, &target, &e);
+            Err(e)
+        };
+        let Some(id) = self.filesystem_in(reach, req.dataset).await? else {
+            return refuse(not_found(&format!("filesystem {}", req.dataset)));
+        };
+        let r = self
+            .fs_op_raw(FsOp::Rollback {
+                id,
+                name: req.snapshot.as_bytes().to_vec(),
+            })
+            .await?;
+        let r = match r {
+            Some(Ok(FsDone::Rollback(Begun::Newer(names)))) => {
+                let names: Vec<String> = names
+                    .iter()
+                    .map(|n| String::from_utf8_lossy(n).into_owned())
+                    .collect();
+                return refuse(with_reason(
+                    ConnectError::failed_precondition(format!(
+                        "{} isn't the newest snapshot of {}: delete the newer ones first ({})",
+                        req.snapshot,
+                        req.dataset,
+                        names.join(", ")
+                    )),
+                    "newer_snapshots",
+                ));
+            }
+            Some(Err((crate::VolumeFault::NotFound, _))) => {
+                return refuse(not_found(&format!(
+                    "snapshot {}@{}",
+                    req.dataset, req.snapshot
+                )));
+            }
+            r => r,
+        };
+        audit(
+            &who,
+            OP,
+            &target,
+            &match &r {
+                Some(Ok(FsDone::Rollback(Begun::Started(r)))) => {
+                    format!("ok, from epoch {} to {}", r.from, r.snapshot.epoch)
+                }
+                Some(Ok(_)) => "ok".into(),
+                Some(Err((_, e))) => format!("failed: {e}"),
+                None => "failed: map service stopped".into(),
+            },
+        );
+        let FsDone::Rollback(Begun::Started(started)) = volume_result(r)? else {
+            return Err(ConnectError::internal("a rollback answered otherwise"));
+        };
+        // Done by the metadata servers (D523): answered once it ends.
+        let t0 = std::time::Instant::now();
+        loop {
+            let FsDone::Rolling(now) = self.fs_op(FsOp::Rolling(id)).await? else {
+                return Err(ConnectError::internal(
+                    "a rollback's state answered otherwise",
+                ));
+            };
+            match now {
+                Some(r) if r.head == started.head => {
+                    if r.owner == 0 && t0.elapsed() > UNTAKEN {
+                        return Err(with_reason(
+                            ConnectError::unavailable(format!(
+                                "no metadata server has taken the rollback of {} yet: it runs once one does",
+                                req.dataset
+                            )),
+                            "unavailable",
+                        ));
+                    }
+                }
+                _ => break,
+            }
+            tokio::time::sleep(LOOK).await;
+        }
+        Ok(pb::RollbackFilesystemResponse {
+            snapshot: buffa::MessageField::some(fs_snapshot(&started.snapshot)),
+            ..Default::default()
+        }
+        .into())
+    }
 }
 
 /// A filesystem's snapshot as the API shows it.

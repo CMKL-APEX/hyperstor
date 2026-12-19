@@ -438,9 +438,22 @@ the pNFS export.
   devices, so reading through never crosses the network. Chunk names
   carry the branch (D482), so inode numbers that repeat across branches
   never collide.
-- **Rollback** to the newest snapshot in place, live (D511): mounts
-  stay, every session drops its caches, and an open file whose inode is
-  gone answers `ESTALE`. **Promote** swaps a clone with its origin.
+- **Rollback** to the newest snapshot in place, live (D511,
+  D523–D526). `RollbackFilesystem`, `hsctl dataset rollback` and
+  `hsfs rollback FS@SNAP` mark it in the filesystem's table and answer
+  once it ends; a snapshot with newer ones is refused, naming them. A
+  metadata server takes it: it publishes the next epoch as the write
+  floor, moves the head there and notes the epochs since the snapshot
+  as skipped, then rewrites every inode, its entries and extended
+  attributes, as they were at the snapshot's timestamp, tagged with the
+  new head. Mounts pause (`EBUSY`, retried) on any inode until it ends.
+  Every restored file's data version is the new head shifted up 32
+  bits, past every version before it, so its open files drop what they
+  cached and wrote; reads skip the skipped epochs, and storage nodes
+  refuse a mount's reads under the floor until it learns of them
+  (protocol 22). An open file whose inode is gone answers `ESTALE`.
+  After, the server drops the chunk versions of the skipped epochs, and
+  forgets them. **Promote** swaps a clone with its origin.
 - **Send and receive** are the interface to `hyperstor-sync` (D64):
   `send -i` is the versions between two snapshot epochs. Within a
   federation a `sync` policy does it continuously; `hsfs send` to a
