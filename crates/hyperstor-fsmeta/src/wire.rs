@@ -296,7 +296,7 @@ pub enum Answer {
         root: Attr,
         capability: Vec<u8>,
         /// A clone's read-only capabilities for the branches it reads
-        /// through, in its chain's order (D529); none otherwise, and then
+        /// through, in its chain's order (D530); none otherwise, and then
         /// not sent, so the answer is as before.
         through: Vec<Vec<u8>>,
     },
@@ -902,7 +902,7 @@ pub fn encode_answer(a: &FsResult<Answer>) -> Vec<u8> {
 
 /// An answer's decoding: the operation's error, or what it gives.
 /// A clone's capabilities through its chain, at an answer's end: nothing
-/// when there are none (D529).
+/// when there are none (D530).
 fn through_tail(through: &[Vec<u8>]) -> Vec<u8> {
     let mut e = Enc::new();
     if !through.is_empty() {

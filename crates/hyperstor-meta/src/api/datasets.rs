@@ -328,7 +328,7 @@ impl Api {
     }
 
     /// The full names (`tenant/project/name`) of filesystem `id`'s
-    /// clones, of its snapshot `snapshot` or any (D527); their ids where
+    /// clones, of its snapshot `snapshot` or any (D528); their ids where
     /// they can't be read.
     async fn clone_names(&self, id: u128, snapshot: Option<&[u8]>) -> Vec<String> {
         let Ok(FsDone::Clones(clones)) = self.fs_op(FsOp::Clones(id)).await else {
@@ -1418,7 +1418,7 @@ impl DatasetService for Api {
             Ok(p) => p,
             Err(e) => return refuse(e),
         };
-        // Its files' data is the origin's tenant's (D527).
+        // Its files' data is the origin's tenant's (D528).
         if tenancy.tenant_of(tenant, project) != tenancy.tenant_of(info.tenant, info.project) {
             return refuse(with_reason(
                 ConnectError::failed_precondition(format!(

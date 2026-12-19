@@ -448,7 +448,7 @@ impl Local {
     }
 
     /// A clone's read-only capabilities for the branches it reads
-    /// through, in its chain's order (D529): none for a filesystem that
+    /// through, in its chain's order (D530): none for a filesystem that
     /// isn't one, or without a sealing key.
     fn seal_through(&self, fs: &Fs<'static>, who: &Caller, expires_ms: u64) -> Vec<Vec<u8>> {
         if self.o.sealing.is_none() {

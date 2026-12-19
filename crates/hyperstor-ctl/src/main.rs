@@ -536,7 +536,7 @@ struct Args {
     /// `dataset mount`: where, and mount.fuse.hsfs's options (D484).
     mountpoint: Option<String>,
     mount_options: Vec<String>,
-    /// `dataset clone`: the clone's `tenant/project/name` (D527).
+    /// `dataset clone`: the clone's `tenant/project/name` (D528).
     target: Option<String>,
 }
 
@@ -1229,7 +1229,7 @@ fn main() {
             cmd.as_str(),
             "dataset snapshot" | "dataset snapshot-destroy" | "dataset rollback" | "dataset clone"
         ) && a.name.is_empty())
-        // A clone is named where it goes (D527), and only a clone is.
+        // A clone is named where it goes (D528), and only a clone is.
         || ((cmd == "dataset clone") != a.target.is_some())
         || ((cmd == "dataset mount") != a.mountpoint.is_some())
         || (cmd != "dataset mount" && !a.mount_options.is_empty())

@@ -18,7 +18,7 @@
 //! each mount keeps what its server sealed it, and the client shows the
 //! strongest still valid, read-write before read-only, and forgets it
 //! with the last mount. A clone's mount holds read-only ones for the
-//! branches it reads through as well (D529).
+//! branches it reads through as well (D530).
 
 use crate::attr::Attr;
 use crate::errno::Errno;

@@ -6,12 +6,12 @@ use crate::errno::{Result, corrupt};
 use hyperstor_codec::{Dec, Enc};
 
 const V1: u8 = 1;
-/// Format 2: a clone's (D527, D528). Written only for clones, so
+/// Format 2: a clone's (D528, D529). Written only for clones, so
 /// servers and clients from before refuse them rather than read them as
 /// independent filesystems.
 const V2: u8 = 2;
 /// How many parents a clone may read through: clones of clones of …
-/// at most this deep (D528).
+/// at most this deep (D529).
 pub const CHAIN_MAX: usize = 16;
 /// The prefix of filesystems' table names in their store.
 pub const TABLE_PREFIX: &[u8] = b"fs/";
@@ -47,12 +47,12 @@ pub struct FsInfo {
     pub created_ms: u64,
     /// New files' layout (F4).
     pub layout: Layout,
-    /// What it was cloned from, if it is a clone (D509, D528); boxed, as
+    /// What it was cloned from, if it is a clone (D509, D529); boxed, as
     /// most filesystems aren't.
     pub clone: Option<Box<CloneOf>>,
 }
 
-/// A clone's place in its lineage (D528).
+/// A clone's place in its lineage (D529).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloneOf {
     /// The filesystem it was cloned from, and that one's snapshot.

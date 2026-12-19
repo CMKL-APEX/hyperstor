@@ -277,7 +277,7 @@ impl<'s> Fs<'s> {
     /// ([`crate::snapdel`]). The same name being deleted already is
     /// answered again (a retry). `ENOENT` for no snapshot of that name,
     /// `EAGAIN` while another is being deleted, `EBUSY` while a rollback
-    /// runs or clones read through it ([`Self::clones`], D527).
+    /// runs or clones read through it ([`Self::clones`], D528).
     pub async fn delete_snapshot(&self, name: &[u8]) -> Result<Snapshot> {
         let now_ms = now_ms();
         self.run(async |x| {
@@ -297,7 +297,7 @@ impl<'s> Fs<'s> {
             if deleting.is_some() {
                 return Err(Errno::Again.into());
             }
-            // Read through by clones (D527): they go first.
+            // Read through by clones (D528): they go first.
             if self.clones_in(x).await?.iter().any(|c| c.snapshot == name) {
                 return Err(Errno::Busy.into());
             }

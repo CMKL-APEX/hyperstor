@@ -431,7 +431,7 @@ the pNFS export.
 - **Read by mounting `name@snap` (D510)**, read-only: metadata at the
   snapshot's timestamp, chunks through the layers up to its epoch.
   `.snapshot/` (the `snapdir` property) comes later in H3.
-- **Clone (D509, D527–D530):** a new branch of the same lineage, in
+- **Clone (D509, D528–D531):** a new branch of the same lineage, in
   any project of the origin's tenant. `CloneFilesystem`, `hsctl dataset
   clone` and `hsfs clone FS@SNAP TENANT/PROJECT/NAME` start an
   operation that copies the origin's inodes, entries, orphans, pending
@@ -443,7 +443,7 @@ the pNFS export.
   versions in the same PG on the same devices, so reading through never
   crosses the network. Chunk names carry the branch (D482), so inode
   numbers that repeat across branches never collide. Its mounts hold
-  read-only capabilities for its parents' branches (D529). A snapshot a
+  read-only capabilities for its parents' branches (D530). A snapshot a
   clone reads through isn't deleted, nor a filesystem with clones
   destroyed; clones of clones chain, at most 16 deep.
 - **Rollback** to the newest snapshot in place, live (D511,
@@ -461,7 +461,7 @@ the pNFS export.
   refuse a mount's reads under the floor until it learns of them
   (protocol 22). An open file whose inode is gone answers `ESTALE`.
   After, the server drops the chunk versions of the skipped epochs, and
-  forgets them. **Flatten** (D531, in place of a promote that swaps a
+  forgets them. **Flatten** (D532, in place of a promote that swaps a
   clone with its origin) copies what a clone still reads through into
   its own branch, live; then it stands alone, and its origin's snapshot
   and the origin can go.

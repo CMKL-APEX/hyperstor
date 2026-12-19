@@ -4910,7 +4910,7 @@ impl ShardState {
         // the epochs a rollback skips, and reads again. Decided by the
         // map that holds the floor, with no wait to the read, so a read
         // that passes is one before the rollback that moved the floor.
-        // The reader's branch is its first layer's (D528): a clone reads
+        // The reader's branch is its first layer's (D529): a clone reads
         // its parents' branches after its own, under their floors.
         if primary
             && key.ns == hyperstor_placement::NS_FS

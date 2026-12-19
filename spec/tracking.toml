@@ -1673,7 +1673,7 @@ tests = [
 
 [[milestone.item]]
 what = "hsfs H3, part 3: clones of a filesystem's snapshot, in any project of its tenant: a new branch of the lineage whose metadata is copied from the snapshot by a long operation, mounted once copied; reads chain through each parent up to its epoch, writes stay the clone's own; mounts hold read-only capabilities for the parents' branches; storage nodes fence reads by the reader's branch (protocol 23); a snapshot clones read through, or a filesystem with clones, isn't deleted, naming them; clones of clones; through the API, hsctl and hsfs. Not yet: promote"
-spec = ["29-hsfs.md §32.7", "D509", "D527", "D528", "D529", "D530", "I609"]
+spec = ["29-hsfs.md §32.7", "D509", "D528", "D529", "D530", "D531", "I611"]
 status = "done"
 tests = [
     "cluster::hsfs_clones_match_the_model_at_their_snapshot",

@@ -26,10 +26,10 @@ pub struct FileData {
     pub pool: u32,
     pub lineage: u128,
     pub inode: u64,
-    /// Its filesystem's branch of the lineage: 0 but for clones (D528).
+    /// Its filesystem's branch of the lineage: 0 but for clones (D529).
     pub branch: u32,
     /// The branches it reads through after its own, parent first: each
-    /// (branch, newest epoch read), the first `chain_len` (D528). Kept
+    /// (branch, newest epoch read), the first `chain_len` (D529). Kept
     /// in place, so the handle stays `Copy`.
     chain: [(u32, u64); crate::info::CHAIN_MAX],
     chain_len: u8,
@@ -95,7 +95,7 @@ impl FileData {
     }
 
     /// Inode `inode`'s data in filesystem `info`, laid out as `layout`:
-    /// on its branch, reading through its chain if a clone (D528).
+    /// on its branch, reading through its chain if a clone (D529).
     pub fn of(info: &crate::FsInfo, inode: u64, layout: &Layout) -> Option<FileData> {
         let mut d = FileData::new(info.lineage, inode, layout)?;
         d.branch = info.branch();
@@ -115,7 +115,7 @@ impl FileData {
 
     /// The layers a read of epochs from `oldest` goes through, newest
     /// first: its own branch's up to [`Self::upto`], `skipped` left out,
-    /// then its chain's up to each one's epoch (D528). A clone's own
+    /// then its chain's up to each one's epoch (D529). A clone's own
     /// epochs begin past its snapshot's, so one `oldest` (a mask's epoch)
     /// holds along the whole chain.
     pub fn layers(&self, oldest: u64, skipped: &[(u64, u64)]) -> Vec<(u32, u64, u64)> {

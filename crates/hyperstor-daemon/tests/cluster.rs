@@ -13692,7 +13692,7 @@ async fn hsfs_consistent(
                 // Snapshots' and rollbacks' rows (D508, D519, D523): the
                 // head and its copies, snapshots, a deletion, the cut
                 // floor, a rollback, skipped epochs and files to free.
-                // And clones' (D527, D528): the branch counter, the
+                // And clones' (D528, D529): the branch counter, the
                 // clones made, a copy under way.
                 b'E' | b'h' | b'S' | b'D' | b'K' | b'R' | b'J' | b'g' | b'B' | b'C' | b'M' => {}
                 _ => panic!("a stray row {:?}", r.row),
@@ -15075,7 +15075,7 @@ async fn hsfs_rollback_run(meta: SocketAddr, seed: u64) {
     assert!(fs.skipped().await.unwrap().is_empty());
 }
 
-/// H3 (D509, D528): random operations, a snapshot, more, then a clone of
+/// H3 (D509, D529): random operations, a snapshot, more, then a clone of
 /// the snapshot, its metadata copied across split ranges: the clone's
 /// tree is the model's at the snapshot. Then the origin and the clone
 /// change apart, each as its own model, and a clone of the clone is the
@@ -18970,7 +18970,7 @@ fn hsfs_rolls_back_live_to_its_newest_snapshot() {
     .unwrap();
 }
 
-/// H3 (D509, D527, D528): a clone of a snapshot, mounted live, reads the
+/// H3 (D509, D528, D529): a clone of a snapshot, mounted live, reads the
 /// snapshot's data through its origin's branch, not what the origin
 /// wrote since; its writes go to its own branch and the origin never sees
 /// them; a truncate in it hides the origin's data past the cut; a clone

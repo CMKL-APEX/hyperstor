@@ -1,5 +1,5 @@
 //! Cloning a filesystem from one of its snapshots (H3; 29-hsfs.md §32.7;
-//! D509, D527, D528).
+//! D509, D528, D529).
 //!
 //! A clone is a new filesystem on a new branch of its origin's lineage.
 //! Its metadata is a copy of the origin's table as of the snapshot's
@@ -147,7 +147,7 @@ impl<'s> Fs<'s> {
     }
 
     /// Makes clone `new` of this filesystem's snapshot `snapshot` (D509,
-    /// D528), its table's ranges in `index_pool`, to be copied with
+    /// D529), its table's ranges in `index_pool`, to be copied with
     /// [`Self::copy_clone`]. Asked again, the same clone. `ENOENT` for no
     /// such snapshot (or one being deleted), `EINVAL` past
     /// [`CHAIN_MAX`] clones deep.

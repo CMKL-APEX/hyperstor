@@ -4,7 +4,7 @@
 //! `pool` choosing where a volume goes, names unique in a project (copies
 //! and restores taking their own, claimed once however many ask, D424),
 //! filesystems made and deleted (D472, D474), cloned from their
-//! snapshots (D527), and `hsfs` as `hsctl dataset`.
+//! snapshots (D528), and `hsfs` as `hsctl dataset`.
 
 use hyperstor_test::*;
 use std::process::{Child, Command, Stdio};
@@ -530,7 +530,7 @@ impl Drop for Server {
     }
 }
 
-/// Clones (D509, D527): made from a snapshot by `hsctl dataset clone` as
+/// Clones (D509, D528): made from a snapshot by `hsctl dataset clone` as
 /// an operation, in a project of the origin's tenant and not another's;
 /// a clone of a clone; the snapshots they read through, and their
 /// origins, kept and the refusals naming them. Then, with a metadata

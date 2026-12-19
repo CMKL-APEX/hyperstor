@@ -1069,7 +1069,7 @@ pub enum FsOp {
     /// Its rollback running, if one is.
     Rolling(u128),
     /// Makes clone `new` of its snapshot `snapshot` and copies its
-    /// metadata (D509, D528): an operation's work, safe to repeat.
+    /// metadata (D509, D529): an operation's work, safe to repeat.
     Clone {
         origin: u128,
         snapshot: Vec<u8>,
@@ -1158,7 +1158,7 @@ async fn run_fs_op(
                     ));
                 }
                 fs.destroy().await.map_err(fault)?;
-                // Gone, a clone no longer keeps its snapshot (D527).
+                // Gone, a clone no longer keeps its snapshot (D528).
                 if let Some(c) = &clone_of
                     && let Some(origin) = Fs::open(&store, c.origin).await.map_err(fault)?
                 {
@@ -4949,7 +4949,7 @@ impl Meta {
                                     Some(("rollbacks", hyperstor_proto::FS_ROLLBACK_VERSION))
                                 }
                                 // Clones' reads are checked against their
-                                // own branch's floor (D528).
+                                // own branch's floor (D529).
                                 FsOp::Clone { .. } => {
                                     Some(("clones", hyperstor_proto::FS_CLONE_VERSION))
                                 }

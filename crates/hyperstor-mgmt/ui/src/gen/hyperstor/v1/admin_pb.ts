@@ -10124,7 +10124,7 @@ export const DatasetService: GenService<{
     output: typeof RollbackFilesystemResponseSchema;
   },
   /**
-   * Clones a filesystem from one of its snapshots (D509, D527): a new
+   * Clones a filesystem from one of its snapshots (D509, D528): a new
    * filesystem, in any project of the origin's tenant, whose files share
    * the snapshot's data. Its metadata is copied by an operation; it
    * mounts once that is done. Write.
