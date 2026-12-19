@@ -131,8 +131,15 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   there and checks them against the CRCs. Any other reader, and a
   client of an older version, gets the data: its node reads the content
   objects for it. `Refer { off, domain, content, offset, crcs }` (op
-  22) in an operation list converts blocks to a reference; only a
-  primary of version 21 is sent one.
+  22) in an operation list converts blocks to a reference, and
+  `AssertRevision(r)` (op 23) holds it to the revision a dedup pass
+  read; only a primary of version 21 is sent them. `DedupLookup { to,
+  domain, ids }` (kind 127), node to node: a pass asks the primary of
+  the PG holding content objects what it knows of each content id, with
+  a hash of where its unit is; answered `DedupLookupOk { answers }`
+  (kind 128), per id `new` (0), `seen` (1, a unit elsewhere was) or
+  `present` (2) (I609). The map's format 31 carries pools' dedup
+  setting, only while a pool has it on.
 - **Security** per D25.
 
 ### 13.2 Transports (D30)

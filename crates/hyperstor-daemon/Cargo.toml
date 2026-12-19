@@ -12,6 +12,8 @@ hyperstor-fabric = { path = "../hyperstor-fabric", default-features = false }
 # The host's network ports, for the fabric reconciler (D204).
 glidex-topology = { workspace = true }
 rand.workspace = true
+# Dedup's content ids: keyed BLAKE3 (D496).
+blake3 = "1"
 hyperstor-client = { path = "../hyperstor-client" }
 hyperstor-engine = { path = "../hyperstor-engine" }
 # Splits and merges of the key–value ranges it is primary of (25-kv-ranges.md §28.7).

@@ -2347,3 +2347,12 @@ options before code.
 | 462 | A rollback to a snapshot with newer ones: refused, naming them (recommended); delete them as part of it | Refused | D525 |
 | 463 | Reads of a mount that hasn't learned of the rollback: refused by storage nodes under the write floor, which needs protocol 22 everywhere (recommended); served stale until its next renewal | Fenced at nodes | D526 |
 | 464 | The call: waits until the rollback ends, done by the metadata servers (recommended); answers at once with an operation to watch | Waits | D525 |
+
+## Dedup: encrypted pools (2026-12-18)
+
+How erasure by key works in an encrypted pool with dedup on (#679),
+asked with options before code.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 465 | (2026-12-18) Encrypted pools with dedup on: content objects under the domain's key, so deleting a volume's key no longer erases the units it shares at once (they go with the sweep), a tenant's key still erases everything. As proposed, plus a purge reported erased only after the sweep and a per-volume `dedup=off` noted for DD3 (recommended); as proposed only; per-volume opt-out in the design now; leave open | As proposed, plus both | D527 |

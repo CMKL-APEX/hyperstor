@@ -2099,10 +2099,13 @@ impl Client {
             let at_most = |o: &hyperstor_proto::WireOp| {
                 matches!(o, hyperstor_proto::WireOp::AssertAttrAtMost { .. })
             };
-            let version = if ops
-                .iter()
-                .any(|o| matches!(o, hyperstor_proto::WireOp::Refer { .. }))
-            {
+            let version = if ops.iter().any(|o| {
+                matches!(
+                    o,
+                    hyperstor_proto::WireOp::Refer { .. }
+                        | hyperstor_proto::WireOp::AssertRevision(_)
+                )
+            }) {
                 hyperstor_proto::REFS_VERSION
             } else if ops.iter().any(at_most) {
                 hyperstor_proto::COLLECT_VERSION

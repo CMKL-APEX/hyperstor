@@ -639,6 +639,22 @@ pub enum Msg {
         crcs: Vec<u32>,
     },
     PushOk,
+    /// A PG's primary, in its dedup pass, to the primary of the PG that
+    /// holds `ids`' content objects (34-dedup.md §37.10.3): what it knows
+    /// of each content id of `domain`, with where its unit is (a hash of
+    /// the chunk version and the unit), answered by [`Msg::DedupLookupOk`].
+    /// Sent only to a node of [`REFS_VERSION`].
+    DedupLookup {
+        to: Target,
+        domain: u64,
+        ids: Vec<([u8; 32], u64)>,
+    },
+    /// Per id, in order: [`DEDUP_NEW`] (now recorded as a candidate, or
+    /// recorded at the same place before), [`DEDUP_SEEN`] (a unit
+    /// elsewhere was) or [`DEDUP_PRESENT`] (its content object exists).
+    DedupLookupOk {
+        answers: Vec<u8>,
+    },
     /// Primary to a member or backfill target: list what you hold of the
     /// PG, as digests of each object's content (09-replication.md §8.5).
     /// With `deep`, first read every block of the PG and check its CRC: a
@@ -1245,7 +1261,14 @@ mod kind {
     pub const FS_FLOOR: u16 = 120;
     pub const FS_FLOOR_OK: u16 = 121;
     pub const READ_REFS_OK: u16 = 126;
+    pub const DEDUP_LOOKUP: u16 = 127;
+    pub const DEDUP_LOOKUP_OK: u16 = 128;
 }
+
+/// [`Msg::DedupLookupOk`]'s answers.
+pub const DEDUP_NEW: u8 = 0;
+pub const DEDUP_SEEN: u8 = 1;
+pub const DEDUP_PRESENT: u8 = 2;
 
 /// Blocks of a read in a content object (dedup, 34-dedup.md §37.10.4):
 /// from block `at` of the read, the content object's blocks from
@@ -1474,6 +1497,8 @@ impl Msg {
             // The map service asks too: promotion (D359) and a PG's
             // objects (#535).
             Msg::Digests { .. } | Msg::Holds { .. } => Sender::NodeOrMeta,
+            Msg::DedupLookup { .. } => Sender::Node,
+            Msg::DedupLookupOk { .. } => Sender::Any,
         }
     }
 
@@ -1529,6 +1554,7 @@ impl Msg {
     pub fn target(&self) -> Option<&Target> {
         match self {
             Msg::Digests { to, .. }
+            | Msg::DedupLookup { to, .. }
             | Msg::Holds { to }
             | Msg::DropVersions { to, .. }
             | Msg::Exec { to, .. }
@@ -1589,6 +1615,8 @@ impl Msg {
             Msg::Push { .. } => PUSH,
             Msg::PushOk => PUSH_OK,
             Msg::Digests { .. } => DIGESTS,
+            Msg::DedupLookup { .. } => DEDUP_LOOKUP,
+            Msg::DedupLookupOk { .. } => DEDUP_LOOKUP_OK,
             Msg::DigestsOk => DIGESTS_OK,
             Msg::Heartbeat { .. } => HEARTBEAT,
             Msg::HeartbeatOk { .. } => HEARTBEAT_OK,
@@ -1728,6 +1756,7 @@ impl Msg {
                 | Msg::VersionsOk { .. }
                 | Msg::ReadAtOk { .. }
                 | Msg::ReadRefsOk { .. }
+                | Msg::DedupLookupOk { .. }
                 | Msg::WatchOk { .. }
                 | Msg::Error { .. }
         )
@@ -1795,6 +1824,15 @@ impl Msg {
             Msg::Digests { to, deep } => {
                 to.enc(e);
                 e.u8(u8::from(*deep));
+            }
+            Msg::DedupLookup { to, domain, ids } => {
+                to.enc(e);
+                e.u64(*domain).seq(ids, |e, (id, at)| {
+                    e.raw(id).u64(*at);
+                });
+            }
+            Msg::DedupLookupOk { answers } => {
+                e.bytes(answers);
             }
             Msg::Holds { to } => to.enc(e),
             Msg::Heartbeat { node } => {
@@ -2423,6 +2461,16 @@ impl Msg {
                 to: Target::dec(&mut d)?,
                 deep: d.u8()? != 0,
             },
+            DEDUP_LOOKUP => Msg::DedupLookup {
+                to: Target::dec(&mut d)?,
+                domain: d.u64()?,
+                ids: d.seq(40, |d| {
+                    Ok((d.raw(32)?.try_into().expect("32 bytes"), d.u64()?))
+                })?,
+            },
+            DEDUP_LOOKUP_OK => Msg::DedupLookupOk {
+                answers: d.bytes()?.to_vec(),
+            },
             DIGESTS_OK => Msg::DigestsOk,
             HOLDS => Msg::Holds {
                 to: Target::dec(&mut d)?,
@@ -3038,6 +3086,10 @@ pub enum WireOp {
         name: Vec<u8>,
         max: u64,
     },
+    /// The object's revision at its primary is this one: dedup's
+    /// conversion, on the revision its pass hashed (34-dedup.md §37.10.3).
+    /// Only a primary of [`REFS_VERSION`] decodes it.
+    AssertRevision(u64),
     /// Makes the blocks from `off` read from a content object instead of
     /// blocks of their own (dedup's conversion, 34-dedup.md §37.10.3):
     /// the unit's blocks from `offset`, one per CRC. Only a primary of
@@ -3070,6 +3122,7 @@ impl WireOp {
                 | WireOp::AssertKv { .. }
                 | WireOp::AssertKvEmpty { .. }
                 | WireOp::AssertReadsBefore { .. }
+                | WireOp::AssertRevision(_)
                 | WireOp::AssertAttrAtMost { .. }
         )
     }
@@ -3161,6 +3214,9 @@ pub fn encode_ops(ops: &[WireOp]) -> Vec<u8> {
             WireOp::AssertAttrAtMost { name, max } => {
                 e.u8(21).bytes(name).u64(*max);
             }
+            WireOp::AssertRevision(r) => {
+                e.u8(23).u64(*r);
+            }
             WireOp::Refer {
                 off,
                 domain,
@@ -3250,6 +3306,7 @@ pub fn decode_ops(b: &[u8]) -> Result<Vec<WireOp>, DecodeError> {
                 name: bytes(&mut d)?,
                 max: d.u64()?,
             },
+            23 => WireOp::AssertRevision(d.u64()?),
             22 => WireOp::Refer {
                 off: d.u64()?,
                 domain: d.u64()?,
@@ -4117,6 +4174,14 @@ mod tests {
                 crcs: vec![1, 2],
                 sources: vec![(0, 3), (u32::MAX, 0)],
             },
+            Msg::DedupLookup {
+                to,
+                domain: 3,
+                ids: vec![([1; 32], 7), ([2; 32], u64::MAX)],
+            },
+            Msg::DedupLookupOk {
+                answers: vec![DEDUP_NEW, DEDUP_SEEN, DEDUP_PRESENT],
+            },
             Msg::ReadRefsOk {
                 crcs: vec![1, 2, 3],
                 sources: vec![],
@@ -4276,6 +4341,7 @@ mod tests {
                 name: b"kv.collected".to_vec(),
                 max: 1 << 52,
             },
+            WireOp::AssertRevision(42),
             WireOp::Refer {
                 off: 65536,
                 domain: 7,

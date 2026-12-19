@@ -101,6 +101,13 @@ enum MetaCmd {
         bool,
         std::sync::mpsc::Sender<Result<(u64, bool), String>>,
     ),
+    /// Turns a pool's dedup on with a cold-after in seconds, or off
+    /// (34-dedup.md §37.10.7).
+    Dedup(
+        u32,
+        Option<u32>,
+        std::sync::mpsc::Sender<Result<(u64, bool), String>>,
+    ),
     /// Sets or removes a network (D284).
     Network(
         String,
@@ -515,6 +522,7 @@ impl Cluster {
             cache_grace: hyperstor_meta::CACHE_GRACE_SECS,
             scrub: Default::default(),
             capabilities: false,
+            dedup: None,
         });
         map.ensure_meta_pool();
         map.recompute();
@@ -635,6 +643,13 @@ impl Cluster {
                         MetaCmd::Capabilities(pool, on, tx) => {
                             let change = hyperstor_meta::PoolChange {
                                 capabilities: Some(on),
+                                ..Default::default()
+                            };
+                            let _ = tx.send(meta.set_pool(pool, change, false));
+                        }
+                        MetaCmd::Dedup(pool, on, tx) => {
+                            let change = hyperstor_meta::PoolChange {
+                                dedup: Some(on),
                                 ..Default::default()
                             };
                             let _ = tx.send(meta.set_pool(pool, change, false));
@@ -946,6 +961,14 @@ impl Cluster {
                 .is_ok()
         );
         rx.recv().unwrap().unwrap();
+    }
+
+    /// Sets a pool's dedup (34-dedup.md §37.10.7): what the map service
+    /// answers.
+    fn dedup(&self, pool: u32, on: Option<u32>) -> Result<(u64, bool), String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(self.meta_tx.send(MetaCmd::Dedup(pool, on, tx)).is_ok());
+        rx.recv().unwrap()
     }
 
     /// Sets network `name`, or removes it (D284).
@@ -19604,6 +19627,18 @@ async fn read_chunk_direct(
     len: u64,
     hello: Option<u16>,
 ) -> (hyperstor_proto::Msg, Vec<u8>) {
+    read_version_direct(cl, v, 0, len, hello).await
+}
+
+/// [`read_chunk_direct`] of version `epoch` of chunk 0 of lineage `v`'s
+/// branch 0.
+async fn read_version_direct(
+    cl: &Client,
+    v: u128,
+    epoch: u64,
+    len: u64,
+    hello: Option<u16>,
+) -> (hyperstor_proto::Msg, Vec<u8>) {
     use hyperstor_proto::{Code, Msg, Target, WireKey};
     let t = std::time::Instant::now();
     loop {
@@ -19637,7 +19672,7 @@ async fn read_chunk_direct(
             key: WireKey {
                 ns: hyperstor_client::NS_VOL,
                 name: chunk_name(v, 0),
-                version: 0,
+                version: epoch,
             },
             off: 0,
             len,
@@ -19917,5 +19952,132 @@ fn content_reads_any_copy_and_backfill_carries_references() {
         assert_eq!(refs.len(), 1, "device {id} refers to the content");
         assert_eq!((refs[0].0, refs[0].1.content), (0, content));
         assert!(buf[16 * B..] == data[16 * B..], "device {id}");
+    }
+}
+
+/// Dedup DD1 (34-dedup.md §37.10.3, §37.10.9): with dedup on in a pool of
+/// format-6 devices, which its nodes then make format 7, the passes find
+/// two volumes' cold units of the same bytes and make them references to
+/// one content object, which every copy holds; the volumes read back
+/// whole. A conversion on a revision a write has since passed is refused.
+#[test]
+fn passes_make_two_volumes_cold_copies_one_content_object() {
+    use hyperstor_proto::{Msg, WireOp};
+    TREE_FORMAT.with(|f| f.set(true));
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    // Not before devices report the index's final layout (format 6).
+    let t = std::time::Instant::now();
+    while let Err(e) = c.dedup(POOL, Some(0)) {
+        assert!(t.elapsed().as_secs() < 30, "dedup on: {e}");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    const B: usize = 4096;
+    let len = 64 * B as u64;
+    let (vols, data) = with_client(meta, 5, move |cl| async move {
+        let unit = pattern(55, 16 * B);
+        let mut vols = Vec::new();
+        let mut data = Vec::new();
+        for (i, name) in ["a", "b"].into_iter().enumerate() {
+            let v = cl
+                .create_volume(POOL, CHUNK as u64, None, name)
+                .await
+                .unwrap();
+            let a = cl.attach(v.id).await.unwrap();
+            // Unit 1 the same in both; the rest their own.
+            let mut d = pattern(60 + i as u64, len as usize);
+            d[16 * B..32 * B].copy_from_slice(&unit);
+            a.write(0, d.clone()).await.unwrap();
+            let h = a.volume();
+            a.detach().await.unwrap();
+            vols.push((h.lineage, h.head_epoch));
+            data.push(d);
+        }
+        // The passes run every second with a cold-after of 0: both units
+        // refer to the content within a few.
+        let t = std::time::Instant::now();
+        loop {
+            let mut refs = Vec::new();
+            for &(lineage, epoch) in &vols {
+                if let (Msg::ReadRefsOk { refs: r, .. }, _) =
+                    read_version_direct(&cl, lineage, epoch, len, Some(hyperstor_proto::VERSION))
+                        .await
+                {
+                    refs.push(r);
+                }
+            }
+            if refs.len() == 2 {
+                assert_eq!(refs[0].len(), 1, "{refs:?}");
+                assert_eq!(refs[0], refs[1], "one content object");
+                assert_eq!(refs[0][0].at, 16);
+                break;
+            }
+            assert!(t.elapsed().as_secs() < 60, "converted: {refs:?}");
+            hyperstor_reactor::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        for (i, &(lineage, _)) in vols.iter().enumerate() {
+            let v = cl.attach(lineage).await.unwrap();
+            assert!(v.read(0, len).await.unwrap() == data[i], "volume {i}");
+            v.detach().await.unwrap();
+        }
+        // A write since the revision a pass read aborts its conversion.
+        let (lineage, epoch) = vols[0];
+        let r = cl
+            .exec_chunk(
+                POOL,
+                lineage,
+                0,
+                0,
+                epoch,
+                &[
+                    WireOp::AssertRevision(1),
+                    WireOp::Refer {
+                        off: 0,
+                        domain: 0,
+                        content: [1; 32],
+                        offset: 0,
+                        crcs: vec![0; 16],
+                    },
+                ],
+            )
+            .await;
+        assert!(r.is_err(), "{r:?}");
+        (vols, data)
+    });
+    let settled = c.published();
+    let (_, devs) = c.stop();
+    // Every copy of both chunks refers to the content; every copy of the
+    // content object holds the unit, and there is one content object.
+    let shards: Vec<(u32, hyperstor_engine::Shard)> = devs
+        .into_iter()
+        .map(|(id, d)| {
+            (
+                id,
+                hyperstor_engine::open(&copy(&d)).unwrap().1.pop().unwrap(),
+            )
+        })
+        .collect();
+    let mut contents = std::collections::BTreeSet::new();
+    for (i, &(lineage, epoch)) in vols.iter().enumerate() {
+        let pg = pg_of(lineage, 0, settled.pools[&POOL].pg_count);
+        let key = ObjKey::new(POOL, pg, Namespace::Vol, chunk_name(lineage, 0), epoch);
+        for d in &settled.pg(POOL, pg).unwrap().acting {
+            let sh = &shards.iter().find(|(id, _)| id == d).unwrap().1;
+            assert!(sh.has_references(), "device {d} made format 7");
+            let (buf, refs) = sh.read_referenced(&key, 0, len).unwrap();
+            assert_eq!(refs.len(), 1, "volume {i} on device {d}");
+            contents.insert(refs[0].1.content);
+            assert!(buf[..16 * B] == data[i][..16 * B]);
+        }
+    }
+    assert_eq!(contents.len(), 1);
+    let content = *contents.first().unwrap();
+    let name = hyperstor_engine::cas_name(0, &content);
+    let pg = settled.pools[&POOL].pg_of_key(hyperstor_proto::NS_CAS, &name);
+    for d in &settled.pg(POOL, pg).unwrap().acting {
+        let sh = &shards.iter().find(|(id, _)| id == d).unwrap().1;
+        let key = ObjKey::new(POOL, pg, Namespace::Cas, name.clone(), 0);
+        let unit = sh.read(&key, 0, 16 * B as u64).unwrap();
+        assert!(unit[..] == data[0][16 * B..32 * B], "content on device {d}");
     }
 }

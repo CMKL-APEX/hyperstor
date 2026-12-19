@@ -324,7 +324,11 @@ marked with its decision; the rest is proposed here.
 - **Dedup domain** (D492): a tenant, or tenants joined by a realm or a
   grant. Each domain has a 256-bit **domain key**, made at random when
   the domain is, kept in `.meta` as volume keys are, and given only to
-  the primaries of pools with dedup on.
+  the primaries of pools with dedup on. Until encryption at rest is
+  built, `.meta`'s roles are its only guard; once D162 is built, domain
+  keys are wrapped by the cluster key-encryption key, as branch keys
+  are, so a lost drive holding `.meta` doesn't give away a key that
+  tests guessed units against content ids.
 - **Content id:** keyed BLAKE3 of the unit's 64 KiB under the domain
   key (D496). The same bytes in two domains have different ids, so they
   are never matched (D492), and nobody without the key can test whether
@@ -366,6 +370,18 @@ marked with its decision; the rest is proposed here.
   take the references gets an error, not the zeros where they are.
 
 #### 37.10.3 The pass
+
+Built in DD1 (I609) for volume chunks, behind the pool setting (map
+format 31, set by the map service; `hsctl` in DD3), with these
+differences for now: the cold-tracking table and the content PGs'
+candidates are in memory, not the PGs' key–value tables, so a restart
+starts them again; a candidate isn't sent `convert` when another unit
+stores its content, but converts at its own next pass; domains are
+tenants (D492's default; realms and grants not yet); passes read at 64
+MiB/s a device and run every quarter of `cold-after`, between 1 and 10
+seconds apart, so a pool's PGs are walked often (fine for tests and
+small pools; DD3 sets a pace per pool). S3 objects and `hsfs` files
+come next.
 
 Each PG's primary runs a **dedup pass** over its chunks on pools with
 dedup on, at a rate per device like deep scrub's (28-scrub.md), in its
@@ -517,7 +533,11 @@ those nothing refers to.
   before stay valid, since they name their domain.
 - **Encryption at rest** (D160, not built): a dedup pool encrypts
   content objects under the domain's key, not a branch's; per-branch
-  erase isn't available in it (§37.5).
+  erase isn't available in it (§37.5). Settled in D527: erasing one
+  volume there is a delete and then the sweep (§37.10.6), and a purge
+  says erased only once the sweep has freed it; erasing a tenant by
+  key still works. A per-volume `dedup=off` keeps a volume's own key
+  inside a dedup pool (DD3, if asked for).
 
 #### 37.10.8 What it costs and what it saves
 
@@ -535,7 +555,7 @@ those nothing refers to.
 | Stage | Built | Shown by |
 |---|---|---|
 | DD0 | Reference runs in the index (format 7, built: I604, I605); read replies carrying references, the client library reading content objects and caching references, the primary's path for older clients; an op that converts a unit (test-only caller) | Engine crash test with reference runs; reads through references across PGs, from a new client and an old one; a leased volume's write drops its cached references |
-| DD1 | Content objects, `lookup`/`store`/`convert`, the pass with cold detection, behind a pool setting | Cluster test: two volumes' cold copies become one content object; a write in between aborts a conversion |
+| DD1 | Content objects, `lookup`/`store`/`convert`, the pass with cold detection, behind a pool setting (built for volume chunks: I609) | Cluster test: two volumes' cold copies become one content object; a write in between aborts a conversion |
 | DD2 | The sweep, candidates' trim | Randomized test against a model: passes, writes, snapshots, deletes, splits, primary changes and sweeps; no reference ever dangles, unreferenced content goes within two sweeps |
 | DD3 | Accounting, `hsctl` and UI, metrics, docs, `undo` | End-to-end test; a measurement on the pilot against §37.7 |
 
