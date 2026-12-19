@@ -837,7 +837,7 @@ tests = [
 
 [[milestone.item]]
 what = "Dedup DD2: the sweep frees unreferenced content, per pool, two sweeps after the last reference goes; candidates trimmed"
-spec = ["34-dedup.md §37.10.6", "D494", "D504", "D536", "I613"]
+spec = ["34-dedup.md §37.10.6", "D494", "D504", "D536", "I614"]
 status = "done"
 tests = [
     "cluster::sweeps_free_unreferenced_content_and_never_referenced_content",
