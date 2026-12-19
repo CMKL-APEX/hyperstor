@@ -5196,6 +5196,22 @@ impl Shard {
             .is_some_and(|o| o.all_mapped(lb, 1))
     }
 
+    /// The content objects object `key`'s references name (dedup, format
+    /// 7), as (domain, content id), each once; none if it doesn't exist:
+    /// what dedup's sweep marks (34-dedup.md §37.10.6).
+    pub fn referenced(&self, key: &ObjKey) -> Option<Vec<(u64, [u8; 32])>> {
+        let o = self.index.objects.get(key)?;
+        let mut out: Vec<(u64, [u8; 32])> = o
+            .blocks
+            .references()
+            .into_iter()
+            .map(|(_, r)| (r.domain, r.content))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
+    }
+
     /// The blocks object `key` holds, as (first block, count) in order,
     /// contiguous ones merged; none if it doesn't exist. What isn't in
     /// them is a hole, which a layered read passes through (issue #158).

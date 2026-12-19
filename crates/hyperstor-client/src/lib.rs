@@ -1131,6 +1131,24 @@ impl Client {
         Err(last.expect("at least one try"))
     }
 
+    /// Dedup's sweeps of `pool` (34-dedup.md §37.10.6), from the map
+    /// service's leader, with the PGs this primary scanned and marked for
+    /// (PG, PG epoch, the pool's PG count, sweep): `(running, complete)`.
+    /// Asked once; a node retries at its next pass.
+    pub async fn dedup_sweep(
+        &self,
+        pool: u32,
+        pgs: Vec<(u32, u64, u32, u64)>,
+    ) -> Result<(u64, u64), ClientError> {
+        match self.call_meta(&Msg::DedupSweep { pool, pgs }).await? {
+            (Msg::DedupSweepOk { running, complete }, _) => Ok((running, complete)),
+            (Msg::Error { code, detail, .. }, _) => Err(ClientError::Server { code, detail }),
+            (m, _) => Err(ClientError::Rpc(RpcError::Protocol(format!(
+                "unexpected {m:?}"
+            )))),
+        }
+    }
+
     /// The safe point of key–value transactions and the collection point,
     /// from the map service's leader (32-kv-transactions.md §35.6; D512,
     /// D516), told what this node's last sweep did: the PGs it swept whole

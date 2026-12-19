@@ -836,9 +836,14 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "Dedup DD2: the sweep frees unreferenced content"
-spec = ["34-dedup.md §37.10.6", "D494"]
-status = "planned"
+what = "Dedup DD2: the sweep frees unreferenced content, per pool, two sweeps after the last reference goes; candidates trimmed"
+spec = ["34-dedup.md §37.10.6", "D494", "D504", "D533", "I612"]
+status = "done"
+tests = [
+    "cluster::sweeps_free_unreferenced_content_and_never_referenced_content",
+    "hyperstor_meta::sweeps::tests::a_sweep_starts_after_its_interval_and_completes_when_all_report",
+    "hyperstor_meta::sweeps::tests::a_sweep_completes_only_with_every_pg_at_its_epoch_and_count",
+]
 
 [[milestone.item]]
 what = "Dedup DD3: logical usage with savings apart, hsctl, metrics, undo"

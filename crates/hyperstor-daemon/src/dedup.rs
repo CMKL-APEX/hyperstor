@@ -11,13 +11,21 @@
 //! design keeps both in the PG's key–value table); and a candidate isn't
 //! told to convert when another unit stores its content: it converts at
 //! its own PG's next pass, when its lookup answers `present`.
+//!
+//! The sweep (34-dedup.md §37.10.6; D494, D504; DD2): each primary asks
+//! the map service's leader for its pools' sweeps, marks the content
+//! objects its PGs' reference runs name with the running one, and reports
+//! each PG; once a sweep is complete, content PGs' primaries free the
+//! content objects whose mark is two or more below it. As built in DD2,
+//! sweeps are per pool, for every domain in it, and the pass marks the
+//! content it converts to (rather than the content PG at its lookup).
 
 use crate::{ReadKind, ShardState, Spans};
 use hyperstor_engine::{EngineError, Namespace, ObjKey};
 use hyperstor_proto::{DEDUP_NEW, DEDUP_PRESENT, DEDUP_SEEN, Msg, Target, WireOp};
 use hyperstor_reactor::time::sleep;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -31,8 +39,24 @@ const RATE_MIB: u64 = 64;
 /// Ids per lookup.
 const BATCH: usize = 256;
 
-/// (pool, content object name) → where the unit was and when.
-type Candidates = HashMap<(u32, Vec<u8>), (u64, Instant)>;
+/// (pool, content object name) → where the unit was, when, and the
+/// pool's running sweep then.
+type Candidates = HashMap<(u32, Vec<u8>), (u64, Instant, u64)>;
+
+/// A content object's attribute: the sweep that last marked it, a
+/// big-endian u64; absent counts as 0 (34-dedup.md §37.10.6).
+pub(crate) const MARK: &[u8] = b"m";
+
+/// How marking a content object went.
+#[derive(Debug, PartialEq)]
+enum Marked {
+    /// It carries the sweep, or a later one.
+    Yes,
+    /// It doesn't exist.
+    Absent,
+    /// It couldn't be told now.
+    Unknown,
+}
 
 /// A node's dedup state.
 #[derive(Default)]
@@ -53,6 +77,18 @@ pub(crate) struct State {
     pub converted: Cell<u64>,
     pub stored: Cell<u64>,
     pub aborted: Cell<u64>,
+    /// Each pool's sweeps as last answered: (running, complete).
+    sweeps: RefCell<HashMap<u32, (u64, u64)>>,
+    /// PGs this node scanned and reported, as reported: (pool, PG) →
+    /// (PG epoch, PG count, sweep).
+    reported: RefCell<hyperstor_meta::sweeps::Reports>,
+    /// The last sweep complete each PG's content was freed after.
+    freed: RefCell<HashMap<(u32, u32), u64>>,
+    /// Content objects marked, freed, and found missing for a reference
+    /// (which must never happen), by this node's sweeps.
+    pub marked: Cell<u64>,
+    pub freed_objects: Cell<u64>,
+    pub dangling: Cell<u64>,
 }
 
 /// The `.meta` object that holds domain `domain`'s key (§37.10.1): read
@@ -120,6 +156,7 @@ impl ShardState {
             let mut wait = Duration::from_secs(10);
             for &(pool, cold) in &pools {
                 self.allow_references().await;
+                self.dedup_sweep(pool).await;
                 self.dedup_pool(pool, Duration::from_secs(cold.into()))
                     .await;
                 wait = wait.min(Duration::from_secs((cold / 4).into()));
@@ -259,21 +296,55 @@ impl ShardState {
             .map(|(id, u)| (*id, unit_at(key, *u)))
             .collect();
         let answers = self.dedup_lookup(key.pool, domain, &asked).await;
+        if !answers
+            .iter()
+            .any(|a| matches!(a, Some(DEDUP_PRESENT | DEDUP_SEEN)))
+        {
+            return;
+        }
+        // The content each reference names is marked with the running
+        // sweep, as the leader has it now, before the reference is made:
+        // so no sweep complete since can have missed it (§37.10.6). This
+        // node's own PGs report a sweep only after this list is done.
+        let Ok((sweep, _)) = self.client.dedup_sweep(key.pool, Vec::new()).await else {
+            return;
+        };
         let mut ops = vec![WireOp::AssertRevision(rev)];
         for ((u, id), a) in units.iter().zip(&ids).zip(answers) {
             let data = &buf[u * UNIT..(u + 1) * UNIT];
+            let name = hyperstor_engine::cas_name(domain, id);
             match a {
-                Some(DEDUP_PRESENT) => {}
-                Some(DEDUP_SEEN) => {
-                    let name = hyperstor_engine::cas_name(domain, id);
-                    let stored = self
-                        .client
-                        .write_object(key.pool, hyperstor_proto::NS_CAS, &name, 0, data, None)
-                        .await;
-                    if stored.is_err() {
+                Some(DEDUP_PRESENT) => {
+                    if self.mark(key.pool, &name, sweep).await != Marked::Yes {
                         continue;
                     }
-                    self.dedup.stored.set(self.dedup.stored.get() + 1);
+                }
+                Some(DEDUP_SEEN) => {
+                    let stored = self
+                        .client
+                        .exec(
+                            key.pool,
+                            hyperstor_proto::NS_CAS,
+                            &name,
+                            &[
+                                WireOp::AssertAttrAtMost {
+                                    name: MARK.to_vec(),
+                                    max: sweep,
+                                },
+                                WireOp::Write {
+                                    off: 0,
+                                    data: data.to_vec(),
+                                },
+                                WireOp::SetAttr(MARK.to_vec(), sweep.to_be_bytes().to_vec()),
+                            ],
+                        )
+                        .await;
+                    match stored {
+                        Ok(()) => self.dedup.stored.set(self.dedup.stored.get() + 1),
+                        // Stored before, and marked by a later sweep.
+                        Err(_) if self.mark(key.pool, &name, sweep).await == Marked::Yes => {}
+                        Err(_) => continue,
+                    }
                 }
                 _ => continue,
             }
@@ -368,6 +439,7 @@ impl ShardState {
             return m;
         }
         let pg_count = self.map().pools.get(&to.pool).map(|p| p.pg_count);
+        let sweep = self.dedup.sweeps.borrow().get(&to.pool).map_or(0, |s| s.0);
         let sh = self.shard.borrow();
         let mut cands = self.dedup.candidates.borrow_mut();
         let now = Instant::now();
@@ -389,21 +461,213 @@ impl ShardState {
                     return DEDUP_PRESENT;
                 }
                 match cands.get(&(to.pool, name.clone())) {
-                    Some((was, _)) if was != at => DEDUP_SEEN,
+                    Some((was, _, _)) if was != at => DEDUP_SEEN,
                     _ => {
-                        cands.insert((to.pool, name), (*at, now));
+                        cands.insert((to.pool, name), (*at, now, sweep));
                         DEDUP_NEW
                     }
                 }
             })
             .collect();
         if cands.len() > MAX_CANDIDATES {
-            let mut ages: Vec<Instant> = cands.values().map(|(_, t)| *t).collect();
+            let mut ages: Vec<Instant> = cands.values().map(|(_, t, _)| *t).collect();
             ages.sort_unstable();
             let cut = ages[ages.len() / 2];
-            cands.retain(|_, (_, t)| *t > cut);
+            cands.retain(|_, (_, t, _)| *t > cut);
         }
         Msg::DedupLookupOk { answers }
+    }
+
+    /// This node's part in `pool`'s dedup sweeps (§37.10.6): asks the
+    /// leader for them; while one runs, scans each PG it is primary of and
+    /// hasn't reported for it, marks the content the PG's references name,
+    /// and reports the PG; once one is complete, frees what its content
+    /// PGs hold that two sweeps in a row left unmarked.
+    async fn dedup_sweep(&self, pool: u32) {
+        let Ok(mut s) = self.client.dedup_sweep(pool, Vec::new()).await else {
+            return;
+        };
+        self.dedup.sweeps.borrow_mut().insert(pool, s);
+        let (running, complete) = s;
+        if running > complete {
+            let mut done = Vec::new();
+            for (pg, epoch, count) in self.primary_pgs(pool) {
+                let k = (pool, pg);
+                if self.dedup.reported.borrow().get(&k) == Some(&(epoch, count, running)) {
+                    continue;
+                }
+                if self.sweep_pg(pool, pg, epoch, running).await {
+                    done.push((pg, epoch, count, running));
+                }
+            }
+            if !done.is_empty() {
+                let Ok(now) = self.client.dedup_sweep(pool, done.clone()).await else {
+                    return;
+                };
+                s = now;
+                self.dedup.sweeps.borrow_mut().insert(pool, s);
+                let mut r = self.dedup.reported.borrow_mut();
+                for (pg, epoch, count, sweep) in done {
+                    r.insert((pool, pg), (epoch, count, sweep));
+                }
+            }
+        }
+        let complete = s.1;
+        let Some(max) = hyperstor_meta::sweeps::free_at_most(complete) else {
+            return;
+        };
+        for (pg, _, _) in self.primary_pgs(pool) {
+            if self.dedup.freed.borrow().get(&(pool, pg)) >= Some(&complete) {
+                continue;
+            }
+            if self.free_pg(pool, pg, max).await {
+                self.dedup.freed.borrow_mut().insert((pool, pg), complete);
+            }
+        }
+        // Candidates no lookup refreshed in the last two sweeps (§37.10.3).
+        self.dedup
+            .candidates
+            .borrow_mut()
+            .retain(|(p, _), (_, _, sweep)| *p != pool || *sweep + 1 >= complete);
+    }
+
+    /// The PGs of `pool` this device is primary of, with each one's epoch
+    /// and the pool's PG count; none while the pool splits, whose objects
+    /// move between PGs (D187).
+    fn primary_pgs(&self, pool: u32) -> Vec<(u32, u64, u32)> {
+        let map = self.map();
+        let Some(p) = map.pools.get(&pool) else {
+            return Vec::new();
+        };
+        if p.split.is_some() {
+            return Vec::new();
+        }
+        map.pgs
+            .iter()
+            .filter(|((p, _), info)| *p == pool && info.primary() == Some(self.me))
+            .map(|((_, pg), info)| (*pg, info.epoch, p.pg_count))
+            .collect()
+    }
+
+    /// Whether this device is still `pool`'s PG `pg`'s primary at `epoch`.
+    fn still_primary(&self, pool: u32, pg: u32, epoch: u64) -> bool {
+        self.primary_pgs(pool)
+            .iter()
+            .any(|(g, e, _)| *g == pg && *e == epoch)
+    }
+
+    /// Marks with `sweep` every content object PG `pg`'s reference runs
+    /// name, as this device's copy holds them, whole at one moment (an
+    /// `Absorb` moving references between versions can't pass the scan).
+    /// The PG is peered first, so its members hold what this copy does.
+    /// Whether the PG was scanned whole at `epoch`, as its primary.
+    async fn sweep_pg(&self, pool: u32, pg: u32, epoch: u64, sweep: u64) -> bool {
+        let Some(info) = self.map().pg(pool, pg).cloned() else {
+            return false;
+        };
+        if info.epoch != epoch || !self.peer_pg(pool, pg, &info).await {
+            return false;
+        }
+        let ids: BTreeSet<(u64, [u8; 32])> = self
+            .off_reactor(crate::IndexPath::Background, |sh| {
+                let mut ids = BTreeSet::new();
+                for k in sh.list_pg(pool, pg) {
+                    if k.ns != Namespace::Cas
+                        && let Some(r) = sh.referenced(&k)
+                    {
+                        ids.extend(r);
+                    }
+                }
+                ids
+            })
+            .await;
+        for (domain, id) in ids {
+            let name = hyperstor_engine::cas_name(domain, &id);
+            match self.mark(pool, &name, sweep).await {
+                Marked::Yes => {}
+                Marked::Absent => {
+                    self.dedup.dangling.set(self.dedup.dangling.get() + 1);
+                    eprintln!(
+                        "hyperstord: device {}: PG {pool}.{pg} refers to content object {} that doesn't exist",
+                        self.me,
+                        hex(&name)
+                    );
+                }
+                // Not reported: scanned again at the next pass.
+                Marked::Unknown => return false,
+            }
+        }
+        self.still_primary(pool, pg, epoch)
+    }
+
+    /// Marks content object `name` of `pool` with `sweep`, unless a later
+    /// sweep marked it: a mark only rises.
+    async fn mark(&self, pool: u32, name: &[u8], sweep: u64) -> Marked {
+        let ns = hyperstor_proto::NS_CAS;
+        let ops = [
+            WireOp::AssertExists,
+            WireOp::AssertAttrAtMost {
+                name: MARK.to_vec(),
+                max: sweep,
+            },
+            WireOp::SetAttr(MARK.to_vec(), sweep.to_be_bytes().to_vec()),
+        ];
+        if self.client.exec(pool, ns, name, &ops).await.is_ok() {
+            self.dedup.marked.set(self.dedup.marked.get() + 1);
+            return Marked::Yes;
+        }
+        match self.client.lookup(pool, ns, name, b"", None, 0).await {
+            Ok(None) => Marked::Absent,
+            Ok(Some(l)) if mark_of(&l.attrs) > sweep => Marked::Yes,
+            _ => Marked::Unknown,
+        }
+    }
+
+    /// Frees the content objects of PG `pg` whose mark is at most `max`:
+    /// each deleted only if its mark still is, so a mark made meanwhile
+    /// keeps it. Whether every one was dealt with.
+    async fn free_pg(&self, pool: u32, pg: u32, max: u64) -> bool {
+        let gone: Vec<Vec<u8>> = self
+            .off_reactor(crate::IndexPath::Background, |sh| {
+                sh.list_pg(pool, pg)
+                    .into_iter()
+                    .filter(|k| k.ns == Namespace::Cas)
+                    .filter(|k| {
+                        let m = sh
+                            .attrs(k)
+                            .and_then(|a| a.get(MARK))
+                            .map_or(0, |v| be_u64(v));
+                        m <= max
+                    })
+                    .map(|k| k.name)
+                    .collect()
+            })
+            .await;
+        let mut all = true;
+        for name in gone {
+            let ops = [
+                WireOp::AssertExists,
+                WireOp::AssertAttrAtMost {
+                    name: MARK.to_vec(),
+                    max,
+                },
+                WireOp::Delete,
+            ];
+            match self
+                .client
+                .exec(pool, hyperstor_proto::NS_CAS, &name, &ops)
+                .await
+            {
+                Ok(()) => self
+                    .dedup
+                    .freed_objects
+                    .set(self.dedup.freed_objects.get() + 1),
+                // Marked since, or gone: either way not to free.
+                Err(hyperstor_client::ClientError::Server { .. }) => {}
+                Err(_) => all = false,
+            }
+        }
+        all
     }
 
     /// The domain of a volume chunk's branch: its volume's tenant (D492);
@@ -470,6 +734,28 @@ impl ShardState {
         self.dedup.keys.borrow_mut().insert(domain, key);
         Some(key)
     }
+}
+
+/// A big-endian u64 from up to its last 8 bytes, as
+/// [`WireOp::AssertAttrAtMost`] reads one.
+fn be_u64(v: &[u8]) -> u64 {
+    let mut b = [0u8; 8];
+    let n = v.len().min(8);
+    b[8 - n..].copy_from_slice(&v[v.len() - n..]);
+    u64::from_be_bytes(b)
+}
+
+/// A content object's mark among its attributes: 0 if it has none.
+fn mark_of(attrs: &[(Vec<u8>, Vec<u8>)]) -> u64 {
+    attrs
+        .iter()
+        .find(|(k, _)| k == MARK)
+        .map_or(0, |(_, v)| be_u64(v))
+}
+
+/// Bytes as hex, for logs.
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 #[cfg(test)]

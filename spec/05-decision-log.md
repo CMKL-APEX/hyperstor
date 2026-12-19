@@ -2378,3 +2378,12 @@ What makes a clone stand alone (#667), asked with options before code.
 | 471 | Its name: `flatten` (recommended); `promote` | `flatten` | D532 |
 | 472 | While mounted: live (recommended); unmounted only | Live | D532 |
 | 473 | Where: its own pull request after the clones' (recommended); in the clones' | Its own | D532 |
+
+## Dedup DD2: what a sweep covers (2026-12-20)
+
+D494 said a sweep per dedup domain; building it, the owner was asked
+with options before code.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 474 | A sweep per pool, marking every domain's content in one scan of each PG (recommended); a sweep per domain, as D494 said, each scanning every PG | Per pool | D533 |
