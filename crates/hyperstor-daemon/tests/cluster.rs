@@ -10095,6 +10095,67 @@ fn writes_of_zeros_drop_blocks() {
     c.stop();
 }
 
+/// Writes of zeros that reach a primary while a commit is in flight are
+/// written as data, not dropped: the chunk isn't looked at then (I610).
+/// Before, the primary panicked ("shard used while a commit is in
+/// flight") and its node crash-looped on the pilot.
+#[test]
+fn writes_of_zeros_during_a_commit_are_written() {
+    use std::time::Duration;
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    let delays = c.commit_delays.clone();
+    with_client(meta, 5, move |cl| async move {
+        const BLOCKS: u64 = 64;
+        const ROUNDS: u64 = 16;
+        // Round r of block b: zeros by turns, else a byte of its own.
+        let fill = |b: u64, r: u64| {
+            if (b + r).is_multiple_of(2) {
+                0
+            } else {
+                (b % 200) as u8 + 2
+            }
+        };
+        let v = cl
+            .create_volume(POOL, CHUNK as u64, None, "v")
+            .await
+            .unwrap();
+        let a = cl.attach(v.id).await.unwrap();
+        a.write(0, vec![1; (BLOCKS * 4096) as usize]).await.unwrap();
+        // Commits held, so writes arrive while one is in flight.
+        for n in 0..4 {
+            delays.set(n * 1000, Duration::from_millis(30));
+        }
+        // Every block written by its own task, data and zeros by turns,
+        // all at once, so most writes arrive while another commits.
+        let writers: Vec<_> = (0..BLOCKS)
+            .map(|b| {
+                let a = a.clone();
+                hyperstor_reactor::spawn(async move {
+                    for r in 0..ROUNDS {
+                        let fill = fill(b, r);
+                        a.write(b * 4096, vec![fill; 4096]).await.unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.await;
+        }
+        let got = a.read(0, BLOCKS * 4096).await.unwrap();
+        for b in 0..BLOCKS {
+            let want = fill(b, ROUNDS - 1);
+            let block = &got[(b * 4096) as usize..((b + 1) * 4096) as usize];
+            assert!(block.iter().all(|x| *x == want), "block {b}");
+        }
+        a.detach().await.unwrap();
+    });
+    for n in 0..4 {
+        c.commit_delays.set(n * 1000, Duration::ZERO);
+    }
+    c.stop();
+}
+
 /// Storage nodes from before D357 (protocol 5) are never sent a range to
 /// zero: a write-zeroes writes zeros, as before, and a discard does
 /// nothing, which it may. The zeros written read as zeros; a primary of

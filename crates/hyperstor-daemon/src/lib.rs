@@ -4071,12 +4071,16 @@ impl ShardState {
         // no wait from here to the queueing. An earlier write to the same
         // blocks was answered once committed, so it is seen; the chunk's
         // other versions and branches change only by lists queued in
-        // order before this one, or after.
+        // order before this one, or after. Nothing here waited for the
+        // shard to be idle: while a commit is in flight the chunk isn't
+        // looked at, and the zeros are written as data, as before D491
+        // (I610: `borrow` panicked, crash-looping the pilot's nodes).
         let decided = if is_file {
             None
         } else {
             zero_blocks(&data, &crcs).and_then(|z| {
-                zero_write_effects(&self.shard.borrow(), &okey, off, &data, &crcs, &z)
+                let sh = self.shard.peek()?;
+                zero_write_effects(&sh, &okey, off, &data, &crcs, &z)
             })
         };
         if let Some((_, dropped)) = &decided {

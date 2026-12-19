@@ -804,10 +804,11 @@ tests = [
 
 [[milestone.item]]
 what = "Blocks of zeros in volume writes dropped at the chunk's primary where nothing else holds them"
-spec = ["34-dedup.md §37.4", "08-engine.md §7.4", "D491", "I581"]
+spec = ["34-dedup.md §37.4", "08-engine.md §7.4", "D491", "I581", "I610"]
 status = "done"
 tests = [
     "cluster::writes_of_zeros_drop_blocks",
+    "cluster::writes_of_zeros_during_a_commit_are_written",
     "hyperstor_daemon::tests::zero_blocks_are_found_by_crc_then_bytes",
 ]
 
