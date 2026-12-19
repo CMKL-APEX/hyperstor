@@ -1148,6 +1148,12 @@ service DatasetService {
   // stay, and pause until it ends; answers then. Refused for a snapshot
   // that isn't the newest, naming the newer ones. Write.
   rpc RollbackFilesystem(RollbackFilesystemRequest) returns (RollbackFilesystemResponse);
+
+  // Clones a filesystem from one of its snapshots (D509, D527): a new
+  // filesystem, in any project of the origin's tenant, whose files share
+  // the snapshot's data. Its metadata is copied by an operation; it
+  // mounts once that is done. Write.
+  rpc CloneFilesystem(CloneFilesystemRequest) returns (CloneFilesystemResponse);
 }
 
 message Dataset {
@@ -1731,4 +1737,21 @@ message RollbackFilesystemRequest {
 message RollbackFilesystemResponse {
   // The snapshot the filesystem was rolled back to.
   FilesystemSnapshot snapshot = 1;
+}
+
+message CloneFilesystemRequest {
+  // The origin, as CreateFilesystemSnapshotRequest's.
+  string dataset = 1;
+  // Its snapshot to clone.
+  string snapshot = 2;
+  // The clone's `tenant/project/name`: the origin's tenant, any of its
+  // projects (`-` for the default one).
+  string name = 3;
+}
+
+message CloneFilesystemResponse {
+  // The clone, as it will be listed.
+  Dataset filesystem = 1;
+  // The copy of its metadata, which runs in the background.
+  Operation operation = 2;
 }

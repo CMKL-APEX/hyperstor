@@ -279,6 +279,73 @@ impl Api {
         }))
     }
 
+    /// Where a new filesystem named `dataset` (`tenant/project/name`)
+    /// goes, as (tenant, project, name): a tenant's project, or its
+    /// default one (`-`), within `scope` and owned as `who` may.
+    async fn new_fs_place(
+        &self,
+        tenancy: &Tenancy,
+        scope: &Scope,
+        dataset: &str,
+        who: &str,
+        op: &str,
+        target: &str,
+    ) -> Result<(u32, u32, String), ConnectError> {
+        let mut parts = dataset.splitn(3, '/');
+        let (Some(tname), Some(pname), Some(name)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(invalid(format!(
+                "{dataset:?}: a filesystem is named tenant/project/name"
+            )));
+        };
+        if name.is_empty() || name.contains('@') {
+            return Err(invalid(format!(
+                "{name:?}: a filesystem's name is not empty and has no @"
+            )));
+        }
+        let entries = self.datasets(tenancy).await?;
+        // A filesystem belongs to one tenant (20-tenants.md §24.3); its
+        // project names it, or it is in the tenant's default project.
+        let place = match pname {
+            "-" => datasets::resolve(tenancy, &entries, tname).map(|p| match p {
+                Path::Tenant(t) => Some((t, 0)),
+                _ => None,
+            }),
+            _ => {
+                datasets::resolve(tenancy, &entries, &format!("{tname}/{pname}")).map(|p| match p {
+                    Path::Project(p) => Some((tenancy.tenant_of(0, p), p)),
+                    _ => None,
+                })
+            }
+        };
+        match place {
+            Ok(Some((t, p))) if t != 0 && scope.container(t, p) => {
+                let (t, p) = super::project_owner(tenancy, t, p, who, op, target)?;
+                Ok((t, p, name.to_string()))
+            }
+            _ => Err(not_found(&format!("tenant or project of {dataset}"))),
+        }
+    }
+
+    /// The names of filesystem `id`'s clones, of its snapshot `snapshot`
+    /// or any (D527); their ids where they can't be read.
+    async fn clone_names(&self, id: u128, snapshot: Option<&[u8]>) -> Vec<String> {
+        let Ok(FsDone::Clones(clones)) = self.fs_op(FsOp::Clones(id)).await else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for c in clones {
+            if snapshot.is_some_and(|s| s != c.snapshot) {
+                continue;
+            }
+            out.push(match self.fs_op(FsOp::Get(c.id)).await {
+                Ok(FsDone::Got(Some(info))) => info.name,
+                _ => format!("{:032x}", c.id),
+            });
+        }
+        out
+    }
+
     async fn fs_op(&self, op: FsOp) -> Result<FsDone, ConnectError> {
         volume_result(self.fs_op_raw(op).await?)
     }
@@ -911,44 +978,16 @@ impl DatasetService for Api {
         if req.mode > 0o7777 {
             return refuse(invalid(format!("mode {:o}: at most 07777", req.mode)));
         }
-        let mut parts = req.dataset.splitn(3, '/');
-        let (Some(tname), Some(pname), Some(name)) = (parts.next(), parts.next(), parts.next())
-        else {
-            return refuse(invalid(format!(
-                "{:?}: a filesystem is named tenant/project/name",
-                req.dataset
-            )));
-        };
-        if name.is_empty() || name.contains('@') {
-            return refuse(invalid(format!(
-                "{name:?}: a filesystem's name is not empty and has no @"
-            )));
-        }
         let scope = self.scope(reach).await?;
         let tenancy = self.tenancy().await?;
-        let entries = self.datasets(&tenancy).await?;
-        // A filesystem belongs to one tenant (20-tenants.md §24.3); its
-        // project names it, or it is in the tenant's default project.
-        let place = match pname {
-            "-" => datasets::resolve(&tenancy, &entries, tname).map(|p| match p {
-                Path::Tenant(t) => Some((t, 0)),
-                _ => None,
-            }),
-            _ => datasets::resolve(&tenancy, &entries, &format!("{tname}/{pname}")).map(
-                |p| match p {
-                    Path::Project(p) => Some((tenancy.tenant_of(0, p), p)),
-                    _ => None,
-                },
-            ),
+        let (tenant, project, name) = match self
+            .new_fs_place(&tenancy, &scope, req.dataset, &who, OP, &target)
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => return refuse(e),
         };
-        let (tenant, project) = match place {
-            Ok(Some((t, p))) if t != 0 && scope.container(t, p) => {
-                super::project_owner(&tenancy, t, p, &who, OP, &target)?
-            }
-            _ => {
-                return refuse(not_found(&format!("tenant or project of {}", req.dataset)));
-            }
-        };
+        let name = name.as_str();
         let (map, ..) = self.published().await?;
         let pool = match req.pool {
             "" => match self.default_pool(tenant, project).await? {
@@ -1060,6 +1099,7 @@ impl DatasetService for Api {
                 chunk,
                 stripe,
             },
+            clone: None,
         };
         // Unique in its project: claimed for its id before it is made,
         // freed if it isn't (D424, D474).
@@ -1152,6 +1192,17 @@ impl DatasetService for Api {
             },
         );
         if let Some(Err((crate::VolumeFault::InUse, _))) = r {
+            let clones = self.clone_names(id, None).await;
+            if !clones.is_empty() {
+                return Err(with_reason(
+                    ConnectError::failed_precondition(format!(
+                        "filesystem {} has clones: delete them first ({})",
+                        req.dataset,
+                        clones.join(", ")
+                    )),
+                    "has_clones",
+                ));
+            }
             return Err(with_reason(
                 ConnectError::failed_precondition(format!(
                     "filesystem {} isn't empty, or has snapshots",
@@ -1270,6 +1321,20 @@ impl DatasetService for Api {
         if let Some(Err((crate::VolumeFault::NotFound, _))) = r {
             return Err(not_found(&format!("snapshot {}@{}", req.dataset, req.name)));
         }
+        if let Some(Err((crate::VolumeFault::InUse, _))) = r {
+            let clones = self.clone_names(id, Some(req.name.as_bytes())).await;
+            if !clones.is_empty() {
+                return Err(with_reason(
+                    ConnectError::failed_precondition(format!(
+                        "clones read through snapshot {}@{}: delete them first ({})",
+                        req.dataset,
+                        req.name,
+                        clones.join(", ")
+                    )),
+                    "has_clones",
+                ));
+            }
+        }
         let FsDone::SnapshotDeleted(s) = volume_result(r)? else {
             return Err(ConnectError::internal(
                 "a snapshot deletion answered otherwise",
@@ -1277,6 +1342,126 @@ impl DatasetService for Api {
         };
         Ok(pb::DeleteFilesystemSnapshotResponse {
             snapshot: buffa::MessageField::some(fs_snapshot(&s)),
+            ..Default::default()
+        }
+        .into())
+    }
+
+    async fn clone_filesystem(
+        &self,
+        ctx: RequestContext,
+        req: ServiceRequest<'_, pb::CloneFilesystemRequest>,
+    ) -> ServiceResult<pb::CloneFilesystemResponse> {
+        const OP: &str = "CloneFilesystem";
+        let target = format!(
+            "filesystem {}@{} to {}",
+            req.dataset, req.snapshot, req.name
+        );
+        let (who, reach) = self.authorize_in(&ctx, OP, &target, true)?;
+        let refuse = |e: ConnectError| {
+            super::refused(&who, OP, &target, &e);
+            Err(e)
+        };
+        let Some(origin) = self.filesystem_in(reach.clone(), req.dataset).await? else {
+            return refuse(not_found(&format!("filesystem {}", req.dataset)));
+        };
+        let FsDone::Got(Some(info)) = self.fs_op(FsOp::Get(origin)).await? else {
+            return refuse(not_found(&format!("filesystem {}", req.dataset)));
+        };
+        let FsDone::Snapshots(snaps) = self.fs_op(FsOp::Snapshots(origin)).await? else {
+            return Err(ConnectError::internal("a snapshot list answered otherwise"));
+        };
+        if !snaps.iter().any(|s| s.name == req.snapshot.as_bytes()) {
+            return refuse(not_found(&format!(
+                "snapshot {}@{}",
+                req.dataset, req.snapshot
+            )));
+        }
+        if info.chain().len() >= hyperstor_fsmeta::info::CHAIN_MAX {
+            return refuse(invalid(format!(
+                "{} is a clone {} deep: clones go at most {} deep",
+                req.dataset,
+                info.chain().len(),
+                hyperstor_fsmeta::info::CHAIN_MAX
+            )));
+        }
+        let scope = self.scope(reach).await?;
+        let tenancy = self.tenancy().await?;
+        let (tenant, project, name) = match self
+            .new_fs_place(&tenancy, &scope, req.name, &who, OP, &target)
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => return refuse(e),
+        };
+        // Its files' data is the origin's tenant's (D527).
+        if tenancy.tenant_of(tenant, project) != tenancy.tenant_of(info.tenant, info.project) {
+            return refuse(with_reason(
+                ConnectError::failed_precondition(format!(
+                    "{}: a clone stays in its origin's tenant",
+                    req.name
+                )),
+                "other_tenant",
+            ));
+        }
+        let index_pool = match self.inherited(tenant, project, "index_pool").await? {
+            Some(v) => v.parse().unwrap_or(info.layout.pool),
+            None => info.layout.pool,
+        };
+        let id = u128::from_be_bytes(super::admin::random_bytes(16).try_into().unwrap());
+        let owner = Owner::Filesystem(id);
+        self.claim_name(tenant, project, &name, owner, &who, OP, &target)
+            .await?;
+        let named_in = tenancy.project_of(tenancy.tenant_of(tenant, project), project);
+        let op = self
+            .start_op(
+                &who,
+                OP,
+                crate::operations::Work::CloneFilesystem {
+                    origin,
+                    snapshot: req.snapshot.to_string(),
+                    clone: id,
+                    name: name.clone(),
+                    tenant,
+                    project,
+                    index_pool,
+                    created_ms: hyperstor_s3::now_ms(),
+                    named_in,
+                },
+                target.clone(),
+                format!("copying the metadata of {}@{}", req.dataset, req.snapshot),
+                Some(tenancy.tenant_of(tenant, project)),
+            )
+            .await;
+        let op = match op {
+            Ok(op) => op,
+            Err(e) => {
+                self.release_name(tenant, project, &name, owner).await;
+                return Err(e);
+            }
+        };
+        let entry = Entry {
+            id: Id::Filesystem(id),
+            tenant,
+            project,
+            name: name.clone(),
+            pool: info.layout.pool,
+        };
+        let (map, ..) = self.published().await?;
+        let names = self.realm_names(&scope).await;
+        Ok(pb::CloneFilesystemResponse {
+            filesystem: buffa::MessageField::some(pb::Dataset {
+                name: datasets::full_name(&tenancy, &entry, false),
+                kind: Kind::Filesystem.name().into(),
+                id: format!("{id:032x}"),
+                tenant,
+                project,
+                realm: names.realm_name(tenant),
+                pool: info.layout.pool,
+                pool_name: pool_name(&map, &info.layout.pool.to_string()),
+                ..Default::default()
+            }),
+            operation: buffa::MessageField::some(op),
             ..Default::default()
         }
         .into())

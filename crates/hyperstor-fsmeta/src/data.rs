@@ -26,8 +26,13 @@ pub struct FileData {
     pub pool: u32,
     pub lineage: u128,
     pub inode: u64,
-    /// Its branch: 0 until clones (H3).
+    /// Its filesystem's branch of the lineage: 0 but for clones (D528).
     pub branch: u32,
+    /// The branches it reads through after its own, parent first: each
+    /// (branch, newest epoch read), the first `chain_len` (D528). Kept
+    /// in place, so the handle stays `Copy`.
+    chain: [(u32, u64); crate::info::CHAIN_MAX],
+    chain_len: u8,
     /// The data version its writes are made under (D483): the inode's,
     /// as the writer opened it. A primary refuses a write once a
     /// truncate's fence is newer.
@@ -77,6 +82,8 @@ impl FileData {
             lineage,
             inode,
             branch: 0,
+            chain: [(0, 0); crate::info::CHAIN_MAX],
+            chain_len: 0,
             version: 0,
             epoch: 0,
             upto: u64::MAX,
@@ -85,6 +92,40 @@ impl FileData {
             stripe,
             shift: chunk.trailing_zeros() as u8,
         })
+    }
+
+    /// Inode `inode`'s data in filesystem `info`, laid out as `layout`:
+    /// on its branch, reading through its chain if a clone (D528).
+    pub fn of(info: &crate::FsInfo, inode: u64, layout: &Layout) -> Option<FileData> {
+        let mut d = FileData::new(info.lineage, inode, layout)?;
+        d.branch = info.branch();
+        let chain = info.chain();
+        if chain.len() > d.chain.len() {
+            return None;
+        }
+        d.chain[..chain.len()].copy_from_slice(chain);
+        d.chain_len = chain.len() as u8;
+        Some(d)
+    }
+
+    /// The branches it reads through after its own, parent first.
+    pub fn chain(&self) -> &[(u32, u64)] {
+        &self.chain[..self.chain_len as usize]
+    }
+
+    /// The layers a read of epochs from `oldest` goes through, newest
+    /// first: its own branch's up to [`Self::upto`], `skipped` left out,
+    /// then its chain's up to each one's epoch (D528). A clone's own
+    /// epochs begin past its snapshot's, so one `oldest` (a mask's epoch)
+    /// holds along the whole chain.
+    pub fn layers(&self, oldest: u64, skipped: &[(u64, u64)]) -> Vec<(u32, u64, u64)> {
+        let mut out = crate::rollback::layers(self.branch, oldest, self.upto, skipped);
+        for &(b, e) in self.chain() {
+            if e >= oldest {
+                out.push((b, oldest, e));
+            }
+        }
+        out
     }
 
     /// Bytes per chunk.
@@ -218,9 +259,14 @@ impl FileData {
         oldest: u64,
         skipped: &[(u64, u64)],
     ) -> Result<Vec<u8>, ClientError> {
-        let layers = crate::rollback::layers(self.branch, oldest, self.upto, skipped);
+        let mut layers = self.layers(oldest, skipped);
         if layers.is_empty() {
             return Ok(vec![0; len as usize]);
+        }
+        // Nodes check a read against the floor of its first layer's
+        // branch (D526): always its own, if only as an empty range.
+        if self.check && layers[0].0 != self.branch {
+            layers.insert(0, (self.branch, 1, 0));
         }
         let name = self.file_chunk(chunk).name(0);
         let check = if self.check { self.epoch + 1 } else { 0 };
@@ -392,6 +438,47 @@ mod tests {
 
     /// Requests are cut at chunks' edges, each piece placed where the
     /// caller's buffer has it; layouts no node places are refused.
+    #[test]
+    fn a_clone_reads_through_its_chain_from_a_masks_epoch() {
+        let layout = Layout {
+            pool: 1,
+            chunk: 8192,
+            stripe: 1,
+        };
+        let mut info = crate::FsInfo {
+            id: 3,
+            name: "c".into(),
+            tenant: 1,
+            project: 0,
+            lineage: 9,
+            created_ms: 0,
+            layout,
+            clone: Some(Box::new(crate::info::CloneOf {
+                origin: 2,
+                snapshot: b"s".to_vec(),
+                root: 1,
+                branch: 5,
+                chain: vec![(2, 7), (0, 3)],
+            })),
+        };
+        let f = FileData::of(&info, 4, &layout).unwrap();
+        assert_eq!((f.branch, f.chain()), (5, &[(2, 7), (0, 3)][..]));
+        assert_eq!(
+            f.layers(0, &[]),
+            vec![(5, 0, u64::MAX), (2, 0, 7), (0, 0, 3)]
+        );
+        // A mask at epoch 5 hides the grandparent's versions.
+        assert_eq!(f.layers(5, &[]), vec![(5, 5, u64::MAX), (2, 5, 7)]);
+        // The clone's own skipped epochs leave the chain alone.
+        assert_eq!(
+            f.layers(0, &[(8, 9)]),
+            vec![(5, 10, u64::MAX), (5, 0, 7), (2, 0, 7), (0, 0, 3)]
+        );
+        info.clone = None;
+        let o = FileData::of(&info, 4, &layout).unwrap();
+        assert_eq!(o.layers(0, &[]), vec![(0, 0, u64::MAX)]);
+    }
+
     #[test]
     fn requests_are_cut_at_chunk_edges() {
         let layout = |chunk, stripe| Layout {

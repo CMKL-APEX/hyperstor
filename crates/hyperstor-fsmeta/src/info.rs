@@ -6,6 +6,13 @@ use crate::errno::{Result, corrupt};
 use hyperstor_codec::{Dec, Enc};
 
 const V1: u8 = 1;
+/// Format 2: a clone's (D527, D528). Written only for clones, so
+/// servers and clients from before refuse them rather than read them as
+/// independent filesystems.
+const V2: u8 = 2;
+/// How many parents a clone may read through: clones of clones of …
+/// at most this deep (D528).
+pub const CHAIN_MAX: usize = 16;
 /// The prefix of filesystems' table names in their store.
 pub const TABLE_PREFIX: &[u8] = b"fs/";
 
@@ -40,12 +47,31 @@ pub struct FsInfo {
     pub created_ms: u64,
     /// New files' layout (F4).
     pub layout: Layout,
+    /// What it was cloned from, if it is a clone (D509, D528); boxed, as
+    /// most filesystems aren't.
+    pub clone: Option<Box<CloneOf>>,
+}
+
+/// A clone's place in its lineage (D528).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloneOf {
+    /// The filesystem it was cloned from, and that one's snapshot.
+    pub origin: u128,
+    pub snapshot: Vec<u8>,
+    /// The lineage's first filesystem (branch 0), whose table numbers
+    /// the branches.
+    pub root: u128,
+    /// Its own branch, never 0.
+    pub branch: u32,
+    /// The branches it reads through, parent first: each (branch, the
+    /// newest epoch of it read), at most [`CHAIN_MAX`].
+    pub chain: Vec<(u32, u64)>,
 }
 
 impl FsInfo {
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Enc::new();
-        e.u8(V1)
+        e.u8(if self.clone.is_some() { V2 } else { V1 })
             .u128(self.id)
             .str(&self.name)
             .u32(self.tenant)
@@ -53,15 +79,25 @@ impl FsInfo {
             .u128(self.lineage)
             .u64(self.created_ms)
             .bytes(&self.layout.encode());
+        if let Some(c) = &self.clone {
+            e.u128(c.origin)
+                .bytes(&c.snapshot)
+                .u128(c.root)
+                .u32(c.branch)
+                .seq(&c.chain, |e, (b, ep)| {
+                    e.u32(*b).u64(*ep);
+                });
+        }
         e.into_vec()
     }
 
     pub fn decode(b: &[u8]) -> Result<FsInfo> {
         let mut d = Dec::new(b);
-        if d.u8()? != V1 {
+        let v = d.u8()?;
+        if v != V1 && v != V2 {
             return Err(corrupt("a filesystem record of an unknown version"));
         }
-        Ok(FsInfo {
+        let mut i = FsInfo {
             id: d.u128()?,
             name: d.str()?.to_string(),
             tenant: d.u32()?,
@@ -69,7 +105,37 @@ impl FsInfo {
             lineage: d.u128()?,
             created_ms: d.u64()?,
             layout: Layout::decode(d.bytes()?)?,
-        })
+            clone: None,
+        };
+        if v == V2 {
+            let c = CloneOf {
+                origin: d.u128()?,
+                snapshot: d.bytes()?.to_vec(),
+                root: d.u128()?,
+                branch: d.u32()?,
+                chain: d.seq(12, |d| Ok((d.u32()?, d.u64()?)))?,
+            };
+            if c.branch == 0 || c.chain.is_empty() || c.chain.len() > CHAIN_MAX {
+                return Err(corrupt("a clone's record with a bad chain"));
+            }
+            i.clone = Some(Box::new(c));
+        }
+        Ok(i)
+    }
+
+    /// Its branch of its lineage: 0 unless a clone.
+    pub fn branch(&self) -> u32 {
+        self.clone.as_ref().map_or(0, |c| c.branch)
+    }
+
+    /// The branches it reads through, parent first; none unless a clone.
+    pub fn chain(&self) -> &[(u32, u64)] {
+        self.clone.as_ref().map_or(&[], |c| &c.chain)
+    }
+
+    /// The lineage's first filesystem: itself unless a clone.
+    pub fn root(&self) -> u128 {
+        self.clone.as_ref().map_or(self.id, |c| c.root)
     }
 }
 
@@ -91,15 +157,31 @@ mod tests {
                 chunk: 4 << 20,
                 stripe: 16,
             },
+            clone: None,
         };
         assert_eq!(FsInfo::decode(&i.encode()).unwrap(), i);
+        assert_eq!(i.encode()[0], V1);
+        let mut c = i.clone();
+        c.clone = Some(Box::new(CloneOf {
+            origin: 5,
+            snapshot: b"monday".to_vec(),
+            root: 4,
+            branch: 3,
+            chain: vec![(1, 9), (0, 4)],
+        }));
+        assert_eq!(FsInfo::decode(&c.encode()).unwrap(), c);
+        assert_eq!(
+            (c.branch(), c.chain(), c.root()),
+            (3, &[(1, 9), (0, 4)][..], 4)
+        );
+        assert_eq!((i.branch(), i.chain(), i.root()), (0, &[][..], i.id));
         let n = table_name(i.id);
         assert_eq!(n, b"fs/000000000000feed0000000000000003");
         assert_eq!(table_id(&n), Some(i.id));
         assert_eq!(table_id(b"fs/home"), None);
         assert_eq!(table_id(b"names"), None);
         let mut b = i.encode();
-        b[0] = 2;
+        b[0] = 3;
         assert!(FsInfo::decode(&b).is_err());
     }
 }

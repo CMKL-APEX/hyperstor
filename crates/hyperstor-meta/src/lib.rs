@@ -1064,6 +1064,16 @@ pub enum FsOp {
     },
     /// Its rollback running, if one is.
     Rolling(u128),
+    /// Makes clone `new` of its snapshot `snapshot` and copies its
+    /// metadata (D509, D528): an operation's work, safe to repeat.
+    Clone {
+        origin: u128,
+        snapshot: Vec<u8>,
+        new: hyperstor_fsmeta::clone::NewClone,
+        index_pool: u32,
+    },
+    /// The clones made from its snapshots.
+    Clones(u128),
 }
 
 #[derive(Debug)]
@@ -1077,6 +1087,8 @@ pub enum FsDone {
     SnapshotDeleted(hyperstor_fsmeta::snapshot::Snapshot),
     Rollback(hyperstor_fsmeta::rollback::Begun),
     Rolling(Option<hyperstor_fsmeta::rollback::Rolling>),
+    Cloned(hyperstor_fsmeta::FsInfo),
+    Clones(Vec<hyperstor_fsmeta::clone::Clone>),
 }
 
 /// Runs a filesystem operation as a client of the cluster (D474).
@@ -1129,7 +1141,14 @@ async fn run_fs_op(
         ),
         FsOp::Delete(id) => match Fs::open(&store, id).await.map_err(fault)? {
             Some(fs) => {
+                let clone_of = fs.info().clone.clone();
                 fs.destroy().await.map_err(fault)?;
+                // Gone, a clone no longer keeps its snapshot (D527).
+                if let Some(c) = &clone_of
+                    && let Some(origin) = Fs::open(&store, c.origin).await.map_err(fault)?
+                {
+                    origin.forget_clone(id).await.map_err(fault)?;
+                }
                 FsDone::Deleted
             }
             None => {
@@ -1162,6 +1181,33 @@ async fn run_fs_op(
         },
         FsOp::Rolling(id) => match Fs::open(&store, id).await.map_err(fault)? {
             Some(fs) => FsDone::Rolling(fs.rolling().await.map_err(fault)?),
+            None => {
+                return Err((VolumeFault::NotFound, format!("no filesystem {id:032x}")));
+            }
+        },
+        FsOp::Clone {
+            origin,
+            snapshot,
+            new,
+            index_pool,
+        } => match Fs::open(&store, origin).await.map_err(fault)? {
+            Some(fs) => {
+                let clone = fs
+                    .make_clone(&snapshot, &new, index_pool)
+                    .await
+                    .map_err(fault)?;
+                clone.copy_clone(|_| {}).await.map_err(fault)?;
+                FsDone::Cloned(clone.info().clone())
+            }
+            None => {
+                return Err((
+                    VolumeFault::NotFound,
+                    format!("no filesystem {origin:032x}"),
+                ));
+            }
+        },
+        FsOp::Clones(id) => match Fs::open(&store, id).await.map_err(fault)? {
+            Some(fs) => FsDone::Clones(fs.clones().await.map_err(fault)?),
             None => {
                 return Err((VolumeFault::NotFound, format!("no filesystem {id:032x}")));
             }
@@ -4883,15 +4929,23 @@ impl Meta {
                         let r = async {
                             // Mounts' reads must be turned back by the
                             // rollback's floor (D526).
-                            if matches!(op, FsOp::Rollback { .. }) {
-                                me.nodes_speak(
-                                    hyperstor_proto::FS_ROLLBACK_VERSION,
-                                    Duration::from_secs(5),
-                                )
-                                .await
-                                .map_err(|why| {
-                                    (VolumeFault::Invalid, format!("filesystem rollbacks: {why}"))
-                                })?;
+                            let needs = match op {
+                                FsOp::Rollback { .. } => {
+                                    Some(("rollbacks", hyperstor_proto::FS_ROLLBACK_VERSION))
+                                }
+                                // Clones' reads are checked against their
+                                // own branch's floor (D528).
+                                FsOp::Clone { .. } => {
+                                    Some(("clones", hyperstor_proto::FS_CLONE_VERSION))
+                                }
+                                _ => None,
+                            };
+                            if let Some((what, version)) = needs {
+                                me.nodes_speak(version, Duration::from_secs(5))
+                                    .await
+                                    .map_err(|why| {
+                                        (VolumeFault::Invalid, format!("filesystem {what}: {why}"))
+                                    })?;
                             }
                             let c = c.await?;
                             c.refresh_map().await.map_err(volume_fault)?;

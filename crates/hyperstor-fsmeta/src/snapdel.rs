@@ -203,7 +203,7 @@ async fn free_file(
     let Some(layout) = a.layout else {
         return Ok(());
     };
-    let Some(data) = FileData::new(fs.info.lineage, ino, &layout) else {
+    let Some(data) = FileData::of(&fs.info, ino, &layout) else {
         return Ok(());
     };
     // The file as it is, with no cut pending: every cut from now on

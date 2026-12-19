@@ -400,7 +400,9 @@ fn a_name_is_taken_once_however_many_ask() {
 /// Filesystems (D472, D474): made by `hsfs create` with their layout from
 /// `-o` or inherited (their metadata in a pool of their own, D481), their
 /// names claimed among the project's datasets,
-/// listed with them, and deleted while empty, which frees the name.
+/// listed with them, cloned from a snapshot into a project of their
+/// tenant (D527), and deleted while empty and without clones, which frees
+/// the name.
 #[test]
 fn filesystems_are_made_in_projects_and_deleted_empty() {
     let c = Cluster::all_in_one("filesystems", 3);
@@ -517,4 +519,71 @@ fn filesystems_are_made_in_projects_and_deleted_empty() {
     let scratch = left["datasets"][0]["id"].as_str().unwrap().to_string();
     c.ctl(&["dataset", "destroy", "--dataset", &scratch]).ok();
     c.hsfs(&["create", "acme/ml/home"]).ok();
+
+    // Cloned from a snapshot (D509, D527) into another project of the
+    // tenant, as an operation; not into another tenant.
+    wait_for("the snapshot (devices asked their protocol)", 30, || {
+        (c.hsfs(&["snapshot", "acme/ml/home@monday"]).code == 0).then_some(())
+    });
+    c.ctl(&["tenant", "create", "--name", "other"]).ok();
+    let r = c.hsfs(&["clone", "acme/ml/home@monday", "other/-/home"]);
+    assert!(r.code == 1 && r.has("origin's tenant"), "{}", r.out);
+    c.hsfs(&["clone", "acme/ml/home@nope", "acme/-/copy"])
+        .expect(1);
+    let made = c
+        .ctl(&[
+            "dataset",
+            "clone",
+            "--dataset",
+            "acme/ml/home",
+            "--name",
+            "monday",
+            "--target",
+            "acme/-/copy",
+            "--wait",
+            "60",
+        ])
+        .ok();
+    assert!(made.has("acme/-/copy cloning"), "{}", made.out);
+    let all = c.hsfs(&["list", "-t", "filesystem", "acme"]).ok();
+    assert!(all.has("acme/default/copy"), "{}", all.out);
+    // The name is taken.
+    let r = c.hsfs(&["clone", "acme/ml/home@monday", "acme/-/copy"]);
+    assert!(r.code == 1 && r.has("unique in its project"), "{}", r.out);
+    // What it reads through is kept, and the refusal names it.
+    let r = c.hsfs(&["snapshot-destroy", "acme/ml/home@monday"]);
+    assert!(
+        r.code == 1 && r.has("delete them first (copy)"),
+        "{}",
+        r.out
+    );
+    let r = c.hsfs(&["destroy", "acme/ml/home"]);
+    assert!(
+        r.code == 1 && r.has("has clones: delete them first (copy)"),
+        "{}",
+        r.out
+    );
+    // A clone of the clone, then both gone; the snapshot goes after.
+    wait_for("the clone's snapshot", 30, || {
+        (c.hsfs(&["snapshot", "acme/default/copy@tuesday"]).code == 0).then_some(())
+    });
+    c.ctl(&[
+        "dataset",
+        "clone",
+        "--dataset",
+        "acme/default/copy",
+        "--name",
+        "tuesday",
+        "--target",
+        "acme/ml/copy2",
+        "--wait",
+        "60",
+    ])
+    .ok();
+    // Gone, a clone no longer keeps its snapshot. (Without a metadata
+    // server here, a deleted snapshot's data is never freed, so its
+    // filesystem keeps it: nothing is destroyed after.)
+    c.hsfs(&["destroy", "acme/ml/copy2"]).ok();
+    c.hsfs(&["snapshot-destroy", "acme/default/copy@tuesday"])
+        .ok();
 }

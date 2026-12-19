@@ -13,10 +13,12 @@
 //! changes the namespace (a create, an unlink, a rename) may answer
 //! `EEXIST` or `ENOENT` for its own first try (I566).
 //!
-//! A storage node keeps one capability per lineage on a connection, so a
-//! client's mounts of one filesystem share it (D480): each mount keeps
-//! what its server sealed it, and the client shows the strongest still
-//! valid, read-write before read-only, and forgets it with the last mount.
+//! A storage node keeps one capability per lineage and branch on a
+//! connection, so a client's mounts of one filesystem share it (D480):
+//! each mount keeps what its server sealed it, and the client shows the
+//! strongest still valid, read-write before read-only, and forgets it
+//! with the last mount. A clone's mount holds read-only ones for the
+//! branches it reads through as well (D529).
 
 use crate::attr::Attr;
 use crate::errno::Errno;
@@ -49,9 +51,9 @@ struct Held {
 }
 
 thread_local! {
-    /// What each client instance's mounts hold, by lineage: mounts and
-    /// their clients live on one reactor thread.
-    static HELD: RefCell<HashMap<(u64, u128), Vec<Held>>> = RefCell::new(HashMap::new());
+    /// What each client instance's mounts hold, by lineage and branch:
+    /// mounts and their clients live on one reactor thread.
+    static HELD: RefCell<HashMap<(u64, u128, u32), Vec<Held>>> = RefCell::new(HashMap::new());
 }
 
 /// The capability to show of those held at `now_ms`: read-write before
@@ -247,6 +249,7 @@ impl Mount {
                 info,
                 root,
                 capability,
+                through,
             } => {
                 let m = Mount {
                     client,
@@ -266,7 +269,7 @@ impl Mount {
                 };
                 // Shown to every storage node (D363): pools that require
                 // capabilities serve the filesystem's chunks from then on.
-                m.hold(Some((expires_ms, capability))).await;
+                m.hold(Some((expires_ms, capability, through))).await;
                 // A server from before snapshots doesn't know the head:
                 // its files are all under epoch 0.
                 let _ = m.learn_epoch().await;
@@ -456,10 +459,11 @@ impl Mount {
             Ok(Answer::Renewed {
                 expires_ms,
                 capability,
+                through,
             }) => {
                 if !capability.is_empty() {
                     *self.capability.borrow_mut() = capability.clone();
-                    self.hold(Some((expires_ms, capability))).await;
+                    self.hold(Some((expires_ms, capability, through))).await;
                 }
                 Ok(())
             }
@@ -512,32 +516,54 @@ impl Mount {
         r
     }
 
-    /// Records this mount's capability (`Some((expires_ms, sealed))`) or
-    /// drops it (`None`), then shows storage nodes the strongest the
-    /// client's mounts of the filesystem hold, or forgets it with none.
-    async fn hold(&self, now: Option<(u64, Vec<u8>)>) {
-        let key = (self.client.instance, self.info.lineage);
-        let show = HELD.with(|h| {
-            let mut h = h.borrow_mut();
-            let held = h.entry(key).or_default();
-            held.retain(|x| x.session != self.session);
-            if let Some((expires_ms, capability)) = now {
-                held.push(Held {
-                    session: self.session,
-                    write: !self.readonly,
-                    expires_ms,
-                    capability,
-                });
+    /// Records this mount's capabilities (`Some((expires_ms, its own
+    /// branch's, its chain's))`) or drops them (`None`), then shows
+    /// storage nodes, branch by branch, the strongest the client's mounts
+    /// hold, or forgets a branch's with none.
+    async fn hold(&self, now: Option<(u64, Vec<u8>, Vec<Vec<u8>>)>) {
+        let lineage = self.info.lineage;
+        let own = self.info.branch();
+        // Each branch: when its capability expires, whether it writes,
+        // and the capability, sealed.
+        type Cap = (u64, bool, Vec<u8>);
+        let mut mine: Vec<(u32, Option<Cap>)> = Vec::new();
+        match now {
+            Some((expires_ms, capability, through)) => {
+                mine.push((own, Some((expires_ms, !self.readonly, capability))));
+                for (i, (b, _)) in self.info.chain().iter().enumerate() {
+                    let c = through.get(i).cloned().unwrap_or_default();
+                    mine.push((*b, Some((expires_ms, false, c))));
+                }
             }
-            let show = strongest(held, crate::now_ms()).map(|x| x.capability.clone());
-            if held.is_empty() {
-                h.remove(&key);
+            None => {
+                mine.push((own, None));
+                mine.extend(self.info.chain().iter().map(|(b, _)| (*b, None)));
             }
-            show
-        });
-        match show {
-            Some(c) => self.client.show_capability(self.info.lineage, 0, c).await,
-            None => self.client.forget_capability(self.info.lineage, 0),
+        }
+        for (branch, now) in mine {
+            let key = (self.client.instance, lineage, branch);
+            let show = HELD.with(|h| {
+                let mut h = h.borrow_mut();
+                let held = h.entry(key).or_default();
+                held.retain(|x| x.session != self.session);
+                if let Some((expires_ms, write, capability)) = now {
+                    held.push(Held {
+                        session: self.session,
+                        write,
+                        expires_ms,
+                        capability,
+                    });
+                }
+                let show = strongest(held, crate::now_ms()).map(|x| x.capability.clone());
+                if held.is_empty() {
+                    h.remove(&key);
+                }
+                show
+            });
+            match show {
+                Some(c) => self.client.show_capability(lineage, branch, c).await,
+                None => self.client.forget_capability(lineage, branch),
+            }
         }
     }
 }

@@ -295,11 +295,16 @@ pub enum Answer {
         info: FsInfo,
         root: Attr,
         capability: Vec<u8>,
+        /// A clone's read-only capabilities for the branches it reads
+        /// through, in its chain's order (D529); none otherwise, and then
+        /// not sent, so the answer is as before.
+        through: Vec<Vec<u8>>,
     },
-    /// A session renewed, with its capability renewed too.
+    /// A session renewed, with its capabilities renewed too.
     Renewed {
         expires_ms: u64,
         capability: Vec<u8>,
+        through: Vec<Vec<u8>>,
     },
     Done,
     Attr(Attr),
@@ -842,6 +847,7 @@ pub fn encode_answer(a: &FsResult<Answer>) -> Vec<u8> {
             info,
             root,
             capability,
+            through,
         } => e
             .u8(1)
             .u64(*session)
@@ -849,11 +855,17 @@ pub fn encode_answer(a: &FsResult<Answer>) -> Vec<u8> {
             .u64(*ttl_ms)
             .bytes(&info.encode())
             .bytes(&root.encode())
-            .bytes(capability),
+            .bytes(capability)
+            .raw(&through_tail(through)),
         Answer::Renewed {
             expires_ms,
             capability,
-        } => e.u8(2).u64(*expires_ms).bytes(capability),
+            through,
+        } => e
+            .u8(2)
+            .u64(*expires_ms)
+            .bytes(capability)
+            .raw(&through_tail(through)),
         Answer::Done => e.u8(3),
         Answer::Attr(a) => e.u8(4).bytes(&a.encode()),
         Answer::Entry(ino, a) => e.u8(5).u64(*ino).bytes(&a.encode()),
@@ -889,6 +901,25 @@ pub fn encode_answer(a: &FsResult<Answer>) -> Vec<u8> {
 }
 
 /// An answer's decoding: the operation's error, or what it gives.
+/// A clone's capabilities through its chain, at an answer's end: nothing
+/// when there are none (D529).
+fn through_tail(through: &[Vec<u8>]) -> Vec<u8> {
+    let mut e = Enc::new();
+    if !through.is_empty() {
+        e.seq(through, |e, c| {
+            e.bytes(c);
+        });
+    }
+    e.into_vec()
+}
+
+fn through_of(d: &mut Dec<'_>) -> Result<Vec<Vec<u8>>, DecodeError> {
+    if d.remaining() == 0 {
+        return Ok(Vec::new());
+    }
+    d.seq(4, |d| Ok(d.bytes()?.to_vec()))
+}
+
 pub fn decode_answer(b: &[u8]) -> Result<std::result::Result<Answer, Errno>, DecodeError> {
     let mut d = Dec::new(b);
     let v = d.u8()?;
@@ -918,10 +949,12 @@ pub fn decode_answer(b: &[u8]) -> Result<std::result::Result<Answer, Errno>, Dec
             info: FsInfo::decode(d.bytes()?).map_err(corrupt)?,
             root: Attr::decode(d.bytes()?).map_err(corrupt)?,
             capability: d.bytes()?.to_vec(),
+            through: through_of(&mut d)?,
         },
         2 => Answer::Renewed {
             expires_ms: d.u64()?,
             capability: d.bytes()?.to_vec(),
+            through: through_of(&mut d)?,
         },
         3 => Answer::Done,
         4 => Answer::Attr(Attr::decode(d.bytes()?).map_err(corrupt)?),
@@ -1193,8 +1226,18 @@ mod tests {
                 chunk: 4 << 20,
                 stripe: 4,
             },
+            clone: None,
         };
         let answers = vec![
+            Answer::Mounted {
+                session: 3,
+                expires_ms: 4,
+                ttl_ms: 30_000,
+                info: info.clone(),
+                root: attr.clone(),
+                capability: vec![1; 40],
+                through: Vec::new(),
+            },
             Answer::Mounted {
                 session: 3,
                 expires_ms: 4,
@@ -1202,10 +1245,17 @@ mod tests {
                 info,
                 root: attr.clone(),
                 capability: vec![1; 40],
+                through: vec![vec![2; 40], vec![3; 40]],
             },
             Answer::Renewed {
                 expires_ms: 9,
                 capability: Vec::new(),
+                through: Vec::new(),
+            },
+            Answer::Renewed {
+                expires_ms: 9,
+                capability: vec![1; 4],
+                through: vec![vec![2; 4]],
             },
             Answer::Epoch(12),
             Answer::Head {

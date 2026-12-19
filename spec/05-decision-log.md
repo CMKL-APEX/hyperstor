@@ -2347,3 +2347,14 @@ options before code.
 | 462 | A rollback to a snapshot with newer ones: refused, naming them (recommended); delete them as part of it | Refused | D525 |
 | 463 | Reads of a mount that hasn't learned of the rollback: refused by storage nodes under the write floor, which needs protocol 22 everywhere (recommended); served stale until its next renewal | Fenced at nodes | D526 |
 | 464 | The call: waits until the rollback ends, done by the metadata servers (recommended); answers at once with an operation to watch | Waits | D525 |
+
+## hsfs H3, part 3: clones (2026-12-19)
+
+What filesystem clones allow (#667), asked with options before code.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 465 | Scope: clones now, promote in a later part (recommended); both together | Clones now | D527 |
+| 466 | Where a clone goes: any project of the origin's tenant (recommended); the origin's project only; any tenant | Any project of the tenant | D527 |
+| 467 | Deleting a snapshot or destroying a filesystem that clones read through: refused, naming them (recommended); allowed, the data kept for the clones | Refused | D527 |
+| 468 | Clones of clones: allowed, reads chain through (recommended); not until promote or flatten | Allowed | D527 |

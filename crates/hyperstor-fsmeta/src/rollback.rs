@@ -707,7 +707,7 @@ impl<'s> Fs<'s> {
                     continue;
                 };
                 let (layout, mark) = decode_gone(v)?;
-                if let Some(data) = FileData::new(self.info.lineage, ino, &layout) {
+                if let Some(data) = FileData::of(&self.info, ino, &layout) {
                     self.drop_skipped(c, data, mark, &skipped).await?;
                 }
                 // Kept if a rollback since added epochs or raised its mark.
