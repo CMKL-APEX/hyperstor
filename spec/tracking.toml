@@ -612,6 +612,7 @@ status = "done"
 tests = [
     "cluster::a_node_down_past_the_interval_is_marked_out_and_back_in",
     "cluster::a_failed_device_is_placed_elsewhere_at_once",
+    "cluster::a_failed_device_put_back_in_is_reported_again",
     "hyperstor_map::tests::a_slow_member_leaves_one_pg_and_is_backfilled_back",
 ]
 
@@ -2272,7 +2273,7 @@ tests = [
 
 [[milestone.item]]
 what = "X4: a memory budget with eviction, the head map for long version chains, and the pilot's devices converted"
-spec = ["08-engine.md §7.6", "D415", "D442", "D443", "D445", "D449", "D450", "D451", "D454"]
+spec = ["08-engine.md §7.6", "D415", "D442", "D443", "D445", "D449", "D450", "D451", "D454", "I608"]
 status = "partial"
 tests = [
     "engine::a_small_index_cache_evicts_and_checkpoints_and_loses_nothing",
@@ -2280,6 +2281,8 @@ tests = [
     "hyperstor_install::tests::the_index_cache_is_passed_to_each_node_and_kept",
     "engine::deleting_large_objects_on_the_tree_stays_within_the_reserve",
     "engine::a_full_tree_device_refuses_the_list_not_the_shard",
+    "engine::a_push_of_a_large_key_value_table_fits_its_tree_reserve",
+    "engine::scattered_updates_to_a_large_table_fit_their_tree_reserve",
     "hyperstor_engine::tree::pool::tests::pages_being_written_are_not_evicted_until_written",
     "hyperstor_map::port_tests::devices_to_convert_to_the_tree_travel_only_while_asked",
     "hyperstor_meta::tests::devices_convert_to_the_tree_until_they_report_format_6",
