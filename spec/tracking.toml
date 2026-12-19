@@ -832,7 +832,7 @@ status = "partial"
 tests = [
     "cluster::passes_make_two_volumes_cold_copies_one_content_object",
     "hyperstor_daemon::dedup::tests::units_are_whole_mapped_and_not_zeros",
-    "hyperstor_map::tests::pools_with_dedup_travel_only_while_one_has_it",
+    "hyperstor_map::port_tests::pools_with_dedup_travel_only_while_one_has_it",
 ]
 
 [[milestone.item]]
