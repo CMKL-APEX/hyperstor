@@ -1056,6 +1056,14 @@ pub enum FsOp {
         id: u128,
         name: Vec<u8>,
     },
+    /// Rolls it back to its snapshot `name` (D511): marked, done by the
+    /// metadata servers.
+    Rollback {
+        id: u128,
+        name: Vec<u8>,
+    },
+    /// Its rollback running, if one is.
+    Rolling(u128),
 }
 
 #[derive(Debug)]
@@ -1067,6 +1075,8 @@ pub enum FsDone {
     Snapshot(hyperstor_fsmeta::snapshot::Snapshot),
     Snapshots(Vec<hyperstor_fsmeta::snapshot::Snapshot>),
     SnapshotDeleted(hyperstor_fsmeta::snapshot::Snapshot),
+    Rollback(hyperstor_fsmeta::rollback::Begun),
+    Rolling(Option<hyperstor_fsmeta::rollback::Rolling>),
 }
 
 /// Runs a filesystem operation as a client of the cluster (D474).
@@ -1083,6 +1093,7 @@ async fn run_fs_op(
             FsError::Errno(Errno::Exist) => VolumeFault::Exists,
             FsError::Errno(Errno::Inval) => VolumeFault::Invalid,
             FsError::Errno(Errno::Again) => VolumeFault::InUse,
+            FsError::Errno(Errno::Busy) => VolumeFault::InUse,
             FsError::Errno(Errno::NoEnt) => VolumeFault::NotFound,
             FsError::Kv(KvError::TableExists(_)) => VolumeFault::Exists,
             FsError::Kv(KvError::NoTable(_)) => VolumeFault::NotFound,
@@ -1139,6 +1150,18 @@ async fn run_fs_op(
         },
         FsOp::DeleteSnapshot { id, name } => match Fs::open(&store, id).await.map_err(fault)? {
             Some(fs) => FsDone::SnapshotDeleted(fs.delete_snapshot(&name).await.map_err(fault)?),
+            None => {
+                return Err((VolumeFault::NotFound, format!("no filesystem {id:032x}")));
+            }
+        },
+        FsOp::Rollback { id, name } => match Fs::open(&store, id).await.map_err(fault)? {
+            Some(fs) => FsDone::Rollback(fs.begin_rollback(&name).await.map_err(fault)?),
+            None => {
+                return Err((VolumeFault::NotFound, format!("no filesystem {id:032x}")));
+            }
+        },
+        FsOp::Rolling(id) => match Fs::open(&store, id).await.map_err(fault)? {
+            Some(fs) => FsDone::Rolling(fs.rolling().await.map_err(fault)?),
             None => {
                 return Err((VolumeFault::NotFound, format!("no filesystem {id:032x}")));
             }
@@ -4855,8 +4878,21 @@ impl Meta {
                 }
                 Admin::Filesystems { op, reply } => {
                     let c = connect(client.clone());
+                    let me = self.clone();
                     hyperstor_reactor::spawn(async move {
                         let r = async {
+                            // Mounts' reads must be turned back by the
+                            // rollback's floor (D526).
+                            if matches!(op, FsOp::Rollback { .. }) {
+                                me.nodes_speak(
+                                    hyperstor_proto::FS_ROLLBACK_VERSION,
+                                    Duration::from_secs(5),
+                                )
+                                .await
+                                .map_err(|why| {
+                                    (VolumeFault::Invalid, format!("filesystem rollbacks: {why}"))
+                                })?;
+                            }
                             let c = c.await?;
                             c.refresh_map().await.map_err(volume_fault)?;
                             run_fs_op(c, op).await

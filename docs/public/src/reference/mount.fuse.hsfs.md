@@ -14,7 +14,11 @@ usage: mount.fuse.hsfs FILESYSTEM MOUNTPOINT [-o OPTIONS] [-f]
 hexadecimal digits, with or without `fs-` before them). With
 `@SNAPSHOT` after it, one of its snapshots is mounted instead, read
 only (`rw` is refused): the files as they were when it was taken. Once
-the snapshot is deleted, its mount answers `ESTALE`. It
+the snapshot is deleted, its mount answers `ESTALE`. When the
+filesystem is rolled back (`hsfs rollback`), a mount stays: it pauses
+until the rollback ends, then shows the tree as it was; files held open
+read the snapshot's data, and those it removed answer `ESTALE`. Mounts
+made before Hyperstor's protocol 22 are remounted after upgrading. It
 returns once the mount serves, and serves it in the background until it is unmounted
 (`umount MOUNTPOINT`); `-f` serves in the foreground.
 

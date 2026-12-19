@@ -1306,6 +1306,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "dataset snapshot-destroy, hsfs snapshot-destroy",
     ),
     (
+        "DatasetService.RollbackFilesystem",
+        "dataset rollback, hsfs rollback",
+    ),
+    (
         "DatasetService.InheritDatasetProperty",
         "dataset inherit, hsfs inherit",
     ),
@@ -1967,7 +1971,7 @@ pub fn dataset_properties_text(r: &pb::GetDatasetPropertiesResponse) -> String {
 }
 
 /// `hsfs`'s usage line (29-hsfs.md §32.4, D361).
-pub const HSFS_USAGE: &str = "usage: hsfs [--api ADDR] [--tls DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] list [-t volume|filesystem|bucket] [TENANT[/PROJECT]] | get all|PROPERTY[,PROPERTY...] DATASET | set PROPERTY=VALUE... DATASET | inherit PROPERTY... DATASET | create [-o pool=P] [-o chunk=B] [-o stripe=N] TENANT/PROJECT/NAME | destroy DATASET | snapshot FILESYSTEM@NAME | snapshots FILESYSTEM | snapshot-destroy FILESYSTEM@NAME | mount [-o OPTION[,OPTION...]] FILESYSTEM MOUNTPOINT";
+pub const HSFS_USAGE: &str = "usage: hsfs [--api ADDR] [--tls DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] list [-t volume|filesystem|bucket] [TENANT[/PROJECT]] | get all|PROPERTY[,PROPERTY...] DATASET | set PROPERTY=VALUE... DATASET | inherit PROPERTY... DATASET | create [-o pool=P] [-o chunk=B] [-o stripe=N] TENANT/PROJECT/NAME | destroy DATASET | snapshot FILESYSTEM@NAME | snapshots FILESYSTEM | snapshot-destroy FILESYSTEM@NAME | rollback FILESYSTEM@NAME | mount [-o OPTION[,OPTION...]] FILESYSTEM MOUNTPOINT";
 
 /// Options of `hsfs` that take a value, passed to `hsctl` as they
 /// are.
@@ -2084,8 +2088,9 @@ pub fn hsfs_args(argv: &[String]) -> Result<Vec<String>, String> {
             out.extend(["--name".to_string(), snap.to_string()]);
         }
         ("snapshots", [fs]) => out.extend(["--dataset".to_string(), fs.to_string()]),
-        // Not `destroy FS@NAME`: `FS@ID` names a filesystem (D519).
-        ("snapshot-destroy", [named]) => {
+        // Not `destroy FS@NAME`: `FS@ID` names a filesystem (D519). As
+        // `zfs rollback fs@name` (D511).
+        ("snapshot-destroy" | "rollback", [named]) => {
             let Some((fs, snap)) = named
                 .rsplit_once('@')
                 .filter(|(f, s)| !f.is_empty() && !s.is_empty())
@@ -2104,7 +2109,7 @@ pub fn hsfs_args(argv: &[String]) -> Result<Vec<String>, String> {
         }
         (
             "list" | "get" | "set" | "inherit" | "create" | "destroy" | "mount" | "snapshot"
-            | "snapshots" | "snapshot-destroy",
+            | "snapshots" | "snapshot-destroy" | "rollback",
             _,
         ) => {
             return Err(format!("wrong arguments for `hsfs {verb}`"));
@@ -3054,6 +3059,10 @@ mod tests {
             "dataset snapshot-destroy --dataset acme/ml/home@ab12 --name monday"
         );
         assert_eq!(
+            ok("rollback acme/ml/home@monday"),
+            "dataset rollback --dataset acme/ml/home --name monday"
+        );
+        assert_eq!(
             ok("mount -o ro,meta=127.0.0.1:7000 -o json acme/ml/home /mnt/h"),
             "-o json dataset mount --dataset acme/ml/home --mountpoint /mnt/h \
              --mount-option ro --mount-option meta=127.0.0.1:7000"
@@ -3065,6 +3074,8 @@ mod tests {
             "snapshots",
             "snapshot-destroy acme/ml/home",
             "snapshot-destroy @monday",
+            "rollback acme/ml/home",
+            "rollback acme/ml/home@monday extra",
             "destroy",
             "destroy a b",
             "mount acme/ml/home",

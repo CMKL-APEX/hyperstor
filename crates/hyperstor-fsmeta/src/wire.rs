@@ -197,6 +197,10 @@ pub enum Op {
     Snapshot {
         name: Vec<u8>,
     },
+    /// [`Op::Head`] with the epochs reads skip (D523): answered
+    /// [`Answer::Head`]; `EBUSY` while a rollback runs. Servers from
+    /// before refuse it, and mounts then ask [`Op::Head`].
+    Skipped,
 }
 
 /// A lock call's own part; its session is the request's.
@@ -259,6 +263,7 @@ impl Op {
             Op::Deallocate { .. } => "deallocate",
             Op::Head => "head",
             Op::Snapshot { .. } => "snapshot",
+            Op::Skipped => "skipped",
         }
     }
 }
@@ -309,6 +314,12 @@ pub enum Answer {
     Locks(Vec<(u64, Lock)>),
     /// The head epoch (D508), or a snapshot's.
     Epoch(u64),
+    /// The head epoch and the epochs reads skip, both ends included
+    /// (D523).
+    Head {
+        epoch: u64,
+        skipped: Vec<(u64, u64)>,
+    },
 }
 
 fn want_code(w: Want) -> u8 {
@@ -572,6 +583,7 @@ impl Request {
             Op::Deallocate { ino, off, len } => e.u16(30).u64(*ino).u64(*off).u64(*len),
             Op::Head => e.u16(31),
             Op::Snapshot { name } => e.u16(32).bytes(name),
+            Op::Skipped => e.u16(33),
             Op::Close {
                 ino,
                 writing,
@@ -780,6 +792,7 @@ impl Request {
             32 => Op::Snapshot {
                 name: name(&mut d)?,
             },
+            33 => Op::Skipped,
             v => {
                 return Err(DecodeError::Invalid {
                     field: "metadata operation",
@@ -868,6 +881,9 @@ pub fn encode_answer(a: &FsResult<Answer>) -> Vec<u8> {
             lock(e, l);
         }),
         Answer::Epoch(epoch) => e.u8(11).u64(*epoch),
+        Answer::Head { epoch, skipped } => e.u8(12).u64(*epoch).seq(skipped, |e, (lo, hi)| {
+            e.u64(*lo).u64(*hi);
+        }),
     };
     e.into_vec()
 }
@@ -932,6 +948,10 @@ pub fn decode_answer(b: &[u8]) -> Result<std::result::Result<Answer, Errno>, Dec
         }),
         10 => Answer::Locks(d.seq(46, |d| Ok((d.u64()?, get_lock(d)?)))?),
         11 => Answer::Epoch(d.u64()?),
+        12 => Answer::Head {
+            epoch: d.u64()?,
+            skipped: d.seq(16, |d| Ok((d.u64()?, d.u64()?)))?,
+        },
         v => {
             return Err(DecodeError::Invalid {
                 field: "metadata answer",
@@ -1119,6 +1139,7 @@ mod tests {
             Op::Snapshot {
                 name: b"monday".to_vec(),
             },
+            Op::Skipped,
         ]
     }
 
@@ -1187,6 +1208,10 @@ mod tests {
                 capability: Vec::new(),
             },
             Answer::Epoch(12),
+            Answer::Head {
+                epoch: 13,
+                skipped: vec![(4, 6), (9, 9)],
+            },
             Answer::Done,
             Answer::Attr(attr.clone()),
             Answer::Entry(12, attr),

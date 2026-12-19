@@ -495,6 +495,11 @@ impl<'s> Fs<'s> {
             } else {
                 x.put(&self.table, &row, OPEN, &o.encode())?;
             }
+            // Gone in a rollback (D511): the open record goes all the
+            // same, and the file answers it is stale.
+            if x.get(&self.table, &inode(ino), ATTR).await?.is_none() {
+                return Ok(None);
+            }
             let mut work = Work::default();
             let a = match written {
                 Some(w) if writing => {
@@ -508,9 +513,10 @@ impl<'s> Fs<'s> {
                     work.get(self, x, ino).await?
                 }
             };
-            Ok(a)
+            Ok(Some(a))
         })
-        .await
+        .await?
+        .ok_or_else(|| Errno::Stale.into())
     }
 }
 

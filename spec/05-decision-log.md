@@ -2335,3 +2335,15 @@ asked with options before code.
 | 458 | D521, the cut floor: cuts remove versions from one past the newest snapshot kept once the newest is deleted (recommended); always from the head epoch | As built | D521 |
 | 459 | D522, which versions are freed: dropped when nobody shows them, else merged without copying except across a mask (recommended); also copy what a mask separates | As built | D522 |
 | 460 | I603's untrimmed masks (up to 1024 a file): later, tracked (recommended); trimmed by deletion now | Later, #688 | I603 |
+
+## hsfs H3, part 2: live rollback (2026-12-19)
+
+How a live rollback behaves for mounts and callers (#667), asked with
+options before code.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 461 | Mounts while the metadata is rewritten: pause until it ends (recommended); see a tree half rolled back; end their sessions | Pause | D524 |
+| 462 | A rollback to a snapshot with newer ones: refused, naming them (recommended); delete them as part of it | Refused | D525 |
+| 463 | Reads of a mount that hasn't learned of the rollback: refused by storage nodes under the write floor, which needs protocol 22 everywhere (recommended); served stale until its next renewal | Fenced at nodes | D526 |
+| 464 | The call: waits until the rollback ends, done by the metadata servers (recommended); answers at once with an operation to watch | Waits | D525 |

@@ -612,6 +612,7 @@ status = "done"
 tests = [
     "cluster::a_node_down_past_the_interval_is_marked_out_and_back_in",
     "cluster::a_failed_device_is_placed_elsewhere_at_once",
+    "cluster::a_failed_device_put_back_in_is_reported_again",
     "hyperstor_map::tests::a_slow_member_leaves_one_pg_and_is_backfilled_back",
 ]
 
@@ -1644,7 +1645,7 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "hsfs H3, part 1: crash-consistent snapshots: file chunks under the filesystem's head epoch, the write floor in the map held by every storage node before a snapshot ends, writers refused below it learning the new head, cuts masking what snapshots keep; snapshots taken and listed through the API, hsctl and hsfs, and mounted read only as NAME@SNAPSHOT. Not yet: live rollback, clones and promote, child datasets"
+what = "hsfs H3, part 1: crash-consistent snapshots: file chunks under the filesystem's head epoch, the write floor in the map held by every storage node before a snapshot ends, writers refused below it learning the new head, cuts masking what snapshots keep; snapshots taken and listed through the API, hsctl and hsfs, and mounted read only as NAME@SNAPSHOT. Not yet: clones and promote, child datasets"
 spec = ["29-hsfs.md §32.7", "D366", "D508", "D509", "D510", "D511", "I595"]
 status = "partial"
 # Also shown by hyperstor_proto::tests::frames_round_trip (FsFloor, FsFence's epoch)
@@ -1664,6 +1665,18 @@ tests = [
     "cluster::hsfs_snapshots_are_deleted_and_their_data_freed",
     "hyperstor_fsmeta::snapdel::tests::deleting_snapshots_keeps_every_reader_and_frees_the_rest",
     "hyperstor_fsmeta::snapdel::tests::plans_by_case",
+]
+
+[[milestone.item]]
+what = "hsfs H3, part 2: live rollback to the newest snapshot: marked through the API, hsctl and hsfs, which wait for it; a metadata server fences writes with the next epoch, moves the head past the epochs since the snapshot (skipped) and rewrites every inode as it was, tagged, while mounts pause; restored files' data versions start past all before; open files of removed inodes answer ESTALE, others drop their caches; storage nodes refuse a mount's reads under the floor (protocol 22); the skipped epochs' versions dropped after. Refused for a snapshot with newer ones, naming them"
+spec = ["29-hsfs.md §32.7", "D511", "D523", "D524", "D525", "D526", "I607"]
+status = "done"
+tests = [
+    "cluster::hsfs_rollback_matches_the_model_at_its_snapshot",
+    "cluster::hsfs_rolls_back_live_to_its_newest_snapshot",
+    "hyperstor_fsmeta::rollback::tests::records_round_trip",
+    "hyperstor_fsmeta::rollback::tests::skipped_epochs_merge",
+    "hyperstor_fsmeta::rollback::tests::layers_leave_skipped_epochs_out",
 ]
 
 [[milestone]]
@@ -2268,7 +2281,7 @@ tests = [
 
 [[milestone.item]]
 what = "X4: a memory budget with eviction, the head map for long version chains, and the pilot's devices converted"
-spec = ["08-engine.md §7.6", "D415", "D442", "D443", "D445", "D449", "D450", "D451", "D454"]
+spec = ["08-engine.md §7.6", "D415", "D442", "D443", "D445", "D449", "D450", "D451", "D454", "I608"]
 status = "partial"
 tests = [
     "engine::a_small_index_cache_evicts_and_checkpoints_and_loses_nothing",
@@ -2276,6 +2289,8 @@ tests = [
     "hyperstor_install::tests::the_index_cache_is_passed_to_each_node_and_kept",
     "engine::deleting_large_objects_on_the_tree_stays_within_the_reserve",
     "engine::a_full_tree_device_refuses_the_list_not_the_shard",
+    "engine::a_push_of_a_large_key_value_table_fits_its_tree_reserve",
+    "engine::scattered_updates_to_a_large_table_fit_their_tree_reserve",
     "hyperstor_engine::tree::pool::tests::pages_being_written_are_not_evicted_until_written",
     "hyperstor_map::port_tests::devices_to_convert_to_the_tree_travel_only_while_asked",
     "hyperstor_meta::tests::devices_convert_to_the_tree_until_they_report_format_6",
