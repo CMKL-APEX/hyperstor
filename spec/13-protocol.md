@@ -138,7 +138,7 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   the PG holding content objects what it knows of each content id, with
   a hash of where its unit is; answered `DedupLookupOk { answers }`
   (kind 128), per id `new` (0), `seen` (1, a unit elsewhere was) or
-  `present` (2) (I607). The map's format 31 carries pools' dedup
+  `present` (2) (I609). The map's format 31 carries pools' dedup
   setting, only while a pool has it on.
 - **Security** per D25.
 

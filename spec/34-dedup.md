@@ -371,7 +371,7 @@ marked with its decision; the rest is proposed here.
 
 #### 37.10.3 The pass
 
-Built in DD1 (I607) for volume chunks, behind the pool setting (map
+Built in DD1 (I609) for volume chunks, behind the pool setting (map
 format 31, set by the map service; `hsctl` in DD3), with these
 differences for now: the cold-tracking table and the content PGs'
 candidates are in memory, not the PGs' key–value tables, so a restart
@@ -533,7 +533,7 @@ those nothing refers to.
   before stay valid, since they name their domain.
 - **Encryption at rest** (D160, not built): a dedup pool encrypts
   content objects under the domain's key, not a branch's; per-branch
-  erase isn't available in it (§37.5). Settled in D523: erasing one
+  erase isn't available in it (§37.5). Settled in D527: erasing one
   volume there is a delete and then the sweep (§37.10.6), and a purge
   says erased only once the sweep has freed it; erasing a tenant by
   key still works. A per-volume `dedup=off` keeps a volume's own key
@@ -555,7 +555,7 @@ those nothing refers to.
 | Stage | Built | Shown by |
 |---|---|---|
 | DD0 | Reference runs in the index (format 7, built: I604, I605); read replies carrying references, the client library reading content objects and caching references, the primary's path for older clients; an op that converts a unit (test-only caller) | Engine crash test with reference runs; reads through references across PGs, from a new client and an old one; a leased volume's write drops its cached references |
-| DD1 | Content objects, `lookup`/`store`/`convert`, the pass with cold detection, behind a pool setting (built for volume chunks: I607) | Cluster test: two volumes' cold copies become one content object; a write in between aborts a conversion |
+| DD1 | Content objects, `lookup`/`store`/`convert`, the pass with cold detection, behind a pool setting (built for volume chunks: I609) | Cluster test: two volumes' cold copies become one content object; a write in between aborts a conversion |
 | DD2 | The sweep, candidates' trim | Randomized test against a model: passes, writes, snapshots, deletes, splits, primary changes and sweeps; no reference ever dangles, unreferenced content goes within two sweeps |
 | DD3 | Accounting, `hsctl` and UI, metrics, docs, `undo` | End-to-end test; a measurement on the pilot against §37.7 |
 

@@ -277,6 +277,7 @@ fn run(o: &Opts, ready: impl FnOnce() + 'static) -> Result<(), String> {
             return Err(format!("mounting at {}: {e}", target.display()));
         }
         let ffs = Rc::new(FuseFs::new(mount.clone(), Default::default()));
+        hyperstor_reactor::spawn(FuseFs::watch_rollbacks(Rc::downgrade(&ffs)));
         let cfg = session::Config {
             depth,
             ..Default::default()

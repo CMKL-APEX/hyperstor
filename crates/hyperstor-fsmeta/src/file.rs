@@ -10,7 +10,12 @@
 //! ends past the file's high-water mark raises it first. Writes go under
 //! the mount's head epoch; one refused as `Snapshotted` (a snapshot closed
 //! that epoch) asks for the new head and goes again (D508). Reads go
-//! through every epoch, from the oldest the inode's masks show.
+//! through every epoch, from the oldest the inode's masks show, less
+//! those a rollback skips (D523); they carry the mount's head too, and
+//! one refused the same way learns the head and the skipped epochs and
+//! goes again (D526). After a rollback an open learns its file's
+//! attributes again before it reads or writes: `ESTALE` if the file is
+//! gone.
 
 use crate::attr::{Attr, Kind, Time};
 use crate::client::Mount;
@@ -39,6 +44,11 @@ pub struct OpenFile {
     /// What was written since the last commit, under `data`'s version.
     written: Cell<Option<Written>>,
     closed: Cell<bool>,
+    /// Its mount's rollbacks when it last learned the file's attributes
+    /// (D523).
+    rollbacks: Cell<u64>,
+    /// Its file went in a rollback: `ESTALE` from now on.
+    stale: Cell<bool>,
 }
 
 fn attr(a: Result<Answer, Errno>) -> Result<Attr, Errno> {
@@ -83,9 +93,11 @@ impl Mount {
         };
         data.version = a.data_version;
         data.epoch = self.epoch();
-        // A snapshot's data: the versions up to its epoch (D510).
-        if let Some(s) = self.snapshot() {
-            data.upto = s;
+        // A snapshot's data: the versions up to its epoch (D510); the
+        // filesystem's, read as of the head this mount knows (D526).
+        match self.snapshot() {
+            Some(s) => data.upto = s,
+            None => data.check = true,
         }
 
         Ok(OpenFile {
@@ -97,6 +109,8 @@ impl Mount {
             attr: RefCell::new(a),
             written: Cell::new(None),
             closed: Cell::new(false),
+            rollbacks: Cell::new(self.rollbacks()),
+            stale: Cell::new(false),
         })
     }
 }
@@ -127,7 +141,36 @@ impl OpenFile {
         if self.mount.snapshot().is_some() && self.mount.is_gone() {
             return Err(Errno::Stale);
         }
+        if self.stale.get() {
+            return Err(Errno::Stale);
+        }
         Ok(())
+    }
+
+    /// After a rollback its mount learned of (D523): the file's
+    /// attributes learned again, its writes not yet committed dropped
+    /// with its old data version; `ESTALE` once the file is gone.
+    async fn fresh(&self) -> Result<(), Errno> {
+        let now = self.mount.rollbacks();
+        if self.rollbacks.get() == now {
+            return Ok(());
+        }
+        let ino = self.ino;
+        match attr(self.mount.call(&self.creds, Op::Getattr { ino }).await) {
+            Ok(a) => self.learn(a),
+            Err(Errno::NoEnt) | Err(Errno::Stale) => {
+                self.stale.set(true);
+                return Err(Errno::Stale);
+            }
+            Err(e) => return Err(e),
+        }
+        self.rollbacks.set(now);
+        Ok(())
+    }
+
+    /// Whether its file went in a rollback (D523).
+    pub fn is_stale(&self) -> bool {
+        self.stale.get()
     }
 
     /// Whether it wrote anything not yet committed.
@@ -163,17 +206,42 @@ impl OpenFile {
     /// size as its mount sees it, other opens' writes included.
     pub async fn read_within(&self, off: u64, len: u64, size: u64) -> Result<Vec<u8>, Errno> {
         self.check()?;
-        let len = len.min(size.saturating_sub(off));
-        if len == 0 {
-            return Ok(Vec::new());
-        }
+        let rolled = self.rollbacks.get() != self.mount.rollbacks();
+        self.fresh().await?;
+        // Learned again after a rollback: the size the caller had is
+        // from before it.
+        let mut size = if rolled { self.size() } else { size };
         let client = self.mount.client();
-        let hidden = self.attr.borrow().hidden.clone();
-        self.data
-            .get()
-            .read(client, off, len, &hidden)
-            .await
-            .map_err(io)
+        for _ in 0..VERSION_TRIES {
+            let len = len.min(size.saturating_sub(off));
+            if len == 0 {
+                return Ok(Vec::new());
+            }
+            let mut d = self.data.get();
+            d.epoch = self.mount.epoch();
+            let hidden = self.attr.borrow().hidden.clone();
+            match d
+                .read_skipping(client, off, len, &hidden, self.mount.skipped())
+                .await
+            {
+                Ok(b) => return Ok(b),
+                // A snapshot or a rollback since the head this mount
+                // knows (D526): learned, and read again.
+                Err(ClientError::Server {
+                    code: Code::Snapshotted,
+                    ..
+                }) => {
+                    let before = self.mount.rollbacks();
+                    self.mount.learn_epoch().await?;
+                    if self.mount.rollbacks() != before {
+                        self.fresh().await?;
+                        size = self.size();
+                    }
+                }
+                Err(e) => return Err(io(e)),
+            }
+        }
+        Err(Errno::Io)
     }
 
     /// Writes `data` at `off`.
@@ -188,6 +256,7 @@ impl OpenFile {
         let end = off.checked_add(data.len() as u64).ok_or(Errno::FBig)?;
         let client = self.mount.client();
         for _ in 0..VERSION_TRIES {
+            self.fresh().await?;
             if end > self.attr.borrow().mark {
                 let ino = self.ino;
                 let a = attr(self.mount.call(&self.creds, Op::Mark { ino, end }).await)?;
@@ -196,7 +265,10 @@ impl OpenFile {
             let mut d = self.data.get();
             d.epoch = self.mount.epoch();
             let hidden = self.attr.borrow().hidden.clone();
-            match d.write(client, off, data, &hidden).await {
+            match d
+                .write_skipping(client, off, data, &hidden, self.mount.skipped())
+                .await
+            {
                 Ok(()) => {
                     let mut w = self.written.get().unwrap_or(Written {
                         end: 0,
@@ -254,6 +326,17 @@ impl OpenFile {
 
     /// Closes the open, committing what it wrote. The file's attributes.
     pub async fn close(&self) -> Result<Attr, Errno> {
+        // Stale after a rollback removed its inode (D511): closed all the
+        // same, so its open record goes, and said so.
+        if self.stale.get() && !self.closed.replace(true) {
+            let op = Op::Close {
+                ino: self.ino,
+                writing: self.write,
+                written: None,
+            };
+            let _ = self.mount.call(&self.creds, op).await;
+            return Err(Errno::Stale);
+        }
         self.check()?;
         self.closed.set(true);
         let op = Op::Close {

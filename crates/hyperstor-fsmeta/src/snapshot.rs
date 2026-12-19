@@ -195,13 +195,13 @@ pub fn valid_name(name: &[u8]) -> bool {
         && name != b".."
 }
 
-fn snapshot_row(name: &[u8]) -> Vec<u8> {
+pub(crate) fn snapshot_row(name: &[u8]) -> Vec<u8> {
     let mut k = SNAPSHOT.to_vec();
     k.extend_from_slice(name);
     k
 }
 
-fn head_copy(ino: u64) -> Vec<u8> {
+pub(crate) fn head_copy(ino: u64) -> Vec<u8> {
     let mut k = HEAD_COPY.to_vec();
     k.push((ino % HEAD_COPIES) as u8);
     k
@@ -219,7 +219,7 @@ fn epoch_of(v: Option<Vec<u8>>) -> Result<u64> {
 }
 
 impl<'s> Fs<'s> {
-    async fn head_in(&self, x: &Txn<'_>) -> Result<Head> {
+    pub(crate) async fn head_in(&self, x: &Txn<'_>) -> Result<Head> {
         match x.get(&self.table, HEAD, HEAD).await? {
             Some(v) => Head::decode(&v),
             None => Ok(Head::default()),
@@ -259,7 +259,7 @@ impl<'s> Fs<'s> {
         Ok(self.floor_in(&x, head).await?.unwrap_or(head))
     }
 
-    async fn deleting_in(&self, x: &Txn<'_>) -> Result<Option<Deleting>> {
+    pub(crate) async fn deleting_in(&self, x: &Txn<'_>) -> Result<Option<Deleting>> {
         match x.get(&self.table, DELETING, DELETING).await? {
             Some(v) => Ok(Some(Deleting::decode(&v)?)),
             None => Ok(None),
@@ -286,6 +286,9 @@ impl<'s> Fs<'s> {
                 && d.snapshot.name == name
             {
                 return Ok(d.snapshot.clone());
+            }
+            if self.rolling_in(x).await?.is_some() {
+                return Err(Errno::Busy.into());
             }
             let Some(v) = x.get(t, &snapshot_row(name), SNAPSHOT).await? else {
                 return Err(Errno::NoEnt.into());
@@ -406,6 +409,10 @@ impl<'s> Fs<'s> {
         let at = now_ms();
         self.run(async |x| {
             let t = &self.table;
+            // Not while a rollback runs (D523): it moves the head itself.
+            if self.rolling_in(x).await?.is_some() {
+                return Err(Errno::Busy.into());
+            }
             let mut head = self.head_in(x).await?;
             match &head.pending {
                 Some((n, _)) if n == name => return Ok(head.epoch + 1),
@@ -469,8 +476,12 @@ impl<'s> Fs<'s> {
     }
 
     /// The head, once a pending snapshot is ended: what a writer refused
-    /// by the floor asks for. Ends one a server left part way.
+    /// by the floor asks for. Ends one a server left part way. `EBUSY`
+    /// while a rollback runs (D523): its writers wait for it.
     pub async fn settle_snapshot(&self, c: &Client) -> Result<Head> {
+        if self.rolling().await?.is_some() {
+            return Err(Errno::Busy.into());
+        }
         let head = self.head().await?;
         if head.pending.is_none() {
             return Ok(head);
@@ -511,7 +522,7 @@ impl<'s> Fs<'s> {
         }
     }
 
-    async fn floor(&self, c: &Client, epoch: u64) -> Result<()> {
+    pub(crate) async fn floor(&self, c: &Client, epoch: u64) -> Result<()> {
         c.fs_floor(self.info.lineage, 0, epoch).await.map_err(|e| {
             eprintln!(
                 "hyperstor-fsmeta: filesystem {:032x}: write floor {epoch}: {e}",
@@ -556,7 +567,7 @@ impl<'s> Fs<'s> {
     }
 
     /// Every snapshot's row, one being deleted too, oldest first.
-    async fn snapshot_rows(&self, x: &Txn<'_>) -> Result<Vec<Snapshot>> {
+    pub(crate) async fn snapshot_rows(&self, x: &Txn<'_>) -> Result<Vec<Snapshot>> {
         let mut out = Vec::new();
         let mut from = SNAPSHOT.to_vec();
         loop {

@@ -26,6 +26,7 @@ pub mod info;
 pub mod keys;
 pub mod lock;
 pub mod perm;
+pub mod rollback;
 pub mod server;
 pub mod session;
 pub mod snapdel;
@@ -126,6 +127,9 @@ pub struct Fs<'s> {
     /// its transactions read only and refuse to write. `None` for the
     /// filesystem as it is.
     at: Option<u64>,
+    /// The newest rollback this server knows has ended (D523): an inode
+    /// tagged by it or an older one is free, a newer tag is looked up.
+    rolled: Cell<u64>,
 }
 
 /// The inodes one attempt at an operation read and changed: each read
@@ -223,6 +227,7 @@ impl<'s> Fs<'s> {
             ids: Cell::new((0, 0)),
             stop: Cell::new(None),
             at: None,
+            rolled: Cell::new(0),
         }
     }
 
@@ -325,7 +330,9 @@ impl<'s> Fs<'s> {
             && self.orphans(1).await?.is_empty()
             && self.sessions().await?.is_empty()
             && self.snapshots().await?.is_empty()
-            && self.deleting().await?.is_none())
+            && self.deleting().await?.is_none()
+            && self.rolling().await?.is_none()
+            && !self.skipped_left().await?)
     }
 
     /// Deletes it if it holds nothing ([`Fs::holds_nothing`]), else
@@ -401,11 +408,22 @@ impl<'s> Fs<'s> {
         Err(KvError::Exhausted(ATTEMPTS as usize, "conflicts on every attempt".into()).into())
     }
 
+    /// The attributes of `ino`, `EBUSY` while a rollback holds it
+    /// (D523). Every operation reads the attributes of each inode it
+    /// changes, through here, in the transaction that changes it: one
+    /// that read them before the rollback rewrote them conflicts with it,
+    /// one that reads them after waits for it to end.
     async fn attr_in(&self, x: &Txn<'_>, ino: u64) -> Result<Option<Attr>> {
-        match x.get(&self.table, &inode(ino), ATTR).await? {
-            Some(v) => Ok(Some(Attr::decode(&v)?)),
-            None => Ok(None),
+        let Some(v) = x.get(&self.table, &inode(ino), ATTR).await? else {
+            return Ok(None);
+        };
+        let mut a = Attr::decode(&v)?;
+        if a.rolled != 0 {
+            self.rollback_ended(x, a.rolled).await?;
+            // Written back untagged, as version 1.
+            a.rolled = 0;
         }
+        Ok(Some(a))
     }
 
     /// The entry `name` of `parent`: its inode and kind.

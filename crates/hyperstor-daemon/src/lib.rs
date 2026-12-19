@@ -1155,7 +1155,11 @@ struct ShardState {
     /// The engine can no longer write this device (an I/O error poisoned
     /// it): nothing is served, and the map service is told (`heartbeat`).
     failed: Cell<bool>,
-    failure_reported: Cell<bool>,
+    /// The map epoch the map service noted the failure at. A map past it
+    /// with the device in again (an operator's `in`, which clears the
+    /// failure) is told again: the shard stays failed until the node
+    /// restarts, and in placement no backfill to it can finish (I608).
+    failure_reported: Cell<Option<u64>>,
     /// Lease holders waiting for news of a header (`Watch`, D103).
     watches: RefCell<HashMap<ObjKey, Vec<Watcher>>>,
     /// Snapshots waiting for a header's holder to quiesce: the token, the
@@ -2139,7 +2143,7 @@ impl ShardState {
             slow_reported: RefCell::new(HashSet::new()),
             deadlines: Rc::default(),
             failed: Cell::new(false),
-            failure_reported: Cell::new(false),
+            failure_reported: Cell::new(None),
             inconsistent: RefCell::new(HashMap::new()),
             partitions: RefCell::new(None),
             older: RefCell::new(None),
@@ -5008,6 +5012,33 @@ impl ShardState {
             Ok(p) => p,
             Err(m) => return (m, IoBuf::default()),
         };
+        // A file's read by a reader whose head epoch a snapshot or a
+        // rollback has since closed (D526): it learns the new head, and
+        // the epochs a rollback skips, and reads again. Decided by the
+        // map that holds the floor, with no wait to the read, so a read
+        // that passes is one before the rollback that moved the floor.
+        if primary
+            && key.ns == hyperstor_placement::NS_FS
+            && key.version != 0
+            && let Some((c, branch)) = FileChunk::parse(&key.name)
+        {
+            let floor = self
+                .map()
+                .fs_floors
+                .get(&(c.lineage, branch))
+                .copied()
+                .unwrap_or(0);
+            if key.version <= floor {
+                return (
+                    err(
+                        Code::Snapshotted,
+                        &self.map(),
+                        format!("head {} is closed: the floor is {floor}", key.version - 1),
+                    ),
+                    IoBuf::default(),
+                );
+            }
+        }
         self.shard.idle().await;
         let Ok(keyed) = self.layer_keys(&to, &key, &layers) else {
             return (
@@ -7048,6 +7079,18 @@ impl ShardState {
         }
     }
 
+    /// Whether the map service is to hear of this device's failure: not
+    /// yet told, or told and since put back in by a newer map (I608).
+    fn failure_to_report(&self) -> bool {
+        match self.failure_reported.get() {
+            None => true,
+            Some(at) => {
+                let map = self.map();
+                map.epoch > at && map.devices.get(&self.me).is_some_and(|d| d.up_in)
+            }
+        }
+    }
+
     /// Heartbeats to the map service every 100 ms, once every device of
     /// the node is open (`opening` at 0, I188): the map service marks a
     /// node up on its first heartbeat, and a device still opening answers
@@ -7058,13 +7101,14 @@ impl ShardState {
             sleep(Duration::from_millis(10)).await;
         }
         loop {
-            if self.failed.get() && !self.failure_reported.get() && !self.cut_off() {
+            if self.failed.get() && !self.cut_off() && self.failure_to_report() {
                 let r = self
                     .client
                     .call_meta(&Msg::DeviceFailed { device: self.me })
                     .await;
-                self.failure_reported
-                    .set(matches!(r, Ok((Msg::Noted { .. }, _))));
+                if let Ok((Msg::Noted { map_epoch }, _)) = r {
+                    self.failure_reported.set(Some(map_epoch));
+                }
             }
             if !self.cut_off() {
                 // The lease runs from when the heartbeat was sent, which is

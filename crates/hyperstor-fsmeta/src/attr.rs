@@ -6,6 +6,8 @@ use hyperstor_codec::{Dec, Enc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const V1: u8 = 1;
+/// An inode a rollback holds (D523): its last field, [`Attr::rolled`], set.
+const V2: u8 = 2;
 
 /// Mode bits beyond the permissions.
 pub const S_ISUID: u16 = 0o4000;
@@ -150,6 +152,11 @@ pub struct Attr {
     /// The head epoch the pending cut was made under (D508): its fences
     /// cut chunk versions from it on, those before it being snapshots'.
     pub cut_epoch: u64,
+    /// The head epoch of the rollback that restored it (D523): until
+    /// that rollback ends, operations on the inode wait (`EBUSY`). 0 for
+    /// none. Written as version 2, which servers from before refuse, so
+    /// none of them changes an inode a rollback holds.
+    pub rolled: u64,
 }
 
 /// [`Attr::cut_end`] for a cut to the file's end.
@@ -261,6 +268,7 @@ impl Attr {
             born: 0,
             hidden: Vec::new(),
             cut_epoch: 0,
+            rolled: 0,
         }
     }
 
@@ -271,7 +279,7 @@ impl Attr {
 
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Enc::new();
-        e.u8(V1)
+        e.u8(if self.rolled == 0 { V1 } else { V2 })
             .u8(self.kind as u8)
             .u16(self.perm)
             .u32(self.uid)
@@ -310,12 +318,13 @@ impl Attr {
             e.u64(h.epoch).u64(h.from).u64(h.end);
         }
         e.u64(self.cut_epoch);
+        e.u64(self.rolled);
         e.into_vec()
     }
 
     pub fn decode(b: &[u8]) -> Result<Attr> {
         let mut d = Dec::new(b);
-        if d.u8()? != V1 {
+        if !matches!(d.u8()?, V1 | V2) {
             return Err(corrupt("an inode of an unknown version"));
         }
         let kind = Kind::decode(d.u8()?).ok_or_else(|| corrupt("an inode of no known kind"))?;
@@ -374,6 +383,7 @@ impl Attr {
             }
         }
         let cut_epoch = if d.remaining() > 0 { d.u64()? } else { 0 };
+        let rolled = if d.remaining() > 0 { d.u64()? } else { 0 };
         // Later fields are appended; a reader ignores those it doesn't know.
         Ok(Attr {
             kind,
@@ -396,6 +406,7 @@ impl Attr {
             born,
             hidden,
             cut_epoch,
+            rolled,
         })
     }
 }
@@ -437,10 +448,10 @@ mod tests {
         cut.mark = 2 << 36;
         cut.cut = Some((4, 12345));
         assert_eq!(Attr::decode(&cut.encode()).unwrap(), cut);
-        // H3's born epoch, masks and cut epoch (20 bytes with no masks)
-        // end every inode.
+        // H3's born epoch, masks, cut epoch and rollback tag (28 bytes
+        // with no masks) end every inode.
         let before = a.encode();
-        let h2 = before.len() - 20;
+        let h2 = before.len() - 28;
         assert_eq!(Attr::decode(&before[..h2 - 10]).unwrap(), a);
         assert_eq!(Attr::decode(&before[..h2 - 1]).unwrap(), a);
         assert_eq!(Attr::decode(&before[..h2]).unwrap(), a);
@@ -450,7 +461,7 @@ mod tests {
         punch.cut_end = 1 << 20;
         let b = punch.encode();
         assert_eq!(Attr::decode(&b).unwrap(), punch);
-        assert_eq!(Attr::decode(&b[..b.len() - 20 - 25]).unwrap().cut, None);
+        assert_eq!(Attr::decode(&b[..b.len() - 28 - 25]).unwrap().cut, None);
         assert_eq!(b.len(), before.len() + 24);
         // A truncate's cut, then what H3 adds: the punch's empty slot is
         // read past, not taken for the next field.
@@ -478,6 +489,17 @@ mod tests {
         l.target = b"../there".to_vec();
         assert_eq!(Attr::decode(&l.encode()).unwrap(), l);
         assert_eq!(l.mode(), 0o120777);
+        // A rollback's tag (D523) makes it version 2, which servers from
+        // before refuse; with none it is version 1, as before.
+        let mut rolled = snap.clone();
+        rolled.rolled = 12;
+        let b = rolled.encode();
+        assert_eq!((b[0], snap.encode()[0]), (V2, V1));
+        assert_eq!(Attr::decode(&b).unwrap(), rolled);
+        assert_eq!(
+            Attr::decode(&snap.encode()[..snap.encode().len() - 8]).unwrap(),
+            snap
+        );
         // Fields appended later are ignored.
         let mut longer = a.encode();
         longer.extend_from_slice(b"later");

@@ -64,6 +64,12 @@ const VIEW_CHECK: Duration = Duration::from_secs(2);
 const DELETION_CLAIM: Duration = Duration::from_secs(60);
 /// How long a capability a server seals for itself lasts (D520).
 const OWN_CAPABILITY: Duration = Duration::from_secs(600);
+/// How often a server looks for a rollback to do (D523): mounts pause
+/// from when one is asked for until it ends, so it starts soon.
+const ROLLBACK_LOOK: Duration = Duration::from_secs(1);
+/// How long a server keeps a rollback to itself between the steps it
+/// takes (D523): another takes it over after.
+const ROLLBACK_CLAIM: Duration = Duration::from_secs(60);
 /// Orphans reclaimed per filesystem per sweep.
 const ORPHANS_PER_SWEEP: usize = 256;
 /// Times a truncate finishes an earlier one's cut before it gives up
@@ -183,6 +189,7 @@ impl Server {
                             fss: RefCell::default(),
                             views: RefCell::default(),
                             deleting: RefCell::default(),
+                            rolling: RefCell::default(),
                             sessions: RefCell::default(),
                             o: o.clone(),
                             addr,
@@ -190,6 +197,7 @@ impl Server {
                         if n == 0 {
                             spawn(heartbeats(local.clone(), stop.clone()));
                             spawn(sweeps(local.clone(), stop.clone()));
+                            spawn(rollbacks(local.clone(), stop.clone()));
                         } else {
                             spawn(follow_map(local.clone(), stop.clone()));
                         }
@@ -285,6 +293,9 @@ struct Local {
     views: RefCell<HashMap<(u128, u64), View>>,
     /// Filesystems whose snapshot deletion this reactor is working on.
     deleting: RefCell<std::collections::HashSet<u128>>,
+    /// Filesystems this reactor is rolling back, or freeing the skipped
+    /// versions of (D523).
+    rolling: RefCell<std::collections::HashSet<u128>>,
     sessions: RefCell<HashMap<(u128, u64), Seen>>,
     o: Options,
     addr: SocketAddr,
@@ -350,7 +361,12 @@ impl Local {
     /// snapshot changes for them to guard.
     async fn snapshot_call(&self, v: &Fs<'static>, c: &Creds, op: &Op) -> Result<Option<Answer>> {
         Ok(Some(match op {
-            Op::Renew | Op::Unmount | Op::HeldLocks | Op::Head | Op::Snapshot { .. } => {
+            Op::Renew
+            | Op::Unmount
+            | Op::HeldLocks
+            | Op::Head
+            | Op::Skipped
+            | Op::Snapshot { .. } => {
                 return Ok(None);
             }
             Op::Getattr { ino } => Answer::Attr(v.getattr(*ino).await?),
@@ -500,6 +516,9 @@ impl Local {
             if !map.host_may_attach(&who.host, map.volume_tenant(info.tenant, info.project)) {
                 return Err(Errno::Acces.into());
             }
+            // Before a session is made: `EBUSY` while a rollback holds the
+            // root (D523), and the mount asks again.
+            let root = fs.getattr(ROOT).await?;
             let s = if resume != 0 {
                 self.resume(&fs, resume, who, readonly, checked).await?
             } else {
@@ -529,7 +548,7 @@ impl Local {
                 expires_ms: s.expires_ms,
                 ttl_ms: self.o.ttl.as_millis() as u64,
                 info: fs.info().clone(),
-                root: fs.getattr(ROOT).await?,
+                root,
                 capability: self.seal(&fs, readonly, who, s.expires_ms),
             });
         }
@@ -729,6 +748,10 @@ impl Local {
             }
             Op::HeldLocks => Answer::Locks(fs.held_locks(sid).await?),
             Op::Head => Answer::Epoch(fs.settle_snapshot(self.client()).await?.epoch),
+            Op::Skipped => Answer::Head {
+                epoch: fs.settle_snapshot(self.client()).await?.epoch,
+                skipped: fs.skipped().await?,
+            },
             Op::Snapshot { name } => match fs.snapshot(&name).await? {
                 Some(s) => Answer::Epoch(s.epoch),
                 None => return Err(Errno::NoEnt.into()),
@@ -782,6 +805,11 @@ impl Local {
             let until = now + DELETION_CLAIM.as_millis() as u64;
             fs.claim_deletion(me, now, until).await
         };
+        // Not while versions a rollback skips are left (D523): a merge
+        // could go into one about to be dropped.
+        if fs.skipped_left().await? {
+            return Ok(());
+        }
         // Mounts of it learn it is gone at their next renewal, and stop
         // reading files they have open, before any of its data goes.
         match fs.deleting().await? {
@@ -818,6 +846,40 @@ impl Local {
             fs.info().name,
             String::from_utf8_lossy(&s.name)
         );
+        Ok(())
+    }
+
+    /// Does `fs`'s rollback, if no other server holds the work (D523),
+    /// then drops the versions it skips. Holds its claim through each
+    /// step, and stops if another server took it over.
+    async fn roll_back(&self, fs: &Fs<'static>) -> Result<()> {
+        let me = self.client().instance;
+        let hold = ROLLBACK_CLAIM.as_millis() as u64;
+        let now = now_ms();
+        if let Some(r) = fs.claim_rollback(me, now, now + hold).await? {
+            let name = String::from_utf8_lossy(&r.snapshot.name).into_owned();
+            let began = Instant::now();
+            if !fs.roll_back(self.client(), r, me, hold).await? {
+                return Ok(());
+            }
+            eprintln!(
+                "hyperstor-fsmeta: {}: filesystem {}: rolled back to snapshot {name} in {:?}",
+                self.o.id,
+                fs.info().name,
+                began.elapsed()
+            );
+        }
+        if fs.rolling().await?.is_none() && fs.skipped_left().await? {
+            let until = now_ms() + OWN_CAPABILITY.as_millis() as u64;
+            self.show_own_capability(fs, until).await;
+            if fs.free_skipped(self.client()).await? {
+                eprintln!(
+                    "hyperstor-fsmeta: {}: filesystem {}: versions a rollback skipped dropped",
+                    self.o.id,
+                    fs.info().name
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1113,6 +1175,44 @@ async fn follow_map(l: Rc<Local>, stop: Arc<AtomicBool>) {
 }
 
 /// Sweeps until stopped.
+/// Looks for rollbacks to do, and skipped versions to drop, every
+/// [`ROLLBACK_LOOK`] (D523): each on its own task.
+async fn rollbacks(l: Rc<Local>, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Relaxed) {
+        sleep(ROLLBACK_LOOK).await;
+        let Ok(all) = Fs::list(l.store).await else {
+            continue;
+        };
+        for info in all {
+            if l.rolling.borrow().contains(&info.id) {
+                continue;
+            }
+            let Ok(fs) = l.fs(info.id).await else {
+                continue;
+            };
+            let busy = match (fs.rolling().await, fs.skipped_left().await) {
+                (Ok(r), Ok(s)) => r.is_some() || s,
+                _ => false,
+            };
+            if !busy {
+                continue;
+            }
+            l.rolling.borrow_mut().insert(info.id);
+            let l = l.clone();
+            spawn(async move {
+                if let Err(e) = l.roll_back(&fs).await {
+                    eprintln!(
+                        "hyperstor-fsmeta: {}: filesystem {}: rolling back: {e}",
+                        l.o.id,
+                        fs.info().name
+                    );
+                }
+                l.rolling.borrow_mut().remove(&fs.info().id);
+            });
+        }
+    }
+}
+
 async fn sweeps(l: Rc<Local>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Relaxed) {
         sleep(l.o.sweep).await;
@@ -1130,6 +1230,11 @@ async fn sweep(l: &Rc<Local>) -> std::result::Result<(), String> {
     for info in Fs::list(l.store).await.map_err(e)? {
         let fs = l.fs(info.id).await.map_err(e)?;
         let cutoff = now_ms().saturating_sub(grace);
+        // Rolling back (D523): its inodes wait for that, so do its
+        // sessions, cuts and orphans.
+        if fs.rolling().await.map_err(e)?.is_some() {
+            continue;
+        }
         for s in fs.sessions().await.map_err(e)? {
             if !s.ended && s.expires_ms >= cutoff {
                 continue;

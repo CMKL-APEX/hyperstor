@@ -2928,3 +2928,85 @@ fn references_split_under_writes_and_move_with_layers_and_absorbs() {
         assert_eq!(sh.stat(&new).unwrap().blocks, 16);
     }
 }
+
+/// A backfill push of an object with a large key–value table, in one list
+/// as large as the shard takes (the daemon cuts the table at half of
+/// `max_list_bytes`): each entry sits in the metadata tree under the
+/// object's prefix, so it takes more pages than its key and value alone.
+/// On the pilot, 2026-12-17, such a list of 58,003 entries ran the tree's
+/// reserve out and failed two format-6 devices (NoSpace, I608).
+#[test]
+fn a_push_of_a_large_key_value_table_fits_its_tree_reserve() {
+    let (_d, mut sh) = dev_with(1_000_000, Features::with_tree());
+    let k = key("an-object-with-a-name-as-long-as-a-volumes-chunk-0000000000");
+    let limit = sh.max_list_bytes() / 2;
+    let mut ops = vec![Op::Delete];
+    let mut bytes = 0;
+    let mut i = 0u32;
+    while bytes < limit {
+        let name = format!("entry-{i:024}").into_bytes();
+        let value = vec![(i % 251) as u8; 213];
+        bytes += name.len() + value.len() + 32;
+        ops.push(Op::KvPut(name, value));
+        i += 1;
+    }
+    eprintln!("{} entries, {bytes} bytes, limit {limit}", ops.len() - 1);
+    let r = sh
+        .commit(vec![OpList {
+            key: k.clone(),
+            ops,
+        }])
+        .unwrap_or_else(|e| panic!("the shard failed: {e}; {:?}", sh.failure_note()));
+    assert!(r[0].is_ok(), "{r:?}");
+    assert_eq!(
+        sh.kv_get(&k, format!("entry-{:024}", i - 1).as_bytes()),
+        Some(&vec![((i - 1) % 251) as u8; 213][..])
+    );
+    sh.check_tree_space().unwrap();
+}
+
+/// Small updates scattered over a large key–value table copy a leaf of
+/// the metadata tree each, and the inner page above it, far more than
+/// their bytes take: each of these lists commits, and the shard stays up
+/// (I608).
+#[test]
+fn scattered_updates_to_a_large_table_fit_their_tree_reserve() {
+    let (_d, mut sh) = dev_with(1_000_000, Features::with_tree());
+    let k = key("an-object-with-a-name-as-long-as-a-volumes-chunk-0000000000");
+    let n = 100_000u32;
+    for start in (0..n).step_by(10_000) {
+        let ops = (start..start + 10_000)
+            .map(|i| Op::KvPut(format!("entry-{i:024}").into_bytes(), vec![1; 213]))
+            .collect();
+        one(&mut sh, k.clone(), ops).unwrap();
+    }
+    sh.checkpoint().unwrap();
+    for step in [50u32, 20, 10] {
+        let ops = (0..n)
+            .step_by(step as usize)
+            .map(|i| Op::KvPut(format!("entry-{i:024}").into_bytes(), vec![2; 8]))
+            .collect::<Vec<_>>();
+        let r = sh
+            .commit(vec![OpList {
+                key: k.clone(),
+                ops,
+            }])
+            .unwrap_or_else(|e| {
+                panic!(
+                    "every {step}th: the shard failed: {e}; {:?}",
+                    sh.failure_note()
+                )
+            });
+        assert!(r[0].is_ok(), "every {step}th: {r:?}");
+        sh.checkpoint().unwrap();
+    }
+    assert_eq!(
+        sh.kv_get(&k, format!("entry-{:024}", 10).as_bytes()),
+        Some(&[2u8; 8][..])
+    );
+    assert_eq!(
+        sh.kv_get(&k, format!("entry-{:024}", 11).as_bytes()),
+        Some(&[1u8; 213][..])
+    );
+    sh.check_tree_space().unwrap();
+}

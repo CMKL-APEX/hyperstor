@@ -2692,19 +2692,40 @@ impl Client {
         off: u64,
         len: u64,
     ) -> Result<Vec<u8>, ClientError> {
+        self.read_file_checked(pool, name, layers, off, len, 0)
+            .await
+    }
+
+    /// [`Self::read_file`] by a reader whose head epoch is `check - 1`:
+    /// a primary of [`hyperstor_proto::FS_ROLLBACK_VERSION`] refuses it
+    /// (`Snapshotted`) once the lineage's write floor is above that
+    /// (D526). 0: unchecked.
+    pub async fn read_file_checked(
+        &self,
+        pool: u32,
+        name: &[u8],
+        layers: &[(u32, u64, u64)],
+        off: u64,
+        len: u64,
+        check: u64,
+    ) -> Result<Vec<u8>, ClientError> {
         if !off.is_multiple_of(4096) || !len.is_multiple_of(4096) {
             return Err(ClientError::Unaligned);
         }
         let (msg, payload) = self
-            .to_primary(pool, Route::File { name, epoch: 0 }, 0, &[], &|to, key| {
-                Msg::ReadAt {
+            .to_primary(
+                pool,
+                Route::File { name, epoch: check },
+                0,
+                &[],
+                &|to, key| Msg::ReadAt {
                     to,
                     key,
                     layers: layers.to_vec(),
                     off,
                     len,
-                }
-            })
+                },
+            )
             .await?;
         match msg {
             Msg::ReadAtOk { crcs, .. } => {

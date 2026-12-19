@@ -113,6 +113,21 @@ pub fn inval_attr(ino: u64) -> Vec<u8> {
     w.u64(ino).u64(-1i64 as u64).u64(0);
     w.0
 }
+/// A notification that the kernel's attributes and every cached page of
+/// `ino` are stale (offset 0, length 0: to the end). Never awaited by a
+/// request on the same inode: the kernel takes its pages' locks.
+pub fn inval_inode(ino: u64) -> Vec<u8> {
+    let mut w = Writer::default();
+    OutHeader {
+        len: (OUT_HEADER + 24) as u32,
+        error: NOTIFY_INVAL_INODE,
+        unique: 0,
+    }
+    .encode(&mut w);
+    w.u64(ino).u64(0).u64(0);
+    w.0
+}
+
 /// `fuse_rename2_in.flags`.
 pub const RENAME_NOREPLACE: u32 = 1 << 0;
 pub const RENAME_EXCHANGE: u32 = 1 << 1;
