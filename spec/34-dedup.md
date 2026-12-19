@@ -491,7 +491,7 @@ ones.
 
 #### 37.10.6 The sweep (D494)
 
-Built in DD2 (I612), per pool for every domain in it (D533), with these
+Built in DD2 (I613), per pool for every domain in it (D536), with these
 differences for now: the leader numbers each pool's sweeps as PGs'
 primaries ask (`DedupSweep`), not as an operation; the pass marks the
 content it converts to with the running sweep just before it makes the
@@ -505,7 +505,7 @@ whose dedup is turned off isn't swept, so its content stays until dedup
 is on again (DD3's `undo` reads it back). Sweeps run daily
 (`HS_DEDUP_SWEEP_MS` in tests).
 
-A content object has no count. A **sweep** per pool (D533), run by the
+A content object has no count. A **sweep** per pool (D536), run by the
 map service's leader, frees those nothing refers to.
 
 1. **Start:** the leader records sweep `s` in `.meta`. From then on,
@@ -569,7 +569,7 @@ map service's leader, frees those nothing refers to.
 |---|---|---|
 | DD0 | Reference runs in the index (format 7, built: I604, I605); read replies carrying references, the client library reading content objects and caching references, the primary's path for older clients; an op that converts a unit (test-only caller) | Engine crash test with reference runs; reads through references across PGs, from a new client and an old one; a leased volume's write drops its cached references |
 | DD1 | Content objects, `lookup`/`store`/`convert`, the pass with cold detection, behind a pool setting (built for volume chunks: I609) | Cluster test: two volumes' cold copies become one content object; a write in between aborts a conversion |
-| DD2 | The sweep, candidates' trim (built: I612) | Randomized test against a model: passes, writes, snapshots, deletes, splits, primary changes and sweeps; no reference ever dangles, unreferenced content goes within two sweeps |
+| DD2 | The sweep, candidates' trim (built: I613) | Randomized test against a model: passes, writes, snapshots, deletes, splits, primary changes and sweeps; no reference ever dangles, unreferenced content goes within two sweeps |
 | DD3 | Accounting, `hsctl` and UI, metrics, docs, `undo` | End-to-end test; a measurement on the pilot against §37.7 |
 
 #### 37.10.10 Answered
@@ -577,7 +577,7 @@ map service's leader, frees those nothing refers to.
 Settled with the owner on 2026-12-16:
 - `cold-after`: 24 h by default, settable per pool (D503).
 - Two sweeps must miss a content object before it is freed (D504).
-- Sweeps are per pool, for every domain in it (D533, settled
+- Sweeps are per pool, for every domain in it (D536, settled
   2026-12-20).
 - Reads of deduplicated units go from the client to the content
   object, with references cached at the client (D505); this design

@@ -1154,6 +1154,13 @@ service DatasetService {
   // the snapshot's data. Its metadata is copied by an operation; it
   // mounts once that is done. Write.
   rpc CloneFilesystem(CloneFilesystemRequest) returns (CloneFilesystemResponse);
+
+  // Flattens a clone, live (D532): what it reads through its origin's
+  // snapshot is copied into its own data, then its origin forgets it, so
+  // the snapshot and the origin may be deleted. An operation the
+  // metadata servers do; mounts stay. Refused for a filesystem that
+  // isn't a clone, or one with clones of its own. Write.
+  rpc FlattenFilesystem(FlattenFilesystemRequest) returns (FlattenFilesystemResponse);
 }
 
 message Dataset {
@@ -1754,4 +1761,14 @@ message CloneFilesystemResponse {
   Dataset filesystem = 1;
   // The copy of its metadata, which runs in the background.
   Operation operation = 2;
+}
+
+message FlattenFilesystemRequest {
+  // The clone, as CreateFilesystemSnapshotRequest's dataset.
+  string dataset = 1;
+}
+
+message FlattenFilesystemResponse {
+  // The flatten, which runs in the background.
+  Operation operation = 1;
 }

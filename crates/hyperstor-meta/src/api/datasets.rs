@@ -1588,6 +1588,78 @@ impl DatasetService for Api {
         }
         .into())
     }
+
+    async fn flatten_filesystem(
+        &self,
+        ctx: RequestContext,
+        req: ServiceRequest<'_, pb::FlattenFilesystemRequest>,
+    ) -> ServiceResult<pb::FlattenFilesystemResponse> {
+        const OP: &str = "FlattenFilesystem";
+        let target = format!("filesystem {}", req.dataset);
+        let (who, reach) = self.authorize_in(&ctx, OP, &target, true)?;
+        let refuse = |e: ConnectError| {
+            super::refused(&who, OP, &target, &e);
+            Err(e)
+        };
+        let Some(id) = self.filesystem_in(reach, req.dataset).await? else {
+            return refuse(not_found(&format!("filesystem {}", req.dataset)));
+        };
+        let FsDone::Got(Some(info)) = self.fs_op(FsOp::Get(id)).await? else {
+            return refuse(not_found(&format!("filesystem {}", req.dataset)));
+        };
+        if info.clone.is_none() {
+            return refuse(with_reason(
+                ConnectError::failed_precondition(format!(
+                    "{} isn't a clone: nothing to flatten",
+                    req.dataset
+                )),
+                "not_a_clone",
+            ));
+        }
+        // Marked here, so a refusal is the call's; the operation follows
+        // it to its end (D532).
+        let r = self.fs_op_raw(FsOp::Flatten(id)).await?;
+        if let Some(Err((crate::VolumeFault::InUse, why))) = &r {
+            let clones = self.clone_names(id, None).await;
+            if !clones.is_empty() {
+                return refuse(with_reason(
+                    ConnectError::failed_precondition(format!(
+                        "clones read through {}: flatten or delete them first ({})",
+                        req.dataset,
+                        clones.join(", ")
+                    )),
+                    "has_clones",
+                ));
+            }
+            return refuse(with_reason(
+                ConnectError::failed_precondition(format!(
+                    "filesystem {}: {why}: its copy, a snapshot's deletion or a rollback isn't done; try again once it is",
+                    req.dataset
+                )),
+                "in_use",
+            ));
+        }
+        volume_result(r)?;
+        let tenancy = self.tenancy().await?;
+        let op = self
+            .start_op(
+                &who,
+                OP,
+                crate::operations::Work::FlattenFilesystem {
+                    fs: id,
+                    name: req.dataset.to_string(),
+                },
+                target.clone(),
+                format!("copying what {} reads through its origin", req.dataset),
+                Some(tenancy.tenant_of(info.tenant, info.project)),
+            )
+            .await?;
+        Ok(pb::FlattenFilesystemResponse {
+            operation: buffa::MessageField::some(op),
+            ..Default::default()
+        }
+        .into())
+    }
 }
 
 /// A filesystem's snapshot as the API shows it.

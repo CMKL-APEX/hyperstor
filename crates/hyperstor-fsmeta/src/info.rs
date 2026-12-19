@@ -64,7 +64,8 @@ pub struct CloneOf {
     /// Its own branch, never 0.
     pub branch: u32,
     /// The branches it reads through, parent first: each (branch, the
-    /// newest epoch of it read), at most [`CHAIN_MAX`].
+    /// newest epoch of it read), at most [`CHAIN_MAX`]. None once
+    /// flattened (D532): it reads its own branch alone.
     pub chain: Vec<(u32, u64)>,
 }
 
@@ -115,7 +116,7 @@ impl FsInfo {
                 branch: d.u32()?,
                 chain: d.seq(12, |d| Ok((d.u32()?, d.u64()?)))?,
             };
-            if c.branch == 0 || c.chain.is_empty() || c.chain.len() > CHAIN_MAX {
+            if c.branch == 0 || c.chain.len() > CHAIN_MAX {
                 return Err(corrupt("a clone's record with a bad chain"));
             }
             i.clone = Some(Box::new(c));
@@ -131,6 +132,11 @@ impl FsInfo {
     /// The branches it reads through, parent first; none unless a clone.
     pub fn chain(&self) -> &[(u32, u64)] {
         self.clone.as_ref().map_or(&[], |c| &c.chain)
+    }
+
+    /// A clone flattened (D532): on its own branch, reading through none.
+    pub fn flattened(&self) -> bool {
+        self.clone.as_ref().is_some_and(|c| c.chain.is_empty())
     }
 
     /// The lineage's first filesystem: itself unless a clone.
@@ -175,6 +181,12 @@ mod tests {
             (3, &[(1, 9), (0, 4)][..], 4)
         );
         assert_eq!((i.branch(), i.chain(), i.root()), (0, &[][..], i.id));
+        assert!(!c.flattened() && !i.flattened());
+        // Flattened: its branch kept, its chain gone (D532).
+        c.clone.as_mut().unwrap().chain.clear();
+        assert_eq!(FsInfo::decode(&c.encode()).unwrap(), c);
+        assert!(c.flattened());
+        assert_eq!((c.branch(), c.chain()), (3, &[][..]));
         let n = table_name(i.id);
         assert_eq!(n, b"fs/000000000000feed0000000000000003");
         assert_eq!(table_id(&n), Some(i.id));

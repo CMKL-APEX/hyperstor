@@ -190,6 +190,7 @@ impl Server {
                             views: RefCell::default(),
                             deleting: RefCell::default(),
                             rolling: RefCell::default(),
+                            flattening: RefCell::default(),
                             sessions: RefCell::default(),
                             o: o.clone(),
                             addr,
@@ -296,6 +297,8 @@ struct Local {
     /// Filesystems this reactor is rolling back, or freeing the skipped
     /// versions of (D523).
     rolling: RefCell<std::collections::HashSet<u128>>,
+    /// Clones this reactor is flattening (D532).
+    flattening: RefCell<std::collections::HashSet<u128>>,
     sessions: RefCell<HashMap<(u128, u64), Seen>>,
     o: Options,
     addr: SocketAddr,
@@ -366,6 +369,7 @@ impl Local {
             | Op::HeldLocks
             | Op::Head
             | Op::Skipped
+            | Op::Info
             | Op::Snapshot { .. } => {
                 return Ok(None);
             }
@@ -526,9 +530,45 @@ impl Local {
             .await
     }
 
+    /// Its copy of a filesystem dropped if `info`, as listed, differs:
+    /// opened again when next asked for.
+    fn as_listed(&self, info: &crate::FsInfo) {
+        let stale = self
+            .fss
+            .borrow()
+            .get(&info.id)
+            .is_some_and(|f| f.info() != info);
+        if stale {
+            self.fss.borrow_mut().remove(&info.id);
+        }
+    }
+
+    /// Filesystem `id` as stored, its copy here replaced if its record
+    /// changed: a clone's chain goes when it is flattened (D532), and a
+    /// mount must not be told it reads through a parent any more.
+    async fn fresh(&self, id: u128) -> Result<Rc<Fs<'static>>> {
+        let had = self.fs(id).await?;
+        if had.info().chain().is_empty() {
+            return Ok(had);
+        }
+        let Some(f) = Fs::open(self.store, id).await? else {
+            self.fss.borrow_mut().remove(&id);
+            return Err(Errno::NoEnt.into());
+        };
+        if f.info() == had.info() {
+            return Ok(had);
+        }
+        let f = Rc::new(f);
+        self.fss.borrow_mut().insert(id, f.clone());
+        Ok(f)
+    }
+
     /// Answers one call.
     async fn call(&self, r: Request, who: &Caller) -> Result<Answer> {
-        let fs = self.fs(r.fs).await?;
+        let fs = match r.op {
+            Op::Mount { .. } | Op::Info => self.fresh(r.fs).await?,
+            _ => self.fs(r.fs).await?,
+        };
         if let Op::Mount {
             readonly,
             checked,
@@ -779,6 +819,7 @@ impl Local {
             }
             Op::HeldLocks => Answer::Locks(fs.held_locks(sid).await?),
             Op::Head => Answer::Epoch(fs.settle_snapshot(self.client()).await?.epoch),
+            Op::Info => Answer::Info(fs.info().clone()),
             Op::Skipped => Answer::Head {
                 epoch: fs.settle_snapshot(self.client()).await?.epoch,
                 skipped: fs.skipped().await?,
@@ -917,18 +958,60 @@ impl Local {
     /// Shows the storage nodes a capability for `fs`'s data sealed for
     /// this server's own client, until `until_ms` (D520): what pools
     /// that require capabilities serve a dataset's chunks to. None
-    /// without a sealing key, as for mounts.
+    /// without a sealing key, as for mounts. A clone's are for the
+    /// branches it reads through too, which a flatten copies (D532):
+    /// read-write, as the server may hold one for them already.
     async fn show_own_capability(&self, fs: &Fs<'static>, until_ms: u64) {
         let c = self.client();
         let who = Caller {
             instance: c.instance,
             host: c.host(),
         };
-        let sealed = self.seal(fs, false, &who, until_ms);
-        if !sealed.is_empty() {
-            c.show_capability(fs.info().lineage, fs.info().branch(), sealed)
-                .await;
+        let mut branches = vec![fs.info().branch()];
+        branches.extend(fs.info().chain().iter().map(|(b, _)| *b));
+        for b in branches {
+            let sealed = self.seal_branch(fs, b, false, &who, until_ms);
+            if !sealed.is_empty() {
+                c.show_capability(fs.info().lineage, b, sealed).await;
+            }
         }
+    }
+
+    /// Does `fs`'s flatten's next steps, if no other server holds the
+    /// work (D532): the copy, the chain dropped, the copies freed, and,
+    /// once mounts had time to learn, the origin told.
+    async fn flatten(&self, fs: &Fs<'static>) -> Result<()> {
+        let me = self.client().instance;
+        let expires = std::cell::Cell::new(0u64);
+        // Its own capabilities for the data, renewed well before they
+        // expire.
+        let renew = async || {
+            if expires.get() < now_ms() + OWN_CAPABILITY.as_millis() as u64 / 2 {
+                let until = now_ms() + OWN_CAPABILITY.as_millis() as u64;
+                self.show_own_capability(fs, until).await;
+                expires.set(until);
+            }
+        };
+        let began = Instant::now();
+        let done = fs
+            .flatten(
+                self.client(),
+                me,
+                ROLLBACK_CLAIM.as_millis() as u64,
+                self.o.ttl.as_millis() as u64,
+                &self.o.id,
+                renew,
+            )
+            .await?;
+        if done {
+            eprintln!(
+                "hyperstor-fsmeta: {}: filesystem {}: flattened, the last step in {:?}",
+                self.o.id,
+                fs.info().name,
+                began.elapsed()
+            );
+        }
+        Ok(())
     }
 
     /// Sends the fences of `ino`'s pending cut, as `a` has it, and ends
@@ -1216,6 +1299,27 @@ async fn rollbacks(l: Rc<Local>, stop: Arc<AtomicBool>) {
             continue;
         };
         for info in all {
+            l.as_listed(&info);
+            // A clone being flattened (D532): on its own task.
+            if info.clone.is_some() && !l.flattening.borrow().contains(&info.id) {
+                let Ok(fs) = l.fs(info.id).await else {
+                    continue;
+                };
+                if let Ok(Some(_)) = fs.flattening().await {
+                    l.flattening.borrow_mut().insert(info.id);
+                    let l = l.clone();
+                    spawn(async move {
+                        if let Err(e) = l.flatten(&fs).await {
+                            eprintln!(
+                                "hyperstor-fsmeta: {}: filesystem {}: flattening: {e}",
+                                l.o.id,
+                                fs.info().name
+                            );
+                        }
+                        l.flattening.borrow_mut().remove(&fs.info().id);
+                    });
+                }
+            }
             if l.rolling.borrow().contains(&info.id) {
                 continue;
             }
@@ -1260,6 +1364,7 @@ async fn sweep(l: &Rc<Local>) -> std::result::Result<(), String> {
     let grace = SWEEP_GRACE.as_millis() as u64;
     let e = |e: FsError| e.to_string();
     for info in Fs::list(l.store).await.map_err(e)? {
+        l.as_listed(&info);
         let fs = l.fs(info.id).await.map_err(e)?;
         let cutoff = now_ms().saturating_sub(grace);
         // Rolling back (D523): its inodes wait for that, so do its

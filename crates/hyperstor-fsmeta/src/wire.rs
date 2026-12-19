@@ -201,6 +201,11 @@ pub enum Op {
     /// [`Answer::Head`]; `EBUSY` while a rollback runs. Servers from
     /// before refuse it, and mounts then ask [`Op::Head`].
     Skipped,
+    /// The filesystem's record as stored, answered [`Answer::Info`]: a
+    /// clone's mounts ask it at each renewal, and read their own branch
+    /// alone once it is flattened (D532, D533). Servers from before
+    /// refuse it.
+    Info,
 }
 
 /// A lock call's own part; its session is the request's.
@@ -264,6 +269,7 @@ impl Op {
             Op::Head => "head",
             Op::Snapshot { .. } => "snapshot",
             Op::Skipped => "skipped",
+            Op::Info => "info",
         }
     }
 }
@@ -325,6 +331,8 @@ pub enum Answer {
         epoch: u64,
         skipped: Vec<(u64, u64)>,
     },
+    /// The filesystem's record.
+    Info(FsInfo),
 }
 
 fn want_code(w: Want) -> u8 {
@@ -589,6 +597,7 @@ impl Request {
             Op::Head => e.u16(31),
             Op::Snapshot { name } => e.u16(32).bytes(name),
             Op::Skipped => e.u16(33),
+            Op::Info => e.u16(34),
             Op::Close {
                 ino,
                 writing,
@@ -798,6 +807,7 @@ impl Request {
                 name: name(&mut d)?,
             },
             33 => Op::Skipped,
+            34 => Op::Info,
             v => {
                 return Err(DecodeError::Invalid {
                     field: "metadata operation",
@@ -896,6 +906,7 @@ pub fn encode_answer(a: &FsResult<Answer>) -> Vec<u8> {
         Answer::Head { epoch, skipped } => e.u8(12).u64(*epoch).seq(skipped, |e, (lo, hi)| {
             e.u64(*lo).u64(*hi);
         }),
+        Answer::Info(info) => e.u8(13).bytes(&info.encode()),
     };
     e.into_vec()
 }
@@ -985,6 +996,7 @@ pub fn decode_answer(b: &[u8]) -> Result<std::result::Result<Answer, Errno>, Dec
             epoch: d.u64()?,
             skipped: d.seq(16, |d| Ok((d.u64()?, d.u64()?)))?,
         },
+        13 => Answer::Info(FsInfo::decode(d.bytes()?).map_err(corrupt)?),
         v => {
             return Err(DecodeError::Invalid {
                 field: "metadata answer",
@@ -1173,6 +1185,7 @@ mod tests {
                 name: b"monday".to_vec(),
             },
             Op::Skipped,
+            Op::Info,
         ]
     }
 
@@ -1262,6 +1275,20 @@ mod tests {
                 epoch: 13,
                 skipped: vec![(4, 6), (9, 9)],
             },
+            Answer::Info(crate::FsInfo {
+                id: 3,
+                name: "c".into(),
+                tenant: 1,
+                project: 0,
+                lineage: 9,
+                created_ms: 0,
+                layout: crate::attr::Layout {
+                    pool: 1,
+                    chunk: 8192,
+                    stripe: 1,
+                },
+                clone: None,
+            }),
             Answer::Done,
             Answer::Attr(attr.clone()),
             Answer::Entry(12, attr),

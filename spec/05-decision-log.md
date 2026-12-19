@@ -2386,4 +2386,4 @@ with options before code.
 
 | # | Point | Answer | Result |
 |---|---|---|---|
-| 474 | A sweep per pool, marking every domain's content in one scan of each PG (recommended); a sweep per domain, as D494 said, each scanning every PG | Per pool | D533 |
+| 474 | A sweep per pool, marking every domain's content in one scan of each PG (recommended); a sweep per domain, as D494 said, each scanning every PG | Per pool | D536 |

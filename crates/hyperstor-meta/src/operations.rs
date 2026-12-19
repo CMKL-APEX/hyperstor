@@ -113,6 +113,14 @@ pub enum Work {
         created_ms: u64,
         named_in: u32,
     },
+    /// Clone `fs` flattened (29-hsfs.md §32.7, D532): marked, then done
+    /// by the metadata servers; followed until it ends. Not cancelled:
+    /// a flatten goes on to its end once begun.
+    FlattenFilesystem {
+        #[serde(with = "hex_id")]
+        fs: u128,
+        name: String,
+    },
 }
 
 /// Volume ids as 32 hex digits: serde can't buffer a `u128` in a tagged
@@ -170,6 +178,7 @@ impl Work {
             Work::RemoveDevice { .. } => "remove-device",
             Work::MoveProject { .. } => "move-project",
             Work::CloneFilesystem { .. } => "clone-filesystem",
+            Work::FlattenFilesystem { .. } => "flatten-filesystem",
         }
     }
 }

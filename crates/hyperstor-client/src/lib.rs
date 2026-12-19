@@ -2697,6 +2697,30 @@ impl Client {
             .await
     }
 
+    /// Writes `data` (whole blocks) at `off` of file chunk `name`'s
+    /// version at `epoch` as an operation list, for a clone's flatten
+    /// (D532): neither the lineage's write floor nor a cut's data version
+    /// is checked, as what it writes is what the clone already reads at
+    /// that epoch, through its parents. Safe to send again.
+    pub async fn put_file_version(
+        &self,
+        pool: u32,
+        name: &[u8],
+        epoch: u64,
+        off: u64,
+        data: Vec<u8>,
+    ) -> Result<(), ClientError> {
+        if !off.is_multiple_of(BLOCK) || !(data.len() as u64).is_multiple_of(BLOCK) {
+            return Err(ClientError::Unaligned);
+        }
+        self.exec_at(
+            pool,
+            Route::File { name, epoch },
+            &[Client::write_op(off, data)],
+        )
+        .await
+    }
+
     /// Reads `len` bytes at `off` of file chunk `name` (D508) through
     /// `layers`, each a branch and the oldest and newest epochs of it to
     /// read, the first first: each block from the newest version that

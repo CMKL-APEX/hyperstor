@@ -19266,6 +19266,283 @@ fn hsfs_clones_share_their_snapshots_data() {
     .unwrap();
 }
 
+/// H3 (D532–D535): a clone flattened live. Its mount, open file and
+/// snapshot read the same before, while and after; the copies go under
+/// the epoch it was cloned at, so its own writes stay newer and a cut
+/// still hides its origin's data; a file it deleted keeps no copy; its
+/// mounts learn the chain is gone, and its origin forgets it, so the
+/// snapshot is deleted and its data freed with the clone still whole.
+/// Refused for a filesystem that isn't a clone or has clones; a
+/// snapshot's deletion waits for it.
+#[test]
+fn hsfs_clones_are_flattened_live() {
+    use hyperstor_fsmeta::client::Mount;
+    use hyperstor_fsmeta::clone::NewClone;
+    use hyperstor_fsmeta::data::FileData;
+    use hyperstor_fsmeta::flatten::Begun;
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::wire::{Answer, Op};
+    use hyperstor_fsmeta::{Creds, Errno, Fs, FsError, ROOT};
+    use hyperstor_kv::Store;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+    const STORE: u64 = 37;
+    const FS: u128 = 0xf1;
+    const CLONE: u128 = 0xf2;
+    const CLONE2: u128 = 0xf3;
+    const BIG: usize = 5 << 20;
+    let c = Cluster::start(4, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    let mut o = Options::new("fs-flatten", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+    o.store = STORE;
+    o.ttl = Duration::from_secs(3);
+    o.heartbeat = Duration::from_millis(200);
+    o.sweep = Duration::from_millis(300);
+    std::thread::spawn(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            let fs = Fs::make(&s, &hsfs_info(FS, "origin"), POOL, &Creds::root(), 0o777)
+                .await
+                .unwrap();
+            let _server = Server::start(o).unwrap();
+            let cl = Client::connect(meta, 6).await.unwrap();
+            cl.set_host("host-1");
+            let until = Instant::now() + Duration::from_secs(20);
+            while cl.map().fsmeta.is_empty() {
+                assert!(Instant::now() < until);
+                hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+                cl.refresh_map().await.unwrap();
+            }
+            let mount = async |id: u128| {
+                let m = Rc::new(Mount::mount(cl.clone(), id, false).await.unwrap());
+                hyperstor_reactor::spawn(m.clone().keep_alive());
+                m
+            };
+            let m = mount(FS).await;
+            let user = Creds::user(1000, 1000);
+            let create = async |v: &Mount, name: &[u8]| match v
+                .call(
+                    &user,
+                    Op::Create {
+                        parent: ROOT,
+                        name: name.to_vec(),
+                        perm: 0o644,
+                    },
+                )
+                .await
+            {
+                Ok(Answer::Entry(ino, _)) => ino,
+                a => panic!("{a:?}"),
+            };
+            let setsize = async |v: &Mount, ino: u64, size: u64| match v
+                .call(
+                    &user,
+                    Op::Setattr {
+                        ino,
+                        set: hyperstor_fsmeta::SetAttr {
+                            size: Some(size),
+                            ..Default::default()
+                        },
+                    },
+                )
+                .await
+            {
+                Ok(Answer::Attr(a)) => a,
+                a => panic!("{a:?}"),
+            };
+            let snapshot = async |f: &Fs<'_>, name: &[u8]| {
+                let until = Instant::now() + Duration::from_secs(20);
+                while let Err(e) = f.take_snapshot(&cl, name).await {
+                    assert!(Instant::now() < until, "{e:?}");
+                    hyperstor_reactor::time::sleep(Duration::from_millis(200)).await;
+                }
+            };
+
+            // The origin: `a` (two chunks) and `b`, snapshot `one`, then
+            // `a` written over whole.
+            let a = create(&m, b"a").await;
+            let b = create(&m, b"b").await;
+            let fa = m.open(&user, a, true, true).await.unwrap();
+            let one = pattern(1, BIG);
+            fa.write(0, &one).await.unwrap();
+            fa.sync().await.unwrap();
+            let fb = m.open(&user, b, true, true).await.unwrap();
+            fb.write(0, &pattern(3, 8192)).await.unwrap();
+            fb.close().await.unwrap();
+            snapshot(&fs, b"one").await;
+            let two = pattern(2, BIG);
+            fa.write(0, &two).await.unwrap();
+            fa.sync().await.unwrap();
+            fa.close().await.unwrap();
+
+            // The clone: written, cut and grown, `b` gone, then snapshot
+            // `s1` of it.
+            let new = |id: u128, name: &str| NewClone {
+                id,
+                name: name.into(),
+                tenant: 0,
+                project: 0,
+                created_ms: 1,
+            };
+            let c1 = fs
+                .make_clone(b"one", &new(CLONE, "copy"), POOL)
+                .await
+                .unwrap();
+            c1.copy_clone(|_| {}).await.unwrap();
+            let mc = mount(CLONE).await;
+            let ca = mc.open(&user, a, true, true).await.unwrap();
+            let five = pattern(5, 4096);
+            ca.write(0, &five).await.unwrap();
+            ca.sync().await.unwrap();
+            let mut want = one.clone();
+            want[..4096].copy_from_slice(&five);
+            let cut = setsize(&mc, a, 3 << 20).await;
+            ca.learn(cut);
+            let grown = setsize(&mc, a, BIG as u64).await;
+            ca.learn(grown);
+            want[3 << 20..].fill(0);
+            assert!(ca.read(0, BIG as u64).await.unwrap() == want);
+            mc.call(
+                &user,
+                Op::Unlink {
+                    parent: ROOT,
+                    name: b"b".to_vec(),
+                },
+            )
+            .await
+            .unwrap();
+            // Reclaimed before the snapshot, which would keep it.
+            let until = Instant::now() + Duration::from_secs(20);
+            while c1.getattr(b).await.is_ok() {
+                assert!(Instant::now() < until, "b was never reclaimed");
+                hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+            }
+            snapshot(&c1, b"s1").await;
+            let ms = Rc::new(
+                Mount::mount(cl.clone(), CLONE, true)
+                    .await
+                    .unwrap()
+                    .into_snapshot(b"s1")
+                    .await
+                    .unwrap(),
+            );
+            hyperstor_reactor::spawn(ms.clone().keep_alive());
+            let sa = ms.open(&user, a, true, false).await.unwrap();
+            assert!(sa.read(0, BIG as u64).await.unwrap() == want);
+
+            // Refused: not a clone; a clone with clones; then a clone of
+            // it forgotten.
+            assert_eq!(
+                fs.begin_flatten().await.err(),
+                Some(FsError::Errno(Errno::Inval))
+            );
+            let c2 = c1
+                .make_clone(b"s1", &new(CLONE2, "copy2"), POOL)
+                .await
+                .unwrap();
+            c2.copy_clone(|_| {}).await.unwrap();
+            assert_eq!(
+                c1.begin_flatten().await.err(),
+                Some(FsError::Errno(Errno::Busy))
+            );
+            c1.forget_clone(CLONE2).await.unwrap();
+
+            // Flattened, live: a snapshot's deletion waits; reads go on.
+            let Begun::Started(f) = c1.begin_flatten().await.unwrap() else {
+                panic!("not started");
+            };
+            assert_eq!(f.epoch, c1.info().chain()[0].1);
+            assert_eq!(
+                c1.delete_snapshot(b"s1").await.err(),
+                Some(FsError::Errno(Errno::Again))
+            );
+            let until = Instant::now() + Duration::from_secs(60);
+            while c1.flattening().await.unwrap().is_some() {
+                assert!(Instant::now() < until, "the flatten never ended");
+                assert!(ca.read(0, BIG as u64).await.unwrap() == want);
+                hyperstor_reactor::time::sleep(Duration::from_millis(300)).await;
+            }
+            let after = Fs::open(&s, CLONE).await.unwrap().unwrap();
+            assert!(after.info().flattened());
+            assert_eq!(after.info().branch(), c1.info().branch());
+            assert!(mc.chain().is_empty(), "the mount never learned");
+            assert!(fs.clones().await.unwrap().is_empty());
+            // `b`'s copies were freed: no reader shows them.
+            let d = FileData::of(after.info(), b, &HSFS_LAYOUT).unwrap();
+            let own = cl.file_versions(d.pool, &d.chunk_name(0)).await.unwrap();
+            assert!(own.is_empty(), "{own:?}");
+
+            // The origin's snapshot deleted and its data freed: the clone
+            // reads the same, by every reader.
+            fs.delete_snapshot(b"one").await.unwrap();
+            let until = Instant::now() + Duration::from_secs(60);
+            while fs.deleting().await.unwrap().is_some() {
+                assert!(Instant::now() < until, "the snapshot was never freed");
+                hyperstor_reactor::time::sleep(Duration::from_millis(200)).await;
+            }
+            assert!(ca.read(0, BIG as u64).await.unwrap() == want);
+            // The origin goes: its files' data, then itself.
+            for name in [&b"a"[..], b"b"] {
+                m.call(
+                    &user,
+                    Op::Unlink {
+                        parent: ROOT,
+                        name: name.to_vec(),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            let o = FileData::of(fs.info(), a, &HSFS_LAYOUT).unwrap();
+            let until = Instant::now() + Duration::from_secs(30);
+            loop {
+                let left = cl.file_versions(o.pool, &o.chunk_name(0)).await.unwrap();
+                if left.is_empty() {
+                    break;
+                }
+                assert!(Instant::now() < until, "the origin's data stays: {left:?}");
+                hyperstor_reactor::time::sleep(Duration::from_millis(200)).await;
+            }
+            m.unmount().await.unwrap();
+            let until = Instant::now() + Duration::from_secs(30);
+            loop {
+                match Fs::open(&s, FS).await.unwrap().unwrap().destroy().await {
+                    Ok(()) => break,
+                    Err(e) => assert!(Instant::now() < until, "the origin stays: {e:?}"),
+                }
+                hyperstor_reactor::time::sleep(Duration::from_millis(300)).await;
+            }
+            assert!(sa.read(0, BIG as u64).await.unwrap() == want);
+            let m2 = mount(CLONE).await;
+            assert!(m2.chain().is_empty());
+            let a2 = m2.open(&user, a, true, true).await.unwrap();
+            assert!(a2.read(0, BIG as u64).await.unwrap() == want);
+            // Its writes go on, newer than the copies.
+            let six = pattern(6, 8192);
+            a2.write(4096, &six).await.unwrap();
+            a2.sync().await.unwrap();
+            want[4096..4096 + 8192].copy_from_slice(&six);
+            assert!(a2.read(0, BIG as u64).await.unwrap() == want);
+            // Its snapshot can go now, and the clone stays whole.
+            ca.close().await.unwrap();
+            sa.close().await.unwrap();
+            after.delete_snapshot(b"s1").await.unwrap();
+            let until = Instant::now() + Duration::from_secs(60);
+            while after.deleting().await.unwrap().is_some() {
+                assert!(Instant::now() < until, "s1 was never freed");
+                hyperstor_reactor::time::sleep(Duration::from_millis(200)).await;
+            }
+            assert!(a2.read(0, BIG as u64).await.unwrap() == want);
+            assert_eq!(after.begin_flatten().await.unwrap(), Begun::Done);
+        });
+    })
+    .join()
+    .unwrap();
+}
+
 /// H2b (D363, D476): a metadata server with sealing keys seals each mount
 /// a capability for its filesystem's data, bound to the client instance
 /// and host, read-write or read-only as the mount, until the session's

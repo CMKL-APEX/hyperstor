@@ -144,7 +144,7 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   the PGs it scanned and marked for a sweep, as (PG, PG epoch, PG
   count, sweep); answered `DedupSweepOk { running, complete }` (kind
   130) with the pool's running sweep and the last complete (D494,
-  D533, I612).
+  D536, I613).
 - **Security** per D25.
 
 ### 13.2 Transports (D30)

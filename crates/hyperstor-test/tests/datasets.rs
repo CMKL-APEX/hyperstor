@@ -533,10 +533,11 @@ impl Drop for Server {
 /// Clones (D509, D528): made from a snapshot by `hsctl dataset clone` as
 /// an operation, in a project of the origin's tenant and not another's;
 /// a clone of a clone; the snapshots they read through, and their
-/// origins, kept and the refusals naming them. Then, with a metadata
-/// server freeing deleted snapshots, all of it deleted: a filesystem
-/// waits for its deleted snapshot's data to be freed (`in_use`), then
-/// goes.
+/// origins, kept and the refusals naming them. A clone flattened by
+/// `hsfs flatten` (D532), which a metadata server does: refused for a
+/// filesystem that isn't a clone or has clones. Then all of it deleted:
+/// a filesystem waits for its deleted snapshot's data to be freed
+/// (`in_use`), then goes.
 #[test]
 fn filesystems_are_cloned_and_deleted_after_their_clones() {
     let port = free_ports(1);
@@ -635,9 +636,23 @@ fn filesystems_are_cloned_and_deleted_after_their_clones() {
         r.out
     );
 
-    // Deleted from the newest clone back. A filesystem whose deleted
+    // Flattened (D532): not a filesystem that isn't a clone, nor one
+    // with clones; the newest clone first, after which its snapshot goes.
+    let r = c.ctl(&["dataset", "flatten", "--dataset", "acme/default/home"]);
+    assert!(r.code == 1 && r.has("(not_a_clone)"), "{}", r.out);
+    let r = c.hsfs(&["flatten", "acme/default/copy"]);
+    assert!(
+        r.code == 1 && r.has("(has_clones)") && r.has("acme/default/copy2"),
+        "{}",
+        r.out
+    );
+    let done = c.hsfs(&["flatten", "acme/default/copy2"]).ok();
+    assert!(done.has(": done ("), "{}", done.out);
+    let r = c.hsfs(&["get", "all", "acme/default/copy2"]).ok();
+    assert!(r.has("copy2"), "{}", r.out);
+
+    // Deleted from the oldest clone on. A filesystem whose deleted
     // snapshot isn't freed yet waits for the metadata server.
-    c.hsfs(&["destroy", "acme/default/copy2"]).ok();
     c.hsfs(&["snapshot-destroy", "acme/default/copy@tuesday"])
         .ok();
     let r = c.hsfs(&["destroy", "acme/default/copy"]);
@@ -657,6 +672,19 @@ fn filesystems_are_cloned_and_deleted_after_their_clones() {
     c.hsfs(&["snapshot-destroy", "acme/default/home@monday"])
         .ok();
     destroy("acme/default/home");
+    // The flattened clone stands alone, and goes too.
     let left = c.hsfs(&["list", "-t", "filesystem", "acme"]).ok();
-    assert!(!left.has("home") && !left.has("copy"), "{}", left.out);
+    assert!(
+        !left.has("home")
+            && !left
+                .out
+                .split_whitespace()
+                .any(|w| w == "acme/default/copy")
+            && left.has("acme/default/copy2"),
+        "{}",
+        left.out
+    );
+    c.hsfs(&["destroy", "acme/default/copy2"]).ok();
+    let left = c.hsfs(&["list", "-t", "filesystem", "acme"]).ok();
+    assert!(!left.has("copy"), "{}", left.out);
 }

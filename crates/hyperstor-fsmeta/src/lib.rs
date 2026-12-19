@@ -23,6 +23,7 @@ pub mod clone;
 pub mod data;
 pub mod errno;
 pub mod file;
+pub mod flatten;
 pub mod info;
 pub mod keys;
 pub mod lock;
@@ -324,7 +325,7 @@ impl<'s> Fs<'s> {
     /// Whether it holds nothing but its root: no entries, no file kept
     /// for a session that has it open (F11), no session, and no snapshot,
     /// nor one still being deleted (D519): their data and holds would
-    /// outlive it.
+    /// outlive it. Nor a flatten under way (D532): its copies would.
     pub async fn holds_nothing(&self) -> Result<bool> {
         let x = self.begin().await?;
         Ok(self.is_empty(&x, ROOT).await?
@@ -333,7 +334,8 @@ impl<'s> Fs<'s> {
             && self.snapshots().await?.is_empty()
             && self.deleting().await?.is_none()
             && self.rolling().await?.is_none()
-            && !self.skipped_left().await?)
+            && !self.skipped_left().await?
+            && self.flattening().await?.is_none())
     }
 
     /// Deletes it if it holds nothing ([`Fs::holds_nothing`]), else
