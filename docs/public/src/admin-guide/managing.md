@@ -703,7 +703,9 @@ hsfs clone acme/ml/home@tuesday acme/dev/home-test  # a new filesystem from it
   metadata on storage nodes, while mounts reach their files' data with
   the capabilities their metadata server gives them. `hsfs destroy`
   deletes one only while it holds nothing and has no snapshots
-  (`filesystem_not_empty`) nor clones (`has_clones`, naming them).
+  (`filesystem_not_empty`) nor clones (`has_clones`, naming them). After
+  `hsfs snapshot-destroy`, it waits (`in_use`) until a metadata server
+  has freed that snapshot's data: with none running, it waits for one.
   `hsfs mount` mounts one on a host, as root, for all its users:
   [mount.fuse.hsfs](../reference/mount.fuse.hsfs.md) has what it needs
   (FUSE over io_uring, Linux 6.14 and later) and its options.
@@ -722,9 +724,10 @@ hsfs clone acme/ml/home@tuesday acme/dev/home-test  # a new filesystem from it
   no `.snapshot/` directory for filesystems yet.
 - **Cloning a filesystem** (`hsfs clone FS@SNAP TENANT/PROJECT/NAME`,
   `hsctl dataset clone ... --wait SECS`) makes a new filesystem from a
-  snapshot, in any project of the same tenant. It starts an operation
-  (`hsctl op watch`) that copies the snapshot's file tree, longer the
-  more files it has; the clone mounts once it is done. Its files' data
+  snapshot, in any project of the same tenant. An operation copies the
+  snapshot's file tree, longer the more files it has; the clone mounts
+  once it is done. `hsfs clone` answers then; `hsctl dataset clone`
+  answers at once unless given `--wait` (`hsctl op watch` follows it). Its files' data
   isn't copied: it reads through to the snapshot's until written, and
   its writes are its own. A clone can be snapshotted and cloned in
   turn, up to 16 deep. While a clone reads through a snapshot, that

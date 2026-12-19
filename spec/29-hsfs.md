@@ -102,7 +102,7 @@ hsfs create [-o prop=value] [-V size | -b] tenant/project/name
 hsfs set prop=value … name      hsfs get [-r] prop|all name
 hsfs list [-r] [-t volume|filesystem|bucket|snapshot] [name]
 hsfs snapshot [-r] name@snap    hsfs rollback name@snap
-hsfs clone name@snap newname    hsfs promote name
+hsfs clone name@snap newname    hsfs flatten name
 hsfs destroy [-r] name[@snap]   hsfs rename old new
 hsfs send [-i @from] name@snap  hsfs receive name
 hsfs allow|unallow who perm… name
@@ -461,7 +461,10 @@ the pNFS export.
   refuse a mount's reads under the floor until it learns of them
   (protocol 22). An open file whose inode is gone answers `ESTALE`.
   After, the server drops the chunk versions of the skipped epochs, and
-  forgets them. **Promote** swaps a clone with its origin.
+  forgets them. **Flatten** (D531, in place of a promote that swaps a
+  clone with its origin) copies what a clone still reads through into
+  its own branch, live; then it stands alone, and its origin's snapshot
+  and the origin can go.
 - **Send and receive** are the interface to `hyperstor-sync` (D64):
   `send -i` is the versions between two snapshot epochs. Within a
   federation a `sync` policy does it continuously; `hsfs send` to a
@@ -519,7 +522,7 @@ Part of HS14, in stages. N0 (22-nfs.md §26.10) needs H0–H2.
 | H2c | File data: chunks keyed `(lineage, inode, chunk)` in stripe groups, the client's striped I/O, data versions at primaries (§32.5, G65) | H2b |
 | H2d | The FUSE mount over io_uring (D470), `mount.fuse.hsfs` (G64) | H2c |
 | H2e | virtio-fs in `hyperstor-vhost` | H2d |
-| H3 | Snapshots, clones, rollback, promote; child datasets | H2 |
+| H3 | Snapshots, clones, rollback, flatten; child datasets | H2 |
 | H4 | `send`, `receive` and `sync` policies for filesystems | H3, HS16 |
 
 ### 32.11 Host checks

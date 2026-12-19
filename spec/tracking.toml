@@ -1678,7 +1678,7 @@ status = "done"
 tests = [
     "cluster::hsfs_clones_match_the_model_at_their_snapshot",
     "cluster::hsfs_clones_share_their_snapshots_data",
-    "datasets::filesystems_are_made_in_projects_and_deleted_empty",
+    "datasets::filesystems_are_cloned_and_deleted_after_their_clones",
     "hyperstor_fsmeta::clone::tests::records_round_trip",
     "hyperstor_fsmeta::clone::tests::only_the_namespace_is_copied",
     "hyperstor_fsmeta::data::tests::a_clone_reads_through_its_chain_from_a_masks_epoch",

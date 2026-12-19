@@ -2358,3 +2358,14 @@ What filesystem clones allow (#667), asked with options before code.
 | 466 | Where a clone goes: any project of the origin's tenant (recommended); the origin's project only; any tenant | Any project of the tenant | D527 |
 | 467 | Deleting a snapshot or destroying a filesystem that clones read through: refused, naming them (recommended); allowed, the data kept for the clones | Refused | D527 |
 | 468 | Clones of clones: allowed, reads chain through (recommended); not until promote or flatten | Allowed | D527 |
+
+## hsfs H3, part 4: promote (2026-12-19)
+
+What makes a clone stand alone (#667), asked with options before code.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 469 | What promote does: flatten, copying what the clone reads through (recommended); a ZFS-style swap; flatten now, swap later | Flatten | D531 |
+| 470 | Its name: `flatten` (recommended); `promote` | `flatten` | D531 |
+| 471 | While mounted: live (recommended); unmounted only | Live | D531 |
+| 472 | Where: its own pull request after the clones' (recommended); in the clones' | Its own | D531 |

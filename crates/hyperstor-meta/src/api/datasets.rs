@@ -327,19 +327,32 @@ impl Api {
         }
     }
 
-    /// The names of filesystem `id`'s clones, of its snapshot `snapshot`
-    /// or any (D527); their ids where they can't be read.
+    /// The full names (`tenant/project/name`) of filesystem `id`'s
+    /// clones, of its snapshot `snapshot` or any (D527); their ids where
+    /// they can't be read.
     async fn clone_names(&self, id: u128, snapshot: Option<&[u8]>) -> Vec<String> {
         let Ok(FsDone::Clones(clones)) = self.fs_op(FsOp::Clones(id)).await else {
             return Vec::new();
         };
+        let tenancy = self.tenancy().await.ok();
         let mut out = Vec::new();
         for c in clones {
             if snapshot.is_some_and(|s| s != c.snapshot) {
                 continue;
             }
-            out.push(match self.fs_op(FsOp::Get(c.id)).await {
-                Ok(FsDone::Got(Some(info))) => info.name,
+            out.push(match (self.fs_op(FsOp::Get(c.id)).await, &tenancy) {
+                (Ok(FsDone::Got(Some(info))), Some(tenancy)) => datasets::full_name(
+                    tenancy,
+                    &Entry {
+                        id: Id::Filesystem(c.id),
+                        tenant: info.tenant,
+                        project: info.project,
+                        name: info.name,
+                        pool: info.layout.pool,
+                    },
+                    false,
+                ),
+                (Ok(FsDone::Got(Some(info))), None) => info.name,
                 _ => format!("{:032x}", c.id),
             });
         }
@@ -1191,6 +1204,17 @@ impl DatasetService for Api {
                 None => "failed: map service stopped".into(),
             },
         );
+        if let Some(Err((crate::VolumeFault::InUse, why))) = &r
+            && why.starts_with(crate::FS_FREEING)
+        {
+            return Err(with_reason(
+                ConnectError::failed_precondition(format!(
+                    "filesystem {}: {why}; try again once it is freed",
+                    req.dataset
+                )),
+                "in_use",
+            ));
+        }
         if let Some(Err((crate::VolumeFault::InUse, _))) = r {
             let clones = self.clone_names(id, None).await;
             if !clones.is_empty() {

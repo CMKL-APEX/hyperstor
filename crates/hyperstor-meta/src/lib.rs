@@ -1027,6 +1027,10 @@ async fn run_name_op(
     })
 }
 
+/// How [`FsOp::Delete`]'s refusal starts while a deleted snapshot's data
+/// is still being freed.
+pub const FS_FREEING: &str = "a deleted snapshot is still being freed";
+
 /// What the API does with filesystems ([`Admin::Filesystems`], D474).
 #[derive(Debug)]
 pub enum FsOp {
@@ -1142,6 +1146,17 @@ async fn run_fs_op(
         FsOp::Delete(id) => match Fs::open(&store, id).await.map_err(fault)? {
             Some(fs) => {
                 let clone_of = fs.info().clone.clone();
+                // A deleted snapshot's data is freed by a metadata server
+                // first, else it would be left on the storage nodes.
+                if let Some(d) = fs.deleting().await.map_err(fault)? {
+                    return Err((
+                        VolumeFault::InUse,
+                        format!(
+                            "{FS_FREEING}: {} (a metadata server frees it)",
+                            String::from_utf8_lossy(&d.snapshot.name)
+                        ),
+                    ));
+                }
                 fs.destroy().await.map_err(fault)?;
                 // Gone, a clone no longer keeps its snapshot (D527).
                 if let Some(c) = &clone_of

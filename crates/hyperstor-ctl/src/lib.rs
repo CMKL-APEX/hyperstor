@@ -2115,6 +2115,9 @@ pub fn hsfs_args(argv: &[String]) -> Result<Vec<String>, String> {
             out.extend(["--dataset".to_string(), fs.to_string()]);
             out.extend(["--name".to_string(), snap.to_string()]);
             out.extend(["--target".to_string(), to.to_string()]);
+            // As `zfs clone`, it answers once the clone is made: the
+            // operation followed until done (a day at most).
+            out.extend(["--wait".to_string(), "86400".to_string()]);
         }
         ("mount", [fs, dir]) => {
             out.extend(["--dataset".to_string(), fs.to_string()]);
@@ -3080,7 +3083,7 @@ mod tests {
         );
         assert_eq!(
             ok("clone acme/ml/home@monday acme/dev/home-test"),
-            "dataset clone --dataset acme/ml/home --name monday --target acme/dev/home-test"
+            "dataset clone --dataset acme/ml/home --name monday --target acme/dev/home-test --wait 86400"
         );
         assert_eq!(
             ok("mount -o ro,meta=127.0.0.1:7000 -o json acme/ml/home /mnt/h"),

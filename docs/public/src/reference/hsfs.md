@@ -24,7 +24,7 @@ usage: hsfs [--api ADDR] [--tls DIR] [--socket PATH] [--mgmt URL [--token-file F
 | `snapshots FILESYSTEM` | `hsctl dataset snapshots`: its snapshots, oldest first |
 | `snapshot-destroy FILESYSTEM@NAME` | `hsctl dataset snapshot-destroy`: deletes a snapshot; its data is freed in the background. Not `destroy FILESYSTEM@NAME`, which would name a filesystem by its id |
 | `rollback FILESYSTEM@NAME` | `hsctl dataset rollback`: rolls the filesystem back to its newest snapshot, live, and answers once done |
-| `clone FILESYSTEM@NAME TENANT/PROJECT/NAME` | `hsctl dataset clone`: makes a new filesystem from the snapshot, in a project of the same tenant; answers with the operation copying its metadata, and it mounts once that is done |
+| `clone FILESYSTEM@NAME TENANT/PROJECT/NAME` | `hsctl dataset clone --wait 86400`: makes a new filesystem from the snapshot, in a project of the same tenant, and answers once its metadata is copied and it mounts |
 | `mount [-o O,...] FILESYSTEM MOUNTPOINT` | `hsctl dataset mount`: mounts a filesystem, by its name or id (`NAME@SNAPSHOT` for one of its snapshots, read only), with [mount.fuse.hsfs](mount.fuse.hsfs.md) and its options; as root |
 
 `DATASET` is a tenant (by name or number), `tenant/project`, or
