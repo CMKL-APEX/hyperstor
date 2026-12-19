@@ -13699,6 +13699,7 @@ fn hsfs_info(id: u128, name: &str) -> hyperstor_fsmeta::FsInfo {
         lineage: id,
         created_ms: 0,
         layout: HSFS_LAYOUT,
+        clone: None,
     }
 }
 
@@ -13783,7 +13784,9 @@ async fn hsfs_consistent(
                 // Snapshots' and rollbacks' rows (D508, D519, D523): the
                 // head and its copies, snapshots, a deletion, the cut
                 // floor, a rollback, skipped epochs and files to free.
-                b'E' | b'h' | b'S' | b'D' | b'K' | b'R' | b'J' | b'g' => {}
+                // And clones' (D528, D529): the branch counter, the
+                // clones made, a copy under way.
+                b'E' | b'h' | b'S' | b'D' | b'K' | b'R' | b'J' | b'g' | b'B' | b'C' | b'M' => {}
                 _ => panic!("a stray row {:?}", r.row),
             }
         }
@@ -14943,6 +14946,13 @@ async fn hsfs_model_step(
                     size: Some(size),
                     ..Default::default()
                 };
+                // An earlier truncate's cut ends, as a server's sweep
+                // ends it (D483): no data was written, so none to fence.
+                if let Ok(a) = fs.getattr(ino).await
+                    && let Some((version, _)) = a.cut
+                {
+                    fs.cut_done(ino, version).await.unwrap();
+                }
                 let got = fs.setattr(&root, ino, &set).await.map(|a| a.size);
                 let want = match n.kind {
                     Kind::File => {
@@ -14955,7 +14965,13 @@ async fn hsfs_model_step(
                     Kind::Dir => Err(FsError::Errno(Errno::IsDir)),
                     _ => Err(FsError::Errno(Errno::Inval)),
                 };
-                assert_eq!(got, want, "truncate");
+                assert_eq!(
+                    got,
+                    want,
+                    "truncate of {ino} in {}: {:?}",
+                    fs.info().name,
+                    fs.getattr(ino).await
+                );
             }
         }
         11 => {
@@ -15149,6 +15165,142 @@ async fn hsfs_rollback_run(meta: SocketAddr, seed: u64) {
         assert!(rounds < 1000, "the skipped epochs were never forgotten");
     }
     assert!(fs.skipped().await.unwrap().is_empty());
+}
+
+/// H3 (D509, D529): random operations, a snapshot, more, then a clone of
+/// the snapshot, its metadata copied across split ranges: the clone's
+/// tree is the model's at the snapshot. Then the origin and the clone
+/// change apart, each as its own model, and a clone of the clone is the
+/// clone's tree at its snapshot. `HS_SEED` picks one seed; by default
+/// two run.
+#[test]
+fn hsfs_clones_match_the_model_at_their_snapshot() {
+    let seeds: Vec<u64> = match std::env::var("HS_SEED") {
+        Ok(s) => vec![s.parse().unwrap()],
+        Err(_) => vec![1, 2],
+    };
+    let c = Cluster::start(4, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(std::time::Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    spawn_big(move || {
+        block_on(async move {
+            for seed in seeds {
+                hsfs_clone_run(meta, seed).await;
+            }
+        })
+    })
+    .join()
+    .unwrap();
+    drop(c);
+}
+
+async fn hsfs_clone_run(meta: SocketAddr, seed: u64) {
+    use hyperstor_fsmeta::clone::NewClone;
+    use hyperstor_fsmeta::{Creds, Errno, Fs, FsError};
+    use hyperstor_kv::Store;
+    const STORE: u64 = 19;
+    const OPS: usize = 200;
+    let mut rng = SmallRng::seed_from_u64(seed);
+    let cl = Client::connect(meta, 5).await.unwrap();
+    let s = Store::open(cl.clone(), STORE);
+    let fs = Fs::make(
+        &s,
+        &hsfs_info(300 + seed as u128, &format!("origin{seed}")),
+        POOL,
+        &Creds::root(),
+        0o755,
+    )
+    .await
+    .unwrap();
+    hsfs_split(s.client(), STORE, fs.table()).await;
+    let mut m = FsModel::new();
+    for i in 0..OPS {
+        hsfs_model_step(&fs, &mut m, &mut rng, i).await;
+    }
+    // Until the map service has heard which protocol the devices speak.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while let Err(e) = fs.take_snapshot(&cl, b"then").await {
+        assert!(std::time::Instant::now() < until, "{e:?}");
+        hyperstor_reactor::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let then = m.clone();
+    for i in OPS..OPS + 50 {
+        hsfs_model_step(&fs, &mut m, &mut rng, i).await;
+    }
+    let new = |id: u128, name: &str| NewClone {
+        id,
+        name: name.into(),
+        tenant: 0,
+        project: 0,
+        created_ms: 1,
+    };
+    let c1 = fs
+        .make_clone(b"then", &new(400 + seed as u128, "c1"), POOL)
+        .await
+        .unwrap();
+    assert!(c1.copying().await.unwrap());
+    let mut rows = 0;
+    c1.copy_clone(|n| rows = n).await.unwrap();
+    assert!(rows > 0 && !c1.copying().await.unwrap());
+    // Asked again, the same clone, already copied.
+    let again = fs
+        .make_clone(b"then", &new(400 + seed as u128, "c1"), POOL)
+        .await
+        .unwrap();
+    assert_eq!(again.info(), c1.info());
+    again.copy_clone(|_| panic!("copied twice")).await.unwrap();
+    let info = c1.info().clone().clone.unwrap();
+    let snap = fs.snapshot(b"then").await.unwrap().unwrap();
+    assert_eq!(
+        (info.branch, info.chain.clone()),
+        (1, vec![(0, snap.epoch)])
+    );
+    assert_eq!(c1.head().await.unwrap().epoch, snap.epoch + 1);
+    assert!(c1.snapshots().await.unwrap().is_empty());
+    assert!(c1.sessions().await.unwrap().is_empty());
+    hsfs_matches(&c1, &then).await;
+    hsfs_consistent(&s, c1.table()).await;
+    assert_eq!(fs.clones().await.unwrap().len(), 1);
+    // The snapshot is kept while the clone reads through it.
+    assert_eq!(
+        fs.delete_snapshot(b"then").await.err(),
+        Some(FsError::Errno(Errno::Busy))
+    );
+
+    // Apart from here on.
+    let mut mc = then.clone();
+    for i in 0..OPS {
+        hsfs_model_step(&fs, &mut m, &mut rng, 1000 + i).await;
+        hsfs_model_step(&c1, &mut mc, &mut rng, 2000 + i).await;
+    }
+    hsfs_matches(&fs, &m).await;
+    hsfs_matches(&c1, &mc).await;
+    hsfs_consistent(&s, fs.table()).await;
+    hsfs_consistent(&s, c1.table()).await;
+
+    // A clone of the clone: the next branch, reading through both.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while let Err(e) = c1.take_snapshot(&cl, b"later").await {
+        assert!(std::time::Instant::now() < until, "{e:?}");
+        hyperstor_reactor::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let c1snap = c1.snapshot(b"later").await.unwrap().unwrap();
+    let c2 = c1
+        .make_clone(b"later", &new(500 + seed as u128, "c2"), POOL)
+        .await
+        .unwrap();
+    c2.copy_clone(|_| {}).await.unwrap();
+    let info2 = c2.info().clone().clone.unwrap();
+    assert_eq!(info2.branch, 2);
+    assert_eq!(info2.root, fs.info().id);
+    assert_eq!(info2.chain, vec![(1, c1snap.epoch), (0, snap.epoch)]);
+    hsfs_matches(&c2, &mc).await;
+
+    // Gone, a clone no longer keeps its snapshot.
+    c1.forget_clone(c2.info().id).await.unwrap();
+    c1.delete_snapshot(b"later").await.unwrap();
 }
 
 /// Clients changing one tree at once (29-hsfs.md §32.4, D425, D471):
@@ -18904,6 +19056,207 @@ fn hsfs_rolls_back_live_to_its_newest_snapshot() {
             assert_eq!(versions(b, 0).await, Vec::<u64>::new());
             assert!(fa.read(0, BIG as u64).await.unwrap() == want);
             assert!(fa2.read(0, BIG as u64).await.unwrap() == want);
+        });
+    })
+    .join()
+    .unwrap();
+}
+
+/// H3 (D509, D528, D529): a clone of a snapshot, mounted live, reads the
+/// snapshot's data through its origin's branch, not what the origin
+/// wrote since; its writes go to its own branch and the origin never sees
+/// them; a truncate in it hides the origin's data past the cut; a clone
+/// of it reads through both. Mounts wait for the copy; the snapshot
+/// can't be deleted while a clone reads through it.
+#[test]
+fn hsfs_clones_share_their_snapshots_data() {
+    use hyperstor_fsmeta::client::{Mount, MountError};
+    use hyperstor_fsmeta::clone::NewClone;
+    use hyperstor_fsmeta::data::FileData;
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::wire::{Answer, Op};
+    use hyperstor_fsmeta::{Creds, Errno, Fs, FsError, ROOT};
+    use hyperstor_kv::Store;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+    const STORE: u64 = 34;
+    const FS: u128 = 0xfc;
+    const CLONE: u128 = 0xfd;
+    const CLONE2: u128 = 0xfe;
+    const BIG: usize = 5 << 20;
+    let c = Cluster::start(4, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    let mut o = Options::new("fs-clone", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+    o.store = STORE;
+    o.ttl = Duration::from_secs(3);
+    o.heartbeat = Duration::from_millis(200);
+    o.sweep = Duration::from_millis(300);
+    std::thread::spawn(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            let fs = Fs::make(&s, &hsfs_info(FS, "origin"), POOL, &Creds::root(), 0o777)
+                .await
+                .unwrap();
+            let _server = Server::start(o).unwrap();
+            let cl = Client::connect(meta, 6).await.unwrap();
+            cl.set_host("host-1");
+            let until = Instant::now() + Duration::from_secs(20);
+            while cl.map().fsmeta.is_empty() {
+                assert!(Instant::now() < until);
+                hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+                cl.refresh_map().await.unwrap();
+            }
+            let mount = async |id: u128| {
+                let m = Rc::new(Mount::mount(cl.clone(), id, false).await.unwrap());
+                hyperstor_reactor::spawn(m.clone().keep_alive());
+                m
+            };
+            let m = mount(FS).await;
+            let user = Creds::user(1000, 1000);
+            let lookup = async |v: &Mount, name: &[u8]| match v
+                .call(
+                    &user,
+                    Op::Lookup {
+                        parent: ROOT,
+                        name: name.to_vec(),
+                    },
+                )
+                .await
+            {
+                Ok(Answer::Entry(ino, _)) => ino,
+                a => panic!("{a:?}"),
+            };
+            let create = async |v: &Mount, name: &[u8]| match v
+                .call(
+                    &user,
+                    Op::Create {
+                        parent: ROOT,
+                        name: name.to_vec(),
+                        perm: 0o644,
+                    },
+                )
+                .await
+            {
+                Ok(Answer::Entry(ino, _)) => ino,
+                a => panic!("{a:?}"),
+            };
+            let setsize = async |v: &Mount, ino: u64, size: u64| match v
+                .call(
+                    &user,
+                    Op::Setattr {
+                        ino,
+                        set: hyperstor_fsmeta::SetAttr {
+                            size: Some(size),
+                            ..Default::default()
+                        },
+                    },
+                )
+                .await
+            {
+                Ok(Answer::Attr(a)) => a,
+                a => panic!("{a:?}"),
+            };
+
+            // The origin: `a`, two chunks, then snapshot `one`, then `a`
+            // written again.
+            let a = create(&m, b"a").await;
+            let fa = m.open(&user, a, true, true).await.unwrap();
+            let one = pattern(1, BIG);
+            fa.write(0, &one).await.unwrap();
+            fa.sync().await.unwrap();
+            let until = Instant::now() + Duration::from_secs(20);
+            while let Err(e) = fs.take_snapshot(&cl, b"one").await {
+                assert!(Instant::now() < until, "{e:?}");
+                hyperstor_reactor::time::sleep(Duration::from_millis(200)).await;
+            }
+            let two = pattern(2, BIG);
+            fa.write(0, &two).await.unwrap();
+            fa.sync().await.unwrap();
+
+            // Cloned: made, then refused mounts until copied.
+            let new = |id: u128, name: &str| NewClone {
+                id,
+                name: name.into(),
+                tenant: 0,
+                project: 0,
+                created_ms: 1,
+            };
+            let c1 = fs
+                .make_clone(b"one", &new(CLONE, "copy"), POOL)
+                .await
+                .unwrap();
+            assert!(matches!(
+                Mount::mount(cl.clone(), CLONE, false).await.err(),
+                Some(MountError::Refused(Errno::Again))
+            ));
+            c1.copy_clone(|_| {}).await.unwrap();
+            let mc = mount(CLONE).await;
+            assert_eq!(lookup(&mc, b"a").await, a);
+            let ca = mc.open(&user, a, true, true).await.unwrap();
+            assert!(ca.read(0, BIG as u64).await.unwrap() == one);
+            assert!(fa.read(0, BIG as u64).await.unwrap() == two);
+
+            // The clone's writes are its own.
+            let five = pattern(5, 4096);
+            ca.write(0, &five).await.unwrap();
+            ca.sync().await.unwrap();
+            let mut want = one.clone();
+            want[..4096].copy_from_slice(&five);
+            assert!(ca.read(0, BIG as u64).await.unwrap() == want);
+            assert!(fa.read(0, BIG as u64).await.unwrap() == two);
+            let d = FileData::of(c1.info(), a, &HSFS_LAYOUT).unwrap();
+            let own = cl.file_versions(d.pool, &d.chunk_name(0)).await.unwrap();
+            assert_eq!(own, vec![c1.head().await.unwrap().epoch]);
+            // A truncate hides the origin's data past the cut.
+            let cut = setsize(&mc, a, 8192).await;
+            ca.learn(cut);
+            let grown = setsize(&mc, a, BIG as u64).await;
+            ca.learn(grown);
+            let got = ca.read(0, BIG as u64).await.unwrap();
+            assert!(got[..8192] == want[..8192]);
+            assert!(
+                got[8192..].iter().all(|b| *b == 0),
+                "the origin's data shows past the cut"
+            );
+            assert!(fa.read(0, BIG as u64).await.unwrap() == two);
+            ca.close().await.unwrap();
+
+            // A clone of the clone reads through both branches.
+            let until = Instant::now() + Duration::from_secs(20);
+            while let Err(e) = c1.take_snapshot(&cl, b"two").await {
+                assert!(Instant::now() < until, "{e:?}");
+                hyperstor_reactor::time::sleep(Duration::from_millis(200)).await;
+            }
+            let c2 = c1
+                .make_clone(b"two", &new(CLONE2, "copy2"), POOL)
+                .await
+                .unwrap();
+            c2.copy_clone(|_| {}).await.unwrap();
+            let m2 = mount(CLONE2).await;
+            let f2 = m2.open(&user, a, true, false).await.unwrap();
+            assert!(f2.read(0, BIG as u64).await.unwrap() == got);
+
+            // Snapshots clones read through are kept.
+            assert_eq!(
+                fs.delete_snapshot(b"one").await.err(),
+                Some(FsError::Errno(Errno::Busy))
+            );
+            assert_eq!(
+                c1.delete_snapshot(b"two").await.err(),
+                Some(FsError::Errno(Errno::Busy))
+            );
+            assert_eq!(
+                fs.clones()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|c| c.id)
+                    .collect::<Vec<_>>(),
+                vec![CLONE]
+            );
         });
     })
     .join()

@@ -3,10 +3,11 @@
 //! properties set on a tenant, a project or a dataset and inherited down,
 //! `pool` choosing where a volume goes, names unique in a project (copies
 //! and restores taking their own, claimed once however many ask, D424),
-//! filesystems made and deleted (D472, D474), and `hsfs` as `hsctl
-//! dataset`.
+//! filesystems made and deleted (D472, D474), cloned from their
+//! snapshots (D528), and `hsfs` as `hsctl dataset`.
 
 use hyperstor_test::*;
+use std::process::{Child, Command, Stdio};
 
 fn json(body: &str) -> serde_json::Value {
     serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {body}"))
@@ -517,4 +518,145 @@ fn filesystems_are_made_in_projects_and_deleted_empty() {
     let scratch = left["datasets"][0]["id"].as_str().unwrap().to_string();
     c.ctl(&["dataset", "destroy", "--dataset", &scratch]).ok();
     c.hsfs(&["create", "acme/ml/home"]).ok();
+}
+
+/// The metadata server, started from its installed `fsmeta.env`.
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Clones (D509, D528): made from a snapshot by `hsctl dataset clone` as
+/// an operation, in a project of the origin's tenant and not another's;
+/// a clone of a clone; the snapshots they read through, and their
+/// origins, kept and the refusals naming them. Then, with a metadata
+/// server freeing deleted snapshots, all of it deleted: a filesystem
+/// waits for its deleted snapshot's data to be freed (`in_use`), then
+/// goes.
+#[test]
+fn filesystems_are_cloned_and_deleted_after_their_clones() {
+    let port = free_ports(1);
+    let c = Cluster::all_in_one_with(
+        "fs-clones",
+        3,
+        &["--fsmeta", "--fsmeta-port", &port.to_string()],
+    );
+    let run = c.scratch.path("fsmeta-run");
+    std::fs::create_dir_all(&run).unwrap();
+    let log = c.scratch.path("fsmeta.log");
+    let _server = Server(
+        Command::new(c.root.join("usr/local/bin/hyperstor-fsmeta"))
+            .args(env_args(&c.root, &run, "fsmeta.env"))
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for("the metadata server in the map", 30, || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("listed in the map")
+            .then_some(())
+    });
+    wait_for("every device's kind", 20, || {
+        let s = c.ctl(&["status", "--json"]);
+        (s.out.matches("\"kind\":\"file\"").count() == 3).then_some(())
+    });
+    c.ctl(&["pool", "create", "--name", "fast", "--classes", "file"])
+        .ok();
+    wait_for("pool fast in the map", 10, || {
+        c.ctl(&["pools"]).has("fast").then_some(())
+    });
+    c.ctl(&["tenant", "create", "--name", "acme"]).ok();
+    c.ctl(&["tenant", "create", "--name", "other"]).ok();
+    c.hsfs(&["set", "pool=fast", "acme"]).ok();
+    c.hsfs(&["create", "acme/-/home"]).ok();
+    let snapshot = |named: &str| {
+        wait_for(&format!("snapshot {named}"), 30, || {
+            (c.hsfs(&["snapshot", named]).code == 0).then_some(())
+        });
+    };
+    let clone = |from: &str, snap: &str, to: &str| {
+        c.ctl(&[
+            "dataset",
+            "clone",
+            "--dataset",
+            from,
+            "--name",
+            snap,
+            "--target",
+            to,
+            "--wait",
+            "60",
+        ])
+    };
+
+    // Cloned into a project of the tenant, as an operation; not into
+    // another tenant's, nor from a snapshot that isn't.
+    snapshot("acme/default/home@monday");
+    let r = c.hsfs(&["clone", "acme/default/home@monday", "other/-/home"]);
+    assert!(r.code == 1 && r.has("origin's tenant"), "{}", r.out);
+    c.hsfs(&["clone", "acme/default/home@nope", "acme/-/copy"])
+        .expect(1);
+    let made = clone("acme/default/home", "monday", "acme/-/copy").ok();
+    assert!(made.has("acme/-/copy cloning"), "{}", made.out);
+    let all = c.hsfs(&["list", "-t", "filesystem", "acme"]).ok();
+    assert!(all.has("acme/default/copy"), "{}", all.out);
+    let r = c.hsfs(&["clone", "acme/default/home@monday", "acme/-/copy"]);
+    assert!(r.code == 1 && r.has("unique in its project"), "{}", r.out);
+
+    // What clones read through is kept, and the refusals name them.
+    let r = c.hsfs(&["snapshot-destroy", "acme/default/home@monday"]);
+    assert!(
+        r.code == 1 && r.has("delete them first (acme/default/copy)"),
+        "{}",
+        r.out
+    );
+    let r = c.hsfs(&["destroy", "acme/default/home"]);
+    assert!(
+        r.code == 1 && r.has("has clones: delete them first (acme/default/copy)"),
+        "{}",
+        r.out
+    );
+    // A clone of the clone, by hsfs, which answers once it is copied.
+    snapshot("acme/default/copy@tuesday");
+    let made = c
+        .hsfs(&["clone", "acme/default/copy@tuesday", "acme/-/copy2"])
+        .ok();
+    assert!(made.has(": done ("), "{}", made.out);
+    let r = c.hsfs(&["snapshot-destroy", "acme/default/copy@tuesday"]);
+    assert!(
+        r.code == 1 && r.has("delete them first (acme/default/copy2)"),
+        "{}",
+        r.out
+    );
+
+    // Deleted from the newest clone back. A filesystem whose deleted
+    // snapshot isn't freed yet waits for the metadata server.
+    c.hsfs(&["destroy", "acme/default/copy2"]).ok();
+    c.hsfs(&["snapshot-destroy", "acme/default/copy@tuesday"])
+        .ok();
+    let r = c.hsfs(&["destroy", "acme/default/copy"]);
+    assert!(
+        r.code == 1 && r.has("(in_use)") && r.has("tuesday (a metadata server frees it)"),
+        "{}",
+        r.out
+    );
+    let destroy = |fs: &str| {
+        wait_for(
+            &format!("{fs} destroyed once its snapshot is freed"),
+            120,
+            || (c.hsfs(&["destroy", fs]).code == 0).then_some(()),
+        );
+    };
+    destroy("acme/default/copy");
+    c.hsfs(&["snapshot-destroy", "acme/default/home@monday"])
+        .ok();
+    destroy("acme/default/home");
+    let left = c.hsfs(&["list", "-t", "filesystem", "acme"]).ok();
+    assert!(!left.has("home") && !left.has("copy"), "{}", left.out);
 }

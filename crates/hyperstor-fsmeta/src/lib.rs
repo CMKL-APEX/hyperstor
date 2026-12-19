@@ -19,6 +19,7 @@
 
 pub mod attr;
 pub mod client;
+pub mod clone;
 pub mod data;
 pub mod errno;
 pub mod file;
@@ -1263,7 +1264,7 @@ impl<'s> Fs<'s> {
         let (Some((version, from)), Some(layout)) = (a.cut, a.layout) else {
             return Ok(());
         };
-        let Some(data) = data::FileData::new(self.info.lineage, ino, &layout) else {
+        let Some(data) = data::FileData::of(&self.info, ino, &layout) else {
             return Err(errno::corrupt("a file with a layout no node places"));
         };
         data.fence(c, version, from, a.cut_end, a.mark, a.cut_epoch)

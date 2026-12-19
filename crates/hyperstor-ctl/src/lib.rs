@@ -1310,6 +1310,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "dataset rollback, hsfs rollback",
     ),
     (
+        "DatasetService.CloneFilesystem",
+        "dataset clone, hsfs clone",
+    ),
+    (
         "DatasetService.InheritDatasetProperty",
         "dataset inherit, hsfs inherit",
     ),
@@ -1971,7 +1975,7 @@ pub fn dataset_properties_text(r: &pb::GetDatasetPropertiesResponse) -> String {
 }
 
 /// `hsfs`'s usage line (29-hsfs.md §32.4, D361).
-pub const HSFS_USAGE: &str = "usage: hsfs [--api ADDR] [--tls DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] list [-t volume|filesystem|bucket] [TENANT[/PROJECT]] | get all|PROPERTY[,PROPERTY...] DATASET | set PROPERTY=VALUE... DATASET | inherit PROPERTY... DATASET | create [-o pool=P] [-o chunk=B] [-o stripe=N] TENANT/PROJECT/NAME | destroy DATASET | snapshot FILESYSTEM@NAME | snapshots FILESYSTEM | snapshot-destroy FILESYSTEM@NAME | rollback FILESYSTEM@NAME | mount [-o OPTION[,OPTION...]] FILESYSTEM MOUNTPOINT";
+pub const HSFS_USAGE: &str = "usage: hsfs [--api ADDR] [--tls DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] list [-t volume|filesystem|bucket] [TENANT[/PROJECT]] | get all|PROPERTY[,PROPERTY...] DATASET | set PROPERTY=VALUE... DATASET | inherit PROPERTY... DATASET | create [-o pool=P] [-o chunk=B] [-o stripe=N] TENANT/PROJECT/NAME | destroy DATASET | snapshot FILESYSTEM@NAME | snapshots FILESYSTEM | snapshot-destroy FILESYSTEM@NAME | rollback FILESYSTEM@NAME | clone FILESYSTEM@NAME TENANT/PROJECT/NAME | mount [-o OPTION[,OPTION...]] FILESYSTEM MOUNTPOINT";
 
 /// Options of `hsfs` that take a value, passed to `hsctl` as they
 /// are.
@@ -2100,6 +2104,21 @@ pub fn hsfs_args(argv: &[String]) -> Result<Vec<String>, String> {
             out.extend(["--dataset".to_string(), fs.to_string()]);
             out.extend(["--name".to_string(), snap.to_string()]);
         }
+        // As `zfs clone fs@snap newfs` (D509).
+        ("clone", [named, to]) => {
+            let Some((fs, snap)) = named
+                .rsplit_once('@')
+                .filter(|(f, s)| !f.is_empty() && !s.is_empty())
+            else {
+                return Err(format!("{named}: a snapshot is named FILESYSTEM@NAME"));
+            };
+            out.extend(["--dataset".to_string(), fs.to_string()]);
+            out.extend(["--name".to_string(), snap.to_string()]);
+            out.extend(["--target".to_string(), to.to_string()]);
+            // As `zfs clone`, it answers once the clone is made: the
+            // operation followed until done (a day at most).
+            out.extend(["--wait".to_string(), "86400".to_string()]);
+        }
         ("mount", [fs, dir]) => {
             out.extend(["--dataset".to_string(), fs.to_string()]);
             out.extend(["--mountpoint".to_string(), dir.to_string()]);
@@ -2109,7 +2128,7 @@ pub fn hsfs_args(argv: &[String]) -> Result<Vec<String>, String> {
         }
         (
             "list" | "get" | "set" | "inherit" | "create" | "destroy" | "mount" | "snapshot"
-            | "snapshots" | "snapshot-destroy" | "rollback",
+            | "snapshots" | "snapshot-destroy" | "rollback" | "clone",
             _,
         ) => {
             return Err(format!("wrong arguments for `hsfs {verb}`"));
@@ -3063,6 +3082,10 @@ mod tests {
             "dataset rollback --dataset acme/ml/home --name monday"
         );
         assert_eq!(
+            ok("clone acme/ml/home@monday acme/dev/home-test"),
+            "dataset clone --dataset acme/ml/home --name monday --target acme/dev/home-test --wait 86400"
+        );
+        assert_eq!(
             ok("mount -o ro,meta=127.0.0.1:7000 -o json acme/ml/home /mnt/h"),
             "-o json dataset mount --dataset acme/ml/home --mountpoint /mnt/h \
              --mount-option ro --mount-option meta=127.0.0.1:7000"
@@ -3076,6 +3099,8 @@ mod tests {
             "snapshot-destroy @monday",
             "rollback acme/ml/home",
             "rollback acme/ml/home@monday extra",
+            "clone acme/ml/home@monday",
+            "clone acme/ml/home acme/dev/x",
             "destroy",
             "destroy a b",
             "mount acme/ml/home",

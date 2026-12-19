@@ -688,6 +688,7 @@ hsfs snapshots acme/ml/home         # oldest first
 hsfs mount acme/ml/home@monday /mnt/monday  # read only, as it was
 hsfs snapshot-destroy acme/ml/home@monday   # its space freed in the background
 hsfs rollback acme/ml/home@tuesday  # back to the newest snapshot, live
+hsfs clone acme/ml/home@tuesday acme/dev/home-test  # a new filesystem from it
 ```
 
 - **Filesystems** are made with `hsfs create` (`hsctl dataset create`)
@@ -702,7 +703,9 @@ hsfs rollback acme/ml/home@tuesday  # back to the newest snapshot, live
   metadata on storage nodes, while mounts reach their files' data with
   the capabilities their metadata server gives them. `hsfs destroy`
   deletes one only while it holds nothing and has no snapshots
-  (`filesystem_not_empty`).
+  (`filesystem_not_empty`) nor clones (`has_clones`, naming them). After
+  `hsfs snapshot-destroy`, it waits (`in_use`) until a metadata server
+  has freed that snapshot's data: with none running, it waits for one.
   `hsfs mount` mounts one on a host, as root, for all its users:
   [mount.fuse.hsfs](../reference/mount.fuse.hsfs.md) has what it needs
   (FUSE over io_uring, Linux 6.14 and later) and its options.
@@ -718,7 +721,20 @@ hsfs rollback acme/ml/home@tuesday  # back to the newest snapshot, live
   filesystem is deleted at a time (`in_use` until the last is freed).
   Once the newest snapshot is gone, truncating or deleting files frees
   their old data at once. Snapshots aren't in the trash, and there is
-  no clone or `.snapshot/` directory for filesystems yet.
+  no `.snapshot/` directory for filesystems yet.
+- **Cloning a filesystem** (`hsfs clone FS@SNAP TENANT/PROJECT/NAME`,
+  `hsctl dataset clone ... --wait SECS`) makes a new filesystem from a
+  snapshot, in any project of the same tenant. An operation copies the
+  snapshot's file tree, longer the more files it has; the clone mounts
+  once it is done. `hsfs clone` answers then; `hsctl dataset clone`
+  answers at once unless given `--wait` (`hsctl op watch` follows it). Its files' data
+  isn't copied: it reads through to the snapshot's until written, and
+  its writes are its own. A clone can be snapshotted and cloned in
+  turn, up to 16 deep. While a clone reads through a snapshot, that
+  snapshot isn't deleted, nor its filesystem destroyed (`has_clones`,
+  naming the clones): destroy the clones first. A clone can't be
+  promoted yet. Upgrade every storage node first: clones need this
+  version everywhere.
 - **Rolling a filesystem back** (`hsfs rollback FS@SNAP`, `hsctl
   dataset rollback`, a fresh login through mgmt) returns it to its
   newest snapshot in place: delete newer ones first (it names them).

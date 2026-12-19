@@ -76,7 +76,7 @@ impl Mount {
         let data = (a.kind == Kind::File)
             .then_some(a.layout)
             .flatten()
-            .and_then(|l| FileData::new(self.info().lineage, ino, &l));
+            .and_then(|l| FileData::of(self.info(), ino, &l));
         let Some(mut data) = data else {
             // Closed again: the open is useless without data.
             let _ = self

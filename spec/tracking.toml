@@ -1651,7 +1651,7 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "hsfs H3, part 1: crash-consistent snapshots: file chunks under the filesystem's head epoch, the write floor in the map held by every storage node before a snapshot ends, writers refused below it learning the new head, cuts masking what snapshots keep; snapshots taken and listed through the API, hsctl and hsfs, and mounted read only as NAME@SNAPSHOT. Not yet: clones and promote, child datasets"
+what = "hsfs H3, part 1: crash-consistent snapshots: file chunks under the filesystem's head epoch, the write floor in the map held by every storage node before a snapshot ends, writers refused below it learning the new head, cuts masking what snapshots keep; snapshots taken and listed through the API, hsctl and hsfs, and mounted read only as NAME@SNAPSHOT. Not yet: promote, child datasets"
 spec = ["29-hsfs.md §32.7", "D366", "D508", "D509", "D510", "D511", "I595"]
 status = "partial"
 # Also shown by hyperstor_proto::tests::frames_round_trip (FsFloor, FsFence's epoch)
@@ -1683,6 +1683,19 @@ tests = [
     "hyperstor_fsmeta::rollback::tests::records_round_trip",
     "hyperstor_fsmeta::rollback::tests::skipped_epochs_merge",
     "hyperstor_fsmeta::rollback::tests::layers_leave_skipped_epochs_out",
+]
+
+[[milestone.item]]
+what = "hsfs H3, part 3: clones of a filesystem's snapshot, in any project of its tenant: a new branch of the lineage whose metadata is copied from the snapshot by a long operation, mounted once copied; reads chain through each parent up to its epoch, writes stay the clone's own; mounts hold read-only capabilities for the parents' branches; storage nodes fence reads by the reader's branch (protocol 23); a snapshot clones read through, or a filesystem with clones, isn't deleted, naming them; clones of clones; through the API, hsctl and hsfs. Not yet: promote"
+spec = ["29-hsfs.md §32.7", "D509", "D528", "D529", "D530", "D531", "I611"]
+status = "done"
+tests = [
+    "cluster::hsfs_clones_match_the_model_at_their_snapshot",
+    "cluster::hsfs_clones_share_their_snapshots_data",
+    "datasets::filesystems_are_cloned_and_deleted_after_their_clones",
+    "hyperstor_fsmeta::clone::tests::records_round_trip",
+    "hyperstor_fsmeta::clone::tests::only_the_namespace_is_copied",
+    "hyperstor_fsmeta::data::tests::a_clone_reads_through_its_chain_from_a_masks_epoch",
 ]
 
 [[milestone]]

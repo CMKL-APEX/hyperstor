@@ -289,6 +289,57 @@ impl Runner {
                         me.finish(&op, r, done).await;
                     }
                 }
+                Work::CloneFilesystem {
+                    origin,
+                    snapshot,
+                    clone,
+                    name,
+                    tenant,
+                    project,
+                    index_pool,
+                    created_ms,
+                    named_in,
+                } => {
+                    let (reply, rx) = oneshot();
+                    let sent = me.tx.send(Admin::Filesystems {
+                        op: crate::FsOp::Clone {
+                            origin,
+                            snapshot: snapshot.clone().into_bytes(),
+                            new: hyperstor_fsmeta::clone::NewClone {
+                                id: clone,
+                                name: name.clone(),
+                                tenant,
+                                project,
+                                created_ms,
+                            },
+                            index_pool,
+                        },
+                        reply,
+                    });
+                    let r = match sent {
+                        Ok(()) => rx.recv().await,
+                        Err(_) => None,
+                    };
+                    // Its name freed if it can't be made (D424); kept, with
+                    // the clone, if it was.
+                    if let Some(Err(_)) = &r {
+                        let (reply, _rx) = oneshot();
+                        let _ = me.tx.send(Admin::Names {
+                            op: crate::NameOp::Release {
+                                project: named_in,
+                                name: name.clone(),
+                                owner: hyperstor_s3::names::Owner::Filesystem(clone),
+                            },
+                            reply,
+                        });
+                    }
+                    me.finish(
+                        &op,
+                        r.map(|r| r.map(|_| ())),
+                        format!("filesystem {name} cloned from {origin:032x}@{snapshot}"),
+                    )
+                    .await;
+                }
                 Work::Flatten { volume } => {
                     let (reply, rx) = oneshot();
                     let sent = me.tx.send(Admin::Snapshots {
@@ -577,6 +628,7 @@ impl Runner {
             Work::Scrub { .. } => "StartScrub",
             Work::MoveProject { .. } => "MoveProject",
             Work::Purge { .. } => "PurgeFromTrash",
+            Work::CloneFilesystem { .. } => "CloneFilesystem",
         };
         let (id, m) = (&o.meta.id, &o.status.message);
         audit(

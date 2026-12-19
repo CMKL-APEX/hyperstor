@@ -102,7 +102,7 @@ hsfs create [-o prop=value] [-V size | -b] tenant/project/name
 hsfs set prop=value … name      hsfs get [-r] prop|all name
 hsfs list [-r] [-t volume|filesystem|bucket|snapshot] [name]
 hsfs snapshot [-r] name@snap    hsfs rollback name@snap
-hsfs clone name@snap newname    hsfs promote name
+hsfs clone name@snap newname    hsfs flatten name
 hsfs destroy [-r] name[@snap]   hsfs rename old new
 hsfs send [-i @from] name@snap  hsfs receive name
 hsfs allow|unallow who perm… name
@@ -431,13 +431,21 @@ the pNFS export.
 - **Read by mounting `name@snap` (D510)**, read-only: metadata at the
   snapshot's timestamp, chunks through the layers up to its epoch.
   `.snapshot/` (the `snapdir` property) comes later in H3.
-- **Clone (D509):** a new branch of the same lineage. Its metadata is
-  the origin's table as of the snapshot's timestamp, copied into its own
-  table as a long operation; it mounts once the copy is done. A clone's
-  unwritten chunks are its parent's versions in the same PG on the same
-  devices, so reading through never crosses the network. Chunk names
-  carry the branch (D482), so inode numbers that repeat across branches
-  never collide.
+- **Clone (D509, D528–D531):** a new branch of the same lineage, in
+  any project of the origin's tenant. `CloneFilesystem`, `hsctl dataset
+  clone` and `hsfs clone FS@SNAP TENANT/PROJECT/NAME` start an
+  operation that copies the origin's inodes, entries, orphans, pending
+  cuts and inode counter as of the snapshot's timestamp into the clone's
+  own table; it mounts once the copy is done. Its epochs start one past
+  the snapshot's, and its reads go through its own branch, then each
+  parent's up to the epoch it was cloned at, so masks and cuts work as
+  in any filesystem. A clone's unwritten chunks are its parent's
+  versions in the same PG on the same devices, so reading through never
+  crosses the network. Chunk names carry the branch (D482), so inode
+  numbers that repeat across branches never collide. Its mounts hold
+  read-only capabilities for its parents' branches (D530). A snapshot a
+  clone reads through isn't deleted, nor a filesystem with clones
+  destroyed; clones of clones chain, at most 16 deep.
 - **Rollback** to the newest snapshot in place, live (D511,
   D523–D526). `RollbackFilesystem`, `hsctl dataset rollback` and
   `hsfs rollback FS@SNAP` mark it in the filesystem's table and answer
@@ -453,7 +461,10 @@ the pNFS export.
   refuse a mount's reads under the floor until it learns of them
   (protocol 22). An open file whose inode is gone answers `ESTALE`.
   After, the server drops the chunk versions of the skipped epochs, and
-  forgets them. **Promote** swaps a clone with its origin.
+  forgets them. **Flatten** (D532, in place of a promote that swaps a
+  clone with its origin) copies what a clone still reads through into
+  its own branch, live; then it stands alone, and its origin's snapshot
+  and the origin can go.
 - **Send and receive** are the interface to `hyperstor-sync` (D64):
   `send -i` is the versions between two snapshot epochs. Within a
   federation a `sync` policy does it continuously; `hsfs send` to a
@@ -511,7 +522,7 @@ Part of HS14, in stages. N0 (22-nfs.md §26.10) needs H0–H2.
 | H2c | File data: chunks keyed `(lineage, inode, chunk)` in stripe groups, the client's striped I/O, data versions at primaries (§32.5, G65) | H2b |
 | H2d | The FUSE mount over io_uring (D470), `mount.fuse.hsfs` (G64) | H2c |
 | H2e | virtio-fs in `hyperstor-vhost` | H2d |
-| H3 | Snapshots, clones, rollback, promote; child datasets | H2 |
+| H3 | Snapshots, clones, rollback, flatten; child datasets | H2 |
 | H4 | `send`, `receive` and `sync` policies for filesystems | H3, HS16 |
 
 ### 32.11 Host checks

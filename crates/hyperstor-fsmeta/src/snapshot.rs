@@ -276,7 +276,8 @@ impl<'s> Fs<'s> {
     /// mounts once this returns; a metadata server's sweep frees its data
     /// ([`crate::snapdel`]). The same name being deleted already is
     /// answered again (a retry). `ENOENT` for no snapshot of that name,
-    /// `EAGAIN` while another is being deleted.
+    /// `EAGAIN` while another is being deleted, `EBUSY` while a rollback
+    /// runs or clones read through it ([`Self::clones`], D528).
     pub async fn delete_snapshot(&self, name: &[u8]) -> Result<Snapshot> {
         let now_ms = now_ms();
         self.run(async |x| {
@@ -295,6 +296,10 @@ impl<'s> Fs<'s> {
             };
             if deleting.is_some() {
                 return Err(Errno::Again.into());
+            }
+            // Read through by clones (D528): they go first.
+            if self.clones_in(x).await?.iter().any(|c| c.snapshot == name) {
+                return Err(Errno::Busy.into());
             }
             let s = Snapshot::decode(&v)?;
             let d = Deleting {
@@ -523,13 +528,15 @@ impl<'s> Fs<'s> {
     }
 
     pub(crate) async fn floor(&self, c: &Client, epoch: u64) -> Result<()> {
-        c.fs_floor(self.info.lineage, 0, epoch).await.map_err(|e| {
-            eprintln!(
-                "hyperstor-fsmeta: filesystem {:032x}: write floor {epoch}: {e}",
-                self.info.id
-            );
-            Errno::Io.into()
-        })
+        c.fs_floor(self.info.lineage, self.info.branch(), epoch)
+            .await
+            .map_err(|e| {
+                eprintln!(
+                    "hyperstor-fsmeta: filesystem {:032x}: write floor {epoch}: {e}",
+                    self.info.id
+                );
+                Errno::Io.into()
+            })
     }
 
     /// Snapshot `name`, if there is one and it isn't being deleted.

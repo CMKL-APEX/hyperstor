@@ -2356,3 +2356,25 @@ asked with options before code.
 | # | Point | Answer | Result |
 |---|---|---|---|
 | 465 | (2026-12-18) Encrypted pools with dedup on: content objects under the domain's key, so deleting a volume's key no longer erases the units it shares at once (they go with the sweep), a tenant's key still erases everything. As proposed, plus a purge reported erased only after the sweep and a per-volume `dedup=off` noted for DD3 (recommended); as proposed only; per-volume opt-out in the design now; leave open | As proposed, plus both | D527 |
+
+## hsfs H3, part 3: clones (2026-12-19)
+
+What filesystem clones allow (#667), asked with options before code.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 466 | Scope: clones now, promote in a later part (recommended); both together | Clones now | D528 |
+| 467 | Where a clone goes: any project of the origin's tenant (recommended); the origin's project only; any tenant | Any project of the tenant | D528 |
+| 468 | Deleting a snapshot or destroying a filesystem that clones read through: refused, naming them (recommended); allowed, the data kept for the clones | Refused | D528 |
+| 469 | Clones of clones: allowed, reads chain through (recommended); not until promote or flatten | Allowed | D528 |
+
+## hsfs H3, part 4: promote (2026-12-19)
+
+What makes a clone stand alone (#667), asked with options before code.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 470 | What promote does: flatten, copying what the clone reads through (recommended); a ZFS-style swap; flatten now, swap later | Flatten | D532 |
+| 471 | Its name: `flatten` (recommended); `promote` | `flatten` | D532 |
+| 472 | While mounted: live (recommended); unmounted only | Live | D532 |
+| 473 | Where: its own pull request after the clones' (recommended); in the clones' | Its own | D532 |

@@ -444,6 +444,31 @@ impl Local {
     /// A capability for filesystem `fs`'s data (D363), for `who` until
     /// `expires_ms`: empty without a sealing key.
     fn seal(&self, fs: &Fs<'static>, readonly: bool, who: &Caller, expires_ms: u64) -> Vec<u8> {
+        self.seal_branch(fs, fs.info().branch(), readonly, who, expires_ms)
+    }
+
+    /// A clone's read-only capabilities for the branches it reads
+    /// through, in its chain's order (D530): none for a filesystem that
+    /// isn't one, or without a sealing key.
+    fn seal_through(&self, fs: &Fs<'static>, who: &Caller, expires_ms: u64) -> Vec<Vec<u8>> {
+        if self.o.sealing.is_none() {
+            return Vec::new();
+        }
+        fs.info()
+            .chain()
+            .iter()
+            .map(|(b, _)| self.seal_branch(fs, *b, true, who, expires_ms))
+            .collect()
+    }
+
+    fn seal_branch(
+        &self,
+        fs: &Fs<'static>,
+        branch: u32,
+        readonly: bool,
+        who: &Caller,
+        expires_ms: u64,
+    ) -> Vec<u8> {
         let Some(s) = &self.o.sealing else {
             return Vec::new();
         };
@@ -452,7 +477,7 @@ impl Local {
         let cap = Capability {
             tenant: map.volume_tenant(info.tenant, info.project),
             lineage: info.lineage,
-            branch: 0,
+            branch,
             access: if readonly {
                 Access::Read
             } else {
@@ -516,6 +541,10 @@ impl Local {
             if !map.host_may_attach(&who.host, map.volume_tenant(info.tenant, info.project)) {
                 return Err(Errno::Acces.into());
             }
+            // A clone mounts once its copy is done (D509).
+            if fs.copying().await? {
+                return Err(Errno::Again.into());
+            }
             // Before a session is made: `EBUSY` while a rollback holds the
             // root (D523), and the mount asks again.
             let root = fs.getattr(ROOT).await?;
@@ -550,6 +579,7 @@ impl Local {
                 info: fs.info().clone(),
                 root,
                 capability: self.seal(&fs, readonly, who, s.expires_ms),
+                through: self.seal_through(&fs, who, s.expires_ms),
             });
         }
         let seen = self.session(&fs, r.fs, r.session, who).await?;
@@ -604,6 +634,7 @@ impl Local {
                 Answer::Renewed {
                     expires_ms: s.expires_ms,
                     capability: self.seal(&fs, seen.readonly, who, s.expires_ms),
+                    through: self.seal_through(&fs, who, s.expires_ms),
                 }
             }
             Op::Unmount => {
@@ -703,7 +734,7 @@ impl Local {
                 let a = fs.getattr(ino).await?;
                 if let Some(layout) = a.layout {
                     let end = off.saturating_add(len).min(a.size);
-                    let data = FileData::new(fs.info().lineage, ino, &layout)
+                    let data = FileData::of(fs.info(), ino, &layout)
                         .ok_or_else(|| errno::corrupt("a file with a layout no node places"))?;
                     if off < end
                         && !data
@@ -895,7 +926,8 @@ impl Local {
         };
         let sealed = self.seal(fs, false, &who, until_ms);
         if !sealed.is_empty() {
-            c.show_capability(fs.info().lineage, 0, sealed).await;
+            c.show_capability(fs.info().lineage, fs.info().branch(), sealed)
+                .await;
         }
     }
 
@@ -1233,6 +1265,10 @@ async fn sweep(l: &Rc<Local>) -> std::result::Result<(), String> {
         // Rolling back (D523): its inodes wait for that, so do its
         // sessions, cuts and orphans.
         if fs.rolling().await.map_err(e)?.is_some() {
+            continue;
+        }
+        // A clone still being copied (D509): what it holds isn't whole.
+        if fs.copying().await.map_err(e)? {
             continue;
         }
         for s in fs.sessions().await.map_err(e)? {

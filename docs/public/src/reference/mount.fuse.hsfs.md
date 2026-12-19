@@ -18,7 +18,9 @@ the snapshot is deleted, its mount answers `ESTALE`. When the
 filesystem is rolled back (`hsfs rollback`), a mount stays: it pauses
 until the rollback ends, then shows the tree as it was; files held open
 read the snapshot's data, and those it removed answer `ESTALE`. Mounts
-made before Hyperstor's protocol 22 are remounted after upgrading. It
+made before Hyperstor's protocol 22 are remounted after upgrading. A
+clone (`hsfs clone`) mounts as any filesystem, once its metadata is
+copied: until then, mounting it answers `EAGAIN`. It
 returns once the mount serves, and serves it in the background until it is unmounted
 (`umount MOUNTPOINT`); `-f` serves in the foreground.
 

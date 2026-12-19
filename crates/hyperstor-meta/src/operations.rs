@@ -95,6 +95,24 @@ pub enum Work {
     /// §24.9.1, D303): its buckets renamed, then its record. Not
     /// cancelled: it ends moved, or undone if it can't.
     MoveProject { project: u32, from: u32, to: u32 },
+    /// Filesystem `clone` made from snapshot `snapshot` of `origin`, its
+    /// metadata copied (29-hsfs.md §32.7, D509): its name claimed in
+    /// project `named_in` (`project` resolved: 0 is the tenant's
+    /// default) before it starts, freed if it fails. Restarts where the
+    /// copy got to.
+    CloneFilesystem {
+        #[serde(with = "hex_id")]
+        origin: u128,
+        snapshot: String,
+        #[serde(with = "hex_id")]
+        clone: u128,
+        name: String,
+        tenant: u32,
+        project: u32,
+        index_pool: u32,
+        created_ms: u64,
+        named_in: u32,
+    },
 }
 
 /// Volume ids as 32 hex digits: serde can't buffer a `u128` in a tagged
@@ -151,6 +169,7 @@ impl Work {
             Work::DeletePool { .. } => "delete-pool",
             Work::RemoveDevice { .. } => "remove-device",
             Work::MoveProject { .. } => "move-project",
+            Work::CloneFilesystem { .. } => "clone-filesystem",
         }
     }
 }

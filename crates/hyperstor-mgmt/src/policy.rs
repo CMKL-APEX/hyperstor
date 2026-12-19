@@ -154,6 +154,8 @@ pub const ACTIONS: &[(&str, Group, bool)] = &[
     ),
     // As a volume's rollback (D511).
     ("DatasetService.RollbackFilesystem", Group::Store, true),
+    // As a volume's clone (D509): no data is lost.
+    ("DatasetService.CloneFilesystem", Group::Store, false),
     // Weakening scrub is a deliberate choice (D226): a fresh login.
     ("ClusterService.SetScrubSettings", Group::Store, false),
     ("ClusterService.WeakenScrubSettings", Group::Store, true),
@@ -283,6 +285,7 @@ pub const IN_REALM: &[&str] = &[
     "DatasetService.ListFilesystemSnapshots",
     "DatasetService.DeleteFilesystemSnapshot",
     "DatasetService.RollbackFilesystem",
+    "DatasetService.CloneFilesystem",
     // Those on its tenants' volumes and one's own (D283).
     "OperationService.GetOperation",
     "OperationService.ListOperations",

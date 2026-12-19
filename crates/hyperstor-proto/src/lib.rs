@@ -47,8 +47,14 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// references ([`Msg::ReadRefsOk`] answering a read, [`WireOp::Refer`] in
 /// operation lists; 34-dedup.md §37.10.4, D505). 22: a file chunk's read
 /// refused [`Code::Snapshotted`] when its `key.version`, the reader's head
-/// epoch plus one, is at or below the lineage's write floor (D526).
-pub const VERSION: u16 = 22;
+/// epoch plus one, is at or below the lineage's write floor (D526). 23:
+/// that floor is the one of the read's first layer's branch, the reader's
+/// own (a clone's, D529), not that of the branch its chunk is named by.
+pub const VERSION: u16 = 23;
+/// The first version whose primaries check a file chunk's read against
+/// the floor of its first layer's branch (D529): what the map service
+/// wants of every storage node that is up before a filesystem is cloned.
+pub const FS_CLONE_VERSION: u16 = 23;
 /// The first version whose primaries check a file chunk's read against
 /// its lineage's write floor, when the read carries the reader's head
 /// epoch (D526): what the map service wants of every storage node that
