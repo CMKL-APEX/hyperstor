@@ -687,6 +687,7 @@ hsfs snapshot acme/ml/home@monday   # hsctl dataset snapshot --dataset acme/ml/h
 hsfs snapshots acme/ml/home         # oldest first
 hsfs mount acme/ml/home@monday /mnt/monday  # read only, as it was
 hsfs snapshot-destroy acme/ml/home@monday   # its space freed in the background
+hsfs rollback acme/ml/home@tuesday  # back to the newest snapshot, live
 ```
 
 - **Filesystems** are made with `hsfs create` (`hsctl dataset create`)
@@ -717,7 +718,18 @@ hsfs snapshot-destroy acme/ml/home@monday   # its space freed in the background
   filesystem is deleted at a time (`in_use` until the last is freed).
   Once the newest snapshot is gone, truncating or deleting files frees
   their old data at once. Snapshots aren't in the trash, and there is
-  no rollback, clone or `.snapshot/` directory for filesystems yet.
+  no clone or `.snapshot/` directory for filesystems yet.
+- **Rolling a filesystem back** (`hsfs rollback FS@SNAP`, `hsctl
+  dataset rollback`, a fresh login through mgmt) returns it to its
+  newest snapshot in place: delete newer ones first (it names them).
+  Mounts stay and pause while the metadata servers rewrite the tree,
+  a while for a large one, then see it as it was; files held
+  open read the snapshot's data, and those made since answer `ESTALE`.
+  Writes after the snapshot are gone; their data is freed in the
+  background. It answers once done; through mgmt it gives up waiting
+  after 2 minutes and the rollback goes on. Upgrade every storage
+  device and metadata server first (it is refused until devices speak
+  protocol 22), and remount mounts made before the upgrade.
 
 - **Names** are unique in a project: a volume, clone, copy or bucket may
   not take a name another dataset of its project has

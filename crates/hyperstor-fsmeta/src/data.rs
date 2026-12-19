@@ -40,6 +40,11 @@ pub struct FileData {
     /// mount, since others may write under a newer head than it knows;
     /// a snapshot's for a snapshot's mount (D510).
     pub upto: u64,
+    /// Whether its reads carry [`Self::epoch`] for storage nodes to check
+    /// against the write floor (D526): a live mount's, so a rollback's
+    /// floor turns it back to learn the skipped epochs. Snapshots' reads
+    /// aren't checked: what they read never changes.
+    pub check: bool,
     /// Bytes per chunk, a power of two from 4 KiB to 64 MiB.
     chunk: u64,
     stripe: u16,
@@ -75,6 +80,7 @@ impl FileData {
             version: 0,
             epoch: 0,
             upto: u64::MAX,
+            check: false,
             chunk,
             stripe,
             shift: chunk.trailing_zeros() as u8,
@@ -200,8 +206,9 @@ impl FileData {
     }
 
     /// Reads whole blocks `[at, at + len)` of chunk `chunk` through its
-    /// versions from epoch `oldest` to [`Self::upto`], newest first; a
-    /// chunk never written reads as zeros, as a hole does.
+    /// versions from epoch `oldest` to [`Self::upto`], newest first, the
+    /// epochs `skipped` left out (D523); a chunk never written reads as
+    /// zeros, as a hole does.
     async fn read_blocks(
         &self,
         c: &Client,
@@ -209,10 +216,16 @@ impl FileData {
         at: u64,
         len: u64,
         oldest: u64,
+        skipped: &[(u64, u64)],
     ) -> Result<Vec<u8>, ClientError> {
-        let layers = [(self.branch, oldest, self.upto)];
+        let layers = crate::rollback::layers(self.branch, oldest, self.upto, skipped);
+        if layers.is_empty() {
+            return Ok(vec![0; len as usize]);
+        }
         let name = self.file_chunk(chunk).name(0);
-        c.read_file(self.pool, &name, &layers, at, len).await
+        let check = if self.check { self.epoch + 1 } else { 0 };
+        c.read_file_checked(self.pool, &name, &layers, at, len, check)
+            .await
     }
 
     /// Reads bytes `[at, at + len)` of chunk `chunk`, any alignment, as
@@ -226,6 +239,7 @@ impl FileData {
         at: u64,
         len: u64,
         hidden: &[Hidden],
+        skipped: &[(u64, u64)],
     ) -> Result<Vec<u8>, ClientError> {
         let base = chunk * self.chunk;
         let mut out = vec![0; len as usize];
@@ -233,7 +247,9 @@ impl FileData {
             let (lf, lt) = (f - base, t - base);
             let from = lf / BLOCK * BLOCK;
             let to = lt.div_ceil(BLOCK) * BLOCK;
-            let got = self.read_blocks(c, chunk, from, to - from, oldest).await?;
+            let got = self
+                .read_blocks(c, chunk, from, to - from, oldest, skipped)
+                .await?;
             out[(lf - at) as usize..(lt - at) as usize]
                 .copy_from_slice(&got[(lf - from) as usize..(lt - from) as usize]);
         }
@@ -250,14 +266,29 @@ impl FileData {
         len: u64,
         hidden: &[Hidden],
     ) -> Result<Vec<u8>, ClientError> {
+        self.read_skipping(c, off, len, hidden, Rc::from(Vec::new()))
+            .await
+    }
+
+    /// [`Self::read`], the epochs `skipped` left out (D523).
+    pub async fn read_skipping(
+        &self,
+        c: &Rc<Client>,
+        off: u64,
+        len: u64,
+        hidden: &[Hidden],
+        skipped: Rc<[(u64, u64)]>,
+    ) -> Result<Vec<u8>, ClientError> {
         let pieces = self.pieces(off, len);
         let hidden: Rc<[Hidden]> = hidden.into();
         let handles: Vec<_> = pieces
             .into_iter()
             .map(|p| {
-                let (me, c, hidden) = (*self, c.clone(), hidden.clone());
+                let (me, c, hidden, skipped) = (*self, c.clone(), hidden.clone(), skipped.clone());
                 hyperstor_reactor::spawn(async move {
-                    let got = me.read_span(&c, p.chunk, p.at, p.len, &hidden).await?;
+                    let got = me
+                        .read_span(&c, p.chunk, p.at, p.len, &hidden, &skipped)
+                        .await?;
                     Ok::<_, ClientError>((p, got))
                 })
             })
@@ -282,16 +313,30 @@ impl FileData {
         data: &[u8],
         hidden: &[Hidden],
     ) -> Result<(), ClientError> {
+        self.write_skipping(c, off, data, hidden, Rc::from(Vec::new()))
+            .await
+    }
+
+    /// [`Self::write`], partial blocks read with the epochs `skipped` left
+    /// out (D523).
+    pub async fn write_skipping(
+        &self,
+        c: &Rc<Client>,
+        off: u64,
+        data: &[u8],
+        hidden: &[Hidden],
+        skipped: Rc<[(u64, u64)]>,
+    ) -> Result<(), ClientError> {
         let pieces = self.pieces(off, data.len() as u64);
         let hidden: Rc<[Hidden]> = hidden.into();
         let handles: Vec<_> = pieces
             .into_iter()
             .map(|p| {
-                let (me, c, hidden) = (*self, c.clone(), hidden.clone());
+                let (me, c, hidden, skipped) = (*self, c.clone(), hidden.clone(), skipped.clone());
                 let bytes = data[p.buf as usize..(p.buf + p.len) as usize].to_vec();
-                hyperstor_reactor::spawn(
-                    async move { me.write_piece(&c, p, &bytes, &hidden).await },
-                )
+                hyperstor_reactor::spawn(async move {
+                    me.write_piece(&c, p, &bytes, &hidden, &skipped).await
+                })
             })
             .collect();
         for h in handles {
@@ -306,6 +351,7 @@ impl FileData {
         p: Piece,
         bytes: &[u8],
         hidden: &[Hidden],
+        skipped: &[(u64, u64)],
     ) -> Result<(), ClientError> {
         let from = p.at / BLOCK * BLOCK;
         let to = (p.at + p.len).div_ceil(BLOCK) * BLOCK;
@@ -320,12 +366,14 @@ impl FileData {
         let head = from != p.at;
         let tail = to != p.at + p.len;
         if head {
-            let b = self.read_span(c, p.chunk, from, BLOCK, hidden).await?;
+            let b = self
+                .read_span(c, p.chunk, from, BLOCK, hidden, skipped)
+                .await?;
             whole[..BLOCK as usize].copy_from_slice(&b);
         }
         if tail && !(head && to - from == BLOCK) {
             let b = self
-                .read_span(c, p.chunk, to - BLOCK, BLOCK, hidden)
+                .read_span(c, p.chunk, to - BLOCK, BLOCK, hidden, skipped)
                 .await?;
             let n = whole.len();
             whole[n - BLOCK as usize..].copy_from_slice(&b);
