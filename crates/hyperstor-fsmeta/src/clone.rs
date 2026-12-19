@@ -413,6 +413,7 @@ mod tests {
             b"B",
             b"C\0",
             b"M",
+            b"F",
         ] {
             assert!(!copied(r), "{r:?}");
         }

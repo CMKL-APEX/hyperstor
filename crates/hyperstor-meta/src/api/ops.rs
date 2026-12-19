@@ -340,6 +340,11 @@ impl Runner {
                     )
                     .await;
                 }
+                Work::FlattenFilesystem { fs, name } => {
+                    let r = me.follow_fs_flatten(&op, fs).await;
+                    me.finish(&op, r, format!("filesystem {name} flattened"))
+                        .await;
+                }
                 Work::Flatten { volume } => {
                     let (reply, rx) = oneshot();
                     let sent = me.tx.send(Admin::Snapshots {
@@ -500,6 +505,55 @@ impl Runner {
         }
     }
 
+    /// Follows a filesystem's flatten (D532): asks for it (again, after a
+    /// new leader took the operation over), then every second records
+    /// the MiB copied, until the metadata servers end it. None: no longer
+    /// the leader.
+    async fn follow_fs_flatten(
+        &self,
+        op: &Op,
+        fs: u128,
+    ) -> Option<Result<(), (crate::VolumeFault, String)>> {
+        let ask = async |q: crate::FsOp| {
+            let (reply, rx) = oneshot();
+            self.tx.send(Admin::Filesystems { op: q, reply }).ok()?;
+            rx.recv().await
+        };
+        match ask(crate::FsOp::Flatten(fs)).await? {
+            Ok(_) => {}
+            Err(e) => return Some(Err(e)),
+        }
+        loop {
+            match ask(crate::FsOp::Flattening(fs)).await? {
+                Ok(crate::FsDone::Flattening { now: Some(f), .. }) => {
+                    let mib = (f.copied >> 20) as u32;
+                    let id = op.meta.id.clone();
+                    let _ = self
+                        .store(move |s| {
+                            s.update(&id, |o| {
+                                if o.running() {
+                                    o.status.done = mib.into();
+                                }
+                            })
+                        })
+                        .await;
+                }
+                Ok(crate::FsDone::Flattening {
+                    now: None,
+                    flattened: true,
+                }) => return Some(Ok(())),
+                Ok(_) => {
+                    return Some(Err((
+                        crate::VolumeFault::Unavailable,
+                        "the flatten ended without the clone flattened".into(),
+                    )));
+                }
+                Err(e) => return Some(Err(e)),
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
     /// Follows a scrub on demand (D229): every two seconds, has the map
     /// service ask the primaries of the PGs not yet scrubbed since it
     /// started, and records how many are; once the operation is
@@ -629,6 +683,7 @@ impl Runner {
             Work::MoveProject { .. } => "MoveProject",
             Work::Purge { .. } => "PurgeFromTrash",
             Work::CloneFilesystem { .. } => "CloneFilesystem",
+            Work::FlattenFilesystem { .. } => "FlattenFilesystem",
         };
         let (id, m) = (&o.meta.id, &o.status.message);
         audit(

@@ -461,10 +461,16 @@ the pNFS export.
   refuse a mount's reads under the floor until it learns of them
   (protocol 22). An open file whose inode is gone answers `ESTALE`.
   After, the server drops the chunk versions of the skipped epochs, and
-  forgets them. **Flatten** (D532, in place of a promote that swaps a
-  clone with its origin) copies what a clone still reads through into
-  its own branch, live; then it stands alone, and its origin's snapshot
-  and the origin can go.
+  forgets them. **Flatten** (D532–D535, in place of a promote that
+  swaps a clone with its origin): `FlattenFilesystem`, `hsctl dataset
+  flatten` and `hsfs flatten FS` mark it, and a metadata server copies
+  what the clone still reads through its chain into its own branch,
+  live, under the epoch it was cloned at, with the origin's snapshot's
+  masks; drops the chain from its record, which mounts learn at their
+  next renewal; frees the copies no reader shows, as a deleted
+  snapshot's window; and, a time-to-live later, has its origin forget
+  it. It then stands alone, and its origin's snapshot and the origin
+  can go. A clone with clones of its own isn't flattened.
 - **Send and receive** are the interface to `hyperstor-sync` (D64):
   `send -i` is the versions between two snapshot epochs. Within a
   federation a `sync` policy does it continuously; `hsfs send` to a

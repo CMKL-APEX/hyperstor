@@ -276,7 +276,8 @@ impl<'s> Fs<'s> {
     /// mounts once this returns; a metadata server's sweep frees its data
     /// ([`crate::snapdel`]). The same name being deleted already is
     /// answered again (a retry). `ENOENT` for no snapshot of that name,
-    /// `EAGAIN` while another is being deleted, `EBUSY` while a rollback
+    /// `EAGAIN` while another is being deleted or the filesystem is being
+    /// flattened (D532), `EBUSY` while a rollback
     /// runs or clones read through it ([`Self::clones`], D528).
     pub async fn delete_snapshot(&self, name: &[u8]) -> Result<Snapshot> {
         let now_ms = now_ms();
@@ -294,7 +295,9 @@ impl<'s> Fs<'s> {
             let Some(v) = x.get(t, &snapshot_row(name), SNAPSHOT).await? else {
                 return Err(Errno::NoEnt.into());
             };
-            if deleting.is_some() {
+            // One at a time, and not while a flatten frees its copies
+            // the same way (D532).
+            if deleting.is_some() || self.flattening_in(x).await?.is_some() {
                 return Err(Errno::Again.into());
             }
             // Read through by clones (D528): they go first.
@@ -390,6 +393,29 @@ impl<'s> Fs<'s> {
                 .is_some_and(|d| d.snapshot.epoch == s.epoch)
             {
                 x.delete(&self.table, DELETING, DELETING)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Lowers the cut floor to one past its newest snapshot, or to 0
+    /// with none, if that is below it: once a flattened clone's copies
+    /// are freed (D532), a cut then reaches those no snapshot keeps.
+    pub(crate) async fn lower_cut_floor(&self) -> Result<()> {
+        self.run(async |x| {
+            let t = &self.table;
+            let head = self.head_in(x).await?.epoch;
+            let now = self.floor_in(x, head).await?.unwrap_or(head);
+            let newest = self
+                .snapshot_rows(x)
+                .await?
+                .into_iter()
+                .map(|o| o.epoch + 1)
+                .max()
+                .unwrap_or(0);
+            if newest < now {
+                x.put(t, CUT_FLOOR, CUT_FLOOR, &encode_floor(head, newest))?;
             }
             Ok(())
         })

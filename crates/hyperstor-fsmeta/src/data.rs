@@ -113,6 +113,13 @@ impl FileData {
         &self.chain[..self.chain_len as usize]
     }
 
+    /// The same data, read through no parent: its clone was flattened
+    /// (D532), what it read through copied into its own branch.
+    pub fn without_chain(mut self) -> FileData {
+        self.chain_len = 0;
+        self
+    }
+
     /// The layers a read of epochs from `oldest` goes through, newest
     /// first: its own branch's up to [`Self::upto`], `skipped` left out,
     /// then its chain's up to each one's epoch (D529). A clone's own
@@ -347,6 +354,65 @@ impl FileData {
         Ok(out)
     }
 
+    /// Copies what chunk `chunk` shows through its chain alone, as masks
+    /// `hidden` show it, into its own branch's version at `epoch` (D532):
+    /// the epoch its clone was made at, below every one it wrote under.
+    /// Blocks of zeros (holes) aren't written, nor is a chunk read that
+    /// no parent holds a version of: a file's mark covers a whole segment
+    /// (D483), most of it never written. Bytes written.
+    pub async fn copy_through(
+        &self,
+        c: &Client,
+        chunk: u64,
+        hidden: &[Hidden],
+        epoch: u64,
+    ) -> Result<u64, ClientError> {
+        let mut held = false;
+        for &(b, e) in self.chain() {
+            let versions = c
+                .file_versions(self.pool, &self.file_chunk(chunk).name(b))
+                .await?;
+            if versions.iter().any(|v| *v <= e) {
+                held = true;
+                break;
+            }
+        }
+        if !held {
+            return Ok(0);
+        }
+        let base = chunk * self.chunk;
+        let mut view = vec![0u8; self.chunk as usize];
+        let name = self.file_chunk(chunk).name(0);
+        for (f, t, oldest) in shown(hidden, base, base + self.chunk) {
+            let layers: Vec<_> = self
+                .chain()
+                .iter()
+                .filter(|(_, e)| *e >= oldest)
+                .map(|&(b, e)| (b, oldest, e))
+                .collect();
+            if layers.is_empty() {
+                continue;
+            }
+            let (lf, lt) = (f - base, t - base);
+            let from = lf / BLOCK * BLOCK;
+            let to = lt.div_ceil(BLOCK) * BLOCK;
+            let got = c
+                .read_file(self.pool, &name, &layers, from, to - from)
+                .await?;
+            view[lf as usize..lt as usize]
+                .copy_from_slice(&got[(lf - from) as usize..(lt - from) as usize]);
+        }
+        let own = self.chunk_name(chunk);
+        let mut written = 0;
+        for (at, len) in runs(&view) {
+            let bytes = view[at..at + len].to_vec();
+            c.put_file_version(self.pool, &own, epoch, at as u64, bytes)
+                .await?;
+            written += len as u64;
+        }
+        Ok(written)
+    }
+
     /// Writes `data` at `off` under this data's epoch, a partial block
     /// merged with what the masks `hidden` show of it. Each chunk's piece
     /// goes to its primary as whole blocks: a partial first or last block
@@ -431,9 +497,25 @@ impl FileData {
     }
 }
 
+/// The runs of whole blocks of `buf` not all zeros: (offset, length).
+fn runs(buf: &[u8]) -> Vec<(usize, usize)> {
+    let block = BLOCK as usize;
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (i, b) in buf.chunks(block).enumerate() {
+        if b.iter().all(|x| *x == 0) {
+            continue;
+        }
+        match out.last_mut() {
+            Some((at, len)) if *at + *len == i * block => *len += b.len(),
+            _ => out.push((i * block, b.len())),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{FileData, Piece};
+    use super::{FileData, Piece, runs};
     use crate::attr::Layout;
 
     /// Requests are cut at chunks' edges, each piece placed where the
@@ -477,6 +559,17 @@ mod tests {
         info.clone = None;
         let o = FileData::of(&info, 4, &layout).unwrap();
         assert_eq!(o.layers(0, &[]), vec![(0, 0, u64::MAX)]);
+    }
+
+    /// A flatten writes the blocks that aren't all zeros, in runs.
+    #[test]
+    fn only_blocks_with_data_are_copied() {
+        let mut b = vec![0u8; 6 * 4096];
+        b[1] = 1;
+        b[4096 + 9] = 2;
+        b[4 * 4096] = 3;
+        assert_eq!(runs(&b), vec![(0, 8192), (4 * 4096, 4096)]);
+        assert!(runs(&[0; 8192]).is_empty());
     }
 
     #[test]

@@ -92,6 +92,9 @@ pub struct Mount {
     /// it read before became skipped. Whoever keeps caches of its files
     /// drops them when this moves.
     rollbacks: Cell<u64>,
+    /// A clone flattened since it mounted (D532, D533): its files read
+    /// their own branch alone from then on.
+    flattened: Cell<bool>,
 }
 
 /// A rollback's pause (`EBUSY`, D523): the first wait before asking
@@ -266,6 +269,7 @@ impl Mount {
                     snapshot: None,
                     skipped: RefCell::new(Rc::from(Vec::new())),
                     rollbacks: Cell::new(0),
+                    flattened: Cell::new(false),
                 };
                 // Shown to every storage node (D363): pools that require
                 // capabilities serve the filesystem's chunks from then on.
@@ -392,6 +396,42 @@ impl Mount {
         &self.info
     }
 
+    /// The branches its files read through after their own: its record's
+    /// chain, none once it learned it was flattened (D532).
+    pub fn chain(&self) -> &[(u32, u64)] {
+        if self.flattened.get() {
+            &[]
+        } else {
+            self.info.chain()
+        }
+    }
+
+    /// `d`, one of its files' data, read as this mount now reads: through
+    /// no parent once flattened (D532).
+    pub fn reading(&self, d: crate::data::FileData) -> crate::data::FileData {
+        if self.flattened.get() {
+            d.without_chain()
+        } else {
+            d
+        }
+    }
+
+    /// Asks whether its clone was flattened, and if so reads its own
+    /// branch alone from now on (D533). Nothing to ask once it was, or for
+    /// a filesystem that isn't a clone; a server from before doesn't know
+    /// the call, and the mount goes on as it was.
+    pub async fn learn_chain(&self) {
+        if self.chain().is_empty() {
+            return;
+        }
+        if let Ok(Answer::Info(i)) = self.call_once(&Creds::root(), &Op::Info).await
+            && i.id == self.info.id
+            && i.flattened()
+        {
+            self.flattened.set(true);
+        }
+    }
+
     /// The cluster client its calls and its files' data go through.
     pub fn client(&self) -> &Rc<Client> {
         &self.client
@@ -495,6 +535,9 @@ impl Mount {
             // A server that doesn't answer is retried at the next turn;
             // the session lasts two more.
             let _ = self.renew().await;
+            // A flatten too (D533): its chain gone before its parents'
+            // data can go.
+            self.learn_chain().await;
             // A rollback is learned of here too, if nothing else asked
             // (D523); never waited for, so renewals go on through one.
             if self.snapshot.is_none()
@@ -531,8 +574,10 @@ impl Mount {
             Some((expires_ms, capability, through)) => {
                 mine.push((own, Some((expires_ms, !self.readonly, capability))));
                 for (i, (b, _)) in self.info.chain().iter().enumerate() {
+                    // Flattened (D532): its parents' no longer needed.
                     let c = through.get(i).cloned().unwrap_or_default();
-                    mine.push((*b, Some((expires_ms, false, c))));
+                    let keep = !self.flattened.get();
+                    mine.push((*b, keep.then_some((expires_ms, false, c))));
                 }
             }
             None => {

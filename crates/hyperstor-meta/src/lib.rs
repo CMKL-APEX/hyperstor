@@ -1081,6 +1081,10 @@ pub enum FsOp {
     },
     /// The clones made from its snapshots.
     Clones(u128),
+    /// Flattens clone `id` (D532): marked, done by the metadata servers.
+    Flatten(u128),
+    /// Its flatten under way, if one is, and whether it is flattened.
+    Flattening(u128),
 }
 
 #[derive(Debug)]
@@ -1096,6 +1100,11 @@ pub enum FsDone {
     Rolling(Option<hyperstor_fsmeta::rollback::Rolling>),
     Cloned(hyperstor_fsmeta::FsInfo),
     Clones(Vec<hyperstor_fsmeta::clone::Clone>),
+    Flatten(hyperstor_fsmeta::flatten::Begun),
+    Flattening {
+        now: Option<hyperstor_fsmeta::flatten::Flattening>,
+        flattened: bool,
+    },
 }
 
 /// Runs a filesystem operation as a client of the cluster (D474).
@@ -1226,6 +1235,21 @@ async fn run_fs_op(
         },
         FsOp::Clones(id) => match Fs::open(&store, id).await.map_err(fault)? {
             Some(fs) => FsDone::Clones(fs.clones().await.map_err(fault)?),
+            None => {
+                return Err((VolumeFault::NotFound, format!("no filesystem {id:032x}")));
+            }
+        },
+        FsOp::Flatten(id) => match Fs::open(&store, id).await.map_err(fault)? {
+            Some(fs) => FsDone::Flatten(fs.begin_flatten().await.map_err(fault)?),
+            None => {
+                return Err((VolumeFault::NotFound, format!("no filesystem {id:032x}")));
+            }
+        },
+        FsOp::Flattening(id) => match Fs::open(&store, id).await.map_err(fault)? {
+            Some(fs) => FsDone::Flattening {
+                now: fs.flattening().await.map_err(fault)?,
+                flattened: fs.info().flattened(),
+            },
             None => {
                 return Err((VolumeFault::NotFound, format!("no filesystem {id:032x}")));
             }
