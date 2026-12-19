@@ -2077,32 +2077,69 @@ impl Shard {
     }
 
     /// About how many bytes `list` writes into the trees, to size the
-    /// reserve: the keys and values it sets, those of an object it takes
-    /// over, and the checksums of the blocks it writes (eight bytes a
-    /// block: the checksum table, and a packed leaf's copy).
+    /// reserve: the entries it sets, those of an object it takes over, and
+    /// the checksums of the blocks it writes (eight bytes a block: the
+    /// checksum table, and a packed leaf's copy). An entry in the metadata
+    /// tree is its key and value under the object's prefix, with its slot
+    /// and lengths: for small entries of an object with a long name, more
+    /// than twice its key and value (I608).
     fn tree_bytes(&self, list: &OpList) -> u64 {
         if self.tree.is_none() && self.meta.is_none() {
             return 0;
         }
+        // The prefix, the entry's kind, a slot, the key's and value's
+        // lengths and the value's tag (`tree::meta`'s leaf entry).
+        let extra = if self.meta.is_some() {
+            (crate::index::meta_keys::prefix(&list.key).len() + 1 + 2 + 2 + 2 + 1) as u64
+        } else {
+            0
+        };
+        let entry = |k: usize, v: usize| (k + v) as u64 + extra;
         let entries = |k: &ObjKey| -> u64 {
             self.index.objects.get(k).map_or(0, |o| {
                 o.attrs
                     .iter()
                     .chain(&o.kv)
-                    .map(|(a, v)| (a.len() + v.len()) as u64)
+                    .map(|(a, v)| entry(a.len(), v.len()))
                     .sum()
             })
         };
         list.ops
             .iter()
             .map(|op| match op {
-                Op::SetAttr(k, v) | Op::KvPut(k, v) => (k.len() + v.len()) as u64,
+                Op::SetAttr(k, v) | Op::KvPut(k, v) => entry(k.len(), v.len()),
                 Op::Write { data, .. } => 8 * (data.len() as u64).div_ceil(BLOCK as u64),
                 Op::Refer { reference, .. } => 48 + 4 * reference.crcs.len() as u64,
                 Op::Take(src) => entries(src),
                 _ => 0,
             })
-            .sum()
+            .sum::<u64>()
+            // Two pages each: the leaf, and the inner page above it.
+            + self.leaves_touched(list) * crate::tree::page::PAGE as u64
+    }
+
+    /// The metadata tree's leaves `list`'s entries may copy that hold the
+    /// object's entries already, beyond the pages their bytes take: one
+    /// for each entry set or removed, at most one for each the object
+    /// has; each also copies the inner page above it. Small changes scattered over a large table copy a leaf each
+    /// (I608). After a `Delete` in the list the entries go into an empty
+    /// range, which their bytes account for.
+    fn leaves_touched(&self, list: &OpList) -> u64 {
+        if self.meta.is_none() {
+            return 0;
+        }
+        let Some(o) = self.index.objects.get(&list.key) else {
+            return 0;
+        };
+        let mut n = 0u64;
+        for op in &list.ops {
+            match op {
+                Op::Delete => break,
+                Op::SetAttr(..) | Op::RmAttr(_) | Op::KvPut(..) | Op::KvDel(_) => n += 1,
+                _ => {}
+            }
+        }
+        n.min((o.kv.len() + o.attrs.len()) as u64 + 1)
     }
 
     /// Fills the reserve to `want` pages, if it holds fewer.
@@ -5859,8 +5896,11 @@ mod tests {
         }])
         .unwrap();
         let note = sh.round_note_text();
+        // The estimate: the entry's 3 bytes, with its 30 of prefix, kind,
+        // slot and lengths in the metadata tree (I608), and 16 for the
+        // two blocks' checksums.
         assert!(
-            note.contains("list [kvput x1 3 B, write x1 8192 B, est 19 B]: reserve "),
+            note.contains("list [kvput x1 3 B, write x1 8192 B, est 49 B]: reserve "),
             "{note}"
         );
         let (_, at_start, after) = sh.round_note.lists[0];

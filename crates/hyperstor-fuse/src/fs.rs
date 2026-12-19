@@ -23,6 +23,10 @@
 //! committed since by any host. Otherwise the kernel drops the cache, and
 //! is told first that its attributes are stale, so the open sees the
 //! size and times of what was closed elsewhere (close-to-open, F6).
+//!
+//! A rollback of the filesystem (D511) changes every file's data version,
+//! so later opens drop the cache; files held open meanwhile have their
+//! cached pages dropped as soon as the mount learns of it.
 
 use crate::abi::{self, op};
 use hyperstor_fsmeta::client::Mount;
@@ -184,6 +188,9 @@ pub struct FuseFs {
     /// for (F7): a close or release lets go of them, and others' cost no
     /// call.
     held: RefCell<HashSet<(u64, u64, bool)>>,
+    /// The mount's rollbacks seen (D511): the page caches were dropped
+    /// since the last.
+    rollbacks: Cell<u64>,
 }
 
 fn entry_of(a: Result<Answer, Errno>) -> Result<(u64, Attr), Errno> {
@@ -263,6 +270,46 @@ impl FuseFs {
             notes: RefCell::new(Vec::new()),
             waiters: RefCell::new(HashMap::new()),
             held: RefCell::new(HashSet::new()),
+            rollbacks: Cell::new(0),
+        }
+    }
+
+    /// Drops the kernel's caches of every inode opened, once the mount
+    /// learns of a rollback (D511): what they hold may be from the epochs
+    /// it skipped. In a task of its own, which requests on those inodes
+    /// don't wait for (the kernel locks their pages to drop them).
+    pub fn after_rollback(&self) {
+        let n = self.mount.rollbacks();
+        if n == self.rollbacks.get() {
+            return;
+        }
+        self.rollbacks.set(n);
+        let inos: Vec<u64> = self.opened.borrow_mut().drain().map(|(i, _)| i).collect();
+        if !self.opts.notify || inos.is_empty() {
+            return;
+        }
+        let notes: Vec<Vec<u8>> = inos.into_iter().map(abi::inval_inode).collect();
+        match self.dev.get() {
+            Some(dev) => {
+                hyperstor_reactor::spawn(async move {
+                    for n in notes {
+                        let _ = hyperstor_reactor::fd::write(dev, n).await;
+                    }
+                });
+            }
+            None => self.notes.borrow_mut().extend(notes),
+        }
+    }
+
+    /// Looks for rollbacks the mount learned of between requests (its
+    /// renewals learn them), as long as `f` is served.
+    pub async fn watch_rollbacks(f: std::rc::Weak<FuseFs>) {
+        loop {
+            hyperstor_reactor::time::sleep(Duration::from_millis(500)).await;
+            match f.upgrade() {
+                Some(f) => f.after_rollback(),
+                None => return,
+            }
         }
     }
 
@@ -659,6 +706,7 @@ impl FuseFs {
     /// Serves one request: `arg` is its opcode's own structure and
     /// `payload` what follows (names, a write's data).
     pub async fn handle(&self, h: &abi::InHeader, arg: &[u8], payload: &[u8]) -> Reply {
+        self.after_rollback();
         match self.serve(h, arg, payload).await {
             Ok(r) => r,
             Err(e) => e.into(),

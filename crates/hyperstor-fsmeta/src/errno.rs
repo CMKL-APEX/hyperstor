@@ -33,6 +33,9 @@ pub enum Errno {
     NotDir = 20,
     IsDir = 21,
     Inval = 22,
+    /// The filesystem is being rolled back (D511, D523): the mount waits
+    /// and asks again; nothing was done.
+    Busy = 16,
     /// Too many opens of one file by one session.
     MFile = 24,
     /// A write through a read-only session.
@@ -68,6 +71,7 @@ impl Errno {
             BadF,
             Again,
             Acces,
+            Busy,
             Exist,
             FBig,
             NoSpc,

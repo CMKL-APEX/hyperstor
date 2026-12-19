@@ -83,7 +83,19 @@ pub struct Mount {
     /// The epoch of the snapshot it shows (D510); none for the filesystem
     /// as it is.
     snapshot: Option<u64>,
+    /// The epochs its reads skip (D523), as it last learned them with the
+    /// head.
+    skipped: RefCell<Rc<[(u64, u64)]>>,
+    /// Rollbacks it has learned of since it mounted: each time an epoch
+    /// it read before became skipped. Whoever keeps caches of its files
+    /// drops them when this moves.
+    rollbacks: Cell<u64>,
 }
+
+/// A rollback's pause (`EBUSY`, D523): the first wait before asking
+/// again, and the longest.
+const BUSY_FIRST: Duration = Duration::from_millis(20);
+const BUSY_MOST: Duration = Duration::from_millis(500);
 
 /// Why a mount failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,9 +226,19 @@ impl Mount {
             },
         }
         .encode();
-        let (at, answer) = call_any(&client, None, &req, FIND_FOR)
-            .await
-            .map_err(MountError::Unreachable)?;
+        let mut wait = BUSY_FIRST;
+        let (at, answer) = loop {
+            let (at, answer) = call_any(&client, None, &req, FIND_FOR)
+                .await
+                .map_err(MountError::Unreachable)?;
+            // A rollback running (D523): mounted once it ends.
+            if answer == Err(Errno::Busy) {
+                sleep(wait).await;
+                wait = (wait * 2).min(BUSY_MOST);
+                continue;
+            }
+            break (at, answer);
+        };
         match answer.map_err(MountError::Refused)? {
             Answer::Mounted {
                 session,
@@ -239,6 +261,8 @@ impl Mount {
                     gone: Cell::new(false),
                     epoch: Cell::new(0),
                     snapshot: None,
+                    skipped: RefCell::new(Rc::from(Vec::new())),
+                    rollbacks: Cell::new(0),
                 };
                 // Shown to every storage node (D363): pools that require
                 // capabilities serve the filesystem's chunks from then on.
@@ -279,6 +303,11 @@ impl Mount {
             _ => return Err(Errno::Io),
         };
         self.snapshot = Some(epoch);
+        // Epochs a rollback before the snapshot skips, if their versions
+        // aren't all dropped yet (D523).
+        if let Ok(Answer::Head { skipped, .. }) = self.call(&Creds::root(), Op::Skipped).await {
+            *self.skipped.borrow_mut() = skipped.into();
+        }
         match self
             .call(&Creds::root(), Op::Getattr { ino: crate::ROOT })
             .await?
@@ -300,8 +329,20 @@ impl Mount {
     }
 
     /// Asks the server for the head epoch, a pending snapshot ended
-    /// first, and keeps it: after a write refused `Snapshotted`.
+    /// first, and the epochs reads skip, and keeps them: after a write or
+    /// a read refused `Snapshotted`, and at each renewal. Waits while a
+    /// rollback runs.
     pub async fn learn_epoch(&self) -> Result<u64, Errno> {
+        match self.call(&Creds::root(), Op::Skipped).await {
+            Ok(Answer::Head { epoch, skipped }) => {
+                self.learn(epoch, skipped);
+                return Ok(self.epoch.get());
+            }
+            // A server from before rollbacks.
+            Err(Errno::Inval) => {}
+            Err(e) => return Err(e),
+            Ok(_) => return Err(Errno::Io),
+        }
         match self.call(&Creds::root(), Op::Head).await? {
             Answer::Epoch(e) => {
                 self.epoch.set(self.epoch.get().max(e));
@@ -309,6 +350,39 @@ impl Mount {
             }
             _ => Err(Errno::Io),
         }
+    }
+
+    /// Keeps head epoch `epoch` and the epochs reads skip: a rollback if
+    /// one this mount read before is skipped now.
+    fn learn(&self, epoch: u64, skipped: Vec<(u64, u64)>) {
+        let before = self.epoch.get();
+        let newly = skipped
+            .iter()
+            .any(|(lo, hi)| *lo <= before && !self.skips(*lo, (*hi).min(before)));
+        if newly {
+            self.rollbacks.set(self.rollbacks.get() + 1);
+        }
+        self.epoch.set(before.max(epoch));
+        *self.skipped.borrow_mut() = skipped.into();
+    }
+
+    /// Whether every epoch of `[lo, hi]` was skipped already.
+    fn skips(&self, lo: u64, hi: u64) -> bool {
+        self.skipped
+            .borrow()
+            .iter()
+            .any(|(a, b)| *a <= lo && hi <= *b)
+    }
+
+    /// The epochs its reads skip (D523), as last learned.
+    pub fn skipped(&self) -> Rc<[(u64, u64)]> {
+        self.skipped.borrow().clone()
+    }
+
+    /// Rollbacks learned of since it mounted (D523): a cache of its files'
+    /// data or names kept from before the last is stale.
+    pub fn rollbacks(&self) -> u64 {
+        self.rollbacks.get()
     }
 
     pub fn info(&self) -> &FsInfo {
@@ -341,7 +415,21 @@ impl Mount {
 
     /// Calls `op` as `creds`: its answer, `ESTALE` once the session has
     /// ended (or the file isn't open in it), `EIO` when no server answers.
+    /// While a rollback runs (`EBUSY`), asks again until it ends (D523).
     pub async fn call(&self, creds: &Creds, op: Op) -> Result<Answer, Errno> {
+        let mut wait = BUSY_FIRST;
+        loop {
+            match self.call_once(creds, &op).await {
+                Err(Errno::Busy) => {
+                    sleep(wait).await;
+                    wait = (wait * 2).min(BUSY_MOST);
+                }
+                a => return a,
+            }
+        }
+    }
+
+    async fn call_once(&self, creds: &Creds, op: &Op) -> Result<Answer, Errno> {
         if self.gone.get() {
             return Err(Errno::Stale);
         }
@@ -350,7 +438,7 @@ impl Mount {
             snapshot: self.snapshot,
             session: self.session,
             creds: creds.clone(),
-            op,
+            op: op.clone(),
         }
         .encode();
         match call_any(&self.client, self.server.get(), &req, CALL_TIMEOUT).await {
@@ -364,7 +452,7 @@ impl Mount {
 
     /// Renews the session.
     pub async fn renew(&self) -> Result<(), Errno> {
-        match self.call(&Creds::root(), Op::Renew).await {
+        match self.call_once(&Creds::root(), &Op::Renew).await {
             Ok(Answer::Renewed {
                 expires_ms,
                 capability,
@@ -403,6 +491,14 @@ impl Mount {
             // A server that doesn't answer is retried at the next turn;
             // the session lasts two more.
             let _ = self.renew().await;
+            // A rollback is learned of here too, if nothing else asked
+            // (D523); never waited for, so renewals go on through one.
+            if self.snapshot.is_none()
+                && let Ok(Answer::Head { epoch, skipped }) =
+                    self.call_once(&Creds::root(), &Op::Skipped).await
+            {
+                self.learn(epoch, skipped);
+            }
         }
     }
 
