@@ -7475,6 +7475,52 @@ fn a_failed_device_is_placed_elsewhere_at_once() {
     let _ = data;
 }
 
+/// An operator's `in` clears a device's failure in the map, but the
+/// shard stays failed until its node restarts: the node tells the map
+/// service again, and the device goes back out (I608). On the pilot two
+/// failed devices put back in kept 240 PGs backfilling to them for good.
+#[test]
+fn a_failed_device_put_back_in_is_reported_again() {
+    use std::time::Duration;
+    let c = Cluster::start_full(
+        4,
+        1,
+        LEASE,
+        DOWN_AFTER,
+        Duration::ZERO,
+        Duration::ZERO,
+        Duration::from_secs(600),
+    );
+    let meta = c.meta_addr;
+    with_client(meta, 5, move |cl| async move {
+        cl.write(POOL, 1, 0, pattern(95, 8 * CHUNK as usize))
+            .await
+            .unwrap();
+        wait_backfilled(&cl).await;
+    });
+    c.faulty[&2000].set_failed(true);
+    with_client(meta, 6, move |cl| async move {
+        cl.write(POOL, 1, 0, pattern(96, 8 * CHUNK as usize))
+            .await
+            .unwrap();
+        wait_map(&cl, "device 2000 failed", |m| m.failed.contains(&2000)).await;
+    });
+    let before = c.published().epoch;
+    c.set_in(2000, true);
+    with_client(meta, 7, move |cl| async move {
+        // Past the `in`'s map, which cleared the failure.
+        wait_map(&cl, "device 2000 failed again", |m| {
+            m.epoch > before + 1 && m.failed.contains(&2000) && !m.devices[&2000].up_in
+        })
+        .await;
+        wait_backfilled(&cl).await;
+        let d = pattern(96, 8 * CHUNK as usize);
+        assert!(cl.read(POOL, 1, 0, d.len() as u64).await.unwrap() == d);
+    });
+    c.faulty[&2000].set_failed(false);
+    c.stop();
+}
+
 /// A device slow to commit no longer holds its reactor (I199): a commit
 /// round waits for its writes on the reactor's ring, so the node answers
 /// pings meanwhile and stays up. Here every commit of node 0's device
