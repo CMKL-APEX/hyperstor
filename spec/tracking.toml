@@ -804,22 +804,36 @@ tests = [
 
 [[milestone.item]]
 what = "Blocks of zeros in volume writes dropped at the chunk's primary where nothing else holds them"
-spec = ["34-dedup.md §37.4", "08-engine.md §7.4", "D491", "I581"]
+spec = ["34-dedup.md §37.4", "08-engine.md §7.4", "D491", "I581", "I610"]
 status = "done"
 tests = [
     "cluster::writes_of_zeros_drop_blocks",
+    "cluster::writes_of_zeros_during_a_commit_are_written",
     "hyperstor_daemon::tests::zero_blocks_are_found_by_crc_then_bytes",
 ]
 
 [[milestone.item]]
 what = "Dedup DD0: reference runs in the index (format 7), clients read content objects and cache references"
 spec = ["34-dedup.md §37.10.2", "34-dedup.md §37.10.4", "D494", "D505"]
-status = "planned"
+status = "done"
+tests = [
+    "cluster::reads_follow_references_to_content_objects",
+    "cluster::content_reads_any_copy_and_backfill_carries_references",
+    "crash::random_crashes_with_references_to_content",
+    "engine::a_unit_converted_to_a_reference_reads_through_it_and_frees_its_blocks",
+    "engine::references_split_under_writes_and_move_with_layers_and_absorbs",
+    "hyperstor_engine::tree::mapleaf::tests::references_round_trip_and_merge_within_their_unit",
+]
 
 [[milestone.item]]
 what = "Dedup DD1: content objects, lookup/store/convert, the pass over cold data"
 spec = ["34-dedup.md §37.10.3", "D495"]
-status = "planned"
+status = "partial"
+tests = [
+    "cluster::passes_make_two_volumes_cold_copies_one_content_object",
+    "hyperstor_daemon::dedup::tests::units_are_whole_mapped_and_not_zeros",
+    "hyperstor_map::tests::pools_with_dedup_travel_only_while_one_has_it",
+]
 
 [[milestone.item]]
 what = "Dedup DD2: the sweep frees unreferenced content"

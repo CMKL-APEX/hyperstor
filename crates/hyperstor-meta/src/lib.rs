@@ -87,6 +87,9 @@ pub struct PoolChange {
     /// Whether clients need a sealed capability for what they ask of the
     /// pool (D371).
     pub capabilities: Option<bool>,
+    /// Dedup on, with its `cold-after` in seconds, or off (34-dedup.md
+    /// §37.10.7, D503).
+    pub dedup: Option<Option<u32>>,
 }
 
 /// What `SetScrubSettings` changes (28-scrub.md §31.2, D224); `None`
@@ -3727,6 +3730,7 @@ impl Meta {
             autoscale,
             cache_grace,
             capabilities,
+            dedup,
         } = change;
         if classes.is_none()
             && name.is_none()
@@ -3735,9 +3739,10 @@ impl Meta {
             && autoscale.is_none()
             && cache_grace.is_none()
             && capabilities.is_none()
+            && dedup.is_none()
         {
             return Err(
-                "nothing to change: give classes, a name, a domain, a PG count, autoscale, a cache grace or capabilities"
+                "nothing to change: give classes, a name, a domain, a PG count, autoscale, a cache grace, capabilities or dedup"
                     .into(),
             );
         }
@@ -3755,6 +3760,12 @@ impl Meta {
         }
         if let Some(c) = capabilities {
             wanted.capabilities = c;
+        }
+        if let Some(d) = dedup {
+            if d.is_some() && info.dedup.is_none() {
+                self.check_dedup(&map, pool, info.kind)?;
+            }
+            wanted.dedup = d;
         }
         if let Some(mut classes) = classes {
             classes.sort();
@@ -3798,6 +3809,39 @@ impl Meta {
             return Ok((self.map.borrow().epoch, mixed));
         }
         Ok((map.epoch, mixed))
+    }
+
+    /// Whether dedup may be turned on in `pool` (34-dedup.md §37.10.7):
+    /// replicated pools first (D506), and every device holding its PGs of
+    /// the on-device index's final layout (format 6 or 7), which its node
+    /// then lets hold references (format 7).
+    fn check_dedup(&self, map: &ClusterMap, pool: u32, kind: PoolKind) -> Result<(), String> {
+        if kind != PoolKind::Replicated {
+            return Err("dedup is for replicated pools (D506)".into());
+        }
+        let formats = self.formats.borrow();
+        let mut devices: BTreeSet<u32> = BTreeSet::new();
+        for ((p, _), info) in &map.pgs {
+            if *p == pool {
+                devices.extend(info.up.iter().chain(&info.acting).copied());
+            }
+        }
+        devices.remove(&NO_DEVICE);
+        let short: Vec<String> = devices
+            .iter()
+            .filter(|d| formats.get(d).is_none_or(|f| *f < INDEX_FORMAT))
+            .map(|d| match formats.get(d) {
+                Some(f) => format!("device {d} (format {f})"),
+                None => format!("device {d} (format not reported)"),
+            })
+            .collect();
+        if !short.is_empty() {
+            return Err(format!(
+                "dedup needs the on-device index (format 6) on every device of the pool: convert {} first (hsctl device upgrade --index tree)",
+                short.join(", ")
+            ));
+        }
+        Ok(())
     }
 
     /// Sets a replicated pool's copies and the copies a write needs
@@ -3975,6 +4019,7 @@ impl Meta {
             cache_grace: cache_grace.unwrap_or(CACHE_GRACE_SECS),
             scrub: ScrubSettings::default(),
             capabilities: false,
+            dedup: None,
         };
         let eligible = map
             .devices
@@ -8277,6 +8322,7 @@ mod tests {
             cache_grace: CACHE_GRACE_SECS,
             scrub: ScrubSettings::default(),
             capabilities: false,
+            dedup: None,
         });
         m.recompute();
         m

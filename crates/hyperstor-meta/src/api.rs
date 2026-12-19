@@ -3102,6 +3102,8 @@ impl ClusterService for Api {
             autoscale: req.autoscale,
             cache_grace: req.cache_grace,
             capabilities: req.capabilities,
+            // Set through the API in DD3 (34-dedup.md §37.10.9).
+            dedup: None,
         };
         if change.classes.is_none()
             && change.name.is_none()

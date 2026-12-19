@@ -324,7 +324,11 @@ marked with its decision; the rest is proposed here.
 - **Dedup domain** (D492): a tenant, or tenants joined by a realm or a
   grant. Each domain has a 256-bit **domain key**, made at random when
   the domain is, kept in `.meta` as volume keys are, and given only to
-  the primaries of pools with dedup on.
+  the primaries of pools with dedup on. Until encryption at rest is
+  built, `.meta`'s roles are its only guard; once D162 is built, domain
+  keys are wrapped by the cluster key-encryption key, as branch keys
+  are, so a lost drive holding `.meta` doesn't give away a key that
+  tests guessed units against content ids.
 - **Content id:** keyed BLAKE3 of the unit's 64 KiB under the domain
   key (D496). The same bytes in two domains have different ids, so they
   are never matched (D492), and nobody without the key can test whether
@@ -342,22 +346,42 @@ marked with its decision; the rest is proposed here.
 #### 37.10.2 References in the index
 
 - A new block-map entry, the **reference run** (index format 7): first
-  block, count (1–16, inside one unit), the content id, the first
-  block's offset in the unit, and each block's CRC32C. About 104 bytes
-  for a whole unit, against a range entry's 80.
+  block, count (1–16, inside one unit), the domain (a 64-bit number),
+  the content id, the first block's offset in the unit, and each
+  block's CRC32C. 48 bytes and 4 a block: 112 for a whole unit, against
+  a range entry's 80. Adjacent parts of one unit merge into one entry.
+  Built (DD0, I604).
 - A reference run reads as the content object's blocks. It owns no
   physical blocks, so D415 holds for the blocks the engine owns: each
   has one owner, a version or a content object.
 - A device holding reference runs sets an incompatible feature flag
   (D157). A pool can turn dedup on only when all its devices are on
-  format 7.
+  format 7. Format 7 is format 6 with the flag: nothing is converted,
+  the flag is set before the first reference is written, and older
+  builds refuse the device from then on.
 - Recovery and scrub compare digests over the entries (D90): a
-  reference run's digest is over its content id, offset and CRCs, so
-  copies compare without reading the content. Deep scrub of the data
+  reference run's blocks digest as the blocks they read as, by their
+  CRCs, so copies compare without reading the content, and a copy
+  converted and one not yet converted agree. Deep scrub of the data
   object checks the reference run's CRCs against the content object's
   at the content's PG, in that PG's own deep scrub.
+- **No read answers a reference's blocks as zeros.** A read in the
+  engine that meets one names it beside the data; a caller that doesn't
+  take the references gets an error, not the zeros where they are.
 
 #### 37.10.3 The pass
+
+Built in DD1 (I609) for volume chunks, behind the pool setting (map
+format 31, set by the map service; `hsctl` in DD3), with these
+differences for now: the cold-tracking table and the content PGs'
+candidates are in memory, not the PGs' key–value tables, so a restart
+starts them again; a candidate isn't sent `convert` when another unit
+stores its content, but converts at its own next pass; domains are
+tenants (D492's default; realms and grants not yet); passes read at 64
+MiB/s a device and run every quarter of `cold-after`, between 1 and 10
+seconds apart, so a pool's PGs are walked often (fine for tests and
+small pools; DD3 sets a pace per pool). S3 objects and `hsfs` files
+come next.
 
 Each PG's primary runs a **dedup pass** over its chunks on pools with
 dedup on, at a rate per device like deep scrub's (28-scrub.md), in its
@@ -394,6 +418,13 @@ those not refreshed in two passes.
 
 #### 37.10.4 Reads, writes and the engine's other paths
 
+Built in DD0 (I604, I605, I606), as below. Every reader but a client's
+`Read` and `ReadAt` (recovery's reads, scrub, hsfs, the S3 gateway, a
+member reading for its primary, clients before protocol 21) gets the
+data from its node, which reads the content objects itself. Recovery
+pushes references to members of protocol 21, and the data to older
+ones.
+
 - **Reads go to the content object from the client** (D505). The
   primary reads its index as now; for blocks in a reference run it
   answers with the reference (content id, offset, count, CRCs) instead
@@ -419,7 +450,16 @@ those not refreshed in two passes.
     which nobody guesses; a storage node serves a `cas` read to a
     client allowed on the pool (realm bindings, D375), as it serves a
     volume read. Knowing the id is what grants the unit, as holding its
-    reference does.
+    reference does. In a pool that requires capabilities (D371) too:
+    content objects are no dataset's chunk, read by any connection the
+    pool takes, written only by the cluster's services (I606).
+  - **Any copy.** A client reads a content object from a member of its
+    PG chosen by the content id, so content many volumes share is read
+    from every copy; any member serves it, since it never changes; a
+    miss or a wrong CRC goes to the primary (I606).
+  - **Recovery** pushes a reference run as a reference to a member of
+    protocol 21, so the copy rebuilt refers to the same content, and as
+    its blocks to an older member (I606).
   - **One implementation.** ublk, `hyperstor-vhost`, the S3 gateway and
     `hsfs` read through the client library, which does this once.
   - **Older clients.** A client that doesn't offer the feature in
@@ -493,7 +533,11 @@ those nothing refers to.
   before stay valid, since they name their domain.
 - **Encryption at rest** (D160, not built): a dedup pool encrypts
   content objects under the domain's key, not a branch's; per-branch
-  erase isn't available in it (§37.5).
+  erase isn't available in it (§37.5). Settled in D527: erasing one
+  volume there is a delete and then the sweep (§37.10.6), and a purge
+  says erased only once the sweep has freed it; erasing a tenant by
+  key still works. A per-volume `dedup=off` keeps a volume's own key
+  inside a dedup pool (DD3, if asked for).
 
 #### 37.10.8 What it costs and what it saves
 
@@ -510,8 +554,8 @@ those nothing refers to.
 
 | Stage | Built | Shown by |
 |---|---|---|
-| DD0 | Reference runs in the index (format 7); read replies carrying references, the client library reading content objects and caching references, the primary's path for older clients; an op that converts a unit (test-only caller) | Engine crash test with reference runs; reads through references across PGs, from a new client and an old one; a leased volume's write drops its cached references |
-| DD1 | Content objects, `lookup`/`store`/`convert`, the pass with cold detection, behind a pool setting | Cluster test: two volumes' cold copies become one content object; a write in between aborts a conversion |
+| DD0 | Reference runs in the index (format 7, built: I604, I605); read replies carrying references, the client library reading content objects and caching references, the primary's path for older clients; an op that converts a unit (test-only caller) | Engine crash test with reference runs; reads through references across PGs, from a new client and an old one; a leased volume's write drops its cached references |
+| DD1 | Content objects, `lookup`/`store`/`convert`, the pass with cold detection, behind a pool setting (built for volume chunks: I609) | Cluster test: two volumes' cold copies become one content object; a write in between aborts a conversion |
 | DD2 | The sweep, candidates' trim | Randomized test against a model: passes, writes, snapshots, deletes, splits, primary changes and sweeps; no reference ever dangles, unreferenced content goes within two sweeps |
 | DD3 | Accounting, `hsctl` and UI, metrics, docs, `undo` | End-to-end test; a measurement on the pilot against §37.7 |
 

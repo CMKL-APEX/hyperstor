@@ -21,6 +21,18 @@ pub enum Namespace {
     Fs = 6,
     /// Engine-internal objects and tests.
     Internal = 7,
+    /// Dedup content objects (34-dedup.md §37.10.1): named by their
+    /// domain and content id ([`cas_name`]), never written again.
+    Cas = 8,
+}
+
+/// The name of the content object a reference names: its domain (u64,
+/// little-endian), then its content id.
+pub fn cas_name(domain: u64, content: &[u8; 32]) -> Vec<u8> {
+    let mut n = Vec::with_capacity(40);
+    n.extend_from_slice(&domain.to_le_bytes());
+    n.extend_from_slice(content);
+    n
 }
 
 impl Namespace {
@@ -33,6 +45,7 @@ impl Namespace {
             5 => Self::S3,
             6 => Self::Fs,
             7 => Self::Internal,
+            8 => Self::Cas,
             _ => {
                 return Err(DecodeError::Invalid {
                     field: "namespace",
@@ -136,6 +149,15 @@ pub enum Op {
     /// nothing. Moves an object to its PG's new key when the PG splits
     /// (24-pools-and-devices.md §27.5). `src` must be another object.
     Take(ObjKey),
+    /// Makes the blocks from `off` read from a content object, as
+    /// `reference` says, instead of blocks of their own, which are freed:
+    /// a dedup conversion (34-dedup.md §37.10.3), put after an
+    /// [`Op::AssertRevision`] of the revision hashed. Only on a device of
+    /// format 7 ([`crate::enable_references`]).
+    Refer {
+        off: u64,
+        reference: crate::Reference,
+    },
 }
 
 /// An atomic list of operations on one object.
@@ -169,6 +191,10 @@ pub enum OpError {
     SelfAbsorb,
     #[error("a write's CRCs don't count its blocks")]
     Crcs,
+    #[error("the device holds no references to content (index format 7)")]
+    NoReferences,
+    #[error("a reference must name 1 to 16 blocks within its unit")]
+    BadReference,
 }
 
 /// Engine failures. After an I/O error during a commit, the shard refuses
@@ -205,6 +231,9 @@ pub enum EngineError {
     },
     #[error("device too small for the requested layout")]
     TooSmall,
+    /// A step that needs the device in a given index format first.
+    #[error("the device needs index format {0} first: hsctl device upgrade --index tree")]
+    NeedsFormat(u32),
     #[error("object not found")]
     NotFound,
     #[error("checksum mismatch in logical block {lblock}")]
@@ -221,6 +250,10 @@ pub enum EngineError {
     /// once [`crate::Shard::without_index_reads`]'s pages are read.
     #[error("an index page isn't cached")]
     IndexMiss,
+    /// A read met blocks in a content object (dedup, format 7) and its
+    /// caller didn't take them ([`crate::ReadPlan::take_references`]).
+    #[error("logical block {lblock} is in a content object, which this read doesn't follow")]
+    Referenced { lblock: u64 },
 }
 
 impl From<DecodeError> for EngineError {

@@ -43,11 +43,13 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// `epoch`, and the map's format 30 with write floors. 20: old versions
 /// collected below the safe point (32-kv-transactions.md §35.6):
 /// [`Msg::SafePoint`], [`Msg::KvHold`], [`WireOp::AssertAttrAtMost`] and
-/// [`Code::TooOld`] (D512–D514). 22: a file chunk's read refused
-/// [`Code::Snapshotted`] when its `key.version`, the reader's head epoch
-/// plus one, is at or below the lineage's write floor (D526). 23: that
-/// floor is the one of the read's first layer's branch, the reader's own
-/// (a clone's, D529), not that of the branch its chunk is named by.
+/// [`Code::TooOld`] (D512–D514). 21: dedup's
+/// references ([`Msg::ReadRefsOk`] answering a read, [`WireOp::Refer`] in
+/// operation lists; 34-dedup.md §37.10.4, D505). 22: a file chunk's read
+/// refused [`Code::Snapshotted`] when its `key.version`, the reader's head
+/// epoch plus one, is at or below the lineage's write floor (D526). 23:
+/// that floor is the one of the read's first layer's branch, the reader's
+/// own (a clone's, D529), not that of the branch its chunk is named by.
 pub const VERSION: u16 = 23;
 /// The first version whose primaries check a file chunk's read against
 /// the floor of its first layer's branch (D529): what the map service
@@ -64,6 +66,10 @@ pub const FS_ROLLBACK_VERSION: u16 = 22;
 /// every storage node that is up before it sets a floor, and what a client
 /// wants of a primary before it writes under an epoch other than 0.
 pub const FS_SNAPSHOT_VERSION: u16 = 19;
+/// The first version a primary answers with [`Msg::ReadRefsOk`], whose
+/// clients read content objects themselves, and that takes
+/// [`WireOp::Refer`] (D505).
+pub const REFS_VERSION: u16 = 21;
 /// The first version whose primaries take a [`Msg::FsFence`] with an
 /// `end`: a fence over a range, not to the file's end (D483).
 pub const FS_PUNCH_VERSION: u16 = 18;
@@ -639,6 +645,22 @@ pub enum Msg {
         crcs: Vec<u32>,
     },
     PushOk,
+    /// A PG's primary, in its dedup pass, to the primary of the PG that
+    /// holds `ids`' content objects (34-dedup.md §37.10.3): what it knows
+    /// of each content id of `domain`, with where its unit is (a hash of
+    /// the chunk version and the unit), answered by [`Msg::DedupLookupOk`].
+    /// Sent only to a node of [`REFS_VERSION`].
+    DedupLookup {
+        to: Target,
+        domain: u64,
+        ids: Vec<([u8; 32], u64)>,
+    },
+    /// Per id, in order: [`DEDUP_NEW`] (now recorded as a candidate, or
+    /// recorded at the same place before), [`DEDUP_SEEN`] (a unit
+    /// elsewhere was) or [`DEDUP_PRESENT`] (its content object exists).
+    DedupLookupOk {
+        answers: Vec<u8>,
+    },
     /// Primary to a member or backfill target: list what you hold of the
     /// PG, as digests of each object's content (09-replication.md §8.5).
     /// With `deep`, first read every block of the PG and check its CRC: a
@@ -1036,6 +1058,17 @@ pub enum Msg {
         crcs: Vec<u32>,
         sources: Vec<(u32, u64)>,
     },
+    /// The answer to a [`Msg::Read`] or [`Msg::ReadAt`] of a client of
+    /// [`REFS_VERSION`] or later whose blocks include some in content
+    /// objects (dedup, D505): as [`Msg::ReadOk`] or [`Msg::ReadAtOk`]
+    /// (`sources` empty for a `Read`), with those blocks' data left out
+    /// (zeros in the payload, their CRCs the references'), and the
+    /// references, which the client reads from the content objects.
+    ReadRefsOk {
+        crcs: Vec<u32>,
+        sources: Vec<(u32, u64)>,
+        refs: Vec<WireRef>,
+    },
     /// Client to primary: the versions of the object `key` names.
     Versions {
         to: Target,
@@ -1233,7 +1266,71 @@ mod kind {
     pub const FS_FENCE: u16 = 119;
     pub const FS_FLOOR: u16 = 120;
     pub const FS_FLOOR_OK: u16 = 121;
+    pub const READ_REFS_OK: u16 = 126;
+    pub const DEDUP_LOOKUP: u16 = 127;
+    pub const DEDUP_LOOKUP_OK: u16 = 128;
 }
+
+/// [`Msg::DedupLookupOk`]'s answers.
+pub const DEDUP_NEW: u8 = 0;
+pub const DEDUP_SEEN: u8 = 1;
+pub const DEDUP_PRESENT: u8 = 2;
+
+/// Blocks of a read in a content object (dedup, 34-dedup.md §37.10.4):
+/// from block `at` of the read, the content object's blocks from
+/// `offset` of its unit, one per CRC. The object is `cas_name(domain,
+/// content)` in namespace 8, in the pool read.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WireRef {
+    pub at: u32,
+    pub domain: u64,
+    pub content: [u8; 32],
+    pub offset: u8,
+    pub crcs: Vec<u32>,
+}
+
+impl WireRef {
+    fn enc(&self, e: &mut Enc) {
+        e.u32(self.at)
+            .u64(self.domain)
+            .raw(&self.content)
+            .u8(self.offset)
+            .seq(&self.crcs, |e, c| {
+                e.u32(*c);
+            });
+    }
+
+    fn dec(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
+        let at = d.u32()?;
+        let domain = d.u64()?;
+        let content: [u8; 32] = d.raw(32)?.try_into().expect("32 bytes");
+        let offset = d.u8()?;
+        let crcs = d.seq(4, |d| d.u32())?;
+        if crcs.is_empty() || offset as usize + crcs.len() > 16 {
+            return Err(DecodeError::Invalid {
+                field: "reference blocks",
+                value: crcs.len() as u64,
+            });
+        }
+        Ok(WireRef {
+            at,
+            domain,
+            content,
+            offset,
+            crcs,
+        })
+    }
+
+    /// The content object's name: domain (u64, little-endian), content id.
+    pub fn name(&self) -> Vec<u8> {
+        let mut n = self.domain.to_le_bytes().to_vec();
+        n.extend_from_slice(&self.content);
+        n
+    }
+}
+
+/// The namespace of dedup content objects (`hyperstor_engine::Namespace::Cas`).
+pub const NS_CAS: u8 = 8;
 
 /// Who may send a message once connections authenticate (D377;
 /// 30-data-path-tls.md §33.5).
@@ -1334,6 +1431,7 @@ impl Msg {
             | Msg::FetchOk { .. }
             | Msg::FetchPartOk { .. }
             | Msg::ReadAtOk { .. }
+            | Msg::ReadRefsOk { .. }
             | Msg::VersionsOk { .. }
             | Msg::WatchOk { .. }
             | Msg::Error { .. } => Sender::Any,
@@ -1405,6 +1503,8 @@ impl Msg {
             // The map service asks too: promotion (D359) and a PG's
             // objects (#535).
             Msg::Digests { .. } | Msg::Holds { .. } => Sender::NodeOrMeta,
+            Msg::DedupLookup { .. } => Sender::Node,
+            Msg::DedupLookupOk { .. } => Sender::Any,
         }
     }
 
@@ -1460,6 +1560,7 @@ impl Msg {
     pub fn target(&self) -> Option<&Target> {
         match self {
             Msg::Digests { to, .. }
+            | Msg::DedupLookup { to, .. }
             | Msg::Holds { to }
             | Msg::DropVersions { to, .. }
             | Msg::Exec { to, .. }
@@ -1520,6 +1621,8 @@ impl Msg {
             Msg::Push { .. } => PUSH,
             Msg::PushOk => PUSH_OK,
             Msg::Digests { .. } => DIGESTS,
+            Msg::DedupLookup { .. } => DEDUP_LOOKUP,
+            Msg::DedupLookupOk { .. } => DEDUP_LOOKUP_OK,
             Msg::DigestsOk => DIGESTS_OK,
             Msg::Heartbeat { .. } => HEARTBEAT,
             Msg::HeartbeatOk { .. } => HEARTBEAT_OK,
@@ -1612,6 +1715,7 @@ impl Msg {
             Msg::Quiesce { .. } => QUIESCE,
             Msg::Release { .. } => RELEASE,
             Msg::ReadAtOk { .. } => READ_AT_OK,
+            Msg::ReadRefsOk { .. } => READ_REFS_OK,
             Msg::Sources { .. } => SOURCES,
             Msg::Error { .. } => ERROR,
         }
@@ -1657,6 +1761,8 @@ impl Msg {
                 | Msg::FetchPartOk { .. }
                 | Msg::VersionsOk { .. }
                 | Msg::ReadAtOk { .. }
+                | Msg::ReadRefsOk { .. }
+                | Msg::DedupLookupOk { .. }
                 | Msg::WatchOk { .. }
                 | Msg::Error { .. }
         )
@@ -1724,6 +1830,15 @@ impl Msg {
             Msg::Digests { to, deep } => {
                 to.enc(e);
                 e.u8(u8::from(*deep));
+            }
+            Msg::DedupLookup { to, domain, ids } => {
+                to.enc(e);
+                e.u64(*domain).seq(ids, |e, (id, at)| {
+                    e.raw(id).u64(*at);
+                });
+            }
+            Msg::DedupLookupOk { answers } => {
+                e.bytes(answers);
             }
             Msg::Holds { to } => to.enc(e),
             Msg::Heartbeat { node } => {
@@ -2187,6 +2302,17 @@ impl Msg {
                     e.u32(*b).u64(*ep);
                 });
             }
+            Msg::ReadRefsOk {
+                crcs: c,
+                sources,
+                refs,
+            } => {
+                crcs(e, c);
+                e.seq(sources, |e, (b, ep)| {
+                    e.u32(*b).u64(*ep);
+                });
+                e.seq(refs, |e, r| r.enc(e));
+            }
             Msg::VersionsOk { versions } => {
                 e.seq(versions, |e, v| {
                     e.u64(*v);
@@ -2340,6 +2466,16 @@ impl Msg {
             DIGESTS => Msg::Digests {
                 to: Target::dec(&mut d)?,
                 deep: d.u8()? != 0,
+            },
+            DEDUP_LOOKUP => Msg::DedupLookup {
+                to: Target::dec(&mut d)?,
+                domain: d.u64()?,
+                ids: d.seq(40, |d| {
+                    Ok((d.raw(32)?.try_into().expect("32 bytes"), d.u64()?))
+                })?,
+            },
+            DEDUP_LOOKUP_OK => Msg::DedupLookupOk {
+                answers: d.bytes()?.to_vec(),
             },
             DIGESTS_OK => Msg::DigestsOk,
             HOLDS => Msg::Holds {
@@ -2654,6 +2790,11 @@ impl Msg {
                 crcs: crcs(&mut d)?,
                 sources: d.seq(12, |d| Ok((d.u32()?, d.u64()?)))?,
             },
+            READ_REFS_OK => Msg::ReadRefsOk {
+                crcs: crcs(&mut d)?,
+                sources: d.seq(12, |d| Ok((d.u32()?, d.u64()?)))?,
+                refs: d.seq(49, WireRef::dec)?,
+            },
             VERSIONS_OK => Msg::VersionsOk {
                 versions: d.seq(8, |d| d.u64())?,
             },
@@ -2951,6 +3092,21 @@ pub enum WireOp {
         name: Vec<u8>,
         max: u64,
     },
+    /// The object's revision at its primary is this one: dedup's
+    /// conversion, on the revision its pass hashed (34-dedup.md §37.10.3).
+    /// Only a primary of [`REFS_VERSION`] decodes it.
+    AssertRevision(u64),
+    /// Makes the blocks from `off` read from a content object instead of
+    /// blocks of their own (dedup's conversion, 34-dedup.md §37.10.3):
+    /// the unit's blocks from `offset`, one per CRC. Only a primary of
+    /// [`REFS_VERSION`] or later decodes it, on a device of format 7.
+    Refer {
+        off: u64,
+        domain: u64,
+        content: [u8; 32],
+        offset: u8,
+        crcs: Vec<u32>,
+    },
 }
 
 impl WireOp {
@@ -2972,6 +3128,7 @@ impl WireOp {
                 | WireOp::AssertKv { .. }
                 | WireOp::AssertKvEmpty { .. }
                 | WireOp::AssertReadsBefore { .. }
+                | WireOp::AssertRevision(_)
                 | WireOp::AssertAttrAtMost { .. }
         )
     }
@@ -3063,6 +3220,25 @@ pub fn encode_ops(ops: &[WireOp]) -> Vec<u8> {
             WireOp::AssertAttrAtMost { name, max } => {
                 e.u8(21).bytes(name).u64(*max);
             }
+            WireOp::AssertRevision(r) => {
+                e.u8(23).u64(*r);
+            }
+            WireOp::Refer {
+                off,
+                domain,
+                content,
+                offset,
+                crcs,
+            } => {
+                e.u8(22)
+                    .u64(*off)
+                    .u64(*domain)
+                    .raw(content)
+                    .u8(*offset)
+                    .seq(crcs, |e, c| {
+                        e.u32(*c);
+                    });
+            }
         }
     }
     e.into_vec()
@@ -3135,6 +3311,14 @@ pub fn decode_ops(b: &[u8]) -> Result<Vec<WireOp>, DecodeError> {
             21 => WireOp::AssertAttrAtMost {
                 name: bytes(&mut d)?,
                 max: d.u64()?,
+            },
+            23 => WireOp::AssertRevision(d.u64()?),
+            22 => WireOp::Refer {
+                off: d.u64()?,
+                domain: d.u64()?,
+                content: d.raw(32)?.try_into().expect("32 bytes"),
+                offset: d.u8()?,
+                crcs: d.seq(4, |d| d.u32())?,
             },
             k => {
                 return Err(DecodeError::Invalid {
@@ -3236,6 +3420,11 @@ pub struct WireObject {
     /// present, so an object without holes is what older nodes decode,
     /// and they refuse one with holes rather than fill them.
     pub runs: Option<Vec<(u64, u64)>>,
+    /// Its blocks in content objects (dedup, D505), each `at` its first
+    /// logical block; none of them in `data` or `runs`. Encoded after
+    /// `runs` (which are then always encoded) and only when there are
+    /// some: sent only to a node of [`REFS_VERSION`] or later.
+    pub refs: Vec<WireRef>,
 }
 
 pub fn encode_object(o: &WireObject) -> Vec<u8> {
@@ -3246,10 +3435,19 @@ pub fn encode_object(o: &WireObject) -> Vec<u8> {
     e.bytes(&o.data);
     enc_pairs(&mut e, &o.attrs);
     enc_pairs(&mut e, &o.kv);
-    if let Some(runs) = &o.runs {
+    let all = (!o.data.is_empty()).then(|| vec![(0, (o.data.len() / 4096) as u64)]);
+    let runs = match (&o.runs, o.refs.is_empty()) {
+        (Some(r), _) => Some(r.clone()),
+        (None, false) => Some(all.unwrap_or_default()),
+        (None, true) => None,
+    };
+    if let Some(runs) = &runs {
         e.seq(runs, |e, (lb, n)| {
             e.u64(*lb).u64(*n);
         });
+    }
+    if !o.refs.is_empty() {
+        e.seq(&o.refs, |e, r| r.enc(e));
     }
     e.into_vec()
 }
@@ -3281,12 +3479,18 @@ pub fn decode_object(b: &[u8]) -> Result<WireObject, DecodeError> {
     } else {
         None
     };
+    let refs = if d.remaining() > 0 {
+        d.seq(49, WireRef::dec)?
+    } else {
+        Vec::new()
+    };
     let o = WireObject {
         size,
         data,
         attrs,
         kv,
         runs,
+        refs,
     };
     d.finish()?;
     Ok(o)
@@ -3976,6 +4180,25 @@ mod tests {
                 crcs: vec![1, 2],
                 sources: vec![(0, 3), (u32::MAX, 0)],
             },
+            Msg::DedupLookup {
+                to,
+                domain: 3,
+                ids: vec![([1; 32], 7), ([2; 32], u64::MAX)],
+            },
+            Msg::DedupLookupOk {
+                answers: vec![DEDUP_NEW, DEDUP_SEEN, DEDUP_PRESENT],
+            },
+            Msg::ReadRefsOk {
+                crcs: vec![1, 2, 3],
+                sources: vec![],
+                refs: vec![WireRef {
+                    at: 1,
+                    domain: 9,
+                    content: [4; 32],
+                    offset: 14,
+                    crcs: vec![2, 3],
+                }],
+            },
             Msg::DropVersions {
                 to,
                 key: WireKey {
@@ -4124,6 +4347,14 @@ mod tests {
                 name: b"kv.collected".to_vec(),
                 max: 1 << 52,
             },
+            WireOp::AssertRevision(42),
+            WireOp::Refer {
+                off: 65536,
+                domain: 7,
+                content: [1; 32],
+                offset: 0,
+                crcs: vec![5; 16],
+            },
             WireOp::WriteCrcs {
                 off: 8192,
                 data: vec![2; 8192],
@@ -4148,6 +4379,7 @@ mod tests {
             attrs: vec![(b"v".to_vec(), b"1".to_vec())],
             kv: vec![(b"x".to_vec(), b"y".to_vec())],
             runs: None,
+            refs: Vec::new(),
         };
         let mut enc = encode_object(&o);
         assert_eq!(decode_object(&enc).unwrap(), o);
@@ -4164,6 +4396,26 @@ mod tests {
             ..sparse.clone()
         };
         assert!(decode_object(&encode_object(&short)).is_err());
+        // With references (protocol 19): the runs encoded too, the
+        // referenced blocks in neither.
+        for runs in [None, Some(vec![(0, 1), (40, 1)])] {
+            let refd = WireObject {
+                size: 64 * 4096,
+                data: vec![5; if runs.is_some() { 2 } else { 1 } * 4096],
+                runs: runs.clone(),
+                refs: vec![WireRef {
+                    at: 16,
+                    domain: 1,
+                    content: [6; 32],
+                    offset: 0,
+                    crcs: vec![1; 16],
+                }],
+                ..o.clone()
+            };
+            let back = decode_object(&encode_object(&refd)).unwrap();
+            assert_eq!(back.refs, refd.refs);
+            assert_eq!(back.runs, runs.or(Some(vec![(0, 1)])));
+        }
         let holds = vec![(
             WireKey {
                 ns: 1,
