@@ -4910,7 +4910,6 @@ impl ShardState {
     /// clone parents (D101). As [`Self::read`], what was read is the
     /// engine's buffer as it is.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     async fn read_at(
         &self,
         to: Target,
