@@ -125,6 +125,12 @@ pub enum ROp {
     /// it, so replay gives it the number it had, whatever incarnation of
     /// it a fuzzy checkpoint holds.
     Number(u64),
+    /// Makes `[lb, lb + r.crcs.len())` read from a content object; what it
+    /// mapped is freed (format 7, [`crate::Op::Refer`]). Boxed: rare.
+    Ref {
+        lb: u64,
+        r: Box<crate::Reference>,
+    },
 }
 
 /// One list's resolved operations.
@@ -353,7 +359,7 @@ impl Index {
                         let blk = &data[i * crate::BLOCK..(i + 1) * crate::BLOCK];
                         let now = match o.lookup(b) {
                             Loc::Mapped { pblock, .. } => Some(pblock),
-                            Loc::Hole => None,
+                            Loc::Hole | Loc::Ref(_) => None,
                         };
                         match (now, pbs.get(i)) {
                             (Some(pb), None) => {
@@ -403,6 +409,12 @@ impl Index {
                     o.blocks.forget(*lb, *n);
                     o.blocks.rebalance(&policy, base, *n);
                 }
+                ROp::Ref { lb, r } => match o.blocks.refer(*lb, (**r).clone()) {
+                    Ok(freed) => fx.free(freed),
+                    // A shard takes a reference only into its tree (format
+                    // 7), and logs none otherwise.
+                    Err(e) => unreachable!("{e}"),
+                },
             }
         }
     }
@@ -600,6 +612,7 @@ impl Index {
             }
             // Block maps are the block-map tree's.
             ROp::Drop(_)
+            | ROp::Ref { .. }
             | ROp::Map { .. }
             | ROp::Unmap { .. }
             | ROp::Forget { .. }
@@ -756,6 +769,16 @@ impl ROp {
             ROp::Number(n) => {
                 e.u8(16).u64(*n);
             }
+            ROp::Ref { lb, r } => {
+                e.u8(17)
+                    .u64(*lb)
+                    .u64(r.domain)
+                    .raw(&r.content)
+                    .u8(r.offset)
+                    .seq(&r.crcs[..], |e, c| {
+                        e.u32(*c);
+                    });
+            }
         }
     }
 
@@ -807,6 +830,26 @@ impl ROp {
             14 => ROp::Take(ObjKey::decode(d)?),
             15 => ROp::Drop(d.u64()?),
             16 => ROp::Number(d.u64()?),
+            17 => {
+                let lb = d.u64()?;
+                let domain = d.u64()?;
+                let content: [u8; 32] = d.raw(32)?.try_into().expect("32 bytes");
+                let offset = d.u8()?;
+                let crcs = d.seq(4, |d| d.u32())?;
+                let r = crate::Reference {
+                    domain,
+                    content,
+                    offset,
+                    crcs: crate::Crcs::from_slice(&crcs),
+                };
+                if !r.is_valid() {
+                    return Err(DecodeError::Invalid {
+                        field: "reference blocks",
+                        value: crcs.len() as u64,
+                    });
+                }
+                ROp::Ref { lb, r: Box::new(r) }
+            }
             v => {
                 return Err(DecodeError::Invalid {
                     field: "resolved op",

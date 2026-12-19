@@ -123,6 +123,16 @@ fn model_apply(m: &mut Model, l: &OpList, revision: Option<u64>) -> bool {
             Op::KvDelRange(a, b) => {
                 o.kv.retain(|k, _| !(k >= a && k < b));
             }
+            Op::Refer { off, reference } => {
+                let lb = off / BLOCK as u64;
+                for i in 0..reference.crcs.len() {
+                    let at = reference.offset + i as u8;
+                    o.data
+                        .insert(lb + i as u64, content_byte(reference.content[0], at));
+                }
+                let end = off + (reference.crcs.len() * BLOCK) as u64;
+                o.size = o.size.max(end);
+            }
             _ => unreachable!(),
         }
     }
@@ -148,11 +158,43 @@ fn keys() -> Vec<ObjKey> {
         .collect()
 }
 
+/// Every byte of block `k` of the unit of content `c` (format 7 runs):
+/// each content's blocks differ, and differ from writes' fills only by
+/// chance, which the model doesn't mind.
+fn content_byte(c: u8, k: u8) -> u8 {
+    ((c as u32 * 16 + k as u32) % 255 + 1) as u8
+}
+
+/// A conversion of part of a unit to a reference to one of a few
+/// contents (dedup, format 7).
+fn random_refer(rng: &mut SmallRng) -> Op {
+    let c = rng.random_range(1..=4u8);
+    let offset = rng.random_range(0..16u8);
+    let n = rng.random_range(1..=16 - offset as u64);
+    let lb = rng.random_range(0..MAX_BLOCK - n);
+    let crcs: Vec<u32> = (0..n)
+        .map(|i| hyperstor_codec::crc32c(&[content_byte(c, offset + i as u8); BLOCK]))
+        .collect();
+    Op::Refer {
+        off: lb * BLOCK as u64,
+        reference: Reference {
+            domain: 3,
+            content: [c; 32],
+            offset,
+            crcs: Crcs::from_slice(&crcs),
+        },
+    }
+}
+
 fn random_list(rng: &mut SmallRng, keys: &[ObjKey]) -> OpList {
     let key = keys[rng.random_range(0..keys.len())].clone();
     let n = rng.random_range(1..4);
     let mut ops = Vec::new();
     for _ in 0..n {
+        if REFS.with(|r| r.get()) && rng.random_bool(0.2) {
+            ops.push(random_refer(rng));
+            continue;
+        }
         let op = match rng.random_range(0..100) {
             0..=39 => {
                 let blocks = if rng.random_bool(0.6) {
@@ -232,9 +274,22 @@ fn assert_matches(sh: &Shard, m: &Model, check_revisions: bool) -> Result<(), St
         {
             return Err(format!("{k:?}: revision {} vs model {r}", st.revision));
         }
-        let data = sh
-            .read(k, 0, MAX_BLOCK * BLOCK as u64)
+        let (mut data, refs) = sh
+            .read_referenced(k, 0, MAX_BLOCK * BLOCK as u64)
             .map_err(|e| format!("{k:?}: read failed: {e}"))?;
+        // Blocks in content objects read from there, checked against the
+        // reference's checksums as a client checks them (D505).
+        for (lb, r) in refs {
+            REFERENCED.fetch_add(r.crcs.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            for (i, crc) in r.crcs.iter().enumerate() {
+                let blk = [content_byte(r.content[0], r.offset + i as u8); BLOCK];
+                if hyperstor_codec::crc32c(&blk) != *crc {
+                    return Err(format!("{k:?}: reference at {lb} names a wrong checksum"));
+                }
+                let at = (lb as usize + i) * BLOCK;
+                data[at..at + BLOCK].copy_from_slice(&blk);
+            }
+        }
         for b in 0..MAX_BLOCK {
             let want = o.data.get(&b).copied().unwrap_or(0);
             let got = &data[b as usize * BLOCK..(b as usize + 1) * BLOCK];
@@ -282,6 +337,9 @@ fn discard_some(sh: &mut Shard, d: &Arc<dyn BlockDev>, rng: &mut SmallRng) {
     sh.discards_done(&runs, ok);
 }
 
+/// Blocks the model's comparisons read through references (format 7).
+static REFERENCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Commits after which some object's block map was dense.
 static DENSE_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -296,6 +354,9 @@ thread_local! {
     /// Runs format devices of the first shard format, as before v0.0.8.
     static FIRST_FORMAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TREE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Runs format devices of format 7, whose lists convert units to
+    /// references (dedup), with [`TREE`].
+    static REFS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Recovery sometimes converts the device to the second format, and
     /// power may go out while it does.
     static UPGRADE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -341,6 +402,7 @@ fn open_shard(d: &Arc<dyn BlockDev>) -> Result<Shard, EngineError> {
         sh.set_index_cache(0);
         if !CONVERT.with(|c| c.get()) {
             assert_eq!(sh.has_tree(), TREE.with(|f| f.get()), "the shard's format");
+            assert_eq!(sh.has_references(), REFS.with(|f| f.get()), "format 7");
         }
         match sh.check_tree_space() {
             Ok(()) => Ok(sh),
@@ -383,6 +445,10 @@ fn run(seed: u64) -> usize {
             ),
             features: if FIRST_FORMAT.with(|f| f.get()) {
                 Features::default()
+            } else if REFS.with(|f| f.get()) {
+                let mut f = Features::with_tree();
+                f.incompat |= INCOMPAT_REFS;
+                f
             } else if TREE.with(|f| f.get()) {
                 Features::with_tree()
             } else if X2_LAYOUT.with(|f| f.get()) {
@@ -659,6 +725,20 @@ fn random_crashes_with_dense_block_maps() {
 fn random_crashes_with_the_block_map_tree() {
     TREE.with(|f| f.set(true));
     run_seeds("block-map tree");
+}
+
+/// Dedup DD0 (34-dedup.md §37.10.9): on devices of format 7, lists
+/// convert parts of units to references among writes, zeros, truncates,
+/// absorbs, takes and deletes; replay and checkpoints keep them, and
+/// every read through them gives the model's data.
+#[test]
+fn random_crashes_with_references_to_content() {
+    TREE.with(|f| f.set(true));
+    REFS.with(|f| f.set(true));
+    run_seeds("references to content");
+    let n = REFERENCED.load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!("blocks read through references: {n}");
+    assert!(n > 1000, "references were exercised");
 }
 
 /// HS22 X2c: devices converted to the block-map tree during recovery,

@@ -814,7 +814,13 @@ tests = [
 [[milestone.item]]
 what = "Dedup DD0: reference runs in the index (format 7), clients read content objects and cache references"
 spec = ["34-dedup.md §37.10.2", "34-dedup.md §37.10.4", "D494", "D505"]
-status = "planned"
+status = "partial"
+tests = [
+    "crash::random_crashes_with_references_to_content",
+    "engine::a_unit_converted_to_a_reference_reads_through_it_and_frees_its_blocks",
+    "engine::references_split_under_writes_and_move_with_layers_and_absorbs",
+    "hyperstor_engine::tree::mapleaf::tests::references_round_trip_and_merge_within_their_unit",
+]
 
 [[milestone.item]]
 what = "Dedup DD1: content objects, lookup/store/convert, the pass over cold data"

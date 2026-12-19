@@ -2755,6 +2755,180 @@ fn checkpoint_commits_with_a_large_cache() {
     );
 }
 
+/// A reference to `blocks` blocks of content `c`'s unit from `offset`,
+/// whose block `k` is all `c + k`.
+fn reference(c: u8, offset: u8, blocks: u8) -> Reference {
+    let crcs: Vec<u32> = (offset..offset + blocks)
+        .map(|k| hyperstor_codec::crc32c(&[c + k; BLOCK]))
+        .collect();
+    Reference {
+        domain: 5,
+        content: [c; 32],
+        offset,
+        crcs: Crcs::from_slice(&crcs),
+    }
+}
+
+/// Dedup DD0 (34-dedup.md §37.10.2): a device of format 6 takes
+/// references only once its flag is set; a unit converted reads through
+/// its reference, frees its blocks, digests as before, and survives a
+/// reopen; a plain read refuses it rather than answer zeros.
+#[test]
+fn a_unit_converted_to_a_reference_reads_through_it_and_frees_its_blocks() {
+    let (d, mut sh) = dev_with(100_000, Features::with_tree());
+    let k = key("unit");
+    let data: Vec<u8> = (0..16u8).flat_map(|i| [40 + i; BLOCK]).collect();
+    let c = one(
+        &mut sh,
+        k.clone(),
+        vec![Op::Write {
+            off: 0,
+            data: data.clone().into(),
+            crcs: None,
+        }],
+    )
+    .unwrap();
+    let digest = sh.digest(&k).unwrap();
+    let refer = |r: Reference| Op::Refer {
+        off: 0,
+        reference: r,
+    };
+    // Not before format 7.
+    assert_eq!(
+        one(&mut sh, k.clone(), vec![refer(reference(40, 0, 16))]),
+        Err(OpError::NoReferences)
+    );
+    drop(sh);
+    let info = enable_references(&d).unwrap();
+    assert!(info.features.refs());
+    assert_eq!(enable_references(&d).unwrap(), info, "once is enough");
+    let mut sh = reopen(&d);
+    assert!(sh.has_references());
+    // A reference past its unit, or of no blocks, is refused.
+    let mut past = reference(40, 8, 8);
+    past.offset = 9;
+    assert_eq!(
+        one(&mut sh, k.clone(), vec![refer(past)]),
+        Err(OpError::BadReference)
+    );
+    // Converted on the revision hashed; a write since aborts it.
+    let free = sh.stats();
+    let free_before = free.free_blocks;
+    assert!(matches!(
+        one(
+            &mut sh,
+            k.clone(),
+            vec![
+                Op::AssertRevision(c.revision + 1),
+                refer(reference(40, 0, 16))
+            ]
+        ),
+        Err(OpError::AssertFailed { .. })
+    ));
+    one(
+        &mut sh,
+        k.clone(),
+        vec![Op::AssertRevision(c.revision), refer(reference(40, 0, 16))],
+    )
+    .unwrap();
+    sh.checkpoint().unwrap();
+    assert!(
+        sh.stats().free_blocks >= free_before + 16,
+        "its blocks freed"
+    );
+    // Logical usage: the blocks still count as the object's (D497).
+    assert_eq!(sh.stat(&k).unwrap().blocks, 16);
+    assert_eq!(
+        sh.digest(&k),
+        Some(digest),
+        "digests as the blocks it reads as"
+    );
+    assert!(matches!(
+        sh.read(&k, 0, 16 * BLOCK as u64),
+        Err(EngineError::Referenced { lblock: 0 })
+    ));
+    for sh in [&mut sh, &mut reopen(&d)] {
+        let (buf, refs) = sh
+            .read_referenced(&k, 4 * BLOCK as u64, 8 * BLOCK as u64)
+            .unwrap();
+        assert!(buf.iter().all(|&b| b == 0), "left for the caller");
+        assert_eq!(refs, vec![(4, reference(40, 4, 8))]);
+    }
+}
+
+/// A write over part of a reference splits it; the rest keeps its place
+/// in the unit. A clone's read through its parent finds the parent's
+/// reference; a snapshot merged into the next newer one (absorb) moves
+/// the references that one lacks.
+#[test]
+fn references_split_under_writes_and_move_with_layers_and_absorbs() {
+    let mut f = Features::with_tree();
+    f.incompat |= INCOMPAT_REFS;
+    let (d, mut sh) = dev_with(100_000, f);
+    let (old, new) = (key("v1"), key("v2"));
+    one(
+        &mut sh,
+        old.clone(),
+        vec![Op::Refer {
+            off: 0,
+            reference: reference(10, 0, 16),
+        }],
+    )
+    .unwrap();
+    assert_eq!(sh.stat(&old).unwrap().size, 16 * BLOCK as u64);
+    one(
+        &mut sh,
+        old.clone(),
+        vec![Op::Write {
+            off: 5 * BLOCK as u64,
+            data: block(99, 2).into(),
+            crcs: None,
+        }],
+    )
+    .unwrap();
+    let (buf, refs) = sh.read_referenced(&old, 0, 16 * BLOCK as u64).unwrap();
+    assert_eq!(
+        refs,
+        vec![(0, reference(10, 0, 5)), (7, reference(10, 7, 9))]
+    );
+    assert!(buf[5 * BLOCK..7 * BLOCK].iter().all(|&b| b == 99));
+    // The newer layer holds block 0 itself; the rest reads through to the
+    // older one's references.
+    one(
+        &mut sh,
+        new.clone(),
+        vec![Op::Write {
+            off: 0,
+            data: block(1, 1).into(),
+            crcs: None,
+        }],
+    )
+    .unwrap();
+    let layers = [new.clone(), old.clone()];
+    let mut plan = sh.read_layered_begin(&layers, 0, 8 * BLOCK as u64).unwrap();
+    assert_eq!(
+        plan.references(),
+        &[(1, reference(10, 1, 4)), (7, reference(10, 7, 1))],
+        "block 0 is the newer layer's"
+    );
+    let refs = plan.take_references();
+    assert_eq!(refs.len(), 2);
+    sh.read_end(&plan);
+    // The older layer merged into the newer (D104).
+    one(&mut sh, new.clone(), vec![Op::Absorb(old.clone())]).unwrap();
+    assert!(sh.stat(&old).is_none());
+    for sh in [&mut sh, &mut reopen(&d)] {
+        let (buf, refs) = sh.read_referenced(&new, 0, 16 * BLOCK as u64).unwrap();
+        assert_eq!(
+            refs,
+            vec![(1, reference(10, 1, 4)), (7, reference(10, 7, 9))]
+        );
+        assert!(buf[..BLOCK].iter().all(|&b| b == 1));
+        assert!(buf[5 * BLOCK..7 * BLOCK].iter().all(|&b| b == 99));
+        assert_eq!(sh.stat(&new).unwrap().blocks, 16);
+    }
+}
+
 /// A backfill push of an object with a large key–value table, in one list
 /// as large as the shard takes (the daemon cuts the table at half of
 /// `max_list_bytes`): each entry sits in the metadata tree under the

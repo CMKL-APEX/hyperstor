@@ -11,8 +11,12 @@
 //! | range with checksums | as a range, then a CRC32C u32 per block (16 + 4 a block, at most [`MAX_INLINE_RANGE`] blocks) |
 //! | packed | block u32, count and tag u32, base u64, then per block an offset u32 from the base and its CRC32C u32 (16 + 8 a block) |
 //! | zeros | block u32, count and tag u32 (8) |
+//! | reference | block u32, count, offset and tag u32, domain u64, content id (32), then a CRC32C u32 per block (48 + 4 a block, at most [`UNIT_BLOCKS`]) |
 //!
-//! The tag is the count's top two bits. A stretch of logically adjacent
+//! The tag is the count's top two bits. A reference (format 7, dedup,
+//! 34-dedup.md §37.10.2) is a zeros entry with [`REF_BIT`] set: its count
+//! in the low 5 bits, the first block's place in the content's unit in
+//! the next 4. Zeros entries count fewer than [`REF_BIT`] blocks. A stretch of logically adjacent
 //! runs goes packed when that is smaller than a range each, as on a VM
 //! disk after random overwrites. In a tree that keeps its checksums in
 //! its leaves (format 5, D449, D450) a mapped range is a range with
@@ -34,6 +38,12 @@ const TAG_RANGE: u32 = 0;
 const TAG_PACKED: u32 = 1;
 const TAG_ZEROS: u32 = 2;
 const TAG_RANGE_CRCS: u32 = 3;
+/// In a zeros entry's count word: the entry is a reference.
+pub const REF_BIT: u32 = 1 << 29;
+/// An entry's kind once [`REF_BIT`] is read: past the four tags.
+const KIND_REF: u32 = 4;
+/// Blocks in a dedup unit: 64 KiB (D496).
+pub const UNIT_BLOCKS: u64 = 16;
 
 /// Blocks a range with checksums holds at most (D450): two always fit a
 /// leaf with their groups' headers.
@@ -57,7 +67,7 @@ pub struct Item {
 /// A run's checksums: one held inline, more on the heap. A packed leaf
 /// decodes to hundreds of single-block runs, and a heap allocation each
 /// was most of what reading one cost.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Crcs {
     One(u32),
     Many(Vec<u32>),
@@ -95,6 +105,38 @@ impl std::ops::Deref for Crcs {
     }
 }
 
+/// Blocks read from a content object of a dedup domain instead of
+/// blocks of their own (34-dedup.md §37.10.2, D494): its unit's blocks
+/// `[offset, offset + count)`, with their checksums.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Reference {
+    pub domain: u64,
+    /// Keyed BLAKE3 of the unit (D496).
+    pub content: [u8; 32],
+    /// The first block's place in the unit.
+    pub offset: u8,
+    /// One per block of the run.
+    pub crcs: Crcs,
+}
+
+impl Reference {
+    /// The part of the run from its block `from`, `n` blocks.
+    pub fn slice(&self, from: u64, n: u64) -> Reference {
+        Reference {
+            domain: self.domain,
+            content: self.content,
+            offset: self.offset + from as u8,
+            crcs: Crcs::from_slice(&self.crcs[from as usize..(from + n) as usize]),
+        }
+    }
+
+    /// Whether it names a part of one unit: 1 to [`UNIT_BLOCKS`] blocks
+    /// within it.
+    pub fn is_valid(&self) -> bool {
+        !self.crcs.is_empty() && self.offset as u64 + self.crcs.len() as u64 <= UNIT_BLOCKS
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum What {
     /// Mapped to `[physical, physical + count)`. `crcs` are known when the
@@ -103,6 +145,8 @@ pub enum What {
     Mapped { physical: u64, crcs: Option<Crcs> },
     /// Reads as zeros.
     Zeros,
+    /// Reads from a content object (format 7). Owns no physical blocks.
+    Ref(Box<Reference>),
 }
 
 impl Item {
@@ -123,6 +167,7 @@ impl Item {
                     .map(|c| Crcs::from_slice(&c[off as usize..(off + n) as usize])),
             },
             What::Zeros => What::Zeros,
+            What::Ref(r) => What::Ref(Box::new(r.slice(off, n))),
         };
         Item {
             object: self.object,
@@ -139,6 +184,11 @@ impl Item {
         }
         match (&self.what, &next.what) {
             (What::Zeros, What::Zeros) => true,
+            (What::Ref(a), What::Ref(b)) => {
+                a.domain == b.domain
+                    && a.content == b.content
+                    && a.offset as u64 + self.count == b.offset as u64
+            }
             (
                 What::Mapped {
                     physical: a,
@@ -164,10 +214,12 @@ pub fn merge(items: &mut Vec<Item>, cap: u64) {
             && last.count + it.count <= cap
         {
             last.count += it.count;
-            if let (What::Mapped { crcs: Some(a), .. }, What::Mapped { crcs: Some(b), .. }) =
-                (&mut last.what, it.what)
-            {
-                a.extend(&b);
+            match (&mut last.what, it.what) {
+                (What::Mapped { crcs: Some(a), .. }, What::Mapped { crcs: Some(b), .. }) => {
+                    a.extend(&b)
+                }
+                (What::Ref(a), What::Ref(b)) => a.crcs.extend(&b.crcs),
+                _ => {}
             }
             continue;
         }
@@ -194,7 +246,7 @@ fn plan(items: &[Item], inline: bool) -> Vec<(usize, usize, bool)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < items.len() {
-        if items[i].what == What::Zeros {
+        if !matches!(items[i].what, What::Mapped { .. }) {
             out.push((i, 1, false));
             i += 1;
             continue;
@@ -217,7 +269,7 @@ fn plan(items: &[Item], inline: bool) -> Vec<(usize, usize, bool)> {
         // ranges.
         let phys = |x: &Item| match x.what {
             What::Mapped { physical, .. } => (physical, physical + x.count),
-            What::Zeros => unreachable!(),
+            _ => unreachable!("a stretch is mapped"),
         };
         let lo = items[i..j].iter().map(|x| phys(x).0).min().unwrap();
         let hi = items[i..j].iter().map(|x| phys(x).1).max().unwrap();
@@ -243,6 +295,27 @@ fn range_bytes(count: u64, inline: bool) -> u64 {
     }
 }
 
+/// The bytes a reference entry of `count` blocks takes.
+fn ref_bytes(count: usize) -> usize {
+    48 + 4 * count
+}
+
+/// An entry's kind (a tag, or [`KIND_REF`]), its block count and its
+/// bytes on the page, from its count-and-tag word.
+fn entry(ct: u32) -> (u32, u64, usize) {
+    let (tag, count) = (ct >> 30, (ct & ((1 << 30) - 1)) as u64);
+    match tag {
+        TAG_ZEROS if ct & REF_BIT != 0 => {
+            let n = (ct & 0x1f) as u64;
+            (KIND_REF, n, ref_bytes(n as usize))
+        }
+        TAG_RANGE => (tag, count, 16),
+        TAG_ZEROS => (tag, count, 8),
+        TAG_PACKED => (tag, count, 16 + 8 * count as usize),
+        _ => (tag, count, 16 + 4 * count as usize),
+    }
+}
+
 /// The bytes `items` (sorted, merged) take in a leaf's payload, coded
 /// with checksums in the leaf if `inline`.
 pub fn size(items: &[Item], inline: bool) -> usize {
@@ -262,6 +335,8 @@ fn planned_size(items: &[Item], plan: &[(usize, usize, bool)], inline: bool) -> 
             16 * blocks.div_ceil(MAX_PACKED as u64) as usize + 8 * blocks as usize
         } else if items[first].what == What::Zeros {
             8
+        } else if let What::Ref(r) = &items[first].what {
+            ref_bytes(r.crcs.len())
         } else {
             range_bytes(items[first].count, inline) as usize
         };
@@ -396,8 +471,28 @@ fn write_planned(
                     entries += 1;
                 }
                 What::Zeros => {
+                    assert!(
+                        it.count < REF_BIT as u64,
+                        "a zeros run that long reads as a reference"
+                    );
                     put32(page, &mut at, it.block as u32);
                     put32(page, &mut at, it.count as u32 | (TAG_ZEROS << 30));
+                    entries += 1;
+                }
+                What::Ref(r) => {
+                    assert!(r.is_valid() && r.crcs.len() as u64 == it.count);
+                    put32(page, &mut at, it.block as u32);
+                    put32(
+                        page,
+                        &mut at,
+                        it.count as u32 | (r.offset as u32) << 5 | REF_BIT | (TAG_ZEROS << 30),
+                    );
+                    put64(page, &mut at, r.domain);
+                    page[at..at + 32].copy_from_slice(&r.content);
+                    at += 32;
+                    for &c in r.crcs.iter() {
+                        put32(page, &mut at, c);
+                    }
                     entries += 1;
                 }
             }
@@ -411,10 +506,12 @@ fn write_planned(
 
 /// What a leaf says of one block, read from the page without decoding it
 /// ([`read`] builds every item; a lookup needs one entry).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Found {
     Hole,
     Zeros,
+    /// In a reference: the block's own part of it.
+    Ref(Box<Reference>),
     /// In a range entry of `count` blocks whose first physical block is
     /// at `phys_at` on the page. Its checksum is at `crc_at` on the page
     /// in a range with checksums (format 5), else in the table.
@@ -470,19 +567,7 @@ pub fn find(
         }
         for _ in 0..n {
             let first = u32_at(at)? as u64;
-            let ct = u32_at(at + 4)?;
-            let (tag, count) = (ct >> 30, (ct & ((1 << 30) - 1)) as u64);
-            let len = match tag {
-                TAG_RANGE => 16,
-                TAG_ZEROS => 8,
-                TAG_PACKED => 16 + 8 * count as usize,
-                TAG_RANGE_CRCS => 16 + 4 * count as usize,
-                _ => {
-                    return Err(EngineError::Corrupt(format!(
-                        "index leaf {pno}: unknown entry tag {tag}"
-                    )));
-                }
-            };
+            let (tag, count, len) = entry(u32_at(at + 4)?);
             if obj == object {
                 if first > block {
                     return Ok(Found::Hole);
@@ -508,6 +593,20 @@ pub fn find(
                             }
                         }
                         TAG_ZEROS => Found::Zeros,
+                        KIND_REF => {
+                            let ct = u32_at(at + 4)?;
+                            let content: [u8; 32] = page
+                                .get(at + 16..at + 48)
+                                .ok_or_else(bad)?
+                                .try_into()
+                                .unwrap();
+                            Found::Ref(Box::new(Reference {
+                                domain: u64_at(at + 8)?,
+                                content,
+                                offset: ((ct >> 5) & 0xf) as u8 + k as u8,
+                                crcs: Crcs::One(u32_at(at + 48 + 4 * k as usize)?),
+                            }))
+                        }
                         _ => {
                             let base = u64_at(at + 8)?;
                             let e = at + 16 + 8 * k as usize;
@@ -563,19 +662,8 @@ pub fn covered(
         }
         for _ in 0..n {
             let first = u32_at(at)? as u64;
-            let ct = u32_at(at + 4)?;
-            let (tag, count) = (ct >> 30, (ct & ((1 << 30) - 1)) as u64);
-            at += match tag {
-                TAG_RANGE => 16,
-                TAG_ZEROS => 8,
-                TAG_PACKED => 16 + 8 * count as usize,
-                TAG_RANGE_CRCS => 16 + 4 * count as usize,
-                _ => {
-                    return Err(EngineError::Corrupt(format!(
-                        "index leaf {pno}: unknown entry tag {tag}"
-                    )));
-                }
-            };
+            let (tag, count, len) = entry(u32_at(at + 4)?);
+            at += len;
             if obj != object || first + count <= cur {
                 continue;
             }
@@ -617,8 +705,36 @@ pub fn read(page: &[u8], groups: u16, pno: u64, cap: u64) -> Result<Vec<Item>, E
         for _ in 0..n {
             let block = u32_at(&mut at)? as u64;
             let ct = u32_at(&mut at)?;
-            let (tag, count) = (ct >> 30, (ct & ((1 << 30) - 1)) as u64);
+            let (tag, count, _) = entry(ct);
             match tag {
+                KIND_REF => {
+                    let domain = u64_at(&mut at)?;
+                    let content: [u8; 32] = take(&mut at, 32)?.try_into().unwrap();
+                    let raw = take(&mut at, 4 * count as usize)?;
+                    let c: Vec<u32> = raw
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|b| u32::from_le_bytes(*b))
+                        .collect();
+                    let r = Reference {
+                        domain,
+                        content,
+                        offset: ((ct >> 5) & 0xf) as u8,
+                        crcs: Crcs::from_slice(&c),
+                    };
+                    if !r.is_valid() {
+                        return Err(EngineError::Corrupt(format!(
+                            "index leaf {pno}: a reference past its unit"
+                        )));
+                    }
+                    items.push(Item {
+                        object,
+                        block,
+                        count,
+                        what: What::Ref(Box::new(r)),
+                    });
+                }
                 TAG_RANGE => {
                     let physical = u64_at(&mut at)?;
                     items.push(Item {
@@ -738,6 +854,58 @@ mod tests {
         merge(&mut items, MAX_COUNT);
         assert_eq!(round_trip(&items), items);
         assert_eq!(size(&items, false), 10 + 16 + 8 + 10 + 16);
+    }
+
+    /// Format 7: a reference between ranges and zeros comes back whole,
+    /// and adjacent parts of one unit merge into one entry of 48 bytes
+    /// and a checksum a block.
+    #[test]
+    fn references_round_trip_and_merge_within_their_unit() {
+        let r = |offset: u8, crcs: &[u32]| Item {
+            object: 1,
+            block: 100 + offset as u64,
+            count: crcs.len() as u64,
+            what: What::Ref(Box::new(Reference {
+                domain: 0xfeed,
+                content: [7; 32],
+                offset,
+                crcs: Crcs::from_slice(crcs),
+            })),
+        };
+        let mut items = vec![
+            mapped(1, 0, 64, 5000),
+            r(0, &[1, 2, 3]),
+            r(3, &[4]),
+            r(4, &[5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
+            Item {
+                object: 1,
+                block: 200,
+                count: 8,
+                what: What::Zeros,
+            },
+        ];
+        merge(&mut items, item_cap(true));
+        assert_eq!(items.len(), 3, "one reference for the whole unit");
+        assert_eq!(items[1].count, 16);
+        assert_eq!(coded(&items, false), items);
+        // Inline, the range gets its checksums from the table.
+        assert_eq!(coded(&items, true)[1..], items[1..]);
+        assert_eq!(size(&items, false), 10 + 16 + (48 + 4 * 16) + 8);
+        // Found block by block, with its place in the unit.
+        let mut p = vec![0u8; PAGE];
+        write(&mut p, 1, &items, true, &mut |_| Ok(0)).unwrap();
+        seal(&mut p, 12, 7);
+        let h = check(&p, 12, 7).unwrap();
+        match find(&p, h.count, 1, 105, 12).unwrap() {
+            Found::Ref(f) => {
+                assert_eq!((f.offset, &f.crcs[..]), (5, &[6][..]));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Held, as mapped blocks are; zeros aren't.
+        assert_eq!(covered(&p, h.count, 1, 100, 116, 12).unwrap(), 116);
+        assert_eq!(covered(&p, h.count, 1, 60, 300, 12).unwrap(), 64);
+        assert_eq!(covered(&p, h.count, 1, 104, 300, 12).unwrap(), 116);
     }
 
     #[test]

@@ -27,7 +27,8 @@ const KNOWN_INCOMPAT: u64 = INCOMPAT_SHARD_V2
     | INCOMPAT_TREE_INDEX
     | INCOMPAT_META_TREE
     | INCOMPAT_LEAF_CRCS
-    | INCOMPAT_CHILD_CRCS;
+    | INCOMPAT_CHILD_CRCS
+    | INCOMPAT_REFS;
 /// The second shard format (v0.0.8): chained log records (D266), superblock
 /// mirrors at the end of each log ring (D267) and dense block maps relative
 /// to each shard's data start (D270). New devices are formatted with it; an
@@ -51,6 +52,12 @@ pub const INCOMPAT_LEAF_CRCS: u64 = 1 << 3;
 /// with [`INCOMPAT_LEAF_CRCS`]. Each shard's superblock says whether it
 /// has switched yet, as for format 5.
 pub const INCOMPAT_CHILD_CRCS: u64 = 1 << 4;
+/// The shards' block-map trees may hold references to content objects
+/// (format 7, dedup, 34-dedup.md §37.10.2), with
+/// [`INCOMPAT_CHILD_CRCS`]. Nothing is converted: set by
+/// [`enable_references`] before the first reference is written, so builds
+/// that can't read one refuse the device from then on.
+pub const INCOMPAT_REFS: u64 = 1 << 5;
 /// The flags of the on-device index's final layout (format 6).
 const TREE_FLAGS: u64 =
     INCOMPAT_TREE_INDEX | INCOMPAT_META_TREE | INCOMPAT_LEAF_CRCS | INCOMPAT_CHILD_CRCS;
@@ -116,6 +123,11 @@ impl Features {
     /// link (format 6, D452).
     pub fn child_crcs(&self) -> bool {
         self.incompat & INCOMPAT_CHILD_CRCS != 0
+    }
+
+    /// Whether the device's trees may hold references (format 7).
+    pub fn refs(&self) -> bool {
+        self.incompat & INCOMPAT_REFS != 0
     }
 
     /// The current features with the on-device index (HS22, opt-in): block
@@ -474,6 +486,25 @@ pub fn convert_to_tree(dev: &Arc<dyn BlockDev>) -> Result<(DeviceInfo, Vec<Shard
     Ok((info, shards))
 }
 
+/// Lets a device of format 6 hold references to content objects (format
+/// 7, dedup): its superblock gets [`INCOMPAT_REFS`], written as
+/// [`record_cluster`] writes, so a crash leaves it either way. The
+/// caller then lets each open shard take them
+/// ([`Shard::allow_references`]). Nothing on the device changes but the
+/// flag; a device already of format 7 is left as it is.
+pub fn enable_references(dev: &Arc<dyn BlockDev>) -> Result<DeviceInfo, EngineError> {
+    let mut sb = info(dev)?;
+    if sb.features.refs() {
+        return Ok(sb);
+    }
+    if sb.features.incompat & TREE_FLAGS != TREE_FLAGS {
+        return Err(EngineError::NeedsFormat(6));
+    }
+    sb.features.incompat |= INCOMPAT_REFS;
+    rewrite(dev, &sb)?;
+    Ok(sb)
+}
+
 /// Opens every shard of a formatted device, recovering each. A device with
 /// a feature this build can't use is refused before anything is read
 /// further (D157).
@@ -492,7 +523,11 @@ pub fn open(dev: &Arc<dyn BlockDev>) -> Result<(DeviceInfo, Vec<Shard>), EngineE
         .enumerate()
         .map(|(i, r)| {
             let v2 = info.features.shard_v2();
-            Shard::open_as(dev.clone(), *r, info.device_id, i as u32, v2)
+            let mut sh = Shard::open_as(dev.clone(), *r, info.device_id, i as u32, v2)?;
+            if info.features.refs() {
+                sh.allow_references();
+            }
+            Ok::<_, EngineError>(sh)
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok((info, shards))
