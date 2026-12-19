@@ -258,7 +258,7 @@ use hyperstor_ctl::*;
 mod login;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] status|nodes|pools|pgs|pg-grid|pg promote|pg objects|perf|top-volumes|advise|volumes|space|create-volume|delete-volume|io-test|out|in|weight|full-ratios|device add|device remove|device class|device endpoints|device upgrade|port list|port role|port lending|network list|network set|network remove|claim list|claim port|claim renew|claim release|pool create|pool set|pool copies|pool add-device|pool remove-device|pool delete|drain|token create|token list|token revoke|op list|op get|op watch|op cancel|cert list|cert revoke|cert show|cert renew|sealing-key list|sealing-key rotate|data-tls status|data-tls set|map backup|member list|member add|member remove|snapshot list|snapshot create|snapshot delete|snapshot group|snapshot group-delete|clone-volume|rollback-volume|flatten-volume|copy-volume|move-volume|expand-volume|write-volume|read-volume|dedup-estimate|enroll|trash list|trash restore|trash purge|trash settings|audit list|audit settings|kv holds|kv hold|kv release|scrub status|scrub pgs|scrub start|scrub set|s3 key create|s3 key list|s3 key revoke|s3 placement set|s3 placement list|s3 placement delete|s3 bucket list|s3 bucket show|s3 bucket delete|realm create|realm list|realm delete|realm tenant|realm pool|realm host|realm client|realm client-tokens|tenant create|tenant list|tenant rename|tenant delete|project create|project list|project rename|project delete|project move|dataset list|dataset get|dataset set|dataset inherit|dataset create|dataset destroy|dataset mount|dataset snapshot|dataset snapshots|dataset snapshot-destroy|dataset rollback|dataset clone|admission offer|admission list|admission revoke|admission directories|admission end|admission staleness|admission pending|admission approve|admission reject|admission directory|cluster set-operator|auth login [--wait SECS] [--pool P] [--pg N] [--mib N] [--networks NAME[,NAME...]|none] [--device D] [--weight W|auto] [--nearfull PCT] [--backfillfull PCT] [--full PCT] [--node N] [--address A] [--class C] [--endpoints NET=ADDR[,NET=ADDR...]|none] [--classes C,C...|any] [--kind K] [--copies N] [--min N] [--pgs N] [--autoscale on|off] [--cache-grace SECS] [--capabilities on|off] [--chunk B] [--domain D] [--size S] [--name N] [--id ID] [--force] [--role R] [--ttl SECS] [--holder H] [--host H] [--client C] [--exclusive] [--all] [--lending off|idle|always|default] [--mode off|allow|require] [--encrypt on|off] [--match subnet CIDR|ib PREFIX] [--trusted] [--transports tcp[,ib|,roce]] [--service-level N] [--dscp N] [--pfc-priority N] [--dry-run] [--serial S] [--file F] [--out FILE] [--raft ADDR] [--map ADDR[,ADDR...]] [--epoch E] [--ts T] [--ids ID,ID...] [--group G] [--new-id ID] [--grace SECS] [--on-full keep|purge] [--since AGO] [--principal P] [--op OP] [--limit N] [--retention-days N] [--offset O] [--sparse] [--sample N] [--rate MIB] [--index runs|tree] [--usage] [--overdue] [--differing] [--deep] [--heat read|write] [--hours N] [--deep-every N] [--hole-repair repair|report] [--deep-rate MIB] [--reason TEXT] [--tenant N] [--project N] [--directory-project ID] [--to N] [--realm R[,R...]|any] [--description TEXT] [--data-pool NAME] [--index-pool NAME] [--directory ISSUER] [--url URL] [--pin SHA256] [--ui URL] [--days N] [--minutes N] [--admit open|approval] [--cap POOL=BYTES[,POOL=BYTES...]|none] [--directory-pin SHA256] [--dataset D] [--property P[=V]]... [--under TENANT[/PROJECT]] [--mountpoint DIR] [--mount-option O]... [--target TENANT/PROJECT/NAME]";
+const USAGE: &str = "usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] status|nodes|pools|pgs|pg-grid|pg promote|pg objects|perf|top-volumes|advise|volumes|space|create-volume|delete-volume|io-test|out|in|weight|full-ratios|device add|device remove|device class|device endpoints|device upgrade|port list|port role|port lending|network list|network set|network remove|claim list|claim port|claim renew|claim release|pool create|pool set|pool copies|pool add-device|pool remove-device|pool delete|drain|token create|token list|token revoke|op list|op get|op watch|op cancel|cert list|cert revoke|cert show|cert renew|sealing-key list|sealing-key rotate|data-tls status|data-tls set|map backup|member list|member add|member remove|snapshot list|snapshot create|snapshot delete|snapshot group|snapshot group-delete|clone-volume|rollback-volume|flatten-volume|copy-volume|move-volume|expand-volume|write-volume|read-volume|dedup-estimate|enroll|trash list|trash restore|trash purge|trash settings|audit list|audit settings|kv holds|kv hold|kv release|scrub status|scrub pgs|scrub start|scrub set|s3 key create|s3 key list|s3 key revoke|s3 placement set|s3 placement list|s3 placement delete|s3 bucket list|s3 bucket show|s3 bucket delete|realm create|realm list|realm delete|realm tenant|realm pool|realm host|realm client|realm client-tokens|tenant create|tenant list|tenant rename|tenant delete|project create|project list|project rename|project delete|project move|dataset list|dataset get|dataset set|dataset inherit|dataset create|dataset destroy|dataset mount|dataset snapshot|dataset snapshots|dataset snapshot-destroy|dataset rollback|dataset clone|dataset flatten|admission offer|admission list|admission revoke|admission directories|admission end|admission staleness|admission pending|admission approve|admission reject|admission directory|cluster set-operator|auth login [--wait SECS] [--pool P] [--pg N] [--mib N] [--networks NAME[,NAME...]|none] [--device D] [--weight W|auto] [--nearfull PCT] [--backfillfull PCT] [--full PCT] [--node N] [--address A] [--class C] [--endpoints NET=ADDR[,NET=ADDR...]|none] [--classes C,C...|any] [--kind K] [--copies N] [--min N] [--pgs N] [--autoscale on|off] [--cache-grace SECS] [--capabilities on|off] [--chunk B] [--domain D] [--size S] [--name N] [--id ID] [--force] [--role R] [--ttl SECS] [--holder H] [--host H] [--client C] [--exclusive] [--all] [--lending off|idle|always|default] [--mode off|allow|require] [--encrypt on|off] [--match subnet CIDR|ib PREFIX] [--trusted] [--transports tcp[,ib|,roce]] [--service-level N] [--dscp N] [--pfc-priority N] [--dry-run] [--serial S] [--file F] [--out FILE] [--raft ADDR] [--map ADDR[,ADDR...]] [--epoch E] [--ts T] [--ids ID,ID...] [--group G] [--new-id ID] [--grace SECS] [--on-full keep|purge] [--since AGO] [--principal P] [--op OP] [--limit N] [--retention-days N] [--offset O] [--sparse] [--sample N] [--rate MIB] [--index runs|tree] [--usage] [--overdue] [--differing] [--deep] [--heat read|write] [--hours N] [--deep-every N] [--hole-repair repair|report] [--deep-rate MIB] [--reason TEXT] [--tenant N] [--project N] [--directory-project ID] [--to N] [--realm R[,R...]|any] [--description TEXT] [--data-pool NAME] [--index-pool NAME] [--directory ISSUER] [--url URL] [--pin SHA256] [--ui URL] [--days N] [--minutes N] [--admit open|approval] [--cap POOL=BYTES[,POOL=BYTES...]|none] [--directory-pin SHA256] [--dataset D] [--property P[=V]]... [--under TENANT[/PROJECT]] [--mountpoint DIR] [--mount-option O]... [--target TENANT/PROJECT/NAME]";
 
 /// Prints with `ok` on success; a refusal the caller can act on (not
 /// found, invalid, claimed) as a message and exit 1. Not being allowed
@@ -1047,6 +1047,7 @@ fn main() {
                                 | "snapshot-destroy"
                                 | "rollback"
                                 | "clone"
+                                | "flatten"
                         )
                     ),
                     "pg" => matches!(sub, Some("promote" | "objects")),
@@ -1193,6 +1194,7 @@ fn main() {
             | "dataset snapshot-destroy"
             | "dataset rollback"
             | "dataset clone"
+            | "dataset flatten"
     );
     if dataset_one != a.dataset.is_some()
         || (cmd == "dataset set"
@@ -1224,11 +1226,14 @@ fn main() {
                 | "dataset snapshot-destroy"
                 | "dataset rollback"
                 | "dataset clone"
+                | "dataset flatten"
         ) && !a.properties.is_empty())
         || (matches!(
             cmd.as_str(),
             "dataset snapshot" | "dataset snapshot-destroy" | "dataset rollback" | "dataset clone"
         ) && a.name.is_empty())
+        // A flatten names only the clone (D532).
+        || (cmd == "dataset flatten" && !a.name.is_empty())
         // A clone is named where it goes (D528), and only a clone is.
         || ((cmd == "dataset clone") != a.target.is_some())
         || ((cmd == "dataset mount") != a.mountpoint.is_some())
@@ -4133,6 +4138,29 @@ where
                 format!(
                     "{target} cloning from {}@{name}: operation {} (hsctl op watch --id {}); \
                      it mounts once that is done\n",
+                    dataset(),
+                    op.id,
+                    op.id
+                )
+            });
+            return Ok(match a.wait {
+                Some(_) => Next::Follow(op.id),
+                None => Next::Exit(0),
+            });
+        }
+        "dataset flatten" => {
+            let r = client
+                .flatten_filesystem(pb::FlattenFilesystemRequest {
+                    dataset: dataset(),
+                    ..Default::default()
+                })
+                .await?
+                .into_owned();
+            let op = r.operation.as_option().cloned().unwrap_or_default();
+            show(a, &r, || {
+                format!(
+                    "{} flattening: operation {} (hsctl op watch --id {}); \
+                     its origin forgets it once that is done\n",
                     dataset(),
                     op.id,
                     op.id

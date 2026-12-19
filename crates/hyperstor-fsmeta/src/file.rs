@@ -76,7 +76,8 @@ impl Mount {
         let data = (a.kind == Kind::File)
             .then_some(a.layout)
             .flatten()
-            .and_then(|l| FileData::of(self.info(), ino, &l));
+            .and_then(|l| FileData::of(self.info(), ino, &l))
+            .map(|d| self.reading(d));
         let Some(mut data) = data else {
             // Closed again: the open is useless without data.
             let _ = self
@@ -217,7 +218,7 @@ impl OpenFile {
             if len == 0 {
                 return Ok(Vec::new());
             }
-            let mut d = self.data.get();
+            let mut d = self.mount.reading(self.data.get());
             d.epoch = self.mount.epoch();
             let hidden = self.attr.borrow().hidden.clone();
             match d
@@ -262,7 +263,7 @@ impl OpenFile {
                 let a = attr(self.mount.call(&self.creds, Op::Mark { ino, end }).await)?;
                 self.learn(a);
             }
-            let mut d = self.data.get();
+            let mut d = self.mount.reading(self.data.get());
             d.epoch = self.mount.epoch();
             let hidden = self.attr.borrow().hidden.clone();
             match d

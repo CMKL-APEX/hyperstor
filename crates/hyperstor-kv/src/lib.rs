@@ -929,6 +929,50 @@ impl Store {
         }
     }
 
+    /// Replaces table `name`'s record's user part with `info`, if it is
+    /// still `was`, in one atomic operation on the root: nothing else of
+    /// the table changes. `Conflict` if the record changed meanwhile;
+    /// done once `info` is there, so a retry after an unknown outcome
+    /// answers the table as it is.
+    pub async fn set_table_info(
+        &self,
+        name: &[u8],
+        was: &[u8],
+        info: &[u8],
+    ) -> Result<Table, KvError> {
+        let Some(old) = self.table(name).await? else {
+            return Err(KvError::NoTable(shown(name)));
+        };
+        if old.info == info {
+            return Ok(old);
+        }
+        if old.info != was {
+            return Err(KvError::Conflict);
+        }
+        let new = Table {
+            info: info.to_vec(),
+            ..old.clone()
+        };
+        let r = self
+            .root_exec(&[
+                WireOp::AssertKv {
+                    key: table_key(name),
+                    value: Some(old.encode()),
+                },
+                WireOp::KvPut(table_key(name), new.encode()),
+            ])
+            .await;
+        match r {
+            Ok(()) => Ok(new),
+            Err(e) => match self.table(name).await? {
+                Some(t) if t.info == info => Ok(t),
+                Some(_) if conflict(&e) => Err(KvError::Conflict),
+                Some(_) => Err(e.into()),
+                None => Err(KvError::NoTable(shown(name))),
+            },
+        }
+    }
+
     /// Deletes table `name` and all its rows (§28.3). A delete that stops
     /// half-way leaves the name free and the rest to delete again.
     pub async fn delete_table(&self, name: &[u8]) -> Result<(), KvError> {

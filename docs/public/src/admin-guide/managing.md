@@ -689,6 +689,7 @@ hsfs mount acme/ml/home@monday /mnt/monday  # read only, as it was
 hsfs snapshot-destroy acme/ml/home@monday   # its space freed in the background
 hsfs rollback acme/ml/home@tuesday  # back to the newest snapshot, live
 hsfs clone acme/ml/home@tuesday acme/dev/home-test  # a new filesystem from it
+hsfs flatten acme/dev/home-test     # so it stands alone, live
 ```
 
 - **Filesystems** are made with `hsfs create` (`hsctl dataset create`)
@@ -732,9 +733,20 @@ hsfs clone acme/ml/home@tuesday acme/dev/home-test  # a new filesystem from it
   its writes are its own. A clone can be snapshotted and cloned in
   turn, up to 16 deep. While a clone reads through a snapshot, that
   snapshot isn't deleted, nor its filesystem destroyed (`has_clones`,
-  naming the clones): destroy the clones first. A clone can't be
-  promoted yet. Upgrade every storage node first: clones need this
-  version everywhere.
+  naming the clones): flatten or destroy the clones first. Upgrade
+  every storage node first: clones need this version everywhere.
+- **Flattening a clone** (`hsfs flatten FS`, `hsctl dataset flatten
+  --dataset FS --wait SECS`) makes it stand alone, live: a metadata
+  server copies what it still reads through its origin's snapshot into
+  its own data, then its origin forgets it, and that snapshot and the
+  origin can be deleted. Mounts stay and read the same throughout. It
+  copies the snapshot's data that the clone hasn't overwritten, so it
+  takes longer, and uses more space, the more of it there is; it ends a
+  session's time-to-live after the copy, once every mount has learned.
+  Flatten a clone's own clones first (`has_clones`); its snapshots
+  aren't deleted while it runs (`in_use`). Not yet: after the first
+  filesystem of a clone's family is destroyed, cloning a flattened
+  clone of it is refused.
 - **Rolling a filesystem back** (`hsfs rollback FS@SNAP`, `hsctl
   dataset rollback`, a fresh login through mgmt) returns it to its
   newest snapshot in place: delete newer ones first (it names them).

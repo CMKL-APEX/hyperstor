@@ -142,7 +142,7 @@ pub async fn free(
     c: &Rc<Client>,
     s: &Snapshot,
     who: &str,
-    mut go_on: impl AsyncFnMut() -> Result<bool>,
+    go_on: impl AsyncFnMut() -> Result<bool>,
 ) -> Result<bool> {
     let below = fs
         .snapshots()
@@ -151,8 +151,23 @@ pub async fn free(
         .map(|k| k.epoch)
         .filter(|e| *e < s.epoch)
         .max();
-    let view = fs.at_snapshot(s);
-    let x = view.begin().await?;
+    free_listed(fs, &fs.at_snapshot(s), c, s.epoch, below, who, go_on).await
+}
+
+/// [`free`] for the versions of `fs`'s files at epochs above `below` up
+/// to `epoch`, the files and their attributes as `listed` has them: a
+/// deleted snapshot's view, or a flattened clone's origin's snapshot,
+/// whose epoch its copies are under (D532).
+pub(crate) async fn free_listed(
+    fs: &Fs<'_>,
+    listed: &Fs<'_>,
+    c: &Rc<Client>,
+    epoch: u64,
+    below: Option<u64>,
+    who: &str,
+    mut go_on: impl AsyncFnMut() -> Result<bool>,
+) -> Result<bool> {
+    let x = listed.begin().await?;
     let mut from = vec![b'i'];
     loop {
         let scan = Scan {
@@ -161,7 +176,7 @@ pub async fn free(
             prefix: b"i",
             limit: INODES_PER_PAGE,
         };
-        let page = x.scan(&view.table, &scan).await?;
+        let page = x.scan(&listed.table, &scan).await?;
         for r in &page.rows {
             let Some((_, v)) = r.columns.iter().find(|(c, _)| c == keys::ATTR) else {
                 continue;
@@ -180,7 +195,7 @@ pub async fn free(
             if !go_on().await? {
                 return Ok(false);
             }
-            free_file(fs, c, s, below, ino, &a, who).await?;
+            free_file(fs, c, epoch, below, ino, &a, who).await?;
         }
         match page.more {
             Some(m) => from = m,
@@ -189,12 +204,12 @@ pub async fn free(
     }
 }
 
-/// Frees file `ino`'s versions in `s`'s window, `a` its attributes in
-/// `s`.
+/// Frees file `ino`'s versions in the window above `below` up to
+/// `epoch`, `a` its attributes there.
 async fn free_file(
     fs: &Fs<'_>,
     c: &Rc<Client>,
-    s: &Snapshot,
+    epoch: u64,
     below: Option<u64>,
     ino: u64,
     a: &Attr,
@@ -231,7 +246,7 @@ async fn free_file(
     // below the floor that the file lacked.
     let mut readers = Vec::new();
     for k in fs.snapshots().await? {
-        if k.epoch <= s.epoch {
+        if k.epoch <= epoch {
             continue;
         }
         match fs.at_snapshot(&k).getattr(ino).await {
@@ -256,7 +271,7 @@ async fn free_file(
     while next < chunks {
         let batch: Vec<_> = (next..(next + CHUNKS_AT_ONCE as u64).min(chunks))
             .map(|chunk| {
-                let (c, readers, epoch) = (c.clone(), readers.clone(), s.epoch);
+                let (c, readers) = (c.clone(), readers.clone());
                 hyperstor_reactor::spawn(async move {
                     let name = data.chunk_name(chunk);
                     let versions = c
