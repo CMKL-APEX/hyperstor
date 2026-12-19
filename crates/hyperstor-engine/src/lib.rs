@@ -31,4 +31,6 @@ pub use shard::{
     IndexRepair, IndexStats, MAX_READ, OpenTimes, ReadPlan, Region, Round, Shard, ShardStats,
 };
 pub use tree::mapleaf::{Crcs, Reference, UNIT_BLOCKS};
-pub use types::{Committed, EngineError, Namespace, ObjKey, ObjStat, Op, OpError, OpList};
+pub use types::{
+    Committed, EngineError, Namespace, ObjKey, ObjStat, Op, OpError, OpList, cas_name,
+};

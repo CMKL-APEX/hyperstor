@@ -54,8 +54,9 @@ use hyperstor_placement::FileChunk;
 use hyperstor_proto::{
     Code, DAMAGED, FENCE_TO_END, HeldBlocks, LEASE_EXPIRES, LEASE_LOST, LEASE_RENEWED, LEASE_RETRY,
     LEASE_RW, Looked, Msg, ScrubDetail, Target, VERSION, WATCH_CHANGED, WATCH_QUIESCE, WireKey,
-    WireObject, WireOp, block_crcs, decode_digests, decode_holds, decode_object, decode_ops,
-    encode_digests, encode_holds, encode_looked, encode_object, encode_ops, verify_crcs,
+    WireObject, WireOp, WireRef, block_crcs, decode_digests, decode_holds, decode_object,
+    decode_ops, encode_digests, encode_holds, encode_looked, encode_object, encode_ops,
+    verify_crcs,
 };
 use hyperstor_reactor::chan::{OneSender, Sender, channel, oneshot};
 use hyperstor_reactor::net::{TcpListener, TcpStream, UdpSocket};
@@ -1357,8 +1358,10 @@ fn dataset_chunk(key: &WireKey) -> Option<(u128, u32)> {
 /// (`heat::volume_of`) that one of them grants, for writing if it
 /// writes, and not expired; or, for the cluster's own services (storage
 /// nodes' key-value jobs, map service members, metadata servers), any
-/// object that is no dataset's chunk, such as their tables (D479). Else
-/// why not.
+/// object that is no dataset's chunk, such as their tables (D479). A
+/// dedup content object is read by whoever may use the pool: its 256-bit
+/// keyed id, which only a reference gives, is what grants it (D505); it
+/// is written only by those services. Else why not.
 fn allowed(
     caps: &[Capability],
     role: Option<hyperstor_pki::Role>,
@@ -1367,6 +1370,12 @@ fn allowed(
     now_unix: u64,
 ) -> Result<(), String> {
     use hyperstor_pki::Role;
+    if key.ns == hyperstor_proto::NS_CAS {
+        if !write || matches!(role, Some(Role::Node | Role::Meta | Role::Fsmeta)) {
+            return Ok(());
+        }
+        return Err("content objects are written by the cluster's services alone".into());
+    }
     let Some((lineage, branch)) = dataset_chunk(key) else {
         if matches!(role, Some(Role::Node | Role::Meta | Role::Fsmeta)) {
             return Ok(());
@@ -1578,6 +1587,7 @@ fn decode_ops_as(version: u16, payload: &[u8]) -> Option<Vec<WireOp>> {
         WireOp::WriteCrcs { .. } => version >= hyperstor_proto::WRITE_CRCS_VERSION,
         WireOp::ZeroRange { .. } => version >= hyperstor_proto::ZERO_RANGE_VERSION,
         o if o.is_transactional() => version >= hyperstor_proto::TXN_VERSION,
+        WireOp::Refer { .. } => version >= hyperstor_proto::REFS_VERSION,
         _ => true,
     };
     ops.iter().all(known).then_some(ops)
@@ -1774,6 +1784,21 @@ fn engine_op(key: &ObjKey, op: WireOp) -> Option<Op> {
             version: v,
             ..key.clone()
         }),
+        WireOp::Refer {
+            off,
+            domain,
+            content,
+            offset,
+            crcs,
+        } => Op::Refer {
+            off,
+            reference: hyperstor_engine::Reference {
+                domain,
+                content,
+                offset,
+                crcs: hyperstor_engine::Crcs::from_slice(&crcs),
+            },
+        },
     })
 }
 
@@ -2038,8 +2063,10 @@ impl ShardState {
         // 1, 2 (v0.0.8's), 3 (block maps in the tree, X2's layout), 4 (both
         // trees, ranges' checksums in a table), 5 (checksums in the leaves,
         // D449) or 6 (the on-device index's final layout, its links with
-        // their pages' checksums, D452).
+        // their pages' checksums, D452), or 7 (6 that may hold dedup's
+        // references, 34-dedup.md §37.10.2).
         let format = match (shard.has_meta_tree(), shard.has_tree(), shard.is_v2()) {
+            (true, _, _) if shard.has_references() => 7,
             (true, _, _) if shard.has_child_crcs() => 6,
             (true, _, _) if shard.has_leaf_crcs() => 5,
             (true, _, _) => 4,
@@ -2756,7 +2783,8 @@ impl ShardState {
                 let Ok(conn) = self.peer(addr).await else {
                     return false;
                 };
-                let Some(parts) = self.push_parts(to, &key, false).await else {
+                let refs = conn.version() >= hyperstor_proto::REFS_VERSION;
+                let Some(parts) = self.push_parts(to, &key, false, refs).await else {
                     return false;
                 };
                 if !push_all(&conn, parts).await {
@@ -3699,7 +3727,16 @@ impl ShardState {
                     spawn(async move {
                         let arrived = std::time::Instant::now();
                         let spans = Spans::begin(len as usize);
-                        let (m, p) = me.read(to, key, off, len, &spans).await;
+                        let refs = speaks >= hyperstor_proto::REFS_VERSION;
+                        // A content object never changes: any in-sync
+                        // member serves it, not only the primary (D505).
+                        let member = key.ns == hyperstor_proto::NS_CAS
+                            && me.map().pg(to.pool, to.pg).and_then(|p| p.primary()) != Some(me.me);
+                        let (m, p) = if member {
+                            me.read_as(to, key, off, len, false, false, &spans).await
+                        } else {
+                            me.read(to, key, off, len, refs, &spans).await
+                        };
                         me.heat.request(pool, pg, vol, false, p.len() as u64);
                         me.metrics.read_latency.observe(arrived.elapsed());
                         metrics::ShardMetrics::add(&me.metrics.reads, 1);
@@ -3771,7 +3808,10 @@ impl ShardState {
                     spawn(async move {
                         let arrived = std::time::Instant::now();
                         let spans = Spans::begin(len as usize);
-                        let (m, p) = me.read_at(to, key, layers, off, len, true, &spans).await;
+                        let refs = speaks >= hyperstor_proto::REFS_VERSION;
+                        let (m, p) = me
+                            .read_at(to, key, layers, off, len, true, refs, &spans)
+                            .await;
                         me.heat.request(pool, pg, vol, false, p.len() as u64);
                         me.metrics.read_latency.observe(arrived.elapsed());
                         metrics::ShardMetrics::add(&me.metrics.reads, 1);
@@ -3789,7 +3829,7 @@ impl ShardState {
                     len,
                 } => {
                     let (m, p) = self
-                        .read_at(to, key, layers, off, len, false, &Spans::off())
+                        .read_at(to, key, layers, off, len, false, false, &Spans::off())
                         .await;
                     reply(&m, &p);
                 }
@@ -3883,10 +3923,10 @@ impl ShardState {
                         let spans = Spans::begin(len as usize);
                         let (m, p) = match layers {
                             Some(l) => {
-                                me.read_at_as(to, key, l, off, len, true, false, &spans)
+                                me.read_at_as(to, key, l, off, len, true, false, false, &spans)
                                     .await
                             }
-                            None => me.read_as(to, key, off, len, false, &spans).await,
+                            None => me.read_as(to, key, off, len, false, false, &spans).await,
                         };
                         let f = Frame::shared(req, &m, &p);
                         read_timed(spans, &m, len, &p);
@@ -4882,10 +4922,40 @@ impl ShardState {
         off: u64,
         len: u64,
         data: bool,
+        refs: bool,
         spans: &Spans,
     ) -> (Msg, IoBuf) {
-        self.read_at_as(to, key, layers, off, len, data, true, spans)
+        self.read_at_as(to, key, layers, off, len, data, true, refs, spans)
             .await
+    }
+
+    /// A client's read: [`Self::device_read_crcs`], or with `refs` (a
+    /// client of [`hyperstor_proto::REFS_VERSION`]) one that leaves blocks
+    /// in content objects to it ([`Self::device_read_keeping`]).
+    async fn client_read(
+        &self,
+        refs: bool,
+        spans: &Spans,
+        plan: impl FnMut(&mut hyperstor_engine::Shard) -> Result<ReadPlan, EngineError>,
+    ) -> Result<(AlignedBuf, Vec<u32>, Vec<WireRef>), EngineError> {
+        if !refs {
+            let (b, c) = self.device_read_crcs(ReadKind::Client, spans, plan).await?;
+            return Ok((b, c, Vec::new()));
+        }
+        let (b, c, r) = self
+            .device_read_keeping(ReadKind::Client, spans, plan)
+            .await?;
+        let wire = r
+            .into_iter()
+            .map(|(at, r)| WireRef {
+                at: at as u32,
+                domain: r.domain,
+                content: r.content,
+                offset: r.offset,
+                crcs: r.crcs.to_vec(),
+            })
+            .collect();
+        Ok((b, c, wire))
     }
 
     /// [`Self::read_at`] by the primary, or by a member for the primary
@@ -4900,6 +4970,7 @@ impl ShardState {
         len: u64,
         data: bool,
         primary: bool,
+        refs: bool,
         spans: &Spans,
     ) -> (Msg, IoBuf) {
         if let Err(m) = self.read_len(len) {
@@ -4963,20 +5034,20 @@ impl ShardState {
             );
         }
         let r = self
-            .device_read_crcs(ReadKind::Client, spans, |sh| {
+            .client_read(refs, spans, |sh| {
                 sh.read_layered_payload_begin(&keys, off, len)
             })
             .await;
-        let (data, crcs) = match r {
+        let (data, crcs, wrefs) = match r {
             // The engine's buffer as it is, and the CRCs its blocks were
             // checked against, each one its layer's.
-            Ok((b, crcs)) => (IoBuf::from(b), crcs),
+            Ok((b, crcs, r)) => (IoBuf::from(b), crcs, r),
             // No layer exists: reads as zeros.
             Err(EngineError::NotFound) => {
                 let zeros = vec![0; len as usize];
                 let crcs = block_crcs(&zeros);
                 spans.lap(Stage::NodeFinish);
-                (zeros.into(), crcs)
+                (zeros.into(), crcs, Vec::new())
             }
             Err(EngineError::Checksum { lblock }) => {
                 return (
@@ -5005,6 +5076,16 @@ impl ShardState {
                 return (err(Code::Io, &self.map(), e.to_string()), IoBuf::default());
             }
         };
+        if !wrefs.is_empty() {
+            return (
+                Msg::ReadRefsOk {
+                    crcs,
+                    sources,
+                    refs: wrefs,
+                },
+                data,
+            );
+        }
         (Msg::ReadAtOk { crcs, sources }, data)
     }
 
@@ -6167,6 +6248,18 @@ impl ShardState {
                 crcs: None,
             }),
             None => {}
+        }
+        // Its blocks in content objects, referred to as the sender's are.
+        for r in obj.refs {
+            first.push(Op::Refer {
+                off: r.at as u64 * 4096,
+                reference: hyperstor_engine::Reference {
+                    domain: r.domain,
+                    content: r.content,
+                    offset: r.offset,
+                    crcs: hyperstor_engine::Crcs::from_slice(&r.crcs),
+                },
+            });
         }
         first.push(Op::Truncate(obj.size));
         first.extend(obj.attrs.into_iter().map(|(k, v)| Op::SetAttr(k, v)));
@@ -7729,7 +7822,8 @@ impl ShardState {
             while self.backfill_bytes(target) >= BACKFILL_BUDGET {
                 sleep(Duration::from_millis(1)).await;
             }
-            let Some(parts) = self.push_parts(to, &key, legacy).await else {
+            let refs = conn.version() >= hyperstor_proto::REFS_VERSION;
+            let Some(parts) = self.push_parts(to, &key, legacy, refs).await else {
                 return false;
             };
             // An object's parts in order on this connection, which the
@@ -7775,10 +7869,10 @@ impl ShardState {
     /// to it are refused and retried, operation lists wait) for one more
     /// read on the ring (I285). None if a read fails its checksums or
     /// times out, or the key stays held by another.
-    async fn read_for_push(&self, key: &ObjKey) -> Option<PushRead> {
+    async fn read_for_push(&self, key: &ObjKey, refs: bool) -> Option<PushRead> {
         for _ in 0..PUSH_READ_TRIES {
             let watch = Watch::new(&self.watched, key);
-            let r = self.push_read(key).await;
+            let r = self.push_read(key, refs).await;
             if watch.written() {
                 metrics::ShardMetrics::add(&self.metrics.push_rereads, 1);
                 continue;
@@ -7789,23 +7883,63 @@ impl ShardState {
         // `.await`, so no write to the key comes between.
         let _held = self.hold_key(key).await?;
         metrics::ShardMetrics::add(&self.metrics.push_holds, 1);
-        self.push_read(key).await
+        self.push_read(key, refs).await
     }
 
-    /// One read of `key` for [`Self::read_for_push`], on the ring.
-    async fn push_read(&self, key: &ObjKey) -> Option<PushRead> {
+    /// One read of `key` for [`Self::read_for_push`], on the ring. Its
+    /// blocks in content objects (dedup) come as references with `refs`
+    /// (a member of [`hyperstor_proto::REFS_VERSION`]), so its copy refers
+    /// to the same content; otherwise as data, read from the content
+    /// objects, so an older member or a fetch gets every block it holds.
+    async fn push_read(&self, key: &ObjKey, refs: bool) -> Option<PushRead> {
         self.drained().await;
         let mut held = None;
-        let r = self
-            .device_read(ReadKind::Background, |sh| {
-                let size = sh.stat(key).ok_or(EngineError::NotFound)?.size;
-                held = Some((size, sh.held_runs(key).ok_or(EngineError::NotFound)?));
-                sh.read_begin(key, 0, size.div_ceil(4096) * 4096)
-            })
-            .await;
+        let r = async {
+            let (mut plan, buf) = self
+                .device_read_planned(ReadKind::Background, &Spans::off(), |sh| {
+                    let size = sh.stat(key).ok_or(EngineError::NotFound)?.size;
+                    held = Some((size, sh.held_runs(key).ok_or(EngineError::NotFound)?));
+                    sh.read_begin(key, 0, size.div_ceil(4096) * 4096)
+                })
+                .await?;
+            let found = plan.take_references();
+            let pool = plan.pool();
+            Ok::<_, EngineError>((plan.finish(buf)?, found, pool))
+        }
+        .await;
         self.shard.idle().await;
         match (r, held) {
-            (Ok(buf), Some((size, runs))) => Some(PushRead::Held(size, cut_runs(&buf, size, runs))),
+            (Ok((buf, found, _)), Some((size, runs))) if refs || found.is_empty() => {
+                let wire = found
+                    .into_iter()
+                    .map(|(lb, r)| WireRef {
+                        at: lb as u32,
+                        domain: r.domain,
+                        content: r.content,
+                        offset: r.offset,
+                        crcs: r.crcs.to_vec(),
+                    })
+                    .collect();
+                Some(PushRead::Held(size, cut_runs(&buf, size, runs), wire))
+            }
+            (Ok((mut buf, found, pool)), Some((size, mut runs))) => {
+                // Every block the object holds, as data.
+                self.fill_references(pool, 0, &found, &mut buf).await.ok()?;
+                runs.extend(found.iter().map(|(lb, r)| (*lb, r.crcs.len() as u64)));
+                runs.sort_unstable();
+                let mut merged: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
+                for (lb, n) in runs {
+                    match merged.last_mut() {
+                        Some((l, c)) if *l + *c == lb => *c += n,
+                        _ => merged.push((lb, n)),
+                    }
+                }
+                Some(PushRead::Held(
+                    size,
+                    cut_runs(&buf, size, merged),
+                    Vec::new(),
+                ))
+            }
             (Err(EngineError::NotFound), None) => Some(PushRead::Absent),
             _ => None,
         }
@@ -7856,9 +7990,10 @@ impl ShardState {
         to: Target,
         key: &ObjKey,
         legacy: bool,
+        refs: bool,
     ) -> Option<Vec<(Msg, Vec<u8>)>> {
-        let read = self.read_for_push(key).await?;
-        let PushRead::Held(size, (data, runs)) = read else {
+        let read = self.read_for_push(key, refs && !legacy).await?;
+        let PushRead::Held(size, (data, runs), wire) = read else {
             return Some(vec![self.push_from(to, key, legacy, read)?]);
         };
         if legacy {
@@ -7866,7 +8001,7 @@ impl ShardState {
                 to,
                 key,
                 legacy,
-                PushRead::Held(size, (data, runs)),
+                PushRead::Held(size, (data, runs), wire),
             )?]);
         }
         let limit = self.push_part_bytes.get();
@@ -7907,6 +8042,7 @@ impl ShardState {
             attrs,
             kv: rest.next().unwrap_or_default(),
             runs,
+            refs: wire,
         };
         let mut out = vec![(
             Msg::PushObject {
@@ -7934,7 +8070,7 @@ impl ShardState {
     /// commit is done ([`Self::drained`]): writes queued later then follow
     /// the push on the same connection.
     async fn push_of(&self, to: Target, key: &ObjKey, legacy: bool) -> Option<(Msg, Vec<u8>)> {
-        let read = self.read_for_push(key).await?;
+        let read = self.read_for_push(key, false).await?;
         self.push_from(to, key, legacy, read)
     }
 
@@ -7947,7 +8083,7 @@ impl ShardState {
         legacy: bool,
         read: PushRead,
     ) -> Option<(Msg, Vec<u8>)> {
-        let PushRead::Held(size, (data, runs)) = read else {
+        let PushRead::Held(size, (data, runs), wire) = read else {
             // Absent: a delete, which every version understands.
             let m = Msg::Push {
                 to,
@@ -7981,6 +8117,7 @@ impl ShardState {
                 .unwrap_or_default(),
             kv: sh.kv_scan(key, b"", None, usize::MAX),
             runs,
+            refs: wire,
         };
         let m = Msg::PushObject {
             to,
@@ -8563,7 +8700,8 @@ impl ShardState {
                 ok = false;
                 continue;
             };
-            let Some(parts) = self.push_parts(to, key, false).await else {
+            let refs = conn.version() >= hyperstor_proto::REFS_VERSION;
+            let Some(parts) = self.push_parts(to, key, false, refs).await else {
                 ok = false;
                 continue;
             };
@@ -9023,8 +9161,8 @@ impl ShardState {
             );
         }
         // The first part has the data, read on the ring (I257).
-        let (size, (data, runs)) = match self.read_for_push(&okey).await {
-            Some(PushRead::Held(size, held)) => (size, held),
+        let (size, (data, runs)) = match self.read_for_push(&okey, false).await {
+            Some(PushRead::Held(size, held, _)) => (size, held),
             Some(PushRead::Absent) => return absent,
             None => {
                 return (
@@ -9049,6 +9187,7 @@ impl ShardState {
                 .unwrap_or_default(),
             kv,
             runs,
+            refs: Vec::new(),
         };
         (Msg::FetchPartOk { found: true, next }, encode_object(&obj))
     }
@@ -9062,13 +9201,15 @@ impl ShardState {
         key: WireKey,
         off: u64,
         len: u64,
+        refs: bool,
         spans: &Spans,
     ) -> (Msg, IoBuf) {
-        self.read_as(to, key, off, len, true, spans).await
+        self.read_as(to, key, off, len, true, refs, spans).await
     }
 
     /// [`Self::read`] by the primary, or by a member for the primary
     /// ([`Msg::ReadCopy`], D190).
+    #[allow(clippy::too_many_arguments)]
     async fn read_as(
         &self,
         to: Target,
@@ -9076,6 +9217,7 @@ impl ShardState {
         off: u64,
         len: u64,
         primary: bool,
+        refs: bool,
         spans: &Spans,
     ) -> (Msg, IoBuf) {
         if let Err(m) = self.read_len(len) {
@@ -9092,9 +9234,7 @@ impl ShardState {
             );
         };
         let mut r = self
-            .device_read_crcs(ReadKind::Client, spans, |sh| {
-                sh.read_payload_begin(&okey, off, len)
-            })
+            .client_read(refs, spans, |sh| sh.read_payload_begin(&okey, off, len))
             .await;
         // A block that fails its checksum (09-replication.md §8.2): this copy
         // is replaced by a member's, and the read served from it.
@@ -9114,18 +9254,16 @@ impl ShardState {
                     // The repair is in the whole, not in the read's parts.
                     spans.mark();
                     r = self
-                        .device_read_crcs(ReadKind::Client, spans, |sh| {
-                            sh.read_payload_begin(&okey, off, len)
-                        })
+                        .client_read(refs, spans, |sh| sh.read_payload_begin(&okey, off, len))
                         .await;
                     break;
                 }
             }
         }
-        let (data, crcs) = match r {
+        let (data, crcs, wrefs) = match r {
             // The engine's buffer as it is, and the CRCs its blocks were
             // checked against.
-            Ok((b, crcs)) => (IoBuf::from(b), crcs),
+            Ok((b, crcs, r)) => (IoBuf::from(b), crcs, r),
             // A cache pool's miss is a miss: the caller recomputes (D45).
             Err(EngineError::NotFound)
                 if self.map().pools.get(&to.pool).map(|p| p.kind)
@@ -9136,12 +9274,20 @@ impl ShardState {
                     IoBuf::default(),
                 );
             }
+            // A content object missing is gone (a sweep freed it), never
+            // zeros (D505).
+            Err(EngineError::NotFound) if key.ns == hyperstor_proto::NS_CAS => {
+                return (
+                    err(Code::NotFound, &self.map(), "no such content object"),
+                    IoBuf::default(),
+                );
+            }
             // Never written: reads as zeros.
             Err(EngineError::NotFound) => {
                 let zeros = vec![0; len as usize];
                 let crcs = block_crcs(&zeros);
                 spans.lap(Stage::NodeFinish);
-                (zeros.into(), crcs)
+                (zeros.into(), crcs, Vec::new())
             }
             Err(EngineError::Checksum { lblock }) => {
                 return (
@@ -9170,6 +9316,16 @@ impl ShardState {
                 return (err(Code::Io, &self.map(), e.to_string()), IoBuf::default());
             }
         };
+        if !wrefs.is_empty() {
+            return (
+                Msg::ReadRefsOk {
+                    crcs,
+                    sources: Vec::new(),
+                    refs: wrefs,
+                },
+                data,
+            );
+        }
         (Msg::ReadOk { crcs }, data)
     }
 
@@ -9287,9 +9443,115 @@ impl ShardState {
         &self,
         kind: ReadKind,
         spans: &Spans,
-        mut plan: impl FnMut(&mut hyperstor_engine::Shard) -> Result<ReadPlan, EngineError>,
+        plan: impl FnMut(&mut hyperstor_engine::Shard) -> Result<ReadPlan, EngineError>,
         finish: impl FnOnce(ReadPlan, AlignedBuf) -> Result<T, EngineError>,
     ) -> Result<T, EngineError> {
+        let (mut plan, mut buf) = self.device_read_planned(kind, spans, plan).await?;
+        // Blocks in content objects (dedup, 34-dedup.md §37.10.4): read
+        // from there by this node, for every reader but a client's read
+        // that takes the references itself.
+        let refs = plan.take_references();
+        if !refs.is_empty() {
+            self.fill_references(plan.pool(), plan.first_block(), &refs, &mut buf)
+                .await?;
+        }
+        let done = finish(plan, buf);
+        spans.lap(Stage::NodeFinish);
+        done
+    }
+
+    /// A client's read ([`Self::device_read_crcs`]) that leaves blocks in
+    /// content objects to the client (D505): the data, every block's CRC
+    /// (a referenced block's from its reference), and the references, by
+    /// their first block's place in the read.
+    async fn device_read_keeping(
+        &self,
+        kind: ReadKind,
+        spans: &Spans,
+        plan: impl FnMut(&mut hyperstor_engine::Shard) -> Result<ReadPlan, EngineError>,
+    ) -> Result<
+        (
+            AlignedBuf,
+            Vec<u32>,
+            Vec<(u64, hyperstor_engine::Reference)>,
+        ),
+        EngineError,
+    > {
+        let (mut plan, mut buf) = self.device_read_planned(kind, spans, plan).await?;
+        let lb0 = plan.first_block();
+        let refs: Vec<_> = plan
+            .take_references()
+            .into_iter()
+            .map(|(lb, r)| (lb - lb0, r))
+            .collect();
+        // A payload buffer isn't zeroed: what the client doesn't get here
+        // reads as zeros, never as another read's bytes.
+        for (at, r) in &refs {
+            let a = *at as usize * 4096;
+            buf[a..a + r.crcs.len() * 4096].fill(0);
+        }
+        let (buf, mut crcs) = plan.finish_crcs(buf)?;
+        for (at, r) in &refs {
+            for (i, c) in r.crcs.iter().enumerate() {
+                crcs[*at as usize + i] = *c;
+            }
+        }
+        spans.lap(Stage::NodeFinish);
+        Ok((buf, crcs, refs))
+    }
+
+    /// Reads the blocks `refs` name from their content objects in `pool`
+    /// into `buf`, whose first block is logical block `lb0`, each checked
+    /// against its reference's CRC. Through this node's client, as any
+    /// client reads: the content's PG may be anywhere.
+    async fn fill_references(
+        &self,
+        pool: u32,
+        lb0: u64,
+        refs: &[(u64, hyperstor_engine::Reference)],
+        buf: &mut AlignedBuf,
+    ) -> Result<(), EngineError> {
+        for (lb, r) in refs {
+            let name = hyperstor_engine::cas_name(r.domain, &r.content);
+            let n = r.crcs.len();
+            let data = self
+                .client
+                .read_object(
+                    pool,
+                    Namespace::Cas as u8,
+                    &name,
+                    r.offset as u64 * 4096,
+                    n as u64 * 4096,
+                )
+                .await
+                .map_err(|e| {
+                    EngineError::Io(std::io::Error::other(format!(
+                        "content object of block {lb}: {e}"
+                    )))
+                })?;
+            for i in 0..n {
+                let blk = &data[i * 4096..(i + 1) * 4096];
+                if hyperstor_proto::block_crcs(blk)[0] != r.crcs[i] {
+                    return Err(EngineError::Checksum {
+                        lblock: lb + i as u64,
+                    });
+                }
+                let at = (lb - lb0) as usize * 4096 + i * 4096;
+                buf[at..at + 4096].copy_from_slice(blk);
+            }
+        }
+        Ok(())
+    }
+
+    /// The device's part of a read: planned, and its blocks read from the
+    /// device, the shard's read slot held only meanwhile. The plan comes
+    /// back with the buffer, its references not yet taken.
+    async fn device_read_planned(
+        &self,
+        kind: ReadKind,
+        spans: &Spans,
+        mut plan: impl FnMut(&mut hyperstor_engine::Shard) -> Result<ReadPlan, EngineError>,
+    ) -> Result<(ReadPlan, AlignedBuf), EngineError> {
         let _slot = self.shard.read_slot(kind).await;
         // Planned without index reads (D462, #571 R3): the pages a plan
         // misses are read through the ring and it is planned again; a
@@ -9329,9 +9591,7 @@ impl ShardState {
         if plan.ios().is_empty() {
             // Holes and blocks still in memory: nothing is read from
             // the device.
-            let done = finish(plan, buf);
-            spans.lap(Stage::NodeFinish);
-            return done;
+            return Ok((plan, buf));
         }
         let ios = plan.ios().to_vec();
         let delay = self
@@ -9375,9 +9635,7 @@ impl ShardState {
         match r {
             Ok(r) => {
                 self.read_timeouts.set(0);
-                let done = finish(plan, r?);
-                spans.lap(Stage::NodeFinish);
-                done
+                Ok((plan, r?))
             }
             Err(_) => {
                 metrics::ShardMetrics::add(&self.metrics.read_timeouts, 1);
@@ -9624,8 +9882,9 @@ type HeldData = (Vec<u8>, Option<Vec<(u64, u64)>>);
 enum PushRead {
     /// It has none here: pushed as a delete.
     Absent,
-    /// Its size and what it holds.
-    Held(u64, HeldData),
+    /// Its size, what it holds, and its blocks in content objects (dedup)
+    /// where the push carries them as references: then not in the data.
+    Held(u64, HeldData, Vec<WireRef>),
 }
 
 /// The data of an object of `size` bytes to send whole, from `buf`, a
@@ -9854,6 +10113,20 @@ mod tests {
             assert!(allowed(held, role, &table, false, 50).is_err());
             assert_eq!(allowed(held, role, &chunk, true, 50), Ok(()));
             assert!(allowed(held, role, &chunk, false, 100).is_err());
+        }
+        // A dedup content object: read by its id alone, written by the
+        // services alone (D505).
+        let content = WireKey {
+            ns: hyperstor_proto::NS_CAS,
+            name: hyperstor_engine::cas_name(1, &[2; 32]),
+            version: 0,
+        };
+        for role in [None, Some(Role::Host), Some(Role::S3), Some(Role::Admin)] {
+            assert_eq!(allowed(&[], role, &content, false, 50), Ok(()));
+            assert!(allowed(held, role, &content, true, 50).is_err());
+        }
+        for role in [Role::Node, Role::Meta, Role::Fsmeta] {
+            assert_eq!(allowed(&[], Some(role), &content, true, 50), Ok(()));
         }
     }
 
