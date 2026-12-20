@@ -12,6 +12,8 @@
 
 use crate::ClusterMap;
 use crate::store::{self, Db, MapSchema};
+use glidex_raftstore::openraft;
+use glidex_raftstore::openraft::async_runtime::WatchReceiver;
 use glidex_raftstore::raft::{
     ClusterNode, RaftId, RaftService, RaftSettings, Rpc, Transport, TransportError,
 };
@@ -296,7 +298,7 @@ async fn run(
         move |id: RaftId| -> Option<SocketAddr> {
             let recorded = node.upgrade().and_then(|n| {
                 let m = n.raft.metrics();
-                let b = m.borrow();
+                let b = m.borrow_watched();
                 b.membership_config
                     .membership()
                     .get_node(&id)
@@ -383,7 +385,7 @@ async fn run(
                 // second read while this one is held deadlocks once
                 // openraft queues a write between them (the lock is fair).
                 // On a follower, that stopped this member's Raft for good.
-                let current = metrics.borrow().current_leader;
+                let current = metrics.borrow_watched().current_leader;
                 let leading = match current {
                     Some(l) if l == node.id => Leading::Me,
                     Some(l) => map_of(l).map_or(Leading::Unknown, Leading::Other),
@@ -392,7 +394,7 @@ async fn run(
                 if last != Some(leading) {
                     last = Some(leading);
                     let (term, leader) = {
-                        let m = metrics.borrow();
+                        let m = metrics.borrow_watched();
                         (m.current_term, m.current_leader)
                     };
                     // For the journal: who leads, and since which term.
@@ -428,7 +430,7 @@ async fn run(
     let backups = cfg.backup.clone().map(|s| {
         let node = node.clone();
         tokio::spawn(crate::backup::writer(db.clone(), s, move || {
-            node.raft.metrics().borrow().current_leader == Some(node.id)
+            node.raft.metrics().borrow_watched().current_leader == Some(node.id)
         }))
     });
     let committer = {
@@ -539,7 +541,7 @@ fn leader_change(
 /// The group from this member's metrics.
 fn members_now(node: &ClusterNode<MapSchema>, me: RaftId, heard: &Heard) -> Members {
     let m = node.raft.metrics();
-    let b = m.borrow();
+    let b = m.borrow_watched();
     let membership = b.membership_config.membership();
     let member = |id: RaftId| -> Option<Member> {
         let n = membership.get_node(&id)?;
@@ -552,14 +554,17 @@ fn members_now(node: &ClusterNode<MapSchema>, me: RaftId, heard: &Heard) -> Memb
     };
     Members {
         voters: membership.voter_ids().filter_map(member).collect(),
-        learners: membership.learner_ids().filter_map(member).collect(),
+        learners: membership
+            .non_write_voter_ids()
+            .filter_map(member)
+            .collect(),
         leader: b.current_leader,
         me,
         raft: Progress {
             term: b.current_term,
             last_log: b.last_log_index,
             applied: b.last_applied.map(|l| l.index),
-            quorum_ack_ms: b.millis_since_quorum_ack,
+            quorum_ack_ms: quorum_ack_ms(&b),
             matched: b
                 .replication
                 .as_ref()
@@ -635,8 +640,8 @@ async fn add_member(
     }
     // The learner has the log once it has acknowledged the leader's last
     // entry, the one that added it among them.
-    let target = node.raft.metrics().borrow().last_log_index;
-    let caught_up = |m: &openraft::RaftMetrics<RaftId, openraft::BasicNode>| {
+    let target = node.raft.metrics().borrow_watched().last_log_index;
+    let caught_up = |m: &openraft::RaftMetrics<glidex_raftstore::raft::TypeConfig<MapSchema>>| {
         m.replication
             .as_ref()
             .and_then(|r| r.get(&member.id))
@@ -1089,6 +1094,26 @@ fn prevote_body(candidate: RaftId, last_log: Option<u64>) -> Vec<u8> {
     b
 }
 
+#[cfg(test)]
+mod backoff_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// D544: no back-off before the first failed election; then doubling,
+    /// capped at 10 s, never below the base.
+    #[test]
+    fn elections_that_elect_no_one_back_off() {
+        let base = Duration::from_millis(700);
+        assert_eq!(election_wait(base, 0), base);
+        assert_eq!(election_wait(base, 1), Duration::from_millis(1400));
+        assert_eq!(election_wait(base, 3), Duration::from_millis(5600));
+        assert_eq!(election_wait(base, 4), ELECTION_BACKOFF_MAX);
+        assert_eq!(election_wait(base, u32::MAX), ELECTION_BACKOFF_MAX);
+        let big = Duration::from_secs(20);
+        assert_eq!(election_wait(big, 2), big, "never below the base");
+    }
+}
+
 fn parse_prevote(body: &[u8]) -> Option<(RaftId, Option<u64>)> {
     let candidate = u64::from_le_bytes(body.get(..8)?.try_into().ok()?);
     let last_log = match *body.get(8)? {
@@ -1110,10 +1135,10 @@ fn answer_prevote(
     // can deadlock (see the leader watch in `run`).
     let (leads, ack_ms, mine) = {
         let m = node.raft.metrics();
-        let b = m.borrow();
+        let b = m.borrow_watched();
         (
             b.current_leader == Some(node.id),
-            b.millis_since_quorum_ack,
+            quorum_ack_ms(&b),
             b.last_log_index,
         )
     };
@@ -1145,6 +1170,34 @@ fn jitter((lo, hi): (u64, u64)) -> std::time::Duration {
     std::time::Duration::from_millis(lo + u64::from_le_bytes(r) % (hi - lo + 1))
 }
 
+/// How long ago a quorum last acknowledged this member as leader. openraft
+/// 0.10 keeps the time itself; the age it also reports stops growing while
+/// its core sleeps.
+fn quorum_ack_ms(
+    m: &openraft::RaftMetrics<glidex_raftstore::raft::TypeConfig<MapSchema>>,
+) -> Option<u64> {
+    m.last_quorum_acked
+        .as_ref()
+        .map(|t| openraft::Instant::elapsed(&**t).as_millis() as u64)
+}
+
+/// The longest a member waits between elections it calls that elect no
+/// one (D544).
+const ELECTION_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long to wait before calling another election, after `called` in a
+/// row elected no one (D544): `base` (a lease and a jitter) doubled for
+/// each, up to [`ELECTION_BACKOFF_MAX`]. A member writes its vote to disk
+/// before it answers, and openraft counts a vote that comes late while its
+/// election still runs; calling the next one at once, with a higher term,
+/// throws those votes away. On storage taking seconds per write, elections
+/// every 600 ms elected no one for about 100 s (#701).
+fn election_wait(base: std::time::Duration, called: u32) -> std::time::Duration {
+    base.saturating_mul(1u32 << called.min(16))
+        .min(ELECTION_BACKOFF_MAX)
+        .max(base)
+}
+
 /// How long a member waits for the others' answers before it counts them.
 const PREVOTE_ANSWER: std::time::Duration = std::time::Duration::from_millis(200);
 
@@ -1162,11 +1215,13 @@ async fn elect_when_agreed(
     let mut wait = pv.lease + jitter(settings.election_ms);
     let mut since = std::time::Instant::now();
     let mut holding = false;
+    // Elections this member called in a row that elected no one (D544).
+    let mut called: u32 = 0;
     loop {
         tokio::time::sleep(tick).await;
-        let (leads, voters, last_log, term) = {
+        let (leads, leader, voters, last_log, term) = {
             let m = node.raft.metrics();
-            let b = m.borrow();
+            let b = m.borrow_watched();
             let membership = b.membership_config.membership();
             let voters: Vec<(RaftId, Option<String>)> = membership
                 .voter_ids()
@@ -1179,18 +1234,22 @@ async fn elect_when_agreed(
                 .collect();
             (
                 b.current_leader == Some(node.id),
+                b.current_leader.is_some(),
                 voters,
                 b.last_log_index,
                 b.current_term,
             )
         };
+        if leader {
+            called = 0;
+        }
         if leads || !voters.iter().any(|(id, _)| *id == node.id) {
             holding = false;
             since = std::time::Instant::now();
             continue;
         }
         if voters.len() == 1 {
-            let _ = node.raft.trigger().elect().await;
+            let _ = node.raft.trigger().elect(false).await;
             continue;
         }
         let quiet = pv.quiet().min(since.elapsed());
@@ -1198,7 +1257,7 @@ async fn elect_when_agreed(
             continue;
         }
         since = std::time::Instant::now();
-        wait = pv.lease + jitter(settings.election_ms);
+        wait = election_wait(pv.lease + jitter(settings.election_ms), called);
         let body = prevote_body(node.id, last_log);
         let asks = voters
             .iter()
@@ -1226,12 +1285,16 @@ async fn elect_when_agreed(
         if agreed >= need {
             pv.counts.called.fetch_add(1, Relaxed);
             holding = false;
+            called = called.saturating_add(1);
+            // The next try waits longer (D544): the votes of this one may
+            // still come, on storage slow to write them.
+            wait = election_wait(pv.lease + jitter(settings.election_ms), called);
             eprintln!(
                 "hyperstor-meta: no leader heard for {} ms; {agreed} of {} members agree: calling an election (term {term})",
                 quiet.as_millis(),
                 voters.len()
             );
-            let _ = node.raft.trigger().elect().await;
+            let _ = node.raft.trigger().elect(false).await;
         } else {
             pv.counts.held_back.fetch_add(1, Relaxed);
             if !holding {
@@ -1257,9 +1320,13 @@ async fn elect_when_agreed(
 /// election only once a majority has heard no leader for 400 ms
 /// ([`elect_when_agreed`], I508), so a dead leader is replaced after 600
 /// to 800 ms and the election itself; one slow member deposes no one.
+/// The heartbeat is 100 ms (D544): openraft gives each append that long,
+/// and a member writes it to disk before it answers, so 50 ms left a
+/// member on a busy disk behind again and again (#701); four still come
+/// within a lease.
 pub fn settings() -> RaftSettings {
     RaftSettings {
-        heartbeat_ms: 50,
+        heartbeat_ms: 100,
         election_ms: (200, 400),
         // An entry is usually what one change touched, but a whole map
         // (the first, a new pool) can be megabytes: keep the log short.
