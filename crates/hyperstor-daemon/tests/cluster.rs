@@ -20604,6 +20604,7 @@ fn passes_make_two_volumes_cold_copies_one_content_object() {
     }
     const B: usize = 4096;
     let len = 64 * B as u64;
+    let delays = c.commit_delays.clone();
     let (vols, data) = with_client(meta, 5, move |cl| async move {
         let unit = pattern(55, 16 * B);
         let mut vols = Vec::new();
@@ -20622,6 +20623,21 @@ fn passes_make_two_volumes_cold_copies_one_content_object() {
             a.detach().await.unwrap();
             vols.push((h.lineage, h.head_epoch));
             data.push(d);
+        }
+        // The chunks' members commit late, as under load: a primary reads
+        // its own conversion before they hold it, and content PGs' primaries
+        // answer lookups with commits in flight (I613).
+        let map = cl.map();
+        let mut members = Vec::new();
+        for &(lineage, _) in &vols {
+            let info = map
+                .pg(POOL, pg_of(lineage, 0, map.pools[&POOL].pg_count))
+                .unwrap();
+            let primary = info.primary();
+            members.extend(info.acting.iter().copied().filter(|d| Some(*d) != primary));
+        }
+        for &d in &members {
+            delays.set(d, std::time::Duration::from_millis(300));
         }
         // The passes run every second with a cold-after of 0: both units
         // refer to the content within a few.
@@ -20644,6 +20660,24 @@ fn passes_make_two_volumes_cold_copies_one_content_object() {
             }
             assert!(t.elapsed().as_secs() < 60, "converted: {refs:?}");
             hyperstor_reactor::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        // The primary reads its own commit before its members answer the
+        // conversion, and a member whose answer timed out (CI, loaded) gets
+        // it only from recovery. A list on the same chunk goes to the
+        // members after it, in order, and is answered once every copy has
+        // it: once one is, every copy holds the conversion.
+        let t = std::time::Instant::now();
+        for &(lineage, epoch) in &vols {
+            while let Err(e) = cl
+                .exec_chunk(POOL, lineage, 0, 0, epoch, &[WireOp::Touch])
+                .await
+            {
+                assert!(t.elapsed().as_secs() < 60, "every copy: {e}");
+                hyperstor_reactor::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        }
+        for &d in &members {
+            delays.set(d, std::time::Duration::ZERO);
         }
         for (i, &(lineage, _)) in vols.iter().enumerate() {
             let v = cl.attach(lineage).await.unwrap();
