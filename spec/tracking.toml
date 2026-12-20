@@ -136,6 +136,18 @@ tests = [
 ]
 
 [[milestone.item]]
+what = "Slow reads make a device slow, not failed: the map service fails one slow alone after 10 s, and none while most devices are slow (the storage underneath)"
+spec = ["09-replication.md §15", "D543", "I618"]
+status = "done"
+tests = [
+    "hyperstor_meta::slow::tests::a_device_slow_alone_is_failed_after_the_grace",
+    "hyperstor_meta::slow::tests::devices_slow_together_are_not_failed",
+    "hyperstor_meta::slow::tests::a_slow_node_holds_and_two_slow_devices_apart_fail",
+    "hyperstor_meta::slow::tests::devices_out_of_service_are_forgotten",
+    "cluster::devices_slow_together_are_not_failed",
+]
+
+[[milestone.item]]
 what = "A held reactor logs where the time went: on a CPU, waiting for one or off it, and its longest task poll by where the task was spawned"
 spec = ["I232"]
 status = "done"
@@ -253,6 +265,15 @@ tests = [
 ]
 
 [[milestone.item]]
+what = "A format cut short anywhere (power loss, a kill) leaves a device that is formatted again, never one read as damaged; the installer doesn't restart a storage node it just started"
+spec = ["08-engine.md §7.1", "D541", "I616"]
+status = "done"
+tests = [
+    "hyperstor_engine::device::tests::a_format_cut_short_anywhere_is_formatted_again",
+    "hyperstor_install::tests::units_started_by_this_run_are_not_restarted",
+]
+
+[[milestone.item]]
 what = "Device back ends: memory, files and block devices through io_uring with O_DIRECT"
 spec = ["08-engine.md §6.2"]
 status = "done"
@@ -332,7 +353,7 @@ tests = ["cluster::clients_follow_map_changes"]
 
 [[milestone.item]]
 what = "Replicated map service (Raft)"
-spec = ["D2", "D20", "D71", "D72", "D73", "D74", "D236", "I62", "I194", "I273", "I276", "I279", "I292", "I436", "I441"]
+spec = ["D2", "D20", "D71", "D72", "D73", "D74", "D236", "I62", "I194", "I273", "I276", "I279", "I292", "I436", "I441", "I619", "D544"]
 status = "partial"
 tests = [
     "meta_group::the_map_service_survives_its_leader",
@@ -348,6 +369,7 @@ tests = [
     "hyperstor_meta::replica::tests::a_dropped_call_leaves_no_answer_behind",
     "hyperstor_meta::replica::tests::a_slow_handshake_outlives_the_call_that_started_it",
     "hyperstor_meta::replica::tests::a_member_agrees_to_an_election_only_when_it_hears_no_leader",
+    "hyperstor_meta::replica::tests::elections_that_elect_no_one_back_off",
     "members::a_rolling_restart_of_the_members_keeps_committing",
     "members::a_member_killed_in_its_first_start_starts_again",
     "members::a_gone_member_in_meta_marks_no_node_down",
@@ -441,6 +463,15 @@ tests = [
     "hyperstor_ublk::sys::tests::layouts_and_command_numbers_match_the_header",
     "hyperstor_ublk::sys::tests::commands_encode_in_field_order",
     "hyperstor_ublk::tests::parameters_follow_the_volume",
+]
+
+[[milestone.item]]
+what = "hyperstor-ublk holds reads and writes through an outage of the cluster (--hold-outage, 300 s by default), then answers EIO"
+spec = ["11-frontends.md §11.1", "D542", "I617"]
+status = "done"
+tests = [
+    "ublk::requests_are_held_through_an_outage",
+    "hyperstor_ublk::hold::tests::outages_are_held_and_other_errors_are_not",
 ]
 
 [[milestone]]
@@ -1710,7 +1741,7 @@ tests = [
 
 [[milestone.item]]
 what = "hsfs H3, part 5: child filesystems: filesystems of their own named below a filesystem of their project, which must be there; their layout their parent's, properties inherited through it; listed under it; snapshotted with it by snapshot -r at one timestamp, crash-consistent across them; a parent with children not destroyed, destroy -r children first; hsfs mount mounts them over their directories"
-spec = ["29-hsfs.md §32.2", "29-hsfs.md §32.7", "D537", "D538", "D539", "D540", "I616"]
+spec = ["29-hsfs.md §32.2", "29-hsfs.md §32.7", "D537", "D538", "D539", "D540", "I620"]
 status = "done"
 tests = [
     "cluster::hsfs_children_are_snapshotted_together",

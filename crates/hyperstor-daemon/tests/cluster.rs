@@ -7831,8 +7831,9 @@ fn slow_backfill(to_pushed: bool) -> (usize, u64, u64) {
 }
 
 /// D190: a read that waits for its device past the read timeout is served
-/// from a member's copy; the device fails only on the third in a row, and
-/// is placed elsewhere while its node stays up.
+/// from a member's copy; the device is reported slow on the third in a
+/// row, and the map service fails it once it stays slow alone for its
+/// grace (D543), placing it elsewhere while its node stays up.
 #[test]
 fn a_read_past_the_timeout_is_served_from_a_member() {
     use std::time::{Duration, Instant};
@@ -7903,6 +7904,103 @@ fn a_read_past_the_timeout_is_served_from_a_member() {
     c.commit_delays.set_reads(2000, Duration::ZERO);
     c.stop();
 }
+
+/// D543 (#701): when most devices' reads are slow at once, the storage
+/// under them is slow, not the devices: the map service fails none of
+/// them while it lasts, and says so; once their reads are in time again,
+/// they stop counting as slow.
+#[test]
+fn devices_slow_together_are_not_failed() {
+    use hyperstor_proto::Msg;
+    use std::time::{Duration, Instant};
+    let mut c = Cluster::start_full(
+        4,
+        1,
+        LEASE,
+        DOWN_AFTER,
+        Duration::from_millis(300),
+        Duration::ZERO,
+        Duration::from_secs(600),
+    );
+    let meta = c.meta_addr;
+    with_client(meta, 5, |cl| async move { wait_all_up(&cl).await });
+    // Nodes 2 and 3 again, with a short read timeout: two of four devices.
+    for n in [2u32, 3] {
+        c.kill(n as usize);
+        with_client(meta, 6, move |cl| async move {
+            wait_map(&cl, "node down", |m| !m.nodes[&n].up).await;
+        });
+        // Past the map service's hold on a node it marked down (D149).
+        std::thread::sleep(Duration::from_secs(3));
+        c.read_timeout = Duration::from_millis(300);
+        c.restart(n as usize);
+    }
+    const CHUNKS: u64 = 16;
+    let d = pattern(41, (CHUNKS * CHUNK as u64) as usize);
+    with_client(meta, 7, {
+        let d = d.clone();
+        |cl| async move {
+            wait_all_up(&cl).await;
+            wait_backfilled(&cl).await;
+            cl.write(POOL, 1, 0, d).await.unwrap();
+        }
+    });
+    for dev in [2000, 3000] {
+        c.commit_delays.set_reads(dev, Duration::from_secs(60));
+    }
+    let slow_state = |cl: std::rc::Rc<Client>| async move {
+        match cl.call_meta(&Msg::SlowState).await.unwrap().0 {
+            Msg::SlowStateOk { slow } => slow,
+            other => panic!("{other:?}"),
+        }
+    };
+    with_client(meta, 8, {
+        let d = d.clone();
+        move |cl| async move {
+            // Past the grace, reading every chunk again and again: the
+            // chunks whose primary is 2000 or 3000 time out there, and are
+            // served from a member.
+            let t = Instant::now();
+            while t.elapsed() < SLOW_TEST_FOR {
+                for i in 0..CHUNKS {
+                    let at = (i * CHUNK as u64) as usize;
+                    let got = cl.read(POOL, 1, at as u64, 4096).await.unwrap();
+                    assert!(got == d[at..at + 4096], "chunk {i}");
+                }
+                cl.refresh_map().await.unwrap();
+                let m = cl.map();
+                assert!(
+                    !m.failed.contains(&2000) && !m.failed.contains(&3000),
+                    "slow together: none failed"
+                );
+            }
+            let slow = slow_state(cl.clone()).await;
+            assert_eq!(slow, vec![(2000, true), (3000, true)], "held, both");
+        }
+    });
+    for dev in [2000, 3000] {
+        c.commit_delays.set_reads(dev, Duration::ZERO);
+    }
+    with_client(meta, 9, move |cl| async move {
+        let t = Instant::now();
+        loop {
+            for i in 0..CHUNKS {
+                cl.read(POOL, 1, i * CHUNK as u64, 4096).await.unwrap();
+            }
+            if slow_state(cl.clone()).await.is_empty() {
+                break;
+            }
+            assert!(t.elapsed().as_secs() < 30, "still slow");
+            hyperstor_reactor::time::sleep(Duration::from_millis(500)).await;
+        }
+        cl.refresh_map().await.unwrap();
+        assert!(cl.map().failed.is_empty());
+    });
+    c.stop();
+}
+
+/// Longer than the map service's grace for a device slow alone (D543).
+const SLOW_TEST_FOR: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// D190: reads in flight while their blocks are overwritten again and
 /// again get one write whole: the extents a read planned are not reused

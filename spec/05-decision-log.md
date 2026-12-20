@@ -2378,3 +2378,39 @@ What makes a clone stand alone (#667), asked with options before code.
 | 471 | Its name: `flatten` (recommended); `promote` | `flatten` | D532 |
 | 472 | While mounted: live (recommended); unmounted only | Live | D532 |
 | 473 | Where: its own pull request after the clones' (recommended); in the clones' | Its own | D532 |
+
+## A format cut short (#700) (2026-12-20)
+
+A node killed during its device's first format never started again;
+the owner was asked with options before code.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 475 | A marker written before the shards, read as not formatted, and the installer not restarting a unit it just started (recommended); the marker only; formatting again when the shards look fresh; the installer only | Marker and installer | D541 |
+
+## ublk through outages (#701, part 3) (2026-12-20)
+
+A ~100 s map service outage gave clients' ublk devices `EIO`; the owner
+was asked with options before code.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 476 | `hyperstor-ublk` holds requests through outages as `hyperstor-vhost` does, with `--hold-outage`; a shorter default than vhost's hour (300 s suggested), since a process waiting on a host block device sleeps uninterruptibly | As suggested, 300 s | D542 |
+
+## Slow devices (#701, part 1) (2026-12-20)
+
+A storage-wide slowdown failed 5 of 12 devices by the slow-read rule;
+the owner was asked with options before code.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 477 | A slow device is reported to the leader, which fails it only when it is an outlier, and none while most devices are slow (recommended); the node decides from its own devices only | The leader decides | D543 |
+
+## Map service elections (#701, part 2) (2026-12-20)
+
+A ~100 s map service outage on slow storage; the owner asked whether the
+latest openraft helps, then chose.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 478 | openraft 0.10.2 in glidex-commons (late votes counted), an election back-off in hyperstor-meta and a moderate heartbeat change; or the back-off alone on 0.9 | All three | D544 |

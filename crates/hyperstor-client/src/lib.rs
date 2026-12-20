@@ -196,6 +196,26 @@ pub enum ClientError {
     Refused(String),
 }
 
+impl ClientError {
+    /// Whether the cluster can't serve the request now, though it may
+    /// again (D354): no primary for its PG, the client's tries used up,
+    /// nodes or the map service unreachable, the PG busy past the client's
+    /// own wait (D296). Front ends hold such requests (`--hold-outage`); a
+    /// lost lease, a fence, a blocklist, a bad checksum or a bad request
+    /// are not this.
+    pub fn is_outage(&self) -> bool {
+        matches!(
+            self,
+            ClientError::Server {
+                code: Code::Unavailable | Code::StaleMap | Code::NotPrimary,
+                ..
+            } | ClientError::Rpc(_)
+                | ClientError::Exhausted(..)
+                | ClientError::NoPrimary(..)
+        )
+    }
+}
+
 /// The name of a volume chunk object: lineage then chunk index.
 pub fn chunk_name(lineage: u128, chunk: u64) -> Vec<u8> {
     let mut n = lineage.to_be_bytes().to_vec();

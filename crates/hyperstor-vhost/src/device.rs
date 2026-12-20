@@ -222,13 +222,7 @@ fn why(e: &ClientError) -> Option<Why> {
             code: Code::NoSpace,
             ..
         } => Some(Why::Space),
-        ClientError::Server {
-            code: Code::Unavailable | Code::StaleMap | Code::NotPrimary,
-            ..
-        }
-        | ClientError::Rpc(_)
-        | ClientError::Exhausted(..)
-        | ClientError::NoPrimary(..) => Some(Why::Outage),
+        e if e.is_outage() => Some(Why::Outage),
         _ => None,
     }
 }

@@ -643,6 +643,10 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// can be a burst of load, several in a row a device that stopped.
 const READ_TIMEOUTS_TO_FAIL: u32 = 3;
 
+/// How often a slow device reports it while it lasts (D543): the map
+/// service forgets a report 3 s old.
+const SLOW_REPORT_EVERY: Duration = Duration::from_secs(1);
+
 /// How long a PG this device has left must stay clean, at one epoch,
 /// before the device deletes its copy (D177): a map change back within it
 /// finds the copy still there.
@@ -1026,6 +1030,10 @@ struct ShardState {
     index_cache_cap: Cell<Option<u64>>,
     /// Reads in a row that took over `read_timeout` (D190).
     read_timeouts: Cell<u32>,
+    /// Reads keep taking over the read timeout: reported to the map
+    /// service, which decides whether to fail the device (D543); cleared by
+    /// a read in time. When it was last reported.
+    slow: Cell<Option<Option<std::time::Instant>>>,
     /// What the device is, reported with its space (D178).
     kind: Cell<hyperstor_meta::DeviceKind>,
     /// The device's shard format, 1 to 7 (D274, D452; 7 once a pool with
@@ -2096,6 +2104,7 @@ impl ShardState {
             read_timeout: Cell::new(READ_TIMEOUT),
             index_cache_cap: Cell::new(None),
             read_timeouts: Cell::new(0),
+            slow: Cell::new(None),
             kind: Cell::new(hyperstor_meta::DeviceKind::File),
             format: Cell::new(format),
             dedup: dedup::State::default(),
@@ -7107,6 +7116,35 @@ impl ShardState {
             sleep(Duration::from_millis(10)).await;
         }
         loop {
+            // Slow reads, reported every second while they last (D543).
+            if let Some(last) = self.slow.get()
+                && !self.failed.get()
+                && !self.cut_off()
+                && last.is_none_or(|t| t.elapsed() >= SLOW_REPORT_EVERY)
+            {
+                self.slow.set(Some(Some(std::time::Instant::now())));
+                let r = self
+                    .client
+                    .call_meta(&Msg::DeviceSlow { device: self.me })
+                    .await;
+                // A leader from before D543 doesn't know the report: the
+                // device fails itself, as it did then.
+                if let Ok((
+                    Msg::Error {
+                        code: Code::Invalid,
+                        ..
+                    },
+                    _,
+                )) = r
+                    && self.slow.get().is_some()
+                {
+                    eprintln!(
+                        "hyperstord: device {} failed: its reads keep taking over the read timeout, and the map service's leader can't take a slow report",
+                        self.me
+                    );
+                    self.failed.set(true);
+                }
+            }
             if self.failed.get() && !self.cut_off() && self.failure_to_report() {
                 let r = self
                     .client
@@ -9681,19 +9719,24 @@ impl ShardState {
         match r {
             Ok(r) => {
                 self.read_timeouts.set(0);
+                if self.slow.take().is_some() {
+                    eprintln!("hyperstord: device {}: reads in time again", self.me);
+                }
                 Ok((plan, r?))
             }
             Err(_) => {
                 metrics::ShardMetrics::add(&self.metrics.read_timeouts, 1);
                 let n = self.read_timeouts.get() + 1;
                 self.read_timeouts.set(n);
-                if n >= READ_TIMEOUTS_TO_FAIL && !self.failed.get() {
+                // Slow, not failed: the map service fails it if it stays
+                // slow alone, and none while most devices are (D543, #701).
+                if n >= READ_TIMEOUTS_TO_FAIL && !self.failed.get() && self.slow.get().is_none() {
                     eprintln!(
-                        "hyperstord: device {} failed: {n} reads in a row took over {} ms",
+                        "hyperstord: device {}: {n} reads in a row took over {} ms; reporting it slow",
                         self.me,
                         limit.as_millis()
                     );
-                    self.failed.set(true);
+                    self.slow.set(Some(None));
                 }
                 Err(EngineError::Io(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,

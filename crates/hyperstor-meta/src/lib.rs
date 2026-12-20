@@ -28,6 +28,7 @@ pub mod safe_point;
 pub mod scrubs;
 pub mod sealkeys;
 pub mod settings;
+pub mod slow;
 pub mod space;
 pub mod store;
 pub mod tenancy;
@@ -1573,6 +1574,9 @@ pub struct Meta {
     pub inconsistent: RefCell<Inconsistent>,
     /// Each device's last stuck report (I276), with when it came.
     stuck: RefCell<BTreeMap<u32, (Instant, StuckPgs)>>,
+    /// Devices reporting slow reads (D543): the leader fails one slow
+    /// alone, and none while most are slow.
+    slow: RefCell<slow::SlowDevices>,
     /// The bytes on each PG's primary, with the device that reported
     /// them (D155): the leader's, in memory only.
     usage: RefCell<BTreeMap<(u32, u32), (u32, u64)>>,
@@ -1809,6 +1813,9 @@ pub struct LeaderView {
     pub drives: Vec<(u32, String)>,
     /// The shard format each device reported (D274, #497).
     pub formats: BTreeMap<u32, u8>,
+    /// Devices reporting slow reads, and whether their failure is held
+    /// because most devices are slow too (D543).
+    pub slow: Vec<(u32, bool)>,
 }
 
 /// How long a follower keeps the leader's view: `GetStatus` is polled
@@ -1970,6 +1977,7 @@ impl Meta {
             damping: RefCell::new(HashMap::new()),
             inconsistent: RefCell::new(BTreeMap::new()),
             stuck: RefCell::new(BTreeMap::new()),
+            slow: RefCell::new(slow::SlowDevices::default()),
             usage: RefCell::new(BTreeMap::new()),
             usage_version: Cell::new(wall_nanos()),
             volume_space: RefCell::new(space::Space::default()),
@@ -2862,7 +2870,18 @@ impl Meta {
             stuck: self.stuck_now(now),
             drives: self.drives_not_answering(),
             formats: self.device_formats(),
+            slow: self.slow_now(now),
         }
+    }
+
+    /// The devices reporting slow reads now, each with whether its
+    /// failure is held (D543): known to the leader only.
+    pub fn slow_now(&self, now: Instant) -> Vec<(u32, bool)> {
+        // Asked while the map is borrowed for a change: none this time.
+        let Ok(map) = self.map.try_borrow() else {
+            return Vec::new();
+        };
+        self.slow.borrow_mut().state(&map, now)
     }
 
     /// The devices whose latest drive reading says the drive isn't
@@ -2912,7 +2931,12 @@ impl Meta {
                 Ok((hyperstor_proto::Msg::FormatStateOk { formats }, _)) => formats,
                 _ => Vec::new(),
             };
-            Some((state, stuck, drives, formats))
+            // And slow devices (D543): a leader from before shows none.
+            let slow = match c.call(&hyperstor_proto::Msg::SlowState, &[]).await {
+                Ok((hyperstor_proto::Msg::SlowStateOk { slow }, _)) => slow,
+                _ => Vec::new(),
+            };
+            Some((state, stuck, drives, formats, slow))
         };
         let Ok(Some((
             (
@@ -2927,6 +2951,7 @@ impl Meta {
             stuck,
             drives,
             formats,
+            slow,
         ))) = hyperstor_reactor::time::timeout(LEADER_VIEW_FOR, asked).await
         else {
             return None;
@@ -2945,6 +2970,7 @@ impl Meta {
             stuck,
             drives,
             formats: formats.into_iter().collect(),
+            slow,
         };
         *self.leader_view.borrow_mut() = Some((Instant::now(), v.clone()));
         Some(v)
@@ -6623,6 +6649,8 @@ impl Meta {
                     | Msg::Stuck { .. }
                     | Msg::StuckState
                     | Msg::DriveState
+                    | Msg::DeviceSlow { .. }
+                    | Msg::SlowState
                     | Msg::FormatState
                     | Msg::ScrubAges { .. }
                     | Msg::PgUsage { .. }
@@ -6831,6 +6859,43 @@ impl Meta {
             }
             Ok(Msg::StuckState) => Msg::StuckStateOk {
                 stuck: self.stuck_now(Instant::now()),
+            },
+            // Reads past the timeout (D543): failed only when slow
+            // alone for the grace; while most devices are slow, none is.
+            Ok(Msg::DeviceSlow { device }) => {
+                let now = Instant::now();
+                let mut map = self.map.borrow_mut();
+                let first = !self.slow.borrow().knows(device);
+                self.slow.borrow_mut().report(device, now);
+                if first {
+                    eprintln!("hyperstor-meta: device {device} reports slow reads");
+                }
+                let v = self.slow.borrow_mut().decide(&map, now);
+                let mut changed = false;
+                for d in v.fail {
+                    if map.fail_device(d) {
+                        eprintln!(
+                            "hyperstor-meta: device {d} failed: its reads were slow for {} s while most devices' weren't; placing its PGs elsewhere",
+                            slow::SLOW_GRACE.as_secs()
+                        );
+                        changed = true;
+                    }
+                }
+                if first && v.held.contains(&device) {
+                    eprintln!(
+                        "hyperstor-meta: devices {:?} report slow reads together: the storage under them is slow; failing none while that lasts",
+                        v.held
+                    );
+                }
+                if changed {
+                    map.recompute();
+                }
+                Msg::Noted {
+                    map_epoch: map.epoch,
+                }
+            }
+            Ok(Msg::SlowState) => Msg::SlowStateOk {
+                slow: self.slow_now(Instant::now()),
             },
             Ok(Msg::DriveState) => Msg::DriveStateOk {
                 drives: self.drives_not_answering(),

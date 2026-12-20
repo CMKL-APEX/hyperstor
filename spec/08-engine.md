@@ -72,7 +72,9 @@ The storage daemon's threads and devices, and the local engine: objects, writes,
   round's flush (I281). A commit that takes longer than the I/O
   timeout (30 s, `hyperstord --io-timeout-secs`) fails its device
   (D166); a read past the read timeout (2 s, `--read-timeout-ms`) is
-  served from a member, and three in a row fail the device (D190).
+  served from a member, and three in a row make its node report the
+  device slow; the map service fails it if it stays slow alone, and none
+  while most devices are slow (D190, D543).
   Extents freed while reads are in flight are held until those reads
   end, and nothing is deferred in place meanwhile.
 - **Hard disks** (D29). As built, only deferral: `hyperstord --hdd`
@@ -135,7 +137,10 @@ over. When both copies fail, the backup in the last block is read, unless
 a copy is of a newer version; and blank copies over a shard's superblocks
 (blocks 2 and 3) are a damaged device, never a blank one, so neither
 `hyperstord` nor `hyperstor-install format-device` formats over it
-(D271; as built, I312).
+(D271; as built, I312). A format writes a marker over both copies first,
+flushed, then the shards, then the superblock over the marker: a device
+whose copy holds the marker was cut short while formatting, reads as not
+formatted, and is formatted again, the backup unread (D541, I616).
 
 **Block numbers** in runs, extents and log records are absolute 64-bit
 device blocks. In dense block maps (D43), whose slots hold 32 bits, they
