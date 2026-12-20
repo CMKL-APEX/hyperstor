@@ -1050,8 +1050,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-auth"
-version = "0.2.5"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?rev=e252bd748a1cad19b0034233b48fee23e23c801c#e252bd748a1cad19b0034233b48fee23e23c801c"
+version = "0.3.0"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.3.0#b15e83f6b50bdf47dda25c9ca93c22c951342cc4"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -1070,8 +1070,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-authd"
-version = "0.2.5"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?rev=e252bd748a1cad19b0034233b48fee23e23c801c#e252bd748a1cad19b0034233b48fee23e23c801c"
+version = "0.3.0"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.3.0#b15e83f6b50bdf47dda25c9ca93c22c951342cc4"
 dependencies = [
  "libc",
  "libloading",
@@ -1086,8 +1086,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-ops"
-version = "0.2.5"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?rev=e252bd748a1cad19b0034233b48fee23e23c801c#e252bd748a1cad19b0034233b48fee23e23c801c"
+version = "0.3.0"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.3.0#b15e83f6b50bdf47dda25c9ca93c22c951342cc4"
 dependencies = [
  "glidex-raftstore",
  "redb",
@@ -1098,8 +1098,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-raftstore"
-version = "0.2.5"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?rev=e252bd748a1cad19b0034233b48fee23e23c801c#e252bd748a1cad19b0034233b48fee23e23c801c"
+version = "0.3.0"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.3.0#b15e83f6b50bdf47dda25c9ca93c22c951342cc4"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1121,8 +1121,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-tls"
-version = "0.2.5"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?rev=e252bd748a1cad19b0034233b48fee23e23c801c#e252bd748a1cad19b0034233b48fee23e23c801c"
+version = "0.3.0"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.3.0#b15e83f6b50bdf47dda25c9ca93c22c951342cc4"
 dependencies = [
  "arc-swap",
  "http",
@@ -1147,8 +1147,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-topology"
-version = "0.2.5"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?rev=e252bd748a1cad19b0034233b48fee23e23c801c#e252bd748a1cad19b0034233b48fee23e23c801c"
+version = "0.3.0"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.3.0#b15e83f6b50bdf47dda25c9ca93c22c951342cc4"
 dependencies = [
  "nix 0.32.0",
  "serde",
@@ -1156,8 +1156,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-trust"
-version = "0.2.5"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?rev=e252bd748a1cad19b0034233b48fee23e23c801c#e252bd748a1cad19b0034233b48fee23e23c801c"
+version = "0.3.0"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.3.0#b15e83f6b50bdf47dda25c9ca93c22c951342cc4"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
