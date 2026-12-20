@@ -191,7 +191,7 @@ impl ShardState {
 
     /// One pass over the PGs of `pool` this device is primary of.
     async fn dedup_pool(&self, pool: u32, cold: Duration) {
-        if !self.shard.borrow().has_references() {
+        if !self.shard.get().await.has_references() {
             return;
         }
         let map = self.map();
@@ -211,7 +211,8 @@ impl ShardState {
     async fn dedup_pg(&self, pool: u32, pg: u32, cold: Duration) {
         let keys: Vec<ObjKey> = self
             .shard
-            .borrow()
+            .get()
+            .await
             .list_pg(pool, pg)
             .into_iter()
             .filter(|k| k.ns == Namespace::Vol)
@@ -225,7 +226,7 @@ impl ShardState {
         }
         let now = Instant::now();
         for k in &keys {
-            let Some(rev) = self.shard.borrow().stat(k).map(|s| s.revision) else {
+            let Some(rev) = self.shard.get().await.stat(k).map(|s| s.revision) else {
                 continue;
             };
             if heads.get(k.name.as_slice()) == Some(&k.version) {
@@ -440,7 +441,8 @@ impl ShardState {
         }
         let pg_count = self.map().pools.get(&to.pool).map(|p| p.pg_count);
         let sweep = self.dedup.sweeps.borrow().get(&to.pool).map_or(0, |s| s.0);
-        let sh = self.shard.borrow();
+        // After the check's awaits: a commit may be in flight (I613).
+        let sh = self.shard.get().await;
         let mut cands = self.dedup.candidates.borrow_mut();
         let now = Instant::now();
         let answers = ids
