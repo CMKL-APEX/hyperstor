@@ -7925,8 +7925,8 @@ fn devices_slow_together_are_not_failed() {
     let meta = c.meta_addr;
     with_client(meta, 5, |cl| async move { wait_all_up(&cl).await });
     // Nodes 2 and 3 again, with a short read timeout: two of four devices.
-    for n in [2, 3] {
-        c.kill(n);
+    for n in [2u32, 3] {
+        c.kill(n as usize);
         with_client(meta, 6, move |cl| async move {
             wait_map(&cl, "node down", |m| !m.nodes[&n].up).await;
         });

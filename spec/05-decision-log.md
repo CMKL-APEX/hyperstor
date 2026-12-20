@@ -2378,3 +2378,12 @@ What makes a clone stand alone (#667), asked with options before code.
 | 471 | Its name: `flatten` (recommended); `promote` | `flatten` | D532 |
 | 472 | While mounted: live (recommended); unmounted only | Live | D532 |
 | 473 | Where: its own pull request after the clones' (recommended); in the clones' | Its own | D532 |
+
+## Slow devices (#701, part 1) (2026-12-20)
+
+A storage-wide slowdown failed 5 of 12 devices by the slow-read rule;
+the owner was asked with options before code.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 477 | A slow device is reported to the leader, which fails it only when it is an outlier, and none while most devices are slow (recommended); the node decides from its own devices only | The leader decides | D543 |

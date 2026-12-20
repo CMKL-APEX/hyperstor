@@ -72,7 +72,9 @@ The storage daemon's threads and devices, and the local engine: objects, writes,
   round's flush (I281). A commit that takes longer than the I/O
   timeout (30 s, `hyperstord --io-timeout-secs`) fails its device
   (D166); a read past the read timeout (2 s, `--read-timeout-ms`) is
-  served from a member, and three in a row fail the device (D190).
+  served from a member, and three in a row make its node report the
+  device slow; the map service fails it if it stays slow alone, and none
+  while most devices are slow (D190, D543).
   Extents freed while reads are in flight are held until those reads
   end, and nothing is deferred in place meanwhile.
 - **Hard disks** (D29). As built, only deferral: `hyperstord --hdd`
