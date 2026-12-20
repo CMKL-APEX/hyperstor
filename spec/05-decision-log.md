@@ -2387,6 +2387,7 @@ was asked with options before code.
 | # | Point | Answer | Result |
 |---|---|---|---|
 | 476 | `hyperstor-ublk` holds requests through outages as `hyperstor-vhost` does, with `--hold-outage`; a shorter default than vhost's hour (300 s suggested), since a process waiting on a host block device sleeps uninterruptibly | As suggested, 300 s | D542 |
+
 ## Slow devices (#701, part 1) (2026-12-20)
 
 A storage-wide slowdown failed 5 of 12 devices by the slow-read rule;
