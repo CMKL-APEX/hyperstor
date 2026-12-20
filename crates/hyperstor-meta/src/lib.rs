@@ -1055,6 +1055,12 @@ pub enum FsOp {
         id: u128,
         name: Vec<u8>,
     },
+    /// Takes snapshot `name` of each of them together (D539): a
+    /// filesystem and its children, parents first.
+    SnapshotAll {
+        ids: Vec<u128>,
+        name: Vec<u8>,
+    },
     /// Its snapshots, oldest first.
     Snapshots(u128),
     /// Deletes its snapshot `name` (D519): marked, its data freed by the
@@ -1188,6 +1194,18 @@ async fn run_fs_op(
                 return Err((VolumeFault::NotFound, format!("no filesystem {id:032x}")));
             }
         },
+        FsOp::SnapshotAll { ids, name } => {
+            let mut all = Vec::new();
+            for id in ids {
+                match Fs::open(&store, id).await.map_err(fault)? {
+                    Some(fs) => all.push(fs),
+                    None => {
+                        return Err((VolumeFault::NotFound, format!("no filesystem {id:032x}")));
+                    }
+                }
+            }
+            FsDone::Snapshots(Fs::take_snapshots(&c, &all, &name).await.map_err(fault)?)
+        }
         FsOp::Snapshots(id) => match Fs::open(&store, id).await.map_err(fault)? {
             Some(fs) => FsDone::Snapshots(fs.snapshots().await.map_err(fault)?),
             None => {

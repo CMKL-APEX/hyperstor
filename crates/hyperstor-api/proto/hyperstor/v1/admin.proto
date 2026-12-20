@@ -1182,7 +1182,8 @@ message Dataset {
 }
 
 message ListDatasetsRequest {
-  // A tenant or `tenant/project` to list below; empty: all reached.
+  // A tenant or `tenant/project` to list below, or a filesystem, listed
+  // with its children (D537); empty: all reached.
   string under = 1;
   // "volume", "filesystem" or "bucket"; empty: all.
   string kind = 2;
@@ -1707,10 +1708,15 @@ message CreateFilesystemSnapshotRequest {
   string dataset = 1;
   // 1 to 255 bytes, no `/`, `@` or NUL, not `.` or `..`.
   string name = 2;
+  // Its children's too, each of every one below it (D539): taken
+  // together, at one timestamp; none is taken if any is refused.
+  bool recursive = 3;
 }
 
 message CreateFilesystemSnapshotResponse {
   FilesystemSnapshot snapshot = 1;
+  // With `recursive`: each child's full name, parents first.
+  repeated string children = 2;
 }
 
 message ListFilesystemSnapshotsRequest {

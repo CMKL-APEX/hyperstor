@@ -1708,6 +1708,17 @@ tests = [
     "hyperstor_fsmeta::data::tests::only_blocks_with_data_are_copied",
 ]
 
+[[milestone.item]]
+what = "hsfs H3, part 5: child filesystems: filesystems of their own named below a filesystem of their project, which must be there; their layout their parent's, properties inherited through it; listed under it; snapshotted with it by snapshot -r at one timestamp, crash-consistent across them; a parent with children not destroyed, destroy -r children first; hsfs mount mounts them over their directories"
+spec = ["29-hsfs.md §32.2", "29-hsfs.md §32.7", "D537", "D538", "D539", "D540", "I615"]
+status = "done"
+tests = [
+    "cluster::hsfs_children_are_snapshotted_together",
+    "datasets::filesystems_have_children",
+    "hyperstor_meta::datasets::tests::children_are_found_by_their_names",
+    "hyperstor_ctl::tests::children_mount_below_their_parent",
+]
+
 [[milestone]]
 id = "HS15"
 title = "Tenancy: quotas and fair share between tenants"

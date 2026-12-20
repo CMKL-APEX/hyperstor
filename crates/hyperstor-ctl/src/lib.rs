@@ -1979,7 +1979,7 @@ pub fn dataset_properties_text(r: &pb::GetDatasetPropertiesResponse) -> String {
 }
 
 /// `hsfs`'s usage line (29-hsfs.md §32.4, D361).
-pub const HSFS_USAGE: &str = "usage: hsfs [--api ADDR] [--tls DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] list [-t volume|filesystem|bucket] [TENANT[/PROJECT]] | get all|PROPERTY[,PROPERTY...] DATASET | set PROPERTY=VALUE... DATASET | inherit PROPERTY... DATASET | create [-o pool=P] [-o chunk=B] [-o stripe=N] TENANT/PROJECT/NAME | destroy DATASET | snapshot FILESYSTEM@NAME | snapshots FILESYSTEM | snapshot-destroy FILESYSTEM@NAME | rollback FILESYSTEM@NAME | clone FILESYSTEM@NAME TENANT/PROJECT/NAME | flatten FILESYSTEM | mount [-o OPTION[,OPTION...]] FILESYSTEM MOUNTPOINT";
+pub const HSFS_USAGE: &str = "usage: hsfs [--api ADDR] [--tls DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] list [-r] [-t volume|filesystem|bucket] [TENANT[/PROJECT[/FILESYSTEM]]] | get all|PROPERTY[,PROPERTY...] DATASET | set PROPERTY=VALUE... DATASET | inherit PROPERTY... DATASET | create [-o pool=P] [-o chunk=B] [-o stripe=N] TENANT/PROJECT/NAME | destroy [-r] DATASET | snapshot [-r] FILESYSTEM@NAME | snapshots FILESYSTEM | snapshot-destroy FILESYSTEM@NAME | rollback FILESYSTEM@NAME | clone FILESYSTEM@NAME TENANT/PROJECT/NAME | flatten FILESYSTEM | mount [-o OPTION[,OPTION...]] FILESYSTEM MOUNTPOINT";
 
 /// Options of `hsfs` that take a value, passed to `hsctl` as they
 /// are.
@@ -1998,10 +1998,29 @@ const HSFS_VALUED: &[&str] = &[
 /// `hsfs ARGS` as the `hsctl dataset` command it is (D361): the
 /// same API, its arguments in the order `zfs` users type them. `Err` is
 /// why they aren't one, for the usage line.
+/// The children of filesystem `id` to mount below it (D538), from a
+/// list of filesystems: each one's id and its path under the mount,
+/// parents first.
+pub fn child_mounts(all: &[pb::Dataset], id: &str) -> Vec<(String, String)> {
+    let Some(top) = all.iter().find(|d| d.id == id) else {
+        return Vec::new();
+    };
+    let prefix = format!("{}/", top.name);
+    let mut out: Vec<(String, String)> = all
+        .iter()
+        .filter(|d| d.kind == "filesystem" && !d.name.contains('@'))
+        .filter_map(|d| Some((d.id.clone(), d.name.strip_prefix(&prefix)?.to_string())))
+        .collect();
+    out.sort_by(|a, b| (a.1.matches('/').count(), &a.1).cmp(&(b.1.matches('/').count(), &b.1)));
+    out
+}
+
 pub fn hsfs_args(argv: &[String]) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut words = Vec::new();
     let mut kind = None;
+    // `-r`: as zfs's, with the children (D539, D540).
+    let mut recursive = false;
     // `create`'s `-o NAME=VALUE`: as `zfs create -o`; `-o json` stays
     // the output's format.
     let mut made = Vec::new();
@@ -2027,6 +2046,8 @@ pub fn hsfs_args(argv: &[String]) -> Result<Vec<String>, String> {
             out.extend([a.clone(), v.clone()]);
         } else if a == "--json" {
             out.push(a.clone());
+        } else if a == "-r" {
+            recursive = true;
         } else if a == "-t" {
             let v = it.next().ok_or("-t: missing kind")?;
             if !matches!(v.as_str(), "volume" | "filesystem" | "bucket") {
@@ -2044,6 +2065,10 @@ pub fn hsfs_args(argv: &[String]) -> Result<Vec<String>, String> {
     };
     if kind.is_some() && verb != "list" {
         return Err("-t is for list".into());
+    }
+    // A list of a filesystem has its children already.
+    if recursive && !matches!(verb, "snapshot" | "destroy" | "list") {
+        return Err("-r is for snapshot, destroy and list".into());
     }
     if !made.is_empty() && verb != "create" {
         return Err("-o NAME=VALUE is for create".into());
@@ -2147,6 +2172,9 @@ pub fn hsfs_args(argv: &[String]) -> Result<Vec<String>, String> {
     }
     if let Some(k) = kind {
         out.extend(["--kind".to_string(), k]);
+    }
+    if recursive && verb != "list" {
+        out.push("--recursive".to_string());
     }
     Ok(out)
 }
@@ -3095,6 +3123,19 @@ mod tests {
             ok("clone acme/ml/home@monday acme/dev/home-test"),
             "dataset clone --dataset acme/ml/home --name monday --target acme/dev/home-test --wait 86400"
         );
+        // With the children (D539, D540); a list of a filesystem has them.
+        assert_eq!(
+            ok("snapshot -r acme/ml/home@monday"),
+            "dataset snapshot --dataset acme/ml/home --name monday --recursive"
+        );
+        assert_eq!(
+            ok("destroy -r acme/ml/home"),
+            "dataset destroy --dataset acme/ml/home --recursive"
+        );
+        assert_eq!(
+            ok("list -r acme/ml/home"),
+            "dataset list --under acme/ml/home"
+        );
         assert_eq!(
             ok("flatten acme/dev/home-test"),
             "dataset flatten --dataset acme/dev/home-test --wait 86400"
@@ -3117,6 +3158,8 @@ mod tests {
             "clone acme/ml/home acme/dev/x",
             "flatten",
             "flatten a b",
+            "rollback -r acme/ml/home@monday",
+            "clone -r acme/ml/home@monday acme/dev/x",
             "destroy",
             "destroy a b",
             "mount acme/ml/home",
@@ -3134,6 +3177,32 @@ mod tests {
         ] {
             assert!(hsfs_args(&v(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn children_mount_below_their_parent() {
+        let fs = |id: &str, name: &str| pb::Dataset {
+            id: id.into(),
+            name: name.into(),
+            kind: "filesystem".into(),
+            ..Default::default()
+        };
+        let all = vec![
+            fs("1", "acme/ml/home"),
+            fs("3", "acme/ml/home/alice/work"),
+            fs("2", "acme/ml/home/alice"),
+            fs("4", "acme/ml/home/bob"),
+            fs("5", "acme/ml/homes"),
+            fs("6", "acme/dev/home/carol"),
+        ];
+        let got = child_mounts(&all, "1");
+        let want = [("2", "alice"), ("4", "bob"), ("3", "alice/work")];
+        assert_eq!(
+            got,
+            want.map(|(i, p)| (i.to_string(), p.to_string())).to_vec()
+        );
+        assert!(child_mounts(&all, "5").is_empty());
+        assert!(child_mounts(&all, "9").is_empty());
     }
 
     #[test]

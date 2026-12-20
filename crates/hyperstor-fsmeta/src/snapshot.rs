@@ -15,6 +15,13 @@
 //! epoch ([`Fs::settle_snapshot`]), which finishes a pending snapshot
 //! first, so one left by a server that stopped doesn't keep writers out.
 //!
+//! A filesystem and its children are snapshotted together (`-r`, D539;
+//! [`Fs::take_snapshots`]): each is noted pending in one transaction,
+//! with the group's ids; every floor is set; then one transaction ends
+//! them all, so they share a timestamp. A writer refused by one floor
+//! settles the whole group, so it waits until every floor holds: a write
+//! acknowledged after the snapshot of one is in none of them.
+//!
 //! The head epoch is kept in [`HEAD_COPIES`] rows as well: a cut reads
 //! and locks the one for its inode ([`Fs::cut_epoch`]), so it conflicts
 //! with a snapshot ending (which writes them all) and not with other
@@ -38,7 +45,7 @@ use hyperstor_kv::Scan;
 use hyperstor_kv::txn::Txn;
 
 use crate::Fs;
-use crate::errno::{self, Errno, Result};
+use crate::errno::{self, Errno, FsError, Result};
 use crate::session::now_ms;
 
 /// The head row (and its column): the head epoch and a pending snapshot.
@@ -58,6 +65,8 @@ pub const CUT_FLOOR: &[u8] = b"K";
 pub const NAME_MAX: usize = 255;
 
 const V1: u8 = 1;
+/// With a group: written only for a snapshot taken with children.
+const V2: u8 = 2;
 
 /// A filesystem's head: the epoch its files are written under, and a
 /// snapshot being taken, if one is.
@@ -67,22 +76,32 @@ pub struct Head {
     /// A snapshot's name and when it was asked for (Unix ms): it closes
     /// `epoch` and opens `epoch + 1`.
     pub pending: Option<(Vec<u8>, u64)>,
+    /// The filesystems the pending snapshot is taken with (D539), this
+    /// one among them, in order; empty for one taken alone.
+    pub group: Vec<u128>,
 }
 
 impl Head {
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Enc::new();
-        e.u8(V1).u64(self.epoch);
+        let grouped = self.pending.is_some() && !self.group.is_empty();
+        e.u8(if grouped { V2 } else { V1 }).u64(self.epoch);
         match &self.pending {
             Some((name, at)) => e.bool(true).bytes(name).u64(*at),
             None => e.bool(false),
         };
+        if grouped {
+            e.seq(&self.group, |e, id| {
+                e.u128(*id);
+            });
+        }
         e.into_vec()
     }
 
     pub fn decode(b: &[u8]) -> Result<Head> {
         let mut d = Dec::new(b);
-        if d.u8()? != V1 {
+        let v = d.u8()?;
+        if v != V1 && v != V2 {
             return Err(errno::corrupt("a filesystem head of an unknown version"));
         }
         let epoch = d.u64()?;
@@ -90,7 +109,15 @@ impl Head {
             true => Some((d.bytes()?.to_vec(), d.u64()?)),
             false => None,
         };
-        Ok(Head { epoch, pending })
+        let group = match v {
+            V2 => d.seq(16, |d| d.u128())?,
+            _ => Vec::new(),
+        };
+        Ok(Head {
+            epoch,
+            pending,
+            group,
+        })
     }
 }
 
@@ -465,30 +492,123 @@ impl<'s> Fs<'s> {
     /// new head epoch in the head and every copy. None if none is
     /// pending.
     pub async fn finish_snapshot(&self) -> Result<Option<Snapshot>> {
-        self.run(async |x| {
-            let t = &self.table;
-            let mut head = self.head_in(x).await?;
-            let Some((name, at)) = head.pending.take() else {
-                return Ok(None);
-            };
-            let s = Snapshot {
-                name,
-                epoch: head.epoch,
-                ts: x.start(),
-                created_ms: at,
-            };
-            // Held before the snapshot exists, so its metadata's versions
-            // stay (D513); a retry moves the hold to its own start.
-            self.hold(&s).await?;
-            head.epoch += 1;
-            x.put(t, &snapshot_row(&s.name), SNAPSHOT, &s.encode())?;
-            x.put(t, HEAD, HEAD, &head.encode())?;
-            for k in 0..HEAD_COPIES {
-                x.put(t, &head_copy(k), HEAD_COPY, &head.epoch.to_be_bytes())?;
-            }
-            Ok(Some(s))
-        })
-        .await
+        self.run(async |x| self.finish_in(x, None).await).await
+    }
+
+    /// Ends the pending snapshot in `x`, if one is and, given `group`, it
+    /// is that group's.
+    async fn finish_in(&self, x: &mut Txn<'_>, group: Option<&[u128]>) -> Result<Option<Snapshot>> {
+        let t = &self.table;
+        let mut head = self.head_in(x).await?;
+        if group.is_some_and(|g| g != head.group.as_slice()) {
+            return Ok(None);
+        }
+        let Some((name, at)) = head.pending.take() else {
+            return Ok(None);
+        };
+        head.group.clear();
+        let s = Snapshot {
+            name,
+            epoch: head.epoch,
+            ts: x.start(),
+            created_ms: at,
+        };
+        // Held before the snapshot exists, so its metadata's versions
+        // stay (D513); a retry moves the hold to its own start.
+        self.hold(&s).await?;
+        head.epoch += 1;
+        x.put(t, &snapshot_row(&s.name), SNAPSHOT, &s.encode())?;
+        x.put(t, HEAD, HEAD, &head.encode())?;
+        for k in 0..HEAD_COPIES {
+            x.put(t, &head_copy(k), HEAD_COPY, &head.epoch.to_be_bytes())?;
+        }
+        Ok(Some(s))
+    }
+
+    /// Takes snapshot `name` of every filesystem of `all` together (D539),
+    /// at one timestamp and crash-consistent across them: noted pending
+    /// in one transaction with the group's ids, every floor set, then
+    /// ended in one transaction. Errors as [`Self::begin_snapshot`], for
+    /// any of them; none is taken then. One alone is taken as
+    /// [`Self::take_snapshot`].
+    pub async fn take_snapshots(c: &Client, all: &[Fs<'s>], name: &[u8]) -> Result<Vec<Snapshot>> {
+        let Some(first) = all.first() else {
+            return Ok(Vec::new());
+        };
+        if all.len() == 1 {
+            return Ok(vec![first.take_snapshot(c, name).await?]);
+        }
+        let epochs = Self::begin_snapshots(all, name).await?;
+        for (fs, epoch) in all.iter().zip(epochs) {
+            fs.floor(c, epoch).await?;
+        }
+        let group: Vec<u128> = all.iter().map(|f| f.info.id).collect();
+        Self::finish_group(all, &group).await?;
+        let mut out = Vec::new();
+        for fs in all {
+            // Another server may have ended them first (a writer asked).
+            out.push(fs.snapshot(name).await?.ok_or(FsError::from(Errno::Io))?);
+        }
+        Ok(out)
+    }
+
+    /// Step 1 for a group (D539): notes snapshot `name` pending in each of
+    /// `all`, with their ids, in one transaction; the epochs each opens.
+    /// Taken again by a retry; errors as [`Self::begin_snapshot`] for any
+    /// of them, and then none is noted.
+    pub async fn begin_snapshots(all: &[Fs<'s>], name: &[u8]) -> Result<Vec<u64>> {
+        let Some(first) = all.first() else {
+            return Ok(Vec::new());
+        };
+        if !valid_name(name) {
+            return Err(Errno::Inval.into());
+        }
+        let group: Vec<u128> = all.iter().map(|f| f.info.id).collect();
+        let at = now_ms();
+        first
+            .run(async |x| {
+                let mut epochs = Vec::new();
+                for fs in all {
+                    let t = &fs.table;
+                    if fs.rolling_in(x).await?.is_some() {
+                        return Err(Errno::Busy.into());
+                    }
+                    let mut head = fs.head_in(x).await?;
+                    match &head.pending {
+                        Some((n, _)) if n == name && head.group == group => {
+                            epochs.push(head.epoch + 1);
+                            continue;
+                        }
+                        Some(_) => return Err(Errno::Again.into()),
+                        None => {}
+                    }
+                    if x.get(t, &snapshot_row(name), SNAPSHOT).await?.is_some() {
+                        return Err(Errno::Exist.into());
+                    }
+                    head.pending = Some((name.to_vec(), at));
+                    head.group = group.clone();
+                    x.put(t, HEAD, HEAD, &head.encode())?;
+                    epochs.push(head.epoch + 1);
+                }
+                Ok(epochs)
+            })
+            .await
+    }
+
+    /// Ends `group`'s pending snapshot in each of `all` that has it, in
+    /// one transaction.
+    async fn finish_group(all: &[Fs<'s>], group: &[u128]) -> Result<()> {
+        let Some(first) = all.first() else {
+            return Ok(());
+        };
+        first
+            .run(async |x| {
+                for fs in all {
+                    fs.finish_in(x, Some(group)).await?;
+                }
+                Ok(())
+            })
+            .await
     }
 
     /// Takes snapshot `name` (D508): pending, its floor held by every
@@ -517,8 +637,24 @@ impl<'s> Fs<'s> {
         if head.pending.is_none() {
             return Ok(head);
         }
-        self.floor(c, head.epoch + 1).await?;
-        self.finish_snapshot().await?;
+        if head.group.is_empty() {
+            self.floor(c, head.epoch + 1).await?;
+            self.finish_snapshot().await?;
+            return self.head().await;
+        }
+        // Taken with others (D539): ended with them, once every floor
+        // holds, so a write refused here waits for the whole group.
+        let mut all = Vec::new();
+        for &id in &head.group {
+            if let Some(fs) = Fs::open(self.store, id).await? {
+                let h = fs.head().await?;
+                if h.pending.is_some() && h.group == head.group {
+                    fs.floor(c, h.epoch + 1).await?;
+                }
+                all.push(fs);
+            }
+        }
+        Self::finish_group(&all, &head.group).await?;
         self.head().await
     }
 
@@ -638,6 +774,12 @@ mod tests {
             Head {
                 epoch: 7,
                 pending: Some((b"daily".to_vec(), 99)),
+                group: Vec::new(),
+            },
+            Head {
+                epoch: 8,
+                pending: Some((b"daily".to_vec(), 99)),
+                group: vec![1, 2, 3],
             },
         ] {
             assert_eq!(Head::decode(&h.encode()).unwrap(), h);
@@ -663,6 +805,14 @@ mod tests {
         assert_eq!(floor_under(&encode_floor(3, 7), 3).unwrap(), Some(3));
         assert!(floor_under(&[0; 9], 0).is_err());
         assert!(Head::decode(&[2]).is_err());
+        assert!(Head::decode(&[3]).is_err());
+        // Alone, a pending snapshot is written as before.
+        let alone = Head {
+            epoch: 7,
+            pending: Some((b"daily".to_vec(), 99)),
+            group: Vec::new(),
+        };
+        assert_eq!(alone.encode()[0], V1);
         for ok in [&b"a"[..], b"2026-12-16.daily", &[b'x'; NAME_MAX]] {
             assert!(valid_name(ok));
         }
