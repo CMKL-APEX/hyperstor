@@ -15,7 +15,7 @@ use hyperstor_codec::{Dec, DecodeError, Enc, crc32c};
 use std::sync::Arc;
 
 const DEV_MAGIC: u64 = 0x4853_4445_5643_3031; // "HSDEVC01"
-/// The marker [`format`] writes over both copies before it touches a shard
+/// The marker [`format()`] writes over both copies before it touches a shard
 /// (D541): a device that holds it was being formatted when it stopped, so
 /// it is formatted again, never read as one that lost its superblock.
 const FORMATTING_MAGIC: u64 = 0x4853_4445_5646_4D54; // "HSDEVFMT"
@@ -294,7 +294,7 @@ impl DeviceInfo {
     }
 }
 
-/// The marker [`format`] writes first (D541): its magic, the device it is
+/// The marker [`format()`] writes first (D541): its magic, the device it is
 /// for and a checksum, so stray bytes never read as one.
 fn encode_marker(device_id: u128) -> AlignedBuf {
     let mut e = Enc::with_capacity(BLOCK);

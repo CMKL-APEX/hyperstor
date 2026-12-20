@@ -258,7 +258,6 @@ spec = ["08-engine.md §7.1", "D541", "I616"]
 status = "done"
 tests = [
     "hyperstor_engine::device::tests::a_format_cut_short_anywhere_is_formatted_again",
-    "hyperstor_engine::device::tests::unread_superblocks_say_why",
     "hyperstor_install::tests::units_started_by_this_run_are_not_restarted",
 ]
 
