@@ -15,6 +15,10 @@ use hyperstor_codec::{Dec, DecodeError, Enc, crc32c};
 use std::sync::Arc;
 
 const DEV_MAGIC: u64 = 0x4853_4445_5643_3031; // "HSDEVC01"
+/// The marker [`format`] writes over both copies before it touches a shard
+/// (D541): a device that holds it was being formatted when it stopped, so
+/// it is formatted again, never read as one that lost its superblock.
+const FORMATTING_MAGIC: u64 = 0x4853_4445_5646_4D54; // "HSDEVFMT"
 /// Without feature flags.
 const FORMAT_V1: u32 = 1;
 /// With feature flags (D157).
@@ -204,6 +208,8 @@ enum Unread {
     Corrupt,
     /// Ours, in a format version this build doesn't read.
     Version(u32),
+    /// The marker of a format that didn't finish (D541).
+    Formatting,
 }
 
 impl DeviceInfo {
@@ -248,8 +254,10 @@ impl DeviceInfo {
 
     fn decode(buf: &[u8]) -> Result<Self, Unread> {
         let mut d = Dec::new(buf);
-        if d.u64() != Ok(DEV_MAGIC) {
-            return Err(Unread::Blank);
+        match d.u64() {
+            Ok(DEV_MAGIC) => {}
+            Ok(FORMATTING_MAGIC) => return Err(decode_marker(buf)),
+            _ => return Err(Unread::Blank),
         }
         let features = match d.u32().map_err(|_| Unread::Corrupt)? {
             FORMAT_V1 => Features::default(),
@@ -286,7 +294,40 @@ impl DeviceInfo {
     }
 }
 
+/// The marker [`format`] writes first (D541): its magic, the device it is
+/// for and a checksum, so stray bytes never read as one.
+fn encode_marker(device_id: u128) -> AlignedBuf {
+    let mut e = Enc::with_capacity(BLOCK);
+    e.u64(FORMATTING_MAGIC).u128(device_id);
+    let crc = crc32c(e.as_slice());
+    e.u32(crc);
+    AlignedBuf::from_slice(e.as_slice())
+}
+
+/// A block with the marker's magic: the marker if its checksum holds.
+fn decode_marker(buf: &[u8]) -> Unread {
+    let mut d = Dec::new(buf);
+    let ok = (|| -> Result<bool, DecodeError> {
+        d.u64()?;
+        d.u128()?;
+        let end = d.position();
+        Ok(d.u32()? == crc32c(&buf[..end]))
+    })();
+    if ok == Ok(true) {
+        Unread::Formatting
+    } else {
+        Unread::Corrupt
+    }
+}
+
 /// Formats `dev`, erasing what it held, and returns its layout.
+///
+/// The marker goes over both superblock copies first, flushed, then the
+/// shards, then the superblock over the marker (D541). A format cut short
+/// before the marker is flushed leaves the device as it was; after it, a
+/// device [`info`] reads as not formatted, to format again. Without it,
+/// blank copies over the shards' new superblocks read as a device that
+/// lost its own (D271), and it never starts (#700).
 pub fn format(dev: &Arc<dyn BlockDev>, cfg: &DeviceConfig) -> Result<DeviceInfo, EngineError> {
     let blocks = dev.len() / BLOCK as u64;
     let shards = cfg.shards.max(1) as u64;
@@ -314,6 +355,9 @@ pub fn format(dev: &Arc<dyn BlockDev>, cfg: &DeviceConfig) -> Result<DeviceInfo,
         regions,
         features: cfg.features,
     };
+    let marker = encode_marker(cfg.device_id);
+    dev.write_batch(&[(0, &marker[..]), (BLOCK as u64, &marker[..])])?;
+    dev.flush()?;
     for (i, r) in info.regions.iter().enumerate() {
         Shard::format_with(
             dev.clone(),
@@ -343,9 +387,9 @@ fn backup_at(dev: &Arc<dyn BlockDev>) -> u64 {
 }
 
 /// Reads a device's superblock. Only a device with no hyperstor superblock
-/// in either copy is [`EngineError::NotFormatted`], the one error a caller
-/// may answer by formatting: a newer format or a damaged superblock is
-/// someone's data.
+/// in either copy, or the marker of a format cut short (D541), is
+/// [`EngineError::NotFormatted`], the one error a caller may answer by
+/// formatting: a newer format or a damaged superblock is someone's data.
 pub fn info(dev: &Arc<dyn BlockDev>) -> Result<DeviceInfo, EngineError> {
     let mut a = AlignedBuf::zeroed(BLOCK);
     let mut b = AlignedBuf::zeroed(BLOCK);
@@ -361,6 +405,11 @@ pub fn info(dev: &Arc<dyn BlockDev>) -> Result<DeviceInfo, EngineError> {
     // Not past a copy of a newer format: that build wrote it, and the
     // backup may be older.
     let newer = matches!(a, Unread::Version(_)) || matches!(b, Unread::Version(_));
+    // A format cut short (D541): before the backup, which may be an older
+    // format's, over shards this one has started to overwrite.
+    if !newer && (a == Unread::Formatting || b == Unread::Formatting) {
+        return Err(EngineError::NotFormatted);
+    }
     if !newer && dev.len() >= 3 * BLOCK as u64 {
         let mut c = AlignedBuf::zeroed(BLOCK);
         dev.read(backup_at(dev), &mut c)?;
@@ -686,6 +735,76 @@ mod tests {
         assert!(open(&old).is_ok());
     }
 
+    /// D541 (#700): power lost at any point of a format leaves a device
+    /// that reads as it was, or as not formatted, to format again; never
+    /// as one that lost its superblock (D271), which no one formats.
+    #[test]
+    fn a_format_cut_short_anywhere_is_formatted_again() {
+        const LEN: u64 = 4 << 20;
+        let cfg = |id| DeviceConfig {
+            device_id: id,
+            cluster_id: 9,
+            shards: 2,
+            ..Default::default()
+        };
+        // A blank device, and one formatted before (with a backup
+        // superblock in its last block, which must not win).
+        let before = {
+            let d: Arc<dyn BlockDev> = Arc::new(crate::MemDev::new(LEN));
+            format(&d, &cfg(5)).unwrap();
+            let mut img = vec![0; LEN as usize];
+            let mut buf = AlignedBuf::zeroed(LEN as usize);
+            d.read(0, &mut buf).unwrap();
+            img.copy_from_slice(&buf);
+            img
+        };
+        let keeps: [fn(usize) -> bool; 4] = [|_| true, |_| false, |i| i % 2 == 0, |i| i % 3 == 1];
+        for start in [vec![0; LEN as usize], before] {
+            let mut cut = 0;
+            for n in 0.. {
+                let fd = Arc::new(crate::FaultDev::from_image(start.clone()));
+                fd.fail_after(n);
+                let d: Arc<dyn BlockDev> = fd.clone();
+                let done = format(&d, &cfg(7)).is_ok();
+                for keep in keeps {
+                    let img = fd.crash_image(keep);
+                    let d: Arc<dyn BlockDev> = Arc::new(crate::MemDev::from_image(img));
+                    match super::info(&d) {
+                        Ok(i) if i.device_id == 7 => {
+                            let (_, shards) = open(&d).unwrap();
+                            assert_eq!(shards.len(), 2);
+                        }
+                        Ok(i) => {
+                            // The marker never reached the media: the
+                            // device formatted before, untouched.
+                            assert_eq!(i.device_id, 5, "after {n} operations");
+                            assert!(open(&d).is_ok(), "after {n} operations");
+                        }
+                        Err(EngineError::NotFormatted) => {
+                            cut += 1;
+                            format(&d, &cfg(7)).unwrap();
+                            assert_eq!(open(&d).unwrap().0.device_id, 7);
+                        }
+                        Err(e) => panic!("after {n} operations: {e}"),
+                    }
+                }
+                if done {
+                    assert!(n > 4, "format took operations");
+                    break;
+                }
+            }
+            assert!(cut > 0, "some cut formats read as not formatted");
+        }
+        // D271 stands: blank copies over shards are still damage.
+        let d: Arc<dyn BlockDev> = Arc::new(crate::MemDev::new(LEN));
+        format(&d, &cfg(7)).unwrap();
+        let zero = AlignedBuf::zeroed(BLOCK);
+        let last = backup_at(&d);
+        d.write_batch(&[(0, &zero), (BLOCK as u64, &zero), (last, &zero)])
+            .unwrap();
+        assert!(matches!(super::info(&d), Err(EngineError::Corrupt(_))));
+    }
+
     #[test]
     fn unread_superblocks_say_why() {
         assert_eq!(DeviceInfo::decode(&[0; BLOCK]), Err(Unread::Blank));
@@ -695,5 +814,10 @@ mod tests {
         let mut buf = info(Features::default()).encode().to_vec();
         buf[20] ^= 1;
         assert_eq!(DeviceInfo::decode(&buf), Err(Unread::Corrupt));
+        let marker = encode_marker(7);
+        assert_eq!(DeviceInfo::decode(&marker), Err(Unread::Formatting));
+        let mut torn = marker.to_vec();
+        torn[10] ^= 1;
+        assert_eq!(DeviceInfo::decode(&torn), Err(Unread::Corrupt));
     }
 }

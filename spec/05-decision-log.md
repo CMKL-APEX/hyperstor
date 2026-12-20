@@ -2378,3 +2378,12 @@ What makes a clone stand alone (#667), asked with options before code.
 | 471 | Its name: `flatten` (recommended); `promote` | `flatten` | D532 |
 | 472 | While mounted: live (recommended); unmounted only | Live | D532 |
 | 473 | Where: its own pull request after the clones' (recommended); in the clones' | Its own | D532 |
+
+## A format cut short (#700) (2026-12-20)
+
+A node killed during its device's first format never started again;
+the owner was asked with options before code.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 475 | A marker written before the shards, read as not formatted, and the installer not restarting a unit it just started (recommended); the marker only; formatting again when the shards look fresh; the installer only | Marker and installer | D541 |

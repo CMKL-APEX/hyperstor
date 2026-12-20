@@ -66,6 +66,7 @@ measurement, by a recorded run.
 | Freed space discarded on the device (a deallocate on a drive, a punched hole in a file) in batches after each checkpoint, only where still free; on by default, hyperstord --no-discard turns it off per device | Done |
 | The v0.0.8 shard format: chained log records, superblock mirrors in the log ring, dense block maps relative to the shard; new devices formatted with it, older ones converted when an operator asks (hsctl device upgrade), at their node's next start | Done |
 | A backup device superblock in the last block, read when both copies fail; a device whose copies are blank over its shards' superblocks is damaged, never formatted over | Done |
+| A format cut short anywhere (power loss, a kill) leaves a device that is formatted again, never one read as damaged; the installer doesn't restart a storage node it just started | Done |
 | Device back ends: memory, files and block devices through io_uring with O_DIRECT | Done |
 | NVMe passthrough back end | Planned |
 | Performance gate against SPDK on a storage test host | In progress |
