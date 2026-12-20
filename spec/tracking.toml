@@ -452,6 +452,15 @@ tests = [
     "hyperstor_ublk::tests::parameters_follow_the_volume",
 ]
 
+[[milestone.item]]
+what = "hyperstor-ublk holds reads and writes through an outage of the cluster (--hold-outage, 300 s by default), then answers EIO"
+spec = ["11-frontends.md §11.1", "D542", "I617"]
+status = "done"
+tests = [
+    "ublk::requests_are_held_through_an_outage",
+    "hyperstor_ublk::hold::tests::outages_are_held_and_other_errors_are_not",
+]
+
 [[milestone]]
 id = "HS2"
 title = "Failure handling"

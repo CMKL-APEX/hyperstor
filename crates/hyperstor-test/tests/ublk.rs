@@ -217,3 +217,131 @@ fn a_volume_is_a_block_device_and_keeps_its_data() {
     assert!(!ok && out.contains("No space left on device"), "{out}");
     s.stop();
 }
+
+/// #701: while the cluster can't serve a request (every storage node down,
+/// the map service stopped), `hyperstor-ublk` holds reads and writes and
+/// tries them again every second; once the cluster is back they finish
+/// without an error. Past `--hold-outage` the request fails with `EIO`.
+#[test]
+fn requests_are_held_through_an_outage() {
+    if std::env::var("HS_UBLK").is_err() {
+        eprintln!("skipped: set HS_UBLK=1 (needs sudo -n and the ublk_drv module)");
+        return;
+    }
+    // A bad value is refused before anything starts.
+    let o = Command::new(bin_dir().join("hyperstor-ublk"))
+        .args(["attach", "--meta", "127.0.0.1:1", "--id", "1"])
+        .args(["--hold-outage", "86401"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+
+    let mut c = Cluster::all_in_one("ublkout", 3);
+    let volume = |c: &Cluster, name: &str| {
+        let made = c
+            .ctl(&["create-volume", "--size", "256M", "--name", name])
+            .ok();
+        made.out.split_whitespace().nth(1).unwrap().to_string()
+    };
+    let outage = |c: &mut Cluster| {
+        c.stop_meta();
+        for n in 0..3 {
+            c.kill_node(n);
+        }
+    };
+    let back = |c: &mut Cluster| {
+        c.start_meta();
+        for n in 0..3 {
+            c.start_node(n);
+        }
+    };
+    let id = volume(&c, "held");
+    let s = Served::start(&c, &id, &["--hold-outage", "120"]);
+    let data = pattern(5, 64 << 10);
+    let file = c.scratch.path("held");
+    std::fs::write(&file, &data).unwrap();
+    let iff = format!("if={}", file.display());
+    let of = format!("of={}", s.dev);
+    let write = |seek: &str| {
+        sudo(&[
+            "dd",
+            &iff,
+            &of,
+            "bs=64K",
+            seek,
+            "oflag=direct",
+            "status=none",
+        ])
+    };
+    let back_file = c.scratch.path("held-back");
+    let bf = format!("of={}", back_file.display());
+    let dif = format!("if={}", s.dev);
+    let read = |skip: &str| {
+        let r = sudo(&[
+            "dd",
+            &dif,
+            &bf,
+            "bs=64K",
+            skip,
+            "count=1",
+            "iflag=direct",
+            "status=none",
+        ]);
+        let _ = sudo(&["chmod", "a+r", back_file.to_str().unwrap()]);
+        r
+    };
+    let (ok, out) = write("seek=0");
+    assert!(ok, "{out}");
+
+    // A write held through the outage lands.
+    let down = std::time::Duration::from_secs(5);
+    outage(&mut c);
+    let ((ok, out), t) = std::thread::scope(|sc| {
+        let w = sc.spawn(|| {
+            let t = std::time::Instant::now();
+            (write("seek=64"), t.elapsed())
+        });
+        std::thread::sleep(down);
+        back(&mut c);
+        w.join().unwrap()
+    });
+    assert!(ok, "held until the cluster was back: {out}");
+    assert!(t >= down, "held {t:?}");
+    // A read waits the same way, and sees the held write.
+    outage(&mut c);
+    let ((ok, out), t) = std::thread::scope(|sc| {
+        let r = sc.spawn(|| {
+            let t = std::time::Instant::now();
+            (read("skip=64"), t.elapsed())
+        });
+        std::thread::sleep(down);
+        back(&mut c);
+        r.join().unwrap()
+    });
+    assert!(ok, "{out}");
+    assert!(t >= down, "held {t:?}");
+    assert!(
+        std::fs::read(&back_file).unwrap() == data,
+        "the held write landed"
+    );
+    s.stop();
+
+    // Held for 2 s, then an I/O error.
+    let other = volume(&c, "short");
+    let s = Served::start(&c, &other, &["--hold-outage", "2"]);
+    let of = format!("of={}", s.dev);
+    outage(&mut c);
+    let t = std::time::Instant::now();
+    let (ok, out) = sudo(&["dd", &iff, &of, "bs=64K", "oflag=direct", "status=none"]);
+    assert!(
+        !ok && out.contains("Input/output error"),
+        "past the hold: {out}"
+    );
+    assert!(
+        t.elapsed() >= std::time::Duration::from_secs(2),
+        "{:?}",
+        t.elapsed()
+    );
+    back(&mut c);
+    s.stop();
+}

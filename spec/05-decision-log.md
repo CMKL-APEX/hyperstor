@@ -2387,3 +2387,12 @@ the owner was asked with options before code.
 | # | Point | Answer | Result |
 |---|---|---|---|
 | 475 | A marker written before the shards, read as not formatted, and the installer not restarting a unit it just started (recommended); the marker only; formatting again when the shards look fresh; the installer only | Marker and installer | D541 |
+
+## ublk through outages (#701, part 3) (2026-12-20)
+
+A ~100 s map service outage gave clients' ublk devices `EIO`; the owner
+was asked with options before code.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 476 | `hyperstor-ublk` holds requests through outages as `hyperstor-vhost` does, with `--hold-outage`; a shorter default than vhost's hour (300 s suggested), since a process waiting on a host block device sleeps uninterruptibly | As suggested, 300 s | D542 |

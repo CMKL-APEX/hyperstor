@@ -1,17 +1,22 @@
-//! `hyperstor-ublk attach --meta ADDR[,ADDR...] --id ID [--take-over] [--preempt] [--depth N] [--host NAME] [--identity DIR]`
+//! `hyperstor-ublk attach --meta ADDR[,ADDR...] --id ID [--take-over] [--preempt] [--depth N] [--hold-outage SECS] [--host NAME] [--identity DIR]`
 //! `hyperstor-ublk delete --dev N`
 //!
 //! `attach` takes volume ID's `rw` lease (refused while another client
 //! holds it; `--take-over` waits out a dead holder's lease and blocklists
 //! it, `--preempt` blocklists a live one first) and serves the volume as
 //! `/dev/ublkbN` until SIGINT or SIGTERM, then detaches (04-decisions.md D95).
+//! A request the cluster can't serve now (no primary, nodes or the map
+//! service unreachable) is held and tried again every second, for up to
+//! `--hold-outage` seconds (300 by default, 0–86400), then fails with
+//! `EIO` (#701).
 //! `delete` removes device N left behind by a server that died. Both need
 //! root and the `ublk_drv` module.
 
+use hyperstor_ublk::hold::{DEFAULT_HOLD_OUTAGE, MAX_HOLD_OUTAGE};
 use hyperstor_ublk::{Options, Take, ctrl::Control, parse_id, serve};
 use std::io::Write;
 
-const USAGE: &str = "usage: hyperstor-ublk attach --meta ADDR[,ADDR...] --id ID [--take-over] [--preempt] [--depth N] [--host NAME] [--identity DIR] | delete --dev N";
+const USAGE: &str = "usage: hyperstor-ublk attach --meta ADDR[,ADDR...] --id ID [--take-over] [--preempt] [--depth N] [--hold-outage SECS] [--host NAME] [--identity DIR] | delete --dev N";
 
 fn usage() -> ! {
     eprintln!("{USAGE}");
@@ -51,6 +56,14 @@ fn main() {
                     .filter(|d| (1..=4096).contains(d))
                     .unwrap_or_else(|| usage()),
             };
+            let hold_outage = match get("--hold-outage") {
+                None => DEFAULT_HOLD_OUTAGE,
+                Some(s) => s
+                    .parse()
+                    .ok()
+                    .filter(|s| *s <= MAX_HOLD_OUTAGE)
+                    .unwrap_or_else(|| usage()),
+            };
             let stop = stop_on_signal();
             // The host's identity on the data path (D373, D375): its own
             // `host` certificate, else its storage node's or member's.
@@ -76,6 +89,7 @@ fn main() {
                     take,
                     depth,
                     host: get("--host").unwrap_or_else(hyperstor_client::Client::this_host),
+                    hold_outage: std::time::Duration::from_secs(hold_outage),
                 },
                 |s| {
                     println!(
