@@ -862,6 +862,23 @@ pub enum Msg {
     DriveStateOk {
         drives: Vec<(u32, String)>,
     },
+    /// Storage node to map service: `device`'s reads keep taking over the
+    /// read timeout (D543, #701). The leader fails it if it stays slow
+    /// alone; while most devices are slow it fails none. Sent every second
+    /// while it lasts. A leader from before it answers with an error, and
+    /// the device fails itself as before.
+    DeviceSlow {
+        device: u32,
+    },
+    /// Follower to leader: the devices reporting slow reads now (D543),
+    /// for a follower's status. A leader from before it answers with an
+    /// error.
+    SlowState,
+    /// Answer to `SlowState`: each slow device and whether its failure is
+    /// held because most devices are slow too.
+    SlowStateOk {
+        slow: Vec<(u32, bool)>,
+    },
     /// Follower to leader: the shard format each device reported (D274),
     /// for a follower's status (#497). A leader from before it answers
     /// with an error.
@@ -1292,6 +1309,9 @@ mod kind {
     pub const DEDUP_LOOKUP_OK: u16 = 128;
     pub const DEDUP_SWEEP: u16 = 129;
     pub const DEDUP_SWEEP_OK: u16 = 130;
+    pub const DEVICE_SLOW: u16 = 131;
+    pub const SLOW_STATE: u16 = 132;
+    pub const SLOW_STATE_OK: u16 = 133;
 }
 
 /// [`Msg::DedupLookupOk`]'s answers.
@@ -1443,6 +1463,7 @@ impl Msg {
             | Msg::ScrubNowOk { .. }
             | Msg::StuckStateOk { .. }
             | Msg::DriveStateOk { .. }
+            | Msg::SlowStateOk { .. }
             | Msg::FormatStateOk { .. }
             | Msg::TimestampsOk { .. }
             | Msg::SafePointOk { .. }
@@ -1505,6 +1526,7 @@ impl Msg {
             | Msg::Unauthenticated { .. }
             | Msg::BackfillDone { .. }
             | Msg::DeviceFailed { .. }
+            | Msg::DeviceSlow { .. }
             | Msg::MemberSlow { .. }
             | Msg::ScrubReport { .. }
             | Msg::ScrubAges { .. }
@@ -1522,6 +1544,7 @@ impl Msg {
             | Msg::LeaderState
             | Msg::StuckState
             | Msg::DriveState
+            | Msg::SlowState
             | Msg::FormatState => Sender::Meta,
             // The map service asks too: promotion (D359) and a PG's
             // objects (#535).
@@ -1547,6 +1570,7 @@ impl Msg {
             }
             Msg::MemberSlow { reporter, .. } => Some(Claim::Device(*reporter)),
             Msg::DeviceFailed { device }
+            | Msg::DeviceSlow { device }
             | Msg::Stuck { device, .. }
             | Msg::PgUsage { device, .. }
             | Msg::PgSpace { device, .. }
@@ -1709,6 +1733,9 @@ impl Msg {
             Msg::StuckState => STUCK_STATE,
             Msg::StuckStateOk { .. } => STUCK_STATE_OK,
             Msg::DriveState => DRIVE_STATE,
+            Msg::DeviceSlow { .. } => DEVICE_SLOW,
+            Msg::SlowState => SLOW_STATE,
+            Msg::SlowStateOk { .. } => SLOW_STATE_OK,
             Msg::DriveStateOk { .. } => DRIVE_STATE_OK,
             Msg::FormatState => FORMAT_STATE,
             Msg::FormatStateOk { .. } => FORMAT_STATE_OK,
@@ -1780,6 +1807,7 @@ impl Msg {
                 | Msg::LeaderStateOk { .. }
                 | Msg::StuckStateOk { .. }
                 | Msg::DriveStateOk { .. }
+                | Msg::SlowStateOk { .. }
                 | Msg::FormatStateOk { .. }
                 | Msg::TimestampsOk { .. }
                 | Msg::SafePointOk { .. }
@@ -2162,6 +2190,15 @@ impl Msg {
             Msg::DriveStateOk { drives } => {
                 e.seq(drives, |e, (d, note)| {
                     e.u32(*d).str(note);
+                });
+            }
+            Msg::DeviceSlow { device } => {
+                e.u32(*device);
+            }
+            Msg::SlowState => {}
+            Msg::SlowStateOk { slow } => {
+                e.seq(slow, |e, (d, held)| {
+                    e.u32(*d).u8(*held as u8);
                 });
             }
             Msg::FormatState => {}
@@ -2735,6 +2772,11 @@ impl Msg {
             DRIVE_STATE => Msg::DriveState,
             DRIVE_STATE_OK => Msg::DriveStateOk {
                 drives: d.seq(8, |d| Ok((d.u32()?, d.str()?.to_string())))?,
+            },
+            DEVICE_SLOW => Msg::DeviceSlow { device: d.u32()? },
+            SLOW_STATE => Msg::SlowState,
+            SLOW_STATE_OK => Msg::SlowStateOk {
+                slow: d.seq(5, |d| Ok((d.u32()?, d.u8()? != 0)))?,
             },
             FORMAT_STATE => Msg::FormatState,
             FORMAT_STATE_OK => Msg::FormatStateOk {
@@ -4081,6 +4123,11 @@ mod tests {
             Msg::FormatState,
             Msg::FormatStateOk {
                 formats: vec![(2, 2), (3, 4)],
+            },
+            Msg::DeviceSlow { device: 2002 },
+            Msg::SlowState,
+            Msg::SlowStateOk {
+                slow: vec![(2, false), (1001, true)],
             },
             Msg::Timestamps { count: 32 },
             Msg::TimestampsOk { first: 1 << 52 },

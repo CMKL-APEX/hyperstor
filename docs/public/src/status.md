@@ -56,6 +56,7 @@ measurement, by a recorded run.
 | A slow device no longer holds its reactor: commits wait for the device in the background (first stage) | Done |
 | Checkpoints and deferred in-place writes go on the ring with the commit round (third stage) | Done |
 | Reads wait for the device in the background, with freed extents held for them and a read timeout served by a member (second stage) | Done |
+| Slow reads make a device slow, not failed: the map service fails one slow alone after 10 s, and none while most devices are slow (the storage underneath) | Done |
 | A held reactor logs where the time went: on a CPU, waiting for one or off it, and its longest task poll by where the task was spawned | Done |
 | Recovery, backfill, repair and deep scrub read on the ring, with a share of reads of their own; a push whose object is written meanwhile is read again | Done |
 | A flatten reads its parents on the ring, holding the chunk; writes racing it win | Done |
@@ -66,6 +67,7 @@ measurement, by a recorded run.
 | Freed space discarded on the device (a deallocate on a drive, a punched hole in a file) in batches after each checkpoint, only where still free; on by default, hyperstord --no-discard turns it off per device | Done |
 | The v0.0.8 shard format: chained log records, superblock mirrors in the log ring, dense block maps relative to the shard; new devices formatted with it, older ones converted when an operator asks (hsctl device upgrade), at their node's next start | Done |
 | A backup device superblock in the last block, read when both copies fail; a device whose copies are blank over its shards' superblocks is damaged, never formatted over | Done |
+| A format cut short anywhere (power loss, a kill) leaves a device that is formatted again, never one read as damaged; the installer doesn't restart a storage node it just started | Done |
 | Device back ends: memory, files and block devices through io_uring with O_DIRECT | Done |
 | NVMe passthrough back end | Planned |
 | Performance gate against SPDK on a storage test host | In progress |
@@ -88,6 +90,7 @@ measurement, by a recorded run.
 | Nodes' host names: reported by each storage node, kept beside the map, shown by the API, hsctl nodes and the web UI's Nodes page | Done |
 | Volume metadata: headers, directories and volume leases | Done |
 | Test block devices through ublk | Done |
+| hyperstor-ublk holds reads and writes through an outage of the cluster (--hold-outage, 300 s by default), then answers EIO | Done |
 
 ## HS2: Failure handling
 

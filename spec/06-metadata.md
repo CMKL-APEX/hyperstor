@@ -41,6 +41,15 @@ that no single node sees every change (D28):
   30 s; with every member skipped, the one that answered last is tried
   (I436, #421): a member whose host is gone never holds a heartbeat past
   the liveness timeout.
+- **Raft timing** (D544, I619). Members send heartbeats every 100 ms and
+  elect within 200 to 400 ms; a member calls an election only once a
+  majority has heard no leader for 400 ms (I508). An election that elects
+  no one is followed by the next after twice the wait, and so on, up to
+  10 s; a leader heard resets it. Why: a member writes its vote to disk
+  before it answers, and openraft (0.10, glidex-commons) counts a vote
+  that comes late while its election runs; on storage taking seconds per
+  write, an election every 600 ms threw each one's votes away for about
+  100 s (#701).
 - **The map** is all of these together, with a `map_epoch` that every
   change bumps. Daemons and clients hold the map and follow it by a
   watch stream of deltas. Every request carries the `map_epoch` its

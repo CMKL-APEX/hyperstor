@@ -809,6 +809,46 @@ pub fn drives(s: &mut pb::GetStatusResponse, drives: &[(u32, String)]) {
     }
 }
 
+/// Devices reporting reads over the read timeout (D543): a warning, which
+/// says whether their failure is held because most devices are slow too
+/// (the storage underneath), or comes once one stays slow alone.
+pub fn slow(s: &mut pb::GetStatusResponse, slow: &[(u32, bool)]) {
+    let ids = |held: bool| -> Vec<String> {
+        slow.iter()
+            .filter(|(_, h)| *h == held)
+            .map(|(d, _)| d.to_string())
+            .collect()
+    };
+    let (held, alone) = (ids(true), ids(false));
+    let mut add = |text: String| {
+        s.reasons.push(pb::Reason {
+            level: pb::Health::HEALTH_WARN.into(),
+            text,
+            ..Default::default()
+        });
+        if health_of(s) < Health::Warn {
+            s.health = pb::Health::HEALTH_WARN.into();
+        }
+    };
+    if !held.is_empty() {
+        add(format!(
+            "{} device(s) slow together, reads over {} ms: the storage under them is slow; none is failed while most are: {}",
+            held.len(),
+            crate::slow::READ_TIMEOUT_MS,
+            held.join(", ")
+        ));
+    }
+    if !alone.is_empty() {
+        add(format!(
+            "{} device(s) slow, reads over {} ms: failed if still slow after {} s: {}",
+            alone.len(),
+            crate::slow::READ_TIMEOUT_MS,
+            crate::slow::SLOW_GRACE.as_secs(),
+            alone.join(", ")
+        ));
+    }
+}
+
 pub fn stuck(s: &mut pb::GetStatusResponse, stuck: &crate::Stuck) {
     let list = |which: &[&(u32, u32, u32, u64)]| {
         let mut l: Vec<String> = which
@@ -1521,6 +1561,7 @@ impl ClusterService for Api {
                 fullness(&mut s, &map, &v.space);
                 stuck(&mut s, &v.stuck);
                 drives(&mut s, &v.drives);
+                slow(&mut s, &v.slow);
                 // Devices' shard formats (D274), a follower's too (#497).
                 for d in s.nodes.iter_mut().flat_map(|n| n.devices.iter_mut()) {
                     d.format = v.formats.get(&d.id).map(|&f| f as u32);

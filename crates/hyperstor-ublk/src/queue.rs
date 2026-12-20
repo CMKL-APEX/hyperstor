@@ -4,6 +4,7 @@
 //! with the next fetch, all as `uring_cmd`s from this reactor's thread
 //! (the driver takes a queue's commands from one task only).
 
+use crate::hold::Hold;
 use crate::sys::*;
 use hyperstor_client::volume::Attached;
 use hyperstor_reactor::passthrough::uring_cmd16;
@@ -49,12 +50,20 @@ pub struct Queue {
     descs: *const IoDesc,
     map_len: usize,
     bufs: Vec<IoBuf>,
+    /// Requests the cluster can't serve now wait here (#701).
+    hold: Hold,
 }
 
 impl Queue {
     /// Opens queue `id` of device `dev`, waiting up to 5 s for its
     /// character device to appear.
-    pub async fn open(dev: u32, id: u16, depth: u16, buf_bytes: usize) -> io::Result<Self> {
+    pub async fn open(
+        dev: u32,
+        id: u16,
+        depth: u16,
+        buf_bytes: usize,
+        hold: Hold,
+    ) -> io::Result<Self> {
         let path = std::ffi::CString::new(format!("/dev/ublkc{dev}")).unwrap();
         let t = Instant::now();
         let fd = loop {
@@ -95,6 +104,7 @@ impl Queue {
             descs: p as *const IoDesc,
             map_len,
             bufs: (0..depth).map(|_| IoBuf::new(buf_bytes)).collect(),
+            hold,
         })
     }
 
@@ -144,7 +154,12 @@ impl Queue {
         // Discard and write-zeroes carry no data (D357, D358): dropped
         // blocks, which write-zeroes makes read as zeros.
         if op == IO_OP_DISCARD || op == IO_OP_WRITE_ZEROES {
-            return match vol.zero(off, len as u64, op == IO_OP_WRITE_ZEROES).await {
+            let zeroes = op == IO_OP_WRITE_ZEROES;
+            return match self
+                .hold
+                .run("zeroing", || vol.zero(off, len as u64, zeroes))
+                .await
+            {
                 Ok(()) => 0,
                 Err(e) => errno(&e),
             };
@@ -153,7 +168,7 @@ impl Queue {
             return -libc::EINVAL;
         }
         match op {
-            IO_OP_READ => match vol.read(off, len as u64).await {
+            IO_OP_READ => match self.hold.run("read", || vol.read(off, len as u64)).await {
                 Ok(data) => {
                     // SAFETY: len <= buf.len, and no command for this tag
                     // is in flight while it is served.
@@ -163,10 +178,15 @@ impl Queue {
                 Err(e) => errno(&e),
             },
             IO_OP_WRITE => {
-                // SAFETY: as above; the driver copied the data in before
-                // completing the fetch.
-                let data = unsafe { std::slice::from_raw_parts(buf.ptr, len) }.to_vec();
-                match vol.write(off, data).await {
+                // Read from the buffer at each try: it stays this request's
+                // until the result is committed.
+                let w = || {
+                    // SAFETY: as above; the driver copied the data in
+                    // before completing the fetch.
+                    let data = unsafe { std::slice::from_raw_parts(buf.ptr, len) }.to_vec();
+                    vol.write(off, data)
+                };
+                match self.hold.run("write", w).await {
                     Ok(()) => len as i32,
                     Err(e) => errno(&e),
                 }
