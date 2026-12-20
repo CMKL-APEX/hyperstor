@@ -136,6 +136,18 @@ tests = [
 ]
 
 [[milestone.item]]
+what = "Slow reads make a device slow, not failed: the map service fails one slow alone after 10 s, and none while most devices are slow (the storage underneath)"
+spec = ["09-replication.md §15", "D543", "I618"]
+status = "done"
+tests = [
+    "hyperstor_meta::slow::tests::a_device_slow_alone_is_failed_after_the_grace",
+    "hyperstor_meta::slow::tests::devices_slow_together_are_not_failed",
+    "hyperstor_meta::slow::tests::a_slow_node_holds_and_two_slow_devices_apart_fail",
+    "hyperstor_meta::slow::tests::devices_out_of_service_are_forgotten",
+    "cluster::devices_slow_together_are_not_failed",
+]
+
+[[milestone.item]]
 what = "A held reactor logs where the time went: on a CPU, waiting for one or off it, and its longest task poll by where the task was spawned"
 spec = ["I232"]
 status = "done"
