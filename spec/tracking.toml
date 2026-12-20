@@ -266,6 +266,15 @@ tests = [
 ]
 
 [[milestone.item]]
+what = "A format cut short anywhere (power loss, a kill) leaves a device that is formatted again, never one read as damaged; the installer doesn't restart a storage node it just started"
+spec = ["08-engine.md §7.1", "D541", "I616"]
+status = "done"
+tests = [
+    "hyperstor_engine::device::tests::a_format_cut_short_anywhere_is_formatted_again",
+    "hyperstor_install::tests::units_started_by_this_run_are_not_restarted",
+]
+
+[[milestone.item]]
 what = "Device back ends: memory, files and block devices through io_uring with O_DIRECT"
 spec = ["08-engine.md §6.2"]
 status = "done"
