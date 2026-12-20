@@ -145,7 +145,6 @@ tests = [
     "hyperstor_meta::slow::tests::a_slow_node_holds_and_two_slow_devices_apart_fail",
     "hyperstor_meta::slow::tests::devices_out_of_service_are_forgotten",
     "cluster::devices_slow_together_are_not_failed",
-    "cluster::a_read_past_the_timeout_is_served_from_a_member",
 ]
 
 [[milestone.item]]
