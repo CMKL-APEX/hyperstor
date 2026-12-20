@@ -88,6 +88,7 @@ measurement, by a recorded run.
 | Nodes' host names: reported by each storage node, kept beside the map, shown by the API, hsctl nodes and the web UI's Nodes page | Done |
 | Volume metadata: headers, directories and volume leases | Done |
 | Test block devices through ublk | Done |
+| hyperstor-ublk holds reads and writes through an outage of the cluster (--hold-outage, 300 s by default), then answers EIO | Done |
 
 ## HS2: Failure handling
 
