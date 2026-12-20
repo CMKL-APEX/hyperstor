@@ -3334,6 +3334,18 @@ fn promote_host(root: &Path, s: &mut Settings, has_token: bool, force: bool) {
     );
 }
 
+/// The units of `restart` that run now, as `active` says: `enable --now`
+/// starts the others with what this run wrote, and restarting one it just
+/// started would kill a storage node formatting its new device (#700).
+fn running_units(restart: &[String], active: impl Fn(&str) -> bool) -> Vec<String> {
+    restart.iter().filter(|u| active(u)).cloned().collect()
+}
+
+/// Whether systemd says `unit` is active.
+fn unit_active(unit: &str) -> bool {
+    run_quiet("systemctl", &["is-active", "--quiet", unit])
+}
+
 /// The units to restart first, and those to restart once they answer:
 /// `hyperstor-vhost` takes its volumes back through the map service and
 /// the storage nodes, and Cloud Hypervisor gives a disk up for good after
@@ -5122,6 +5134,16 @@ fn under(root: &Path, p: &str) -> PathBuf {
     root.join(p.trim_start_matches('/'))
 }
 
+/// [`run`] for a question: its output and a missing command say nothing.
+fn run_quiet(cmd: &str, args: &[&str]) -> bool {
+    Command::new(cmd)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|st| st.success())
+}
+
 fn run(cmd: &str, args: &[&str]) -> bool {
     match Command::new(cmd).args(args).status() {
         Ok(st) => st.success(),
@@ -5963,6 +5985,8 @@ fn install(
         if units_changed && !run("systemctl", &["daemon-reload"]) {
             fail("systemctl daemon-reload failed");
         }
+        // Asked before `enable --now` starts the rest (#700).
+        let restart = running_units(&restart, unit_active);
         let mut all = units(&p);
         all.push("hyperstor-renew.timer".into());
         let mut args = vec!["enable", "--now"];
@@ -9210,5 +9234,20 @@ mod tests {
         assert_eq!(restart_order(&alone), (Vec::new(), alone.clone()));
         let none = units(&["hyperstord@1.service"]);
         assert_eq!(restart_order(&none), (none.clone(), Vec::new()));
+    }
+
+    /// #700: a unit this run starts isn't restarted by it as well; one
+    /// that ran before is.
+    #[test]
+    fn units_started_by_this_run_are_not_restarted() {
+        let units = |v: &[&str]| v.iter().map(|u| u.to_string()).collect::<Vec<_>>();
+        let restart = units(&["hyperstor-meta.service", "hyperstord@1.service"]);
+        let running = |u: &str| u == "hyperstor-meta.service";
+        assert_eq!(
+            running_units(&restart, running),
+            units(&["hyperstor-meta.service"])
+        );
+        assert!(running_units(&restart, |_| false).is_empty());
+        assert_eq!(running_units(&restart, |_| true), restart);
     }
 }

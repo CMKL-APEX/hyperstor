@@ -135,7 +135,10 @@ over. When both copies fail, the backup in the last block is read, unless
 a copy is of a newer version; and blank copies over a shard's superblocks
 (blocks 2 and 3) are a damaged device, never a blank one, so neither
 `hyperstord` nor `hyperstor-install format-device` formats over it
-(D271; as built, I312).
+(D271; as built, I312). A format writes a marker over both copies first,
+flushed, then the shards, then the superblock over the marker: a device
+whose copy holds the marker was cut short while formatting, reads as not
+formatted, and is formatted again, the backup unread (D541, I616).
 
 **Block numbers** in runs, extents and log records are absolute 64-bit
 device blocks. In dense block maps (D43), whose slots hold 32 bits, they
