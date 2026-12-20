@@ -29,7 +29,11 @@ vhost-user-blk for VMs, the NVMe-oF target, the host read cache, and later front
   until the VM restarts. The first request held logs the error it met, and
   `ctl list` shows each disk's requests held, for what, since when and
   the latest error (I527, #419): a VM stuck at boot behind a hold looked,
-  in #419, like one whose disk wasn't answering.
+  in #419, like one whose disk wasn't answering. `hyperstor-ublk` holds
+  its reads, writes and zeroings the same way, for up to 300 s by default
+  (`--hold-outage`, D542): a process waiting on a host block device
+  sleeps uninterruptibly meanwhile, and a full cluster still answers
+  `ENOSPC` at once.
 - **The disk's serial number** is the first 20 characters of the glidex
   disk id without dashes, unique within the VM. Tools in the guest, and
   the guest library (D33), find the volume behind a disk by it.
