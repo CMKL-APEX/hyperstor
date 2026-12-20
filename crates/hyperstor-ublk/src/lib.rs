@@ -11,6 +11,7 @@
 //! cover them all.
 
 pub mod ctrl;
+pub mod hold;
 pub mod queue;
 pub mod sys;
 
@@ -44,6 +45,9 @@ pub struct Options {
     /// The host it names to storage nodes, for realm bindings (`--host`,
     /// D259, D261); empty: none.
     pub host: String,
+    /// How long a request the cluster can't serve is held before it
+    /// fails (`--hold-outage`, #701); zero fails it at once.
+    pub hold_outage: Duration,
 }
 
 /// A device being served.
@@ -188,7 +192,8 @@ fn queue_thread(
                 return Ok(());
             }
         };
-        let q = match queue::Queue::open(dev, 0, opts.depth, BUF_BYTES as usize).await {
+        let hold = hold::Hold::new(opts.volume, opts.hold_outage);
+        let q = match queue::Queue::open(dev, 0, opts.depth, BUF_BYTES as usize, hold).await {
             Ok(q) => Rc::new(q),
             Err(e) => {
                 let _ = vol.detach().await;
