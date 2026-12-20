@@ -2387,3 +2387,12 @@ was asked with options before code.
 | # | Point | Answer | Result |
 |---|---|---|---|
 | 476 | `hyperstor-ublk` holds requests through outages as `hyperstor-vhost` does, with `--hold-outage`; a shorter default than vhost's hour (300 s suggested), since a process waiting on a host block device sleeps uninterruptibly | As suggested, 300 s | D542 |
+
+## Map service elections (#701, part 2) (2026-12-20)
+
+A ~100 s map service outage on slow storage; the owner asked whether the
+latest openraft helps, then chose.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 478 | openraft 0.10.2 in glidex-commons (late votes counted), an election back-off in hyperstor-meta and a moderate heartbeat change; or the back-off alone on 0.9 | All three | D544 |

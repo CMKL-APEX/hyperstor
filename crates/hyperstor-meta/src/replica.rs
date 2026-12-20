@@ -1094,26 +1094,6 @@ fn prevote_body(candidate: RaftId, last_log: Option<u64>) -> Vec<u8> {
     b
 }
 
-#[cfg(test)]
-mod backoff_tests {
-    use super::*;
-    use std::time::Duration;
-
-    /// D544: no back-off before the first failed election; then doubling,
-    /// capped at 10 s, never below the base.
-    #[test]
-    fn elections_that_elect_no_one_back_off() {
-        let base = Duration::from_millis(700);
-        assert_eq!(election_wait(base, 0), base);
-        assert_eq!(election_wait(base, 1), Duration::from_millis(1400));
-        assert_eq!(election_wait(base, 3), Duration::from_millis(5600));
-        assert_eq!(election_wait(base, 4), ELECTION_BACKOFF_MAX);
-        assert_eq!(election_wait(base, u32::MAX), ELECTION_BACKOFF_MAX);
-        let big = Duration::from_secs(20);
-        assert_eq!(election_wait(big, 2), big, "never below the base");
-    }
-}
-
 fn parse_prevote(body: &[u8]) -> Option<(RaftId, Option<u64>)> {
     let candidate = u64::from_le_bytes(body.get(..8)?.try_into().ok()?);
     let last_log = match *body.get(8)? {
@@ -1675,5 +1655,25 @@ mod tests {
             // One handshake, not one per call.
             assert_eq!(accepted.load(std::sync::atomic::Ordering::Relaxed), 1);
         });
+    }
+
+    /// D544: no back-off before the first failed election; then doubling,
+    /// capped at 10 s, never below the base.
+    #[test]
+    fn elections_that_elect_no_one_back_off() {
+        let base = std::time::Duration::from_millis(700);
+        assert_eq!(election_wait(base, 0), base);
+        assert_eq!(
+            election_wait(base, 1),
+            std::time::Duration::from_millis(1400)
+        );
+        assert_eq!(
+            election_wait(base, 3),
+            std::time::Duration::from_millis(5600)
+        );
+        assert_eq!(election_wait(base, 4), ELECTION_BACKOFF_MAX);
+        assert_eq!(election_wait(base, u32::MAX), ELECTION_BACKOFF_MAX);
+        let big = std::time::Duration::from_secs(20);
+        assert_eq!(election_wait(big, 2), big, "never below the base");
     }
 }
