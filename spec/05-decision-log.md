@@ -2405,3 +2405,12 @@ the owner was asked with options before code.
 | # | Point | Answer | Result |
 |---|---|---|---|
 | 477 | A slow device is reported to the leader, which fails it only when it is an outlier, and none while most devices are slow (recommended); the node decides from its own devices only | The leader decides | D543 |
+
+## Map service elections (#701, part 2) (2026-12-20)
+
+A ~100 s map service outage on slow storage; the owner asked whether the
+latest openraft helps, then chose.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 478 | openraft 0.10.2 in glidex-commons (late votes counted), an election back-off in hyperstor-meta and a moderate heartbeat change; or the back-off alone on 0.9 | All three | D544 |

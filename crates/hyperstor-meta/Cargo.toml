@@ -46,7 +46,7 @@ glidex-ops = { workspace = true }
 # checks of a redeem and an end, and the wire types, from glidex's own
 # crate (glidex 19-tenancy.md D84), pinned to the revision that has it.
 glidex-trust = { workspace = true }
-openraft = { version = "=0.9.26", features = ["serde", "storage-v2", "generic-snapshot-data"] }
+
 redb = "5.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
