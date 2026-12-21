@@ -690,6 +690,8 @@ hsfs snapshot-destroy acme/ml/home@monday   # its space freed in the background
 hsfs rollback acme/ml/home@tuesday  # back to the newest snapshot, live
 hsfs clone acme/ml/home@tuesday acme/dev/home-test  # a new filesystem from it
 hsfs flatten acme/dev/home-test     # so it stands alone, live
+hsfs create acme/ml/home/alice      # a child filesystem, mounted with its parent
+hsfs snapshot -r acme/ml/home@monday  # it and its children, at one point in time
 ```
 
 - **Filesystems** are made with `hsfs create` (`hsctl dataset create`)
@@ -710,6 +712,22 @@ hsfs flatten acme/dev/home-test     # so it stands alone, live
   `hsfs mount` mounts one on a host, as root, for all its users:
   [mount.fuse.hsfs](../reference/mount.fuse.hsfs.md) has what it needs
   (FUSE over io_uring, Linux 6.14 and later) and its options.
+- **Child filesystems** are made below a filesystem of the same
+  project: `hsfs create acme/ml/home/alice` once `acme/ml/home` is there
+  (else `no_parent`). Each is a filesystem of its own, with its own
+  snapshots and usage. Its layout is its parent's unless `-o` says
+  otherwise, and it inherits properties through its parent.
+  `hsfs mount acme/ml/home /home/shared` mounts the children too, each
+  over its directory (`/home/shared/alice`), made if missing; each is a
+  mount of its own, so a rename or link across is refused (`EXDEV`),
+  and `umount -R /home/shared` unmounts them all. `hsfs list
+  acme/ml/home` lists a filesystem with its children. `hsfs snapshot -r
+  acme/ml/home@monday` snapshots it and every child at one point in
+  time, or none of them if one is refused. `hsfs destroy` refuses a
+  filesystem with children (`has_children`, naming them); `hsfs destroy
+  -r` destroys the children first. Rollback, clone and flatten act on
+  one filesystem alone. Not yet: VMs over virtio-fs see the filesystem
+  without its children.
 - **Filesystem snapshots** are crash-consistent: every write
   acknowledged before `hsfs snapshot` is in it, and none after. Taking
   one is constant time; its names are unique in the filesystem. Mount

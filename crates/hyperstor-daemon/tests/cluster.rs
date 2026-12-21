@@ -19641,6 +19641,146 @@ fn hsfs_clones_are_flattened_live() {
     .unwrap();
 }
 
+/// A filesystem and its child snapshotted together (D539): one
+/// timestamp and each its own epoch; writes after go under the new heads
+/// and each snapshot shows its own files as they were; refused as a
+/// whole when one has the name, leaving the other untouched; and a group
+/// left pending by a server that stopped is ended whole by the first
+/// writer refused by a floor, at one timestamp.
+#[test]
+fn hsfs_children_are_snapshotted_together() {
+    use hyperstor_fsmeta::client::Mount;
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::wire::{Answer, Op};
+    use hyperstor_fsmeta::{Creds, Errno, Fs, FsError, ROOT};
+    use hyperstor_kv::Store;
+    use std::time::{Duration, Instant};
+    const STORE: u64 = 38;
+    const PARENT: u128 = 0xc1;
+    const CHILD: u128 = 0xc2;
+    let c = Cluster::start(4, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    let mut o = Options::new("fs-kids", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+    o.store = STORE;
+    o.ttl = Duration::from_secs(30);
+    o.heartbeat = Duration::from_millis(200);
+    o.sweep = Duration::from_millis(300);
+    std::thread::spawn(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            let p = Fs::make(&s, &hsfs_info(PARENT, "home"), POOL, &Creds::root(), 0o777)
+                .await
+                .unwrap();
+            let k = Fs::make(
+                &s,
+                &hsfs_info(CHILD, "home/alice"),
+                POOL,
+                &Creds::root(),
+                0o777,
+            )
+            .await
+            .unwrap();
+            let _server = Server::start(o).unwrap();
+            let cl = Client::connect(meta, 6).await.unwrap();
+            cl.set_host("host-1");
+            let until = Instant::now() + Duration::from_secs(20);
+            while cl.map().fsmeta.is_empty() {
+                assert!(Instant::now() < until);
+                hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+                cl.refresh_map().await.unwrap();
+            }
+            let user = Creds::user(1000, 1000);
+            let file = async |m: &Mount| match m
+                .call(
+                    &user,
+                    Op::Create {
+                        parent: ROOT,
+                        name: b"f".to_vec(),
+                        perm: 0o644,
+                    },
+                )
+                .await
+            {
+                Ok(Answer::Entry(ino, _)) => ino,
+                a => panic!("{a:?}"),
+            };
+            let mp = std::rc::Rc::new(Mount::mount(cl.clone(), PARENT, false).await.unwrap());
+            let mk = std::rc::Rc::new(Mount::mount(cl.clone(), CHILD, false).await.unwrap());
+            let (pi, ki) = (file(&mp).await, file(&mk).await);
+            let fp = mp.open(&user, pi, true, true).await.unwrap();
+            let fk = mk.open(&user, ki, true, true).await.unwrap();
+            fp.write(0, b"parent one").await.unwrap();
+            fk.write(0, b"child one!").await.unwrap();
+            fp.sync().await.unwrap();
+            fk.sync().await.unwrap();
+
+            // Together: one timestamp, each its own epoch.
+            let both = [p, k];
+            let taken = Fs::take_snapshots(&cl, &both, b"both").await.unwrap();
+            let [p, k] = both;
+            assert_eq!(taken.len(), 2);
+            assert_eq!(taken[0].ts, taken[1].ts);
+            assert_eq!((taken[0].epoch, taken[1].epoch), (0, 0));
+            for fs in [&p, &k] {
+                let h = fs.head().await.unwrap();
+                assert_eq!((h.epoch, h.pending, h.group), (1, None, Vec::new()));
+            }
+            // Writes after go under the new heads.
+            fp.write(0, b"parent two").await.unwrap();
+            fk.write(0, b"child two!").await.unwrap();
+            fp.sync().await.unwrap();
+            fk.sync().await.unwrap();
+            assert_eq!((mp.epoch(), mk.epoch()), (1, 1));
+            for (id, ino, was) in [(PARENT, pi, &b"parent one"[..]), (CHILD, ki, b"child one!")] {
+                let view = Mount::mount(cl.clone(), id, true).await.unwrap();
+                let view = std::rc::Rc::new(view.into_snapshot(b"both").await.unwrap());
+                let f = view.open(&user, ino, true, false).await.unwrap();
+                assert_eq!(f.read(0, 10).await.unwrap(), was);
+            }
+
+            // Refused as a whole: the child has the name already.
+            k.take_snapshot(&cl, b"solo").await.unwrap();
+            let both = [p, k];
+            assert_eq!(
+                Fs::take_snapshots(&cl, &both, b"solo").await.err(),
+                Some(FsError::Errno(Errno::Exist))
+            );
+            let [p, k] = both;
+            assert!(p.snapshot(b"solo").await.unwrap().is_none());
+            let h = p.head().await.unwrap();
+            assert_eq!((h.epoch, h.pending), (1, None));
+
+            // Left pending by a server that stopped: a writer refused by
+            // a floor ends the whole group, at one timestamp.
+            let both = [p, k];
+            let epochs = Fs::begin_snapshots(&both, b"half").await.unwrap();
+            assert_eq!(epochs, [2, 3]);
+            let [p, k] = both;
+            assert_eq!(k.head().await.unwrap().group, [PARENT, CHILD]);
+            let h = p.settle_snapshot(&cl).await.unwrap();
+            assert_eq!((h.epoch, h.pending), (2, None));
+            let (a, b) = (
+                p.snapshot(b"half").await.unwrap().unwrap(),
+                k.snapshot(b"half").await.unwrap().unwrap(),
+            );
+            assert_eq!(a.ts, b.ts);
+            assert_eq!((a.epoch, b.epoch), (1, 2));
+            let h = k.head().await.unwrap();
+            assert_eq!((h.epoch, h.pending, h.group), (3, None, Vec::new()));
+            // And writes go on under the new heads.
+            fk.write(0, b"child 3!!!").await.unwrap();
+            fk.sync().await.unwrap();
+            assert_eq!(mk.epoch(), 3);
+            assert_eq!(fk.read(0, 10).await.unwrap(), b"child 3!!!");
+        })
+    })
+    .join()
+    .unwrap();
+}
+
 /// H2b (D363, D476): a metadata server with sealing keys seals each mount
 /// a capability for its filesystem's data, bound to the client instance
 /// and host, read-write or read-only as the mount, until the session's

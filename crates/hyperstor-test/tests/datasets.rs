@@ -520,6 +520,129 @@ fn filesystems_are_made_in_projects_and_deleted_empty() {
     c.hsfs(&["create", "acme/ml/home"]).ok();
 }
 
+/// Child filesystems (D537–D540): made below a filesystem of the same
+/// project, which must be there (`no_parent`); their layout their
+/// parent's, and properties inherited through it; listed under it;
+/// snapshotted with it by `snapshot -r`, together; a parent with
+/// children not destroyed (`has_children`, naming them), and `destroy -r`
+/// destroying the children first, the deepest first.
+#[test]
+fn filesystems_have_children() {
+    let c = Cluster::all_in_one("fs-children", 3);
+    wait_for("every device's kind", 20, || {
+        let s = c.ctl(&["status", "--json"]);
+        (s.out.matches("\"kind\":\"file\"").count() == 3).then_some(())
+    });
+    c.ctl(&["pool", "create", "--name", "fast", "--classes", "file"])
+        .ok();
+    c.ctl(&["pool", "create", "--name", "slow", "--classes", "file"])
+        .ok();
+    wait_for("pools in the map", 10, || {
+        let p = c.ctl(&["pools"]);
+        (p.has("fast") && p.has("slow")).then_some(())
+    });
+    let acme = made_id(&c.ctl(&["tenant", "create", "--name", "acme"]).ok());
+    c.ctl(&["project", "create", "--tenant", &acme, "--name", "ml"])
+        .ok();
+    c.hsfs(&["set", "pool=fast", "acme/ml"]).ok();
+    c.hsfs(&["create", "-o", "pool=slow", "acme/ml/home"]).ok();
+
+    // Below a filesystem that is there, and named in parts.
+    let r = c.hsfs(&["create", "acme/ml/nope/alice"]);
+    assert!(r.code == 1 && r.has("(no_parent)"), "{}", r.out);
+    c.hsfs(&["create", "acme/ml/home//x"]).expect(1);
+    c.hsfs(&["create", "acme/ml/home/"]).expect(1);
+
+    // Its parent's layout, not the project's pool; properties through it.
+    c.hsfs(&["set", "quota=1G", "acme/ml/home"]).ok();
+    c.hsfs(&["create", "acme/ml/home/alice"]).ok();
+    c.hsfs(&["create", "acme/ml/home/alice/work"]).ok();
+    c.hsfs(&["create", "acme/ml/homes"]).ok();
+    let list = json(&c.hsfs(&["list", "-r", "acme/ml/home", "--json"]).ok().out);
+    let names: Vec<(&str, &str)> = list["datasets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                d["name"].as_str().unwrap(),
+                d["pool_name"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("acme/ml/home", "slow"),
+            ("acme/ml/home/alice", "slow"),
+            ("acme/ml/home/alice/work", "slow")
+        ],
+        "{list}"
+    );
+    let got = json(
+        &c.hsfs(&["get", "quota", "acme/ml/home/alice/work", "--json"])
+            .ok()
+            .out,
+    );
+    let quota = &got["properties"][0];
+    assert_eq!(
+        (&quota["value"], &quota["source"]),
+        (&"1G".into(), &"acme/ml/home".into()),
+        "{got}"
+    );
+
+    // Snapshotted together.
+    let r = c.hsfs(&["snapshot", "-r", "acme/ml/home@monday"]).ok();
+    assert!(
+        r.has("acme/ml/home/alice@monday taken with it")
+            && r.has("acme/ml/home/alice/work@monday taken with it")
+            && !r.has("homes"),
+        "{}",
+        r.out
+    );
+    for fs in [
+        "acme/ml/home",
+        "acme/ml/home/alice",
+        "acme/ml/home/alice/work",
+    ] {
+        assert!(c.hsfs(&["snapshots", fs]).ok().has("monday"), "{fs}");
+    }
+    assert!(!c.hsfs(&["snapshots", "acme/ml/homes"]).ok().has("monday"));
+    // A name one of them has: none is taken.
+    c.hsfs(&["snapshot", "acme/ml/home/alice@tuesday"]).ok();
+    c.hsfs(&["snapshot", "-r", "acme/ml/home@tuesday"])
+        .expect(1);
+    assert!(!c.hsfs(&["snapshots", "acme/ml/home"]).ok().has("tuesday"));
+    c.hsfs(&["rollback", "-r", "acme/ml/home@monday"]).expect(2);
+
+    // Destroyed children first.
+    let r = c.hsfs(&["destroy", "acme/ml/home"]);
+    assert!(
+        r.code == 1
+            && r.has("(has_children)")
+            && r.has("acme/ml/home/alice, acme/ml/home/alice/work"),
+        "{}",
+        r.out
+    );
+    c.hsfs(&["create", "acme/ml/scratch"]).ok();
+    c.hsfs(&["create", "acme/ml/scratch/a"]).ok();
+    c.hsfs(&["create", "acme/ml/scratch/a/b"]).ok();
+    let r = c.hsfs(&["destroy", "-r", "acme/ml/scratch"]).ok();
+    let at = |s: &str| r.out.find(s).unwrap_or_else(|| panic!("{s}: {}", r.out));
+    assert!(
+        at("acme/ml/scratch/a/b deleted") < at("acme/ml/scratch/a deleted")
+            && at("acme/ml/scratch/a deleted") < at("acme/ml/scratch deleted"),
+        "{}",
+        r.out
+    );
+    let left = c.hsfs(&["list", "acme/ml"]).ok();
+    assert!(
+        !left.has("scratch") && left.has("acme/ml/home/alice/work"),
+        "{}",
+        left.out
+    );
+}
+
 /// The metadata server, started from its installed `fsmeta.env`.
 struct Server(Child);
 

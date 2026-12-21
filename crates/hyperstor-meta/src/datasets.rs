@@ -719,6 +719,71 @@ pub fn free_name(entries: &[Entry], tenant: u32, project: u32, name: &str, suffi
         .unwrap_or(base)
 }
 
+/// The name of the filesystem one named `name` is a child of (D537):
+/// `name` up to its last `/`, if it has one.
+pub fn parent_name(name: &str) -> Option<&str> {
+    name.rsplit_once('/').map(|(p, _)| p)
+}
+
+/// Filesystem `e`'s parent (D537): the filesystem of its tenant and
+/// project named [`parent_name`], if there is one.
+pub fn parent<'a>(entries: &'a [Entry], e: &Entry) -> Option<&'a Entry> {
+    let p = parent_name(&e.name)?;
+    entries.iter().find(|x| {
+        x.id.kind() == Kind::Filesystem
+            && x.tenant == e.tenant
+            && x.project == e.project
+            && x.name == p
+    })
+}
+
+/// Filesystem `e`'s ancestors, its parent first (D537).
+pub fn ancestors<'a>(entries: &'a [Entry], e: &Entry) -> Vec<&'a Entry> {
+    let mut out: Vec<&Entry> = Vec::new();
+    let mut at = e;
+    while let Some(p) = parent(entries, at) {
+        if out.iter().any(|x| x.id == p.id) {
+            break;
+        }
+        out.push(p);
+        at = p;
+    }
+    out
+}
+
+/// Filesystem `e`'s descendants (D537): the filesystems of its tenant and
+/// project named below it, parents before their children.
+pub fn descendants<'a>(entries: &'a [Entry], e: &Entry) -> Vec<&'a Entry> {
+    if e.id.kind() != Kind::Filesystem || e.project == 0 {
+        return Vec::new();
+    }
+    let prefix = format!("{}/", e.name);
+    let mut out: Vec<&Entry> = entries
+        .iter()
+        .filter(|x| {
+            x.id.kind() == Kind::Filesystem
+                && x.tenant == e.tenant
+                && x.project == e.project
+                && x.name.starts_with(&prefix)
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        (a.name.matches('/').count(), &a.name).cmp(&(b.name.matches('/').count(), &b.name))
+    });
+    out
+}
+
+/// The levels dataset `e`'s values come from: its own, then a
+/// filesystem's ancestors' (D538), its project's and its tenant's.
+pub fn dataset_chain(entries: &[Entry], e: &Entry) -> Vec<Level> {
+    let mut out = vec![e.id.level()];
+    if e.id.kind() == Kind::Filesystem {
+        out.extend(ancestors(entries, e).iter().map(|a| a.id.level()));
+    }
+    out.extend(chain(None, e.tenant, e.project));
+    out
+}
+
 /// What a dataset path names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Path {
@@ -928,6 +993,49 @@ mod tests {
         let props = load(&db).unwrap();
         assert!(!props.set.contains_key(&Level::Project(ml)));
         assert!(props.set.contains_key(&Level::Tenant(acme)));
+    }
+
+    #[test]
+    fn children_are_found_by_their_names() {
+        let fs = |id: u128, project: u32, name: &str| Entry {
+            id: Id::Filesystem(id),
+            tenant: 1,
+            project,
+            name: name.into(),
+            pool: 1,
+        };
+        let all = vec![
+            fs(1, 5, "home"),
+            fs(2, 5, "home/alice"),
+            fs(3, 5, "home/alice/work"),
+            fs(4, 5, "home/bob"),
+            fs(5, 5, "homes"),
+            fs(6, 6, "home/carol"),
+            vol(7, 1, 5, "home/disk"),
+            fs(8, 5, "loose/one"),
+        ];
+        assert_eq!(parent_name("home/alice/work"), Some("home/alice"));
+        assert_eq!(parent_name("home"), None);
+        let names = |v: Vec<&Entry>| v.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        // Parents first; not another project's, a volume, or a name that
+        // only starts alike.
+        assert_eq!(
+            names(descendants(&all, &all[0])),
+            ["home/alice", "home/bob", "home/alice/work"]
+        );
+        assert_eq!(names(ancestors(&all, &all[2])), ["home/alice", "home"]);
+        assert!(ancestors(&all, &all[7]).is_empty());
+        assert!(descendants(&all, &all[6]).is_empty());
+        assert_eq!(
+            dataset_chain(&all, &all[2]),
+            [
+                Level::Filesystem(3),
+                Level::Filesystem(2),
+                Level::Filesystem(1),
+                Level::Project(5),
+                Level::Tenant(1)
+            ]
+        );
     }
 
     #[test]
