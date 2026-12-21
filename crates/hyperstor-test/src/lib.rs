@@ -69,7 +69,9 @@ pub fn bin_dir() -> PathBuf {
         // one newer than the binary means a rebuild is due.
         if let Ok(deps) = std::fs::read_to_string(dir.join(format!("{b}.d"))) {
             let sources = deps.split_once(": ").map_or("", |(_, s)| s);
-            for src in sources.split_whitespace() {
+            // Git's refs (hyperstor-mgmt's build stamps its commit) aren't
+            // sources: another worktree's fetch or push rewrites them.
+            for src in sources.split_whitespace().filter(|s| !s.contains("/.git/")) {
                 let newer = std::fs::metadata(src)
                     .and_then(|m| m.modified())
                     .is_ok_and(|t| t > built);

@@ -451,6 +451,7 @@ fn main() {
                     r.commits.clone(),
                 );
                 meta.keep_scrubs(r.db.clone());
+                meta.keep_sweeps(r.db.clone());
                 meta.keep_timestamps(r.db.clone());
                 meta.keep_map_addresses(r.db.clone(), addr, listen_more.clone());
                 hyperstor_reactor::spawn(meta.clone().follow(from_raft));
@@ -485,6 +486,13 @@ fn main() {
             .and_then(|v| v.parse().ok())
             .map_or(Duration::from_secs(60), Duration::from_millis);
         hyperstor_reactor::spawn(meta.clone().scrub_writer(scrub_every));
+        // Dedup's sweeps, daily (HS_DEDUP_SWEEP_MS for tests).
+        if let Some(every) = std::env::var("HS_DEDUP_SWEEP_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            meta.set_sweep_every(Duration::from_millis(every));
+        }
         // A recovered PG is scrubbed once clean a minute (D230).
         hyperstor_reactor::spawn(meta.clone().recovery_scrubs(Duration::from_secs(60)));
         // The volumes' catalog for the space counts (D335), every 30 s

@@ -50,7 +50,11 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// epoch plus one, is at or below the lineage's write floor (D526). 23:
 /// that floor is the one of the read's first layer's branch, the reader's
 /// own (a clone's, D529), not that of the branch its chunk is named by.
-pub const VERSION: u16 = 23;
+/// 24: dedup's sweeps ([`Msg::DedupSweep`]; 34-dedup.md §37.10.6, D494).
+pub const VERSION: u16 = 24;
+/// The first version whose map service runs dedup's sweeps and answers
+/// [`Msg::DedupSweep`] (34-dedup.md §37.10.6).
+pub const SWEEP_VERSION: u16 = 24;
 /// The first version whose primaries check a file chunk's read against
 /// the floor of its first layer's branch (D529): what the map service
 /// wants of every storage node that is up before a filesystem is cloned.
@@ -660,6 +664,23 @@ pub enum Msg {
     /// elsewhere was) or [`DEDUP_PRESENT`] (its content object exists).
     DedupLookupOk {
         answers: Vec<u8>,
+    },
+    /// A PG's primary to the map service's leader (34-dedup.md §37.10.6,
+    /// D494): the dedup sweeps of `pool`, with the PGs it scanned whole
+    /// and marked for, as (PG, its PG epoch, the pool's PG count, sweep),
+    /// each under one PG epoch from start to end. Empty `pgs` only asks.
+    /// Answered by [`Msg::DedupSweepOk`]; sent only to a member of
+    /// [`SWEEP_VERSION`].
+    DedupSweep {
+        pool: u32,
+        pgs: Vec<(u32, u64, u32, u64)>,
+    },
+    /// The pool's running sweep and the last one complete: `running` is
+    /// `complete` while none runs. Content objects marked neither
+    /// `complete` nor the one before are freed (D504).
+    DedupSweepOk {
+        running: u64,
+        complete: u64,
     },
     /// Primary to a member or backfill target: list what you hold of the
     /// PG, as digests of each object's content (09-replication.md §8.5).
@@ -1286,6 +1307,8 @@ mod kind {
     pub const READ_REFS_OK: u16 = 126;
     pub const DEDUP_LOOKUP: u16 = 127;
     pub const DEDUP_LOOKUP_OK: u16 = 128;
+    pub const DEDUP_SWEEP: u16 = 129;
+    pub const DEDUP_SWEEP_OK: u16 = 130;
     pub const DEVICE_SLOW: u16 = 131;
     pub const SLOW_STATE: u16 = 132;
     pub const SLOW_STATE_OK: u16 = 133;
@@ -1528,6 +1551,8 @@ impl Msg {
             Msg::Digests { .. } | Msg::Holds { .. } => Sender::NodeOrMeta,
             Msg::DedupLookup { .. } => Sender::Node,
             Msg::DedupLookupOk { .. } => Sender::Any,
+            Msg::DedupSweep { .. } => Sender::Node,
+            Msg::DedupSweepOk { .. } => Sender::Any,
         }
     }
 
@@ -1647,6 +1672,8 @@ impl Msg {
             Msg::Digests { .. } => DIGESTS,
             Msg::DedupLookup { .. } => DEDUP_LOOKUP,
             Msg::DedupLookupOk { .. } => DEDUP_LOOKUP_OK,
+            Msg::DedupSweep { .. } => DEDUP_SWEEP,
+            Msg::DedupSweepOk { .. } => DEDUP_SWEEP_OK,
             Msg::DigestsOk => DIGESTS_OK,
             Msg::Heartbeat { .. } => HEARTBEAT,
             Msg::HeartbeatOk { .. } => HEARTBEAT_OK,
@@ -1791,6 +1818,7 @@ impl Msg {
                 | Msg::ReadAtOk { .. }
                 | Msg::ReadRefsOk { .. }
                 | Msg::DedupLookupOk { .. }
+                | Msg::DedupSweepOk { .. }
                 | Msg::WatchOk { .. }
                 | Msg::Error { .. }
         )
@@ -2192,6 +2220,14 @@ impl Msg {
             }
             Msg::SafePointOk { ts, collect } => {
                 e.u64(*ts).u64(*collect);
+            }
+            Msg::DedupSweep { pool, pgs } => {
+                e.u32(*pool).seq(pgs, |e, (g, ep, n, s)| {
+                    e.u32(*g).u64(*ep).u32(*n).u64(*s);
+                });
+            }
+            Msg::DedupSweepOk { running, complete } => {
+                e.u64(*running).u64(*complete);
             }
             Msg::KvHold { name, ts } => {
                 e.str(name).u64(*ts);
@@ -2755,6 +2791,14 @@ impl Msg {
             SAFE_POINT_OK => Msg::SafePointOk {
                 ts: d.u64()?,
                 collect: d.u64()?,
+            },
+            DEDUP_SWEEP => Msg::DedupSweep {
+                pool: d.u32()?,
+                pgs: d.seq(24, |d| Ok((d.u32()?, d.u64()?, d.u32()?, d.u64()?)))?,
+            },
+            DEDUP_SWEEP_OK => Msg::DedupSweepOk {
+                running: d.u64()?,
+                complete: d.u64()?,
             },
             KV_HOLD => Msg::KvHold {
                 name: d.str()?.to_string(),
@@ -4094,6 +4138,14 @@ mod tests {
             Msg::SafePointOk {
                 ts: 1 << 52,
                 collect: 1 << 51,
+            },
+            Msg::DedupSweep {
+                pool: 3,
+                pgs: vec![(1, 9, 128, 4), (2, 1 << 40, 64, 5)],
+            },
+            Msg::DedupSweepOk {
+                running: 5,
+                complete: 4,
             },
             Msg::KvHold {
                 name: "fs/7/3".into(),

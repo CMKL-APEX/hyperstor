@@ -31,6 +31,7 @@ pub mod settings;
 pub mod slow;
 pub mod space;
 pub mod store;
+pub mod sweeps;
 pub mod tenancy;
 pub mod tokens;
 pub mod transfer;
@@ -1617,6 +1618,14 @@ pub struct Meta {
     /// when swept and the lowest mark of its ranges. Memory only: a new
     /// leader pauses removal until every PG is reported again.
     safe_reports: RefCell<(u64, safe_point::Reports)>,
+    /// Dedup's sweeps (34-dedup.md §37.10.6): the replicated store that
+    /// keeps each pool's numbers, else (without Raft) memory alone.
+    sweep_store: RefCell<Option<std::sync::Arc<store::Db>>>,
+    /// In a lead term: each pool's sweeps and since when its last ended
+    /// (or the lead began), and the PGs' reports for the running ones.
+    sweep_state: RefCell<SweepState>,
+    /// How often a pool is swept: [`sweeps::EVERY`] but in tests.
+    sweep_every: Cell<Duration>,
     /// The map service's extra addresses (D457): this member's, recorded
     /// when it takes the lead, and the store the leader's are read from
     /// for redirects. `None` without Raft or without extra addresses.
@@ -1689,6 +1698,14 @@ struct MapAddrs {
     db: std::sync::Arc<store::Db>,
     /// Asks the writer thread to record this member's row.
     record: std::sync::mpsc::Sender<()>,
+}
+
+/// The leader's dedup sweeps in one lead term ([`Meta::dedup_sweep`]).
+#[derive(Default)]
+struct SweepState {
+    term: u64,
+    pools: BTreeMap<u32, (sweeps::Sweep, Instant)>,
+    reports: sweeps::Reports,
 }
 
 /// Where the leader keeps scrub records ([`Meta::keep_scrubs`]).
@@ -1993,6 +2010,9 @@ impl Meta {
             safe_last: Cell::new(None),
             safe_behind: Cell::new(safe_point::BEHIND),
             safe_reports: RefCell::default(),
+            sweep_store: RefCell::new(None),
+            sweep_state: RefCell::default(),
+            sweep_every: Cell::new(sweeps::EVERY),
             map_addrs: RefCell::new(None),
             scrub_asked: RefCell::new(HashMap::new()),
         })
@@ -2205,6 +2225,144 @@ impl Meta {
     pub fn set_safe_behind(&self, behind: Duration) {
         self.safe_behind.set(behind);
         self.safe_last.set(None);
+    }
+
+    /// Keeps dedup's sweep numbers in `db`, the replicated store: read
+    /// when this member takes the lead, written as sweeps start and end.
+    pub fn keep_sweeps(&self, db: std::sync::Arc<store::Db>) {
+        *self.sweep_store.borrow_mut() = Some(db);
+    }
+
+    /// How often each pool with dedup on is swept ([`sweeps::EVERY`]).
+    pub fn set_sweep_every(&self, every: Duration) {
+        self.sweep_every.set(every);
+    }
+
+    /// A PG primary's ask about `pool`'s dedup sweeps (34-dedup.md
+    /// §37.10.6), with the PGs it scanned and marked for: notes those of
+    /// the running sweep, ends it once every PG of the pool reported it
+    /// under the map's PG epoch and count, starts the next when its time
+    /// comes, and answers the pool's numbers. Only the leader; a pool
+    /// without dedup isn't swept (its numbers stay).
+    pub async fn dedup_sweep(
+        self: Rc<Self>,
+        pool: u32,
+        pgs: Vec<(u32, u64, u32, u64)>,
+    ) -> hyperstor_proto::Msg {
+        use hyperstor_proto::{Code, Msg};
+        let map_epoch = self.published.borrow().epoch;
+        if !self.leads() {
+            return Msg::Error {
+                code: Code::NotLeader,
+                map_epoch,
+                detail: self.leader_hint(),
+            };
+        }
+        let term = self.lead_gen.get();
+        let (cur, since) = {
+            let mut st = self.sweep_state.borrow_mut();
+            if st.term != term {
+                let kept = match &*self.sweep_store.borrow() {
+                    Some(db) => sweeps::load(db).unwrap_or_default(),
+                    // Without Raft: what this member had.
+                    None => st.pools.iter().map(|(p, (s, _))| (*p, *s)).collect(),
+                };
+                let now = Instant::now();
+                *st = SweepState {
+                    term,
+                    pools: kept.into_iter().map(|(p, s)| (p, (s, now))).collect(),
+                    reports: sweeps::Reports::new(),
+                };
+            }
+            let now = Instant::now();
+            let (cur, since) = *st
+                .pools
+                .entry(pool)
+                .or_insert((sweeps::Sweep::default(), now));
+            let ours: Vec<_> = pgs
+                .into_iter()
+                .filter(|(_, _, _, s)| *s == cur.running && cur.runs())
+                .collect();
+            sweeps::note(&mut st.reports, pool, &ours);
+            (cur, since)
+        };
+        let on = self
+            .published
+            .borrow()
+            .pools
+            .get(&pool)
+            .is_some_and(|p| p.dedup.is_some());
+        let all_in = {
+            let st = self.sweep_state.borrow();
+            sweeps::all_reported(&st.reports, &self.published.borrow(), pool, cur.running)
+        };
+        let next = on
+            .then(|| sweeps::step(cur, all_in, since.elapsed(), self.sweep_every.get()))
+            .flatten();
+        let Some(next) = next else {
+            return Msg::DedupSweepOk {
+                running: cur.running,
+                complete: cur.complete,
+            };
+        };
+        if let Err(detail) = self.write_sweep(pool, next).await {
+            return Msg::Error {
+                code: if self.leads() {
+                    Code::Unavailable
+                } else {
+                    Code::NotLeader
+                },
+                map_epoch,
+                detail,
+            };
+        }
+        let mut st = self.sweep_state.borrow_mut();
+        if st.term != term {
+            return Msg::Error {
+                code: Code::NotLeader,
+                map_epoch,
+                detail: "the lead changed".into(),
+            };
+        }
+        let e = st.pools.entry(pool).or_insert((next, Instant::now()));
+        // Two asks may step at once, to the same numbers.
+        let s = sweeps::Sweep {
+            running: e.0.running.max(next.running),
+            complete: e.0.complete.max(next.complete),
+        };
+        if s.complete > e.0.complete {
+            e.1 = Instant::now();
+            eprintln!(
+                "hyperstor-meta: pool {pool}: dedup sweep {} complete",
+                s.complete
+            );
+        }
+        e.0 = s;
+        Msg::DedupSweepOk {
+            running: s.running,
+            complete: s.complete,
+        }
+    }
+
+    /// Writes a pool's sweep numbers to the replicated store, if kept
+    /// there: by a thread, as a write waits for the group.
+    async fn write_sweep(&self, pool: u32, s: sweeps::Sweep) -> Result<(), String> {
+        let db = self.sweep_store.borrow().clone();
+        let Some(db) = db else {
+            return Ok(());
+        };
+        let (tx, rx) = hyperstor_reactor::chan::oneshot();
+        std::thread::Builder::new()
+            .name("dedup-sweep".into())
+            .spawn(move || {
+                let _ = tx.send(sweeps::write(&db, pool, &s));
+            })
+            .map_err(|e| e.to_string())?;
+        // Not forever: without a majority a write never ends.
+        match hyperstor_reactor::time::timeout(COMMIT_TIMEOUT, rx.recv()).await {
+            Ok(Some(r)) => r,
+            _ => Err("not committed (does a majority of members answer?)".into()),
+        }
     }
 
     /// A client's [`hyperstor_proto::Msg::KvHold`]: sets the hold, or
@@ -7253,6 +7411,16 @@ pub async fn serve(listener: hyperstor_reactor::net::TcpListener, meta: Rc<Meta>
                     let (meta, tx) = (meta.clone(), tx.clone());
                     spawn(async move {
                         let reply = meta.clone().safe_point(below, pgs).await;
+                        let reply = meta.redirect_for(local, reply);
+                        let _ = tx.send(encode_frame(h.req, &reply, &[]).into());
+                    });
+                    continue;
+                }
+                // Answered later too: the store may be written first.
+                if let Ok(Msg::DedupSweep { pool, pgs }) = msg {
+                    let (meta, tx) = (meta.clone(), tx.clone());
+                    spawn(async move {
+                        let reply = meta.clone().dedup_sweep(pool, pgs).await;
                         let reply = meta.redirect_for(local, reply);
                         let _ = tx.send(encode_frame(h.req, &reply, &[]).into());
                     });
