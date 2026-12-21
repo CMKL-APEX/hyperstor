@@ -139,7 +139,12 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   a hash of where its unit is; answered `DedupLookupOk { answers }`
   (kind 128), per id `new` (0), `seen` (1, a unit elsewhere was) or
   `present` (2) (I609). The map's format 31 carries pools' dedup
-  setting, only while a pool has it on.
+  setting, only while a pool has it on. `DedupSweep { pool, pgs }`
+  (kind 129, version 24), a PG's primary to the map service's leader:
+  the PGs it scanned and marked for a sweep, as (PG, PG epoch, PG
+  count, sweep); answered `DedupSweepOk { running, complete }` (kind
+  130) with the pool's running sweep and the last complete (D494,
+  D536, I614).
 - **Security** per D25.
 
 ### 13.2 Transports (D30)

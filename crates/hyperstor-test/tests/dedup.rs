@@ -113,3 +113,130 @@ fn dedup_estimate_counts_copies_across_volumes_once_per_clone_lineage() {
     let r = c.ctl(&["status", "--sample", "4"]);
     assert_eq!(r.code, 2, "{}", r.out);
 }
+
+/// Each device's id and reported format, from `status --json`.
+fn formats(c: &Cluster) -> Vec<(u64, Option<u64>)> {
+    let s = c.ctl(&["status", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&s.out).unwrap();
+    v["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|n| n["devices"].as_array().unwrap().clone())
+        .map(|d| (d["id"].as_u64().unwrap_or(0), d["format"].as_u64()))
+        .collect()
+}
+
+/// `hsctl pool set --dedup on|off [--cold-after S]` (34-dedup.md
+/// §37.10.7): refused while a device of the pool lacks the on-device
+/// index, naming it; once every device converted, on, shown by `status`
+/// and `pools --json`, and audited. With a cold-after of 0, two volumes
+/// holding the same data are deduplicated: the devices move to format 7
+/// and both read back as written. Off is shown and audited too.
+#[test]
+fn dedup_is_turned_on_and_off_with_hsctl() {
+    let mut c = Cluster::all_in_one("dedupset", 3);
+    c.ctl(&["status", "--wait", "60"]).ok();
+    // Usage: a cold-after goes with --dedup on, and on|off only.
+    c.ctl(&["pool", "set", "--pool", "1", "--cold-after", "60"])
+        .expect(2);
+    c.ctl(&["pool", "set", "--pool", "1", "--dedup", "yes"])
+        .expect(2);
+    let refused = c
+        .ctl(&["pool", "set", "--pool", "1", "--dedup", "on"])
+        .expect(1);
+    assert!(
+        refused.has("dedup needs the on-device index (format 6)"),
+        "{}",
+        refused.out
+    );
+
+    // To the on-device index: each node converts at its next start.
+    c.ctl(&["device", "upgrade", "--all", "--index", "tree"])
+        .ok();
+    wait_for("the conversion published", 20, || {
+        c.ctl(&["nodes"]).ok().has(">6").then_some(())
+    });
+    for n in 0..3 {
+        c.kill_node(n);
+        c.start_node(n);
+    }
+    wait_for("every device at format 6", 120, || {
+        let f = formats(&c);
+        f.iter().all(|d| d.1 == Some(6)).then_some(())
+    });
+    c.ctl(&["status", "--wait", "120"]).ok();
+
+    let on = c
+        .ctl(&[
+            "pool",
+            "set",
+            "--pool",
+            "1",
+            "--dedup",
+            "on",
+            "--cold-after",
+            "0",
+        ])
+        .ok();
+    assert!(on.has("dedup on, cold after 0 s"), "{}", on.out);
+    let s = c.ctl(&["status"]);
+    assert!(s.has("pool 1: dedup on, cold after 0 s"), "{}", s.out);
+    assert!(
+        c.ctl(&["pools", "--json"])
+            .ok()
+            .has("\"dedup_cold_after\":0"),
+    );
+    wait_for("dedup on in the audit log", 20, || {
+        let a = c.ctl(&["audit", "list", "--op", "SetPool"]).ok();
+        a.has("dedup=on cold-after=0").then_some(())
+    });
+
+    // Two volumes with the same 8 MiB: a pass converts their cold units,
+    // which moves the devices holding them to format 7.
+    let make = |name: &str| {
+        let r = c
+            .ctl(&["create-volume", "--size", "16M", "--name", name])
+            .ok();
+        r.out.split_whitespace().nth(1).unwrap().to_string()
+    };
+    let (a, b) = (make("a"), make("b"));
+    let data = noise(7, 8 << 20);
+    let src = c.scratch.path("data.raw");
+    std::fs::write(&src, &data).unwrap();
+    for id in [&a, &b] {
+        c.ctl(&["write-volume", "--id", id, "--file", src.to_str().unwrap()])
+            .ok();
+    }
+    wait_for("a device at format 7", 300, || {
+        formats(&c).iter().any(|d| d.1 == Some(7)).then_some(())
+    });
+    for id in [&a, &b] {
+        let out = c.scratch.path(&format!("back-{id}.raw"));
+        c.ctl(&[
+            "read-volume",
+            "--id",
+            id,
+            "--size",
+            "8M",
+            "--out",
+            out.to_str().unwrap(),
+        ])
+        .ok();
+        assert!(
+            std::fs::read(&out).unwrap() == data,
+            "volume {id} reads back"
+        );
+    }
+
+    let off = c
+        .ctl(&["pool", "set", "--pool", "1", "--dedup", "off"])
+        .ok();
+    assert!(off.has("dedup off"), "{}", off.out);
+    let s = c.ctl(&["status"]);
+    assert!(!s.has("dedup on"), "{}", s.out);
+    wait_for("dedup off in the audit log", 20, || {
+        let a = c.ctl(&["audit", "list", "--op", "SetPool"]).ok();
+        a.has("dedup=off").then_some(())
+    });
+}

@@ -396,6 +396,37 @@ their devices delete those copies.
 - Through hyperstor-mgmt, it needs step-up, since fewer copies weaken
   what a write survives.
 
+## Deduplication
+
+A replicated pool can keep one copy of volume data that several volumes,
+snapshots or clones hold alike: units of a chunk left unchanged for a
+while (`--cold-after`, 24 hours by default) are matched by content
+within a tenant, and the copies become references to one content object
+(see [the dedup design](https://github.com/CMKL-APEX/hyperstor/blob/main/spec/34-dedup.md)).
+It is off by default, and in development: there is no accounting of the
+space saved yet. Estimate first with `hsctl dedup-estimate`
+([Managing a cluster](managing.md)).
+
+```sh
+hsctl device upgrade --all --index tree    # every device of the pool at format 6 first
+hsctl pool set --pool 1 --dedup on --cold-after 3600
+hsctl status                               # "pool 1: dedup on, cold after 3600 s"
+hsctl pool set --pool 1 --dedup off
+```
+
+- **It needs the on-device index** on every device of the pool (format 6,
+  [above](#converting-devices-to-the-on-device-index)); otherwise it is
+  refused, naming the devices.
+- **Devices move to format 7** as the pool's nodes first deduplicate on
+  them, and builds before it can't open them. Turn it on only once every
+  node and client runs a build that has it.
+- **Off stops the passes and the sweeps.** Data already deduplicated
+  stays so and reads as before; content no volume refers to any more is
+  freed once dedup is on again.
+- **Sweeps** find content that nothing refers to and free it, two
+  sweeps after its last reference goes. The map service starts one a
+  day for each pool with dedup on.
+
 ## Deleting a pool
 
 A pool is deleted once it holds nothing: no volume, no snapshot, and

@@ -872,14 +872,20 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "Dedup DD2: the sweep frees unreferenced content"
-spec = ["34-dedup.md §37.10.6", "D494"]
-status = "planned"
+what = "Dedup DD2: the sweep frees unreferenced content, per pool, two sweeps after the last reference goes; candidates trimmed"
+spec = ["34-dedup.md §37.10.6", "D494", "D504", "D536", "I614"]
+status = "done"
+tests = [
+    "cluster::sweeps_free_unreferenced_content_and_never_referenced_content",
+    "hyperstor_meta::sweeps::tests::a_sweep_starts_after_its_interval_and_completes_when_all_report",
+    "hyperstor_meta::sweeps::tests::a_sweep_completes_only_with_every_pg_at_its_epoch_and_count",
+]
 
 [[milestone.item]]
 what = "Dedup DD3: logical usage with savings apart, hsctl, metrics, undo"
-spec = ["34-dedup.md §37.10.5", "D497"]
-status = "planned"
+spec = ["34-dedup.md §37.10.5", "D497", "I615"]
+status = "partial"
+tests = ["dedup::dedup_is_turned_on_and_off_with_hsctl"]
 
 [[milestone.item]]
 what = "Expand signalled to the guest (the config-change event)"
@@ -1742,6 +1748,17 @@ tests = [
     "cluster::hsfs_clones_are_flattened_live",
     "hyperstor_fsmeta::flatten::tests::records_round_trip",
     "hyperstor_fsmeta::data::tests::only_blocks_with_data_are_copied",
+]
+
+[[milestone.item]]
+what = "hsfs H3, part 5: child filesystems: filesystems of their own named below a filesystem of their project, which must be there; their layout their parent's, properties inherited through it; listed under it; snapshotted with it by snapshot -r at one timestamp, crash-consistent across them; a parent with children not destroyed, destroy -r children first; hsfs mount mounts them over their directories"
+spec = ["29-hsfs.md §32.2", "29-hsfs.md §32.7", "D537", "D538", "D539", "D540", "I620"]
+status = "done"
+tests = [
+    "cluster::hsfs_children_are_snapshotted_together",
+    "datasets::filesystems_have_children",
+    "hyperstor_meta::datasets::tests::children_are_found_by_their_names",
+    "hyperstor_ctl::tests::children_mount_below_their_parent",
 ]
 
 [[milestone]]

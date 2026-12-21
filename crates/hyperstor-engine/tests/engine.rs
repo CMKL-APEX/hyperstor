@@ -2853,7 +2853,10 @@ fn a_unit_converted_to_a_reference_reads_through_it_and_frees_its_blocks() {
             .unwrap();
         assert!(buf.iter().all(|&b| b == 0), "left for the caller");
         assert_eq!(refs, vec![(4, reference(40, 4, 8))]);
+        // What dedup's sweep marks: the content, once (34-dedup.md §37.10.6).
+        assert_eq!(sh.referenced(&k), Some(vec![(5, [40; 32])]));
     }
+    assert_eq!(sh.referenced(&key("none")), None);
 }
 
 /// A write over part of a reference splits it; the rest keeps its place

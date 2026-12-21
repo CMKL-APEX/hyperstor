@@ -49,6 +49,8 @@ enum MetaCmd {
     Stuck(std::sync::mpsc::Sender<hyperstor_meta::Stuck>),
     /// How far the safe point trails the clock (§35.6).
     SafeBehind(std::time::Duration),
+    /// How often a pool with dedup on is swept (34-dedup.md §37.10.6).
+    SweepEvery(std::time::Duration),
     /// Holds a timestamp by name (D513): the safe point then.
     KvHold(String, u64, std::sync::mpsc::Sender<Result<u64, String>>),
     /// Releases a hold.
@@ -583,6 +585,7 @@ impl Cluster {
                             let _ = tx.send(meta.stuck_now(std::time::Instant::now()));
                         }
                         MetaCmd::SafeBehind(d) => meta.set_safe_behind(d),
+                        MetaCmd::SweepEvery(d) => meta.set_sweep_every(d),
                         MetaCmd::KvHold(name, ts, tx) => {
                             let meta = meta.clone();
                             spawn(async move {
@@ -19719,6 +19722,146 @@ fn hsfs_clones_are_flattened_live() {
     .unwrap();
 }
 
+/// A filesystem and its child snapshotted together (D539): one
+/// timestamp and each its own epoch; writes after go under the new heads
+/// and each snapshot shows its own files as they were; refused as a
+/// whole when one has the name, leaving the other untouched; and a group
+/// left pending by a server that stopped is ended whole by the first
+/// writer refused by a floor, at one timestamp.
+#[test]
+fn hsfs_children_are_snapshotted_together() {
+    use hyperstor_fsmeta::client::Mount;
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::wire::{Answer, Op};
+    use hyperstor_fsmeta::{Creds, Errno, Fs, FsError, ROOT};
+    use hyperstor_kv::Store;
+    use std::time::{Duration, Instant};
+    const STORE: u64 = 38;
+    const PARENT: u128 = 0xc1;
+    const CHILD: u128 = 0xc2;
+    let c = Cluster::start(4, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    let mut o = Options::new("fs-kids", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+    o.store = STORE;
+    o.ttl = Duration::from_secs(30);
+    o.heartbeat = Duration::from_millis(200);
+    o.sweep = Duration::from_millis(300);
+    std::thread::spawn(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            let p = Fs::make(&s, &hsfs_info(PARENT, "home"), POOL, &Creds::root(), 0o777)
+                .await
+                .unwrap();
+            let k = Fs::make(
+                &s,
+                &hsfs_info(CHILD, "home/alice"),
+                POOL,
+                &Creds::root(),
+                0o777,
+            )
+            .await
+            .unwrap();
+            let _server = Server::start(o).unwrap();
+            let cl = Client::connect(meta, 6).await.unwrap();
+            cl.set_host("host-1");
+            let until = Instant::now() + Duration::from_secs(20);
+            while cl.map().fsmeta.is_empty() {
+                assert!(Instant::now() < until);
+                hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+                cl.refresh_map().await.unwrap();
+            }
+            let user = Creds::user(1000, 1000);
+            let file = async |m: &Mount| match m
+                .call(
+                    &user,
+                    Op::Create {
+                        parent: ROOT,
+                        name: b"f".to_vec(),
+                        perm: 0o644,
+                    },
+                )
+                .await
+            {
+                Ok(Answer::Entry(ino, _)) => ino,
+                a => panic!("{a:?}"),
+            };
+            let mp = std::rc::Rc::new(Mount::mount(cl.clone(), PARENT, false).await.unwrap());
+            let mk = std::rc::Rc::new(Mount::mount(cl.clone(), CHILD, false).await.unwrap());
+            let (pi, ki) = (file(&mp).await, file(&mk).await);
+            let fp = mp.open(&user, pi, true, true).await.unwrap();
+            let fk = mk.open(&user, ki, true, true).await.unwrap();
+            fp.write(0, b"parent one").await.unwrap();
+            fk.write(0, b"child one!").await.unwrap();
+            fp.sync().await.unwrap();
+            fk.sync().await.unwrap();
+
+            // Together: one timestamp, each its own epoch.
+            let both = [p, k];
+            let taken = Fs::take_snapshots(&cl, &both, b"both").await.unwrap();
+            let [p, k] = both;
+            assert_eq!(taken.len(), 2);
+            assert_eq!(taken[0].ts, taken[1].ts);
+            assert_eq!((taken[0].epoch, taken[1].epoch), (0, 0));
+            for fs in [&p, &k] {
+                let h = fs.head().await.unwrap();
+                assert_eq!((h.epoch, h.pending, h.group), (1, None, Vec::new()));
+            }
+            // Writes after go under the new heads.
+            fp.write(0, b"parent two").await.unwrap();
+            fk.write(0, b"child two!").await.unwrap();
+            fp.sync().await.unwrap();
+            fk.sync().await.unwrap();
+            assert_eq!((mp.epoch(), mk.epoch()), (1, 1));
+            for (id, ino, was) in [(PARENT, pi, &b"parent one"[..]), (CHILD, ki, b"child one!")] {
+                let view = Mount::mount(cl.clone(), id, true).await.unwrap();
+                let view = std::rc::Rc::new(view.into_snapshot(b"both").await.unwrap());
+                let f = view.open(&user, ino, true, false).await.unwrap();
+                assert_eq!(f.read(0, 10).await.unwrap(), was);
+            }
+
+            // Refused as a whole: the child has the name already.
+            k.take_snapshot(&cl, b"solo").await.unwrap();
+            let both = [p, k];
+            assert_eq!(
+                Fs::take_snapshots(&cl, &both, b"solo").await.err(),
+                Some(FsError::Errno(Errno::Exist))
+            );
+            let [p, k] = both;
+            assert!(p.snapshot(b"solo").await.unwrap().is_none());
+            let h = p.head().await.unwrap();
+            assert_eq!((h.epoch, h.pending), (1, None));
+
+            // Left pending by a server that stopped: a writer refused by
+            // a floor ends the whole group, at one timestamp.
+            let both = [p, k];
+            let epochs = Fs::begin_snapshots(&both, b"half").await.unwrap();
+            assert_eq!(epochs, [2, 3]);
+            let [p, k] = both;
+            assert_eq!(k.head().await.unwrap().group, [PARENT, CHILD]);
+            let h = p.settle_snapshot(&cl).await.unwrap();
+            assert_eq!((h.epoch, h.pending), (2, None));
+            let (a, b) = (
+                p.snapshot(b"half").await.unwrap().unwrap(),
+                k.snapshot(b"half").await.unwrap().unwrap(),
+            );
+            assert_eq!(a.ts, b.ts);
+            assert_eq!((a.epoch, b.epoch), (1, 2));
+            let h = k.head().await.unwrap();
+            assert_eq!((h.epoch, h.pending, h.group), (3, None, Vec::new()));
+            // And writes go on under the new heads.
+            fk.write(0, b"child 3!!!").await.unwrap();
+            fk.sync().await.unwrap();
+            assert_eq!(mk.epoch(), 3);
+            assert_eq!(fk.read(0, 10).await.unwrap(), b"child 3!!!");
+        })
+    })
+    .join()
+    .unwrap();
+}
+
 /// H2b (D363, D476): a metadata server with sealing keys seals each mount
 /// a capability for its filesystem's data, bound to the client instance
 /// and host, read-write or read-only as the mount, until the session's
@@ -20923,4 +21066,292 @@ fn passes_make_two_volumes_cold_copies_one_content_object() {
         let unit = sh.read(&key, 0, 16 * B as u64).unwrap();
         assert!(unit[..] == data[0][16 * B..32 * B], "content on device {d}");
     }
+}
+
+/// Dedup DD2 (34-dedup.md §37.10.6, §37.10.9; D494, D504): sweeps free
+/// content objects no reference names, two sweeps after the last goes,
+/// and never one a reference names. Part one: a unit two volumes share
+/// becomes one content object, both are overwritten, and the object goes.
+/// Part two, per seed: volumes of units from a small palette, overwritten,
+/// snapshotted, snapshots and volumes deleted, nodes restarted (primaries
+/// change) and the pool split, while passes convert and sweeps run every
+/// second; every volume and snapshot reads as its model after each step;
+/// at the end, every content object a reference names is on every copy of
+/// its PG, and none other is left.
+#[test]
+fn sweeps_free_unreferenced_content_and_never_referenced_content() {
+    let seeds: u64 = std::env::var("HS_SWEEP_SEEDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2);
+    for seed in 1..=seeds {
+        sweep_round(seed);
+    }
+}
+
+fn sweep_round(seed: u64) {
+    use hyperstor_proto::Msg;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::time::{Duration, Instant};
+    const B: usize = 4096;
+    const UNIT: usize = 16 * B;
+    const UNITS: usize = 16;
+    const PALETTE: u64 = 6;
+    TREE_FORMAT.with(|f| f.set(true));
+    let mut c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    let t = Instant::now();
+    while let Err(e) = c.dedup(POOL, Some(0)) {
+        assert!(t.elapsed().as_secs() < 30, "dedup on: {e}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(
+        c.meta_tx
+            .send(MetaCmd::SweepEvery(Duration::from_secs(1)))
+            .is_ok()
+    );
+    let unit = |p: u64| pattern(7000 + p, UNIT);
+    let size = (UNITS * UNIT) as u64;
+    // The sweeps complete, as the leader has them.
+    let complete = |cl: std::rc::Rc<Client>| async move {
+        cl.dedup_sweep(POOL, Vec::new()).await.map_or(0, |s| s.1)
+    };
+    // Waits until `n` more sweeps complete.
+    let sweeps = move |n: u64| {
+        with_client(meta, 90, move |cl| async move {
+            let from = complete(cl.clone()).await;
+            let t = Instant::now();
+            while complete(cl.clone()).await < from + n {
+                assert!(
+                    t.elapsed().as_secs() < 120,
+                    "seed {seed}: sweeps stalled at {from}"
+                );
+                hyperstor_reactor::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+    };
+
+    // Part one: a shared unit, then nothing refers to it.
+    let gone = with_client(meta, 91, move |cl| async move {
+        let mut vols = Vec::new();
+        for name in ["one", "two"] {
+            let v = cl.create_volume(POOL, size, None, name).await.unwrap();
+            let a = cl.attach(v.id).await.unwrap();
+            a.write(0, unit(100)).await.unwrap();
+            let h = a.volume();
+            a.detach().await.unwrap();
+            vols.push((h.id, h.lineage, h.head_epoch));
+        }
+        let t = Instant::now();
+        let content = loop {
+            let mut refs = Vec::new();
+            for &(_, lineage, epoch) in &vols {
+                if let (Msg::ReadRefsOk { refs: r, .. }, _) = read_version_direct(
+                    &cl,
+                    lineage,
+                    epoch,
+                    UNIT as u64,
+                    Some(hyperstor_proto::VERSION),
+                )
+                .await
+                    && r.len() == 1
+                {
+                    refs.push(r[0].clone());
+                }
+            }
+            if refs.len() == 2 && refs[0].content == refs[1].content {
+                break refs[0].clone();
+            }
+            assert!(t.elapsed().as_secs() < 60, "seed {seed}: not converted");
+            hyperstor_reactor::time::sleep(Duration::from_millis(250)).await;
+        };
+        for &(id, _, _) in &vols {
+            let a = cl.attach(id).await.unwrap();
+            a.write(0, unit(101)).await.unwrap();
+            a.detach().await.unwrap();
+            cl.delete_volume(id).await.unwrap();
+        }
+        hyperstor_engine::cas_name(content.domain, &content.content)
+    });
+    sweeps(3);
+    with_client(meta, 92, move |cl| async move {
+        let t = Instant::now();
+        while cl
+            .lookup(POOL, hyperstor_proto::NS_CAS, &gone, b"", None, 0)
+            .await
+            .unwrap()
+            .is_some()
+        {
+            assert!(t.elapsed().as_secs() < 30, "seed {seed}: content not freed");
+            hyperstor_reactor::time::sleep(Duration::from_millis(250)).await;
+        }
+    });
+
+    // Part two: random steps against a model of each volume's units and
+    // its snapshots' (by epoch).
+    type Units = Vec<u64>;
+    let mut rng = SmallRng::seed_from_u64(seed);
+    let mut heads: BTreeMap<u128, Units> = BTreeMap::new();
+    let mut snaps: BTreeMap<u128, BTreeMap<u64, Units>> = BTreeMap::new();
+    let mut log: Vec<String> = Vec::new();
+    for i in 0..3 {
+        let units: Units = (0..UNITS).map(|_| rng.random_range(0..PALETTE)).collect();
+        let u = units.clone();
+        let id = with_client(meta, 93, move |cl| async move {
+            let v = cl
+                .create_volume(POOL, size, None, &format!("v{i}"))
+                .await
+                .unwrap();
+            let a = cl.attach(v.id).await.unwrap();
+            let data: Vec<u8> = u.iter().flat_map(|p| unit(*p)).collect();
+            a.write(0, data).await.unwrap();
+            a.detach().await.unwrap();
+            v.id
+        });
+        heads.insert(id, units);
+        snaps.insert(id, BTreeMap::new());
+    }
+    let check = |heads: BTreeMap<u128, Units>,
+                 snaps: BTreeMap<u128, BTreeMap<u64, Units>>,
+                 log: Vec<String>| {
+        with_client(meta, 94, move |cl| async move {
+            for (id, units) in &heads {
+                let v = cl.volume(*id).await.unwrap().unwrap();
+                let got = cl
+                    .read_at(POOL, v.lineage, &v.layers(), 0, size)
+                    .await
+                    .unwrap_or_else(|e| panic!("seed {seed}: volume {id:x}: {e} after {log:?}"));
+                for (u, p) in units.iter().enumerate() {
+                    assert!(
+                        got[u * UNIT..(u + 1) * UNIT] == unit(*p)[..],
+                        "seed {seed}: volume {id:x} unit {u} isn't {p} after {log:?}"
+                    );
+                }
+                for (e, units) in &snaps[id] {
+                    let s = v.snapshot(*e).unwrap().clone();
+                    let got = cl
+                        .read_at(POOL, v.lineage, &v.snapshot_layers(&s), 0, size)
+                        .await
+                        .unwrap_or_else(|e| panic!("seed {seed}: snapshot: {e} after {log:?}"));
+                    for (u, p) in units.iter().enumerate() {
+                        assert!(
+                            got[u * UNIT..(u + 1) * UNIT] == unit(*p)[..],
+                            "seed {seed}: volume {id:x} snapshot {e} unit {u} isn't {p} after {log:?}"
+                        );
+                    }
+                }
+            }
+        })
+    };
+    let mut split = false;
+    for _ in 0..12 {
+        let ids: Vec<u128> = heads.keys().copied().collect();
+        let id = ids[rng.random_range(0..ids.len())];
+        match rng.random_range(0..10) {
+            0..=3 => {
+                let (u, p) = (rng.random_range(0..UNITS), rng.random_range(0..PALETTE + 2));
+                log.push(format!("{id:x}: unit {u} = {p}"));
+                with_client(meta, 95, move |cl| async move {
+                    let a = cl.attach(id).await.unwrap();
+                    a.write((u * UNIT) as u64, unit(p)).await.unwrap();
+                    a.detach().await.unwrap();
+                });
+                heads.get_mut(&id).unwrap()[u] = p;
+            }
+            4 if snaps[&id].len() < 2 => {
+                let e = with_client(meta, 96, move |cl| async move {
+                    cl.snapshot(id, "s").await.unwrap().epoch
+                });
+                log.push(format!("{id:x}: snapshot {e}"));
+                let units = heads[&id].clone();
+                snaps.get_mut(&id).unwrap().insert(e, units);
+            }
+            5 if !snaps[&id].is_empty() => {
+                let e = *snaps[&id].keys().next().unwrap();
+                log.push(format!("{id:x}: delete snapshot {e}"));
+                with_client(meta, 97, move |cl| async move {
+                    cl.delete_snapshot(id, e).await.unwrap();
+                });
+                snaps.get_mut(&id).unwrap().remove(&e);
+            }
+            6 if heads.len() > 1 => {
+                log.push(format!("{id:x}: delete"));
+                let es: Vec<u64> = snaps[&id].keys().copied().collect();
+                with_client(meta, 98, move |cl| async move {
+                    for e in es {
+                        cl.delete_snapshot(id, e).await.unwrap();
+                    }
+                    cl.delete_volume(id).await.unwrap();
+                });
+                heads.remove(&id);
+                snaps.remove(&id);
+            }
+            7 => {
+                let n = rng.random_range(0..4);
+                log.push(format!("restart node {n}"));
+                c.kill(n);
+                std::thread::sleep(Duration::from_millis(500));
+                c.restart(n);
+            }
+            8 if !split => {
+                split = true;
+                let pgs = c.published().pools[&POOL].pg_count * 2;
+                log.push(format!("split to {pgs}"));
+                c.split(POOL, pgs);
+            }
+            _ => {
+                log.push("wait".into());
+            }
+        }
+        // Passes convert, sweeps mark and free, meanwhile.
+        std::thread::sleep(Duration::from_millis(1500));
+        check(heads.clone(), snaps.clone(), log.clone());
+    }
+    // Nothing changes now: two sweeps after the last reference goes, its
+    // content is freed, and the passes have long converted what they can.
+    sweeps(4);
+    check(heads.clone(), snaps.clone(), log.clone());
+    let settled = c.published();
+    let (_, devs) = c.stop();
+    let shards: BTreeMap<u32, hyperstor_engine::Shard> = devs
+        .into_iter()
+        .map(|(id, d)| {
+            (
+                id,
+                hyperstor_engine::open(&copy(&d)).unwrap().1.pop().unwrap(),
+            )
+        })
+        .collect();
+    let count = settled.pools[&POOL].pg_count;
+    let mut named: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut held: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for pg in 0..count {
+        for d in &settled.pg(POOL, pg).unwrap().acting {
+            let sh = &shards[d];
+            for k in sh.list_pg(POOL, pg) {
+                if k.ns == Namespace::Cas {
+                    held.insert(k.name.clone());
+                } else if let Some(r) = sh.referenced(&k) {
+                    named.extend(r.iter().map(|(d, c)| hyperstor_engine::cas_name(*d, c)));
+                }
+            }
+        }
+    }
+    for name in &named {
+        let pg = settled.pools[&POOL].pg_of_key(hyperstor_proto::NS_CAS, name);
+        for d in &settled.pg(POOL, pg).unwrap().acting {
+            let key = ObjKey::new(POOL, pg, Namespace::Cas, name.clone(), 0);
+            assert!(
+                shards[d].stat(&key).is_some(),
+                "seed {seed}: a reference names content device {d} lacks, after {log:?}"
+            );
+        }
+    }
+    let left: Vec<_> = held.difference(&named).collect();
+    assert!(
+        left.is_empty(),
+        "seed {seed}: {} content objects nothing refers to are left, after {log:?}",
+        left.len()
+    );
+    assert!(!named.is_empty(), "seed {seed}: nothing was deduplicated");
 }
