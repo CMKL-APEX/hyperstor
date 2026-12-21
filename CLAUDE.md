@@ -52,7 +52,7 @@ design is split by topic, with section numbers kept across files.
   file data, mounts over FUSE over io_uring and `mount.fuse.hsfs` (I569–I574); H2e, hsfs for VMs over virtio-fs from `hyperstor-vhost`
   (D487–D490, I579); advisory locks across hosts and VMs
   (F7, D498–D502, I585), and fallocate's punched holes through fences
-  (D507, I588); in H3, crash-consistent filesystem snapshots, listed and mounted read only (D508, D510, I595), and deleted, their data freed by the metadata servers (D519–D522, I603), and live rollback to the newest snapshot (D523–D526, I607), and clones of snapshots, chained, in any project of the tenant (D528–D531, I611), flattened live (D532–D535, I612). `spec/01-implementation-notes.md` has
+  (D507, I588); in H3, crash-consistent filesystem snapshots, listed and mounted read only (D508, D510, I595), and deleted, their data freed by the metadata servers (D519–D522, I603), and live rollback to the newest snapshot (D523–D526, I607), and clones of snapshots, chained, in any project of the tenant (D528–D531, I611), flattened live (D532–D535, I612), and child filesystems (D537–D540, I620). `spec/01-implementation-notes.md` has
   what was built, the decisions taken while building it (I1…), what to
   discuss with the owner, and bugs the tests found;
   `spec/02-benchmarks.md` has the measurements.
@@ -60,7 +60,7 @@ design is split by topic, with section numbers kept across files.
   choices behind D28–D31 and D34–D37; I427, I430, I596 and I603 (I425 retired by
   D355) and host checks G60 and G61.
 - **Open for the owner's review:** D20–D26, D28–D37, D56–D60 and D66's merge
-  rule, D145, D146, D477, D523, D529–D531, D533–D535, F1–F12 in detail, I1–I78, I80–I243, I246, I247, I249, I253, I254, I255, I256, I257, I259, I260, I261, I262, I263, I264, I265, I267, I268, I269, I271, I272, I279, I280, I292, I416, I439, I440, I441, I442, I443, I444, I445, I495, I538, I541, I545, I546, I566, I567, I569, I570, I571, I572, I573, I574, I579, I585, I588, I595, I607, I611, I612, I520 (format 6 as built: the whole index rebuilt on conversion, index scrub; D452, D453), every host check (G1–G46, G62–G69,
+  rule, D145, D146, D477, D523, D529–D531, D533–D535, D537–D540, F1–F12 in detail, I1–I78, I80–I243, I246, I247, I249, I253, I254, I255, I256, I257, I259, I260, I261, I262, I263, I264, I265, I267, I268, I269, I271, I272, I279, I280, I292, I416, I439, I440, I441, I442, I443, I444, I445, I495, I538, I541, I545, I546, I566, I567, I569, I570, I571, I572, I573, I574, I579, I585, I588, I595, I607, I611, I612, I620, I520 (format 6 as built: the whole index rebuilt on conversion, index scrub; D452, D453), every host check (G1–G46, G62–G69,
   FG1–FG2), and points 97–103 (the engine's layout and AI workloads) and
   128–137 (S3 sooner) of `spec/05-decision-log.md`. Pools and devices at
   run time (`spec/24-pools-and-devices.md`, D163–D176, D184, D186–D188)

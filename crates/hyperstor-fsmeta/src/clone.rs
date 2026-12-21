@@ -217,6 +217,7 @@ impl<'s> Fs<'s> {
         let head = Head {
             epoch: s.epoch + 1,
             pending: None,
+            group: Vec::new(),
         };
         fs.run(async |x| {
             let t = &fs.table;

@@ -290,7 +290,7 @@ impl Api {
         who: &str,
         op: &str,
         target: &str,
-    ) -> Result<(u32, u32, String), ConnectError> {
+    ) -> Result<(u32, u32, String, Option<Entry>), ConnectError> {
         let mut parts = dataset.splitn(3, '/');
         let (Some(tname), Some(pname), Some(name)) = (parts.next(), parts.next(), parts.next())
         else {
@@ -298,9 +298,10 @@ impl Api {
                 "{dataset:?}: a filesystem is named tenant/project/name"
             )));
         };
-        if name.is_empty() || name.contains('@') {
+        if name.is_empty() || name.contains('@') || name.split('/').any(str::is_empty) {
             return Err(invalid(format!(
-                "{name:?}: a filesystem's name is not empty and has no @"
+                "{name:?}: a filesystem's name is not empty, has no @, and no part of it \
+                 between / is empty"
             )));
         }
         let entries = self.datasets(tenancy).await?;
@@ -321,7 +322,32 @@ impl Api {
         match place {
             Ok(Some((t, p))) if t != 0 && scope.container(t, p) => {
                 let (t, p) = super::project_owner(tenancy, t, p, who, op, target)?;
-                Ok((t, p, name.to_string()))
+                // A child's parent is there already (D537).
+                let parent = match datasets::parent_name(name) {
+                    None => None,
+                    Some(pn) => {
+                        let found = entries.iter().find(|e| {
+                            e.id.kind() == Kind::Filesystem
+                                && e.tenant == t
+                                && e.project == p
+                                && e.name == pn
+                        });
+                        match found {
+                            Some(e) => Some(e.clone()),
+                            None => {
+                                return Err(with_reason(
+                                    ConnectError::failed_precondition(format!(
+                                        "{dataset}: no filesystem {} to be its parent: \
+                                         make it first",
+                                        dataset.rsplit_once('/').map(|x| x.0).unwrap_or("")
+                                    )),
+                                    "no_parent",
+                                ));
+                            }
+                        }
+                    }
+                };
+                Ok((t, p, name.to_string(), parent))
             }
             _ => Err(not_found(&format!("tenant or project of {dataset}"))),
         }
@@ -660,7 +686,7 @@ impl Api {
                     path,
                     name: datasets::full_name(tenancy, e, q),
                     kind: id.kind().name(),
-                    chain: datasets::chain(Some(id.level()), e.tenant, e.project),
+                    chain: datasets::dataset_chain(&entries, e),
                     tenant: e.tenant,
                     reached: match id {
                         Id::Bucket(_) => scope.bucket_in(e.tenant, e.project),
@@ -702,6 +728,7 @@ impl Api {
         map: &crate::ClusterMap,
         v: &datasets::Value,
         kind: Option<Kind>,
+        filesystems: &[(u128, String)],
     ) -> pb::DatasetProperty {
         let value = if v.property.is_pool() && v.set.is_some() {
             pool_name(map, &v.value)
@@ -716,6 +743,11 @@ impl Api {
                 Source::Default => "default".into(),
                 Source::Inherited(Level::Tenant(t)) => tenancy.tenant_label(t),
                 Source::Inherited(Level::Project(p)) => tenancy.project_label(p),
+                // A child's parent or ancestor (D538), by its name.
+                Source::Inherited(Level::Filesystem(id)) => filesystems
+                    .iter()
+                    .find(|(f, _)| *f == id)
+                    .map_or_else(|| format!("{id:032x}"), |(_, n)| n.clone()),
                 Source::Inherited(l) => format!("{l:?}"),
             },
             enforced: v.property.enforced_for(kind),
@@ -761,6 +793,8 @@ impl DatasetService for Api {
         };
         let tenancy = self.tenancy().await?;
         let entries = self.datasets(&tenancy).await?;
+        // Under a filesystem: it and its children (D537).
+        let mut only: Option<Vec<Id>> = None;
         let under = match req.under {
             "" => None,
             u => match datasets::resolve(&tenancy, &entries, u) {
@@ -768,8 +802,19 @@ impl DatasetService for Api {
                 Ok(Path::Project(p)) if scope.container(tenancy.tenant_of(0, p), p) => {
                     Some((tenancy.tenant_of(0, p), Some(p)))
                 }
+                Ok(Path::Dataset(id @ Id::Filesystem(_)))
+                    if entries
+                        .iter()
+                        .any(|e| e.id == id && scope.container(e.tenant, e.project)) =>
+                {
+                    let e = entries.iter().find(|e| e.id == id).expect("found");
+                    let mut ids = vec![id];
+                    ids.extend(datasets::descendants(&entries, e).iter().map(|d| d.id));
+                    only = Some(ids);
+                    Some((e.tenant, Some(e.project)))
+                }
                 _ => {
-                    let e = not_found(&format!("tenant or project {u}"));
+                    let e = not_found(&format!("tenant, project or filesystem {u}"));
                     super::refused(&who, "ListDatasets", &target, &e);
                     return Err(e);
                 }
@@ -789,6 +834,7 @@ impl DatasetService for Api {
             .filter(|(e, _)| {
                 under.is_none_or(|(t, p)| e.tenant == t && p.is_none_or(|p| e.project == p))
             })
+            .filter(|(e, _)| only.as_ref().is_none_or(|ids| ids.contains(&e.id)))
             .map(|(e, q)| pb::Dataset {
                 name: datasets::full_name(&tenancy, e, q),
                 kind: e.id.kind().name().into(),
@@ -845,6 +891,21 @@ impl DatasetService for Api {
         {
             return Err(invalid(format!("{n} doesn't apply to a {}", k.name())));
         }
+        // The names of the filesystems it inherits from.
+        let mut filesystems = Vec::new();
+        if r.chain
+            .iter()
+            .skip(1)
+            .any(|l| matches!(l, Level::Filesystem(_)))
+        {
+            let entries = self.datasets(&tenancy).await?;
+            let qualified = datasets::qualified(&entries);
+            for (e, q) in entries.iter().zip(qualified) {
+                if let Id::Filesystem(id) = e.id {
+                    filesystems.push((id, datasets::full_name(&tenancy, e, q)));
+                }
+            }
+        }
         Ok(pb::GetDatasetPropertiesResponse {
             dataset: r.name.clone(),
             kind: r.kind.into(),
@@ -852,7 +913,7 @@ impl DatasetService for Api {
                 .values(&r.chain, kind)
                 .iter()
                 .filter(|v| req.names.is_empty() || req.names.contains(&v.property.name))
-                .map(|v| self.property_pb(&tenancy, &map, v, kind))
+                .map(|v| self.property_pb(&tenancy, &map, v, kind, &filesystems))
                 .collect(),
             ..Default::default()
         }
@@ -934,7 +995,13 @@ impl DatasetService for Api {
             self.sync_readonly().await?;
         }
         Ok(pb::SetDatasetPropertyResponse {
-            property: buffa::MessageField::some(self.property_pb(&tenancy, &map, &v, set_kind)),
+            property: buffa::MessageField::some(self.property_pb(
+                &tenancy,
+                &map,
+                &v,
+                set_kind,
+                &[],
+            )),
             ..Default::default()
         }
         .into())
@@ -993,7 +1060,7 @@ impl DatasetService for Api {
         }
         let scope = self.scope(reach).await?;
         let tenancy = self.tenancy().await?;
-        let (tenant, project, name) = match self
+        let (tenant, project, name, parent) = match self
             .new_fs_place(&tenancy, &scope, req.dataset, &who, OP, &target)
             .await
         {
@@ -1001,9 +1068,38 @@ impl DatasetService for Api {
             Err(e) => return refuse(e),
         };
         let name = name.as_str();
+        // A child's layout (D538): what its parent or an ancestor sets,
+        // else its parent's own, which its project's and tenant's
+        // properties made; its index pool, else as any filesystem's.
+        let around = datasets::chain(None, tenant, project);
+        let levels = match &parent {
+            Some(p) => {
+                let entries = self.datasets(&tenancy).await?;
+                datasets::dataset_chain(&entries, p)
+                    .into_iter()
+                    .filter(|l| matches!(l, Level::Filesystem(_)))
+                    .collect()
+            }
+            None => around.clone(),
+        };
+        let props = self.realm_rows("properties", datasets::load).await?;
+        let inherited = |n: &str| props.get(&levels, n).map(|v| v.to_string());
+        let parent_layout = match &parent {
+            Some(Entry {
+                id: Id::Filesystem(id),
+                ..
+            }) => match self.fs_op(FsOp::Get(*id)).await? {
+                FsDone::Got(Some(i)) => Some(i.layout),
+                _ => None,
+            },
+            _ => None,
+        };
         let (map, ..) = self.published().await?;
         let pool = match req.pool {
-            "" => match self.default_pool(tenant, project).await? {
+            "" => match inherited("pool")
+                .and_then(|p| p.parse().ok())
+                .or(parent_layout.as_ref().map(|l| l.pool))
+            {
                 Some(p) => p,
                 None => {
                     return refuse(with_reason(
@@ -1041,7 +1137,9 @@ impl DatasetService for Api {
         // data pool. Never `.meta`, which serves every client and so can't
         // require capabilities (D479), nor a cache pool, which may evict.
         let index_pool = match req.index_pool {
-            "" => match self.inherited(tenant, project, "index_pool").await? {
+            "" => match inherited("index_pool")
+                .or_else(|| props.get(&around, "index_pool").map(|v| v.to_string()))
+            {
                 Some(v) => v.parse().unwrap_or(pool),
                 None => pool,
             },
@@ -1080,9 +1178,9 @@ impl DatasetService for Api {
             Some(_) => {}
         }
         let chunk = match req.chunk {
-            0 => match self.inherited(tenant, project, "chunk").await? {
+            0 => match inherited("chunk") {
                 Some(v) => datasets::parse_size(&v).unwrap_or(4 << 20) as u32,
-                None => 4 << 20,
+                None => parent_layout.as_ref().map_or(4 << 20, |l| l.chunk),
             },
             c if c.is_power_of_two() && (4096..=64 << 20).contains(&c) => c,
             c => {
@@ -1092,9 +1190,9 @@ impl DatasetService for Api {
             }
         };
         let stripe = match req.stripe {
-            0 => match self.inherited(tenant, project, "stripe").await? {
+            0 => match inherited("stripe") {
                 Some(v) => v.parse().unwrap_or(16),
-                None => 16,
+                None => parent_layout.as_ref().map_or(16, |l| l.stripe),
             },
             w @ 1..=256 => w,
             w => return refuse(invalid(format!("stripe {w}: from 1 to 256"))),
@@ -1193,6 +1291,30 @@ impl DatasetService for Api {
         let Some(info) = found else {
             return refuse(not_found(&format!("filesystem {}", req.dataset)));
         };
+        // Not while it has children (D540): destroyed first, each.
+        let tenancy = self.tenancy().await?;
+        let entries = self.datasets(&tenancy).await?;
+        if let Some(e) = entries.iter().find(|e| e.id == Id::Filesystem(id)) {
+            let kids = datasets::descendants(&entries, e);
+            if !kids.is_empty() {
+                let qualified = datasets::qualified(&entries);
+                let names: Vec<String> = kids
+                    .iter()
+                    .map(|k| {
+                        let i = entries.iter().position(|x| x.id == k.id).expect("listed");
+                        datasets::full_name(&tenancy, k, qualified[i])
+                    })
+                    .collect();
+                return refuse(with_reason(
+                    ConnectError::failed_precondition(format!(
+                        "filesystem {} has children: destroy them first ({})",
+                        req.dataset,
+                        names.join(", ")
+                    )),
+                    "has_children",
+                ));
+            }
+        }
         let r = self.fs_op_raw(FsOp::Delete(id)).await?;
         audit(
             &who,
@@ -1262,28 +1384,59 @@ impl DatasetService for Api {
         let Some(id) = self.filesystem_in(reach, req.dataset).await? else {
             return refuse(not_found(&format!("filesystem {}", req.dataset)));
         };
-        let r = self
-            .fs_op_raw(FsOp::Snapshot {
-                id,
-                name: req.name.as_bytes().to_vec(),
-            })
-            .await?;
+        // With its children, parents first (D539).
+        let mut children = Vec::new();
+        let mut ids = vec![id];
+        if req.recursive {
+            let tenancy = self.tenancy().await?;
+            let entries = self.datasets(&tenancy).await?;
+            let qualified = datasets::qualified(&entries);
+            if let Some(e) = entries.iter().find(|e| e.id == Id::Filesystem(id)) {
+                for k in datasets::descendants(&entries, e) {
+                    let Id::Filesystem(kid) = k.id else { continue };
+                    let i = entries.iter().position(|x| x.id == k.id).expect("listed");
+                    children.push(datasets::full_name(&tenancy, k, qualified[i]));
+                    ids.push(kid);
+                }
+            }
+        }
+        let name = req.name.as_bytes().to_vec();
+        let op = if ids.len() == 1 {
+            FsOp::Snapshot { id, name }
+        } else {
+            FsOp::SnapshotAll { ids, name }
+        };
+        let r = self.fs_op_raw(op).await?;
+        let first = |d: &FsDone| match d {
+            FsDone::Snapshot(s) => Some(s.clone()),
+            FsDone::Snapshots(v) => v.first().cloned(),
+            _ => None,
+        };
         audit(
             &who,
             OP,
             &target,
             &match &r {
-                Some(Ok(FsDone::Snapshot(s))) => format!("ok, epoch {}", s.epoch),
-                Some(Ok(_)) => "ok".into(),
+                Some(Ok(d)) => match first(d) {
+                    Some(s) if children.is_empty() => format!("ok, epoch {}", s.epoch),
+                    Some(s) => format!(
+                        "ok, epoch {}, with {} children: {}",
+                        s.epoch,
+                        children.len(),
+                        children.join(", ")
+                    ),
+                    None => "ok".into(),
+                },
                 Some(Err((_, e))) => format!("failed: {e}"),
                 None => "failed: map service stopped".into(),
             },
         );
-        let FsDone::Snapshot(s) = volume_result(r)? else {
+        let Some(s) = first(&volume_result(r)?) else {
             return Err(ConnectError::internal("a snapshot answered otherwise"));
         };
         Ok(pb::CreateFilesystemSnapshotResponse {
             snapshot: buffa::MessageField::some(fs_snapshot(&s)),
+            children,
             ..Default::default()
         }
         .into())
@@ -1411,7 +1564,7 @@ impl DatasetService for Api {
         }
         let scope = self.scope(reach).await?;
         let tenancy = self.tenancy().await?;
-        let (tenant, project, name) = match self
+        let (tenant, project, name, _parent) = match self
             .new_fs_place(&tenancy, &scope, req.name, &who, OP, &target)
             .await
         {

@@ -260,7 +260,7 @@ use hyperstor_ctl::*;
 mod login;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] status|nodes|pools|pgs|pg-grid|pg promote|pg objects|perf|top-volumes|advise|volumes|space|create-volume|delete-volume|io-test|out|in|weight|full-ratios|device add|device remove|device class|device endpoints|device upgrade|port list|port role|port lending|network list|network set|network remove|claim list|claim port|claim renew|claim release|pool create|pool set|pool copies|pool add-device|pool remove-device|pool delete|drain|token create|token list|token revoke|op list|op get|op watch|op cancel|cert list|cert revoke|cert show|cert renew|sealing-key list|sealing-key rotate|data-tls status|data-tls set|map backup|member list|member add|member remove|snapshot list|snapshot create|snapshot delete|snapshot group|snapshot group-delete|clone-volume|rollback-volume|flatten-volume|copy-volume|move-volume|expand-volume|write-volume|read-volume|dedup-estimate|enroll|trash list|trash restore|trash purge|trash settings|audit list|audit settings|kv holds|kv hold|kv release|scrub status|scrub pgs|scrub start|scrub set|s3 key create|s3 key list|s3 key revoke|s3 placement set|s3 placement list|s3 placement delete|s3 bucket list|s3 bucket show|s3 bucket delete|realm create|realm list|realm delete|realm tenant|realm pool|realm host|realm client|realm client-tokens|tenant create|tenant list|tenant rename|tenant delete|project create|project list|project rename|project delete|project move|dataset list|dataset get|dataset set|dataset inherit|dataset create|dataset destroy|dataset mount|dataset snapshot|dataset snapshots|dataset snapshot-destroy|dataset rollback|dataset clone|dataset flatten|admission offer|admission list|admission revoke|admission directories|admission end|admission staleness|admission pending|admission approve|admission reject|admission directory|cluster set-operator|auth login [--wait SECS] [--pool P] [--pg N] [--mib N] [--networks NAME[,NAME...]|none] [--device D] [--weight W|auto] [--nearfull PCT] [--backfillfull PCT] [--full PCT] [--node N] [--address A] [--class C] [--endpoints NET=ADDR[,NET=ADDR...]|none] [--classes C,C...|any] [--kind K] [--copies N] [--min N] [--pgs N] [--autoscale on|off] [--cache-grace SECS] [--capabilities on|off] [--dedup on|off] [--cold-after SECS] [--dedup-every HOURS] [--dedup-rate MIB] [--chunk B] [--domain D] [--size S] [--name N] [--id ID] [--force] [--role R] [--ttl SECS] [--holder H] [--host H] [--client C] [--exclusive] [--all] [--lending off|idle|always|default] [--mode off|allow|require] [--encrypt on|off] [--match subnet CIDR|ib PREFIX] [--trusted] [--transports tcp[,ib|,roce]] [--service-level N] [--dscp N] [--pfc-priority N] [--dry-run] [--serial S] [--file F] [--out FILE] [--raft ADDR] [--map ADDR[,ADDR...]] [--epoch E] [--ts T] [--ids ID,ID...] [--group G] [--new-id ID] [--grace SECS] [--on-full keep|purge] [--since AGO] [--principal P] [--op OP] [--limit N] [--retention-days N] [--offset O] [--sparse] [--sample N] [--rate MIB] [--index runs|tree] [--usage] [--overdue] [--differing] [--deep] [--heat read|write] [--hours N] [--deep-every N] [--hole-repair repair|report] [--deep-rate MIB] [--reason TEXT] [--tenant N] [--project N] [--directory-project ID] [--to N] [--realm R[,R...]|any] [--description TEXT] [--data-pool NAME] [--index-pool NAME] [--directory ISSUER] [--url URL] [--pin SHA256] [--ui URL] [--days N] [--minutes N] [--admit open|approval] [--cap POOL=BYTES[,POOL=BYTES...]|none] [--directory-pin SHA256] [--dataset D] [--property P[=V]]... [--under TENANT[/PROJECT]] [--mountpoint DIR] [--mount-option O]... [--target TENANT/PROJECT/NAME]";
+const USAGE: &str = "usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] status|nodes|pools|pgs|pg-grid|pg promote|pg objects|perf|top-volumes|advise|volumes|space|create-volume|delete-volume|io-test|out|in|weight|full-ratios|device add|device remove|device class|device endpoints|device upgrade|port list|port role|port lending|network list|network set|network remove|claim list|claim port|claim renew|claim release|pool create|pool set|pool copies|pool add-device|pool remove-device|pool delete|drain|token create|token list|token revoke|op list|op get|op watch|op cancel|cert list|cert revoke|cert show|cert renew|sealing-key list|sealing-key rotate|data-tls status|data-tls set|map backup|member list|member add|member remove|snapshot list|snapshot create|snapshot delete|snapshot group|snapshot group-delete|clone-volume|rollback-volume|flatten-volume|copy-volume|move-volume|expand-volume|write-volume|read-volume|dedup-estimate|enroll|trash list|trash restore|trash purge|trash settings|audit list|audit settings|kv holds|kv hold|kv release|scrub status|scrub pgs|scrub start|scrub set|s3 key create|s3 key list|s3 key revoke|s3 placement set|s3 placement list|s3 placement delete|s3 bucket list|s3 bucket show|s3 bucket delete|realm create|realm list|realm delete|realm tenant|realm pool|realm host|realm client|realm client-tokens|tenant create|tenant list|tenant rename|tenant delete|project create|project list|project rename|project delete|project move|dataset list|dataset get|dataset set|dataset inherit|dataset create|dataset destroy|dataset mount|dataset snapshot|dataset snapshots|dataset snapshot-destroy|dataset rollback|dataset clone|dataset flatten|admission offer|admission list|admission revoke|admission directories|admission end|admission staleness|admission pending|admission approve|admission reject|admission directory|cluster set-operator|auth login [--wait SECS] [--pool P] [--pg N] [--mib N] [--networks NAME[,NAME...]|none] [--device D] [--weight W|auto] [--nearfull PCT] [--backfillfull PCT] [--full PCT] [--node N] [--address A] [--class C] [--endpoints NET=ADDR[,NET=ADDR...]|none] [--classes C,C...|any] [--kind K] [--copies N] [--min N] [--pgs N] [--autoscale on|off] [--cache-grace SECS] [--capabilities on|off] [--dedup on|off] [--cold-after SECS] [--dedup-every HOURS] [--dedup-rate MIB] [--chunk B] [--domain D] [--size S] [--name N] [--id ID] [--force] [--role R] [--ttl SECS] [--holder H] [--host H] [--client C] [--exclusive] [--all] [--lending off|idle|always|default] [--mode off|allow|require] [--encrypt on|off] [--match subnet CIDR|ib PREFIX] [--trusted] [--transports tcp[,ib|,roce]] [--service-level N] [--dscp N] [--pfc-priority N] [--dry-run] [--serial S] [--file F] [--out FILE] [--raft ADDR] [--map ADDR[,ADDR...]] [--epoch E] [--ts T] [--ids ID,ID...] [--group G] [--new-id ID] [--grace SECS] [--on-full keep|purge] [--since AGO] [--principal P] [--op OP] [--limit N] [--retention-days N] [--offset O] [--sparse] [--sample N] [--rate MIB] [--index runs|tree] [--usage] [--overdue] [--differing] [--deep] [--heat read|write] [--hours N] [--deep-every N] [--hole-repair repair|report] [--deep-rate MIB] [--reason TEXT] [--tenant N] [--project N] [--directory-project ID] [--to N] [--realm R[,R...]|any] [--description TEXT] [--data-pool NAME] [--index-pool NAME] [--directory ISSUER] [--url URL] [--pin SHA256] [--ui URL] [--days N] [--minutes N] [--admit open|approval] [--cap POOL=BYTES[,POOL=BYTES...]|none] [--directory-pin SHA256] [--dataset D] [--recursive] [--property P[=V]]... [--under TENANT[/PROJECT]] [--mountpoint DIR] [--mount-option O]... [--target TENANT/PROJECT/NAME]";
 
 /// Prints with `ok` on success; a refusal the caller can act on (not
 /// found, invalid, claimed) as a message and exit 1. Not being allowed
@@ -419,6 +419,8 @@ struct Args {
     name: String,
     id: Option<String>,
     force: bool,
+    /// `dataset snapshot` and `dataset destroy`: with the children (D539, D540).
+    recursive: bool,
     epoch: Option<u64>,
     ts: Option<u64>,
     ids: Vec<String>,
@@ -639,6 +641,7 @@ fn main() {
         name: String::new(),
         id: None,
         force: false,
+        recursive: false,
         ts: None,
         holder: None,
         host: None,
@@ -911,6 +914,7 @@ fn main() {
             "--sparse" => a.sparse = true,
             "--id" => a.id = Some(it.next().cloned().unwrap_or_else(|| usage())),
             "--force" => a.force = true,
+            "--recursive" => a.recursive = true,
             "--holder" => a.holder = Some(it.next().cloned().unwrap_or_else(|| usage())),
             "--host" => a.host = Some(it.next().cloned().unwrap_or_else(|| usage())),
             "--client" => a.client = Some(it.next().cloned().unwrap_or_else(|| usage())),
@@ -1238,6 +1242,8 @@ fn main() {
                 n.windows(2).any(|w| w[0] == w[1])
             }))
         || (cmd == "dataset destroy" && !a.properties.is_empty())
+        // With its children (D539, D540): a snapshot or a destroy.
+        || (a.recursive && !matches!(cmd.as_str(), "dataset snapshot" | "dataset destroy"))
         // Snapshots (D508): one is named, the list takes nothing more.
         || (matches!(
             cmd.as_str(),
@@ -4079,32 +4085,85 @@ where
                 .and_then(|e| Some(e.parent()?.join("hyperstor-fuse")))
                 .filter(|p| p.exists())
                 .unwrap_or_else(|| "hyperstor-fuse".into());
-            let mut c = std::process::Command::new(helper);
-            let source = match snap {
+            let source = match &snap {
                 Some(s) => format!("fs-{id}@{s}"),
                 None => format!("fs-{id}"),
             };
-            c.arg(source).arg(a.mountpoint.as_deref().expect("checked"));
-            if !a.mount_options.is_empty() {
-                c.args(["-o", &a.mount_options.join(",")]);
-            }
-            return match c.status() {
-                Ok(s) => Ok(Next::Exit(s.code().unwrap_or(1))),
-                Err(e) => {
-                    eprintln!("hsctl: hyperstor-fuse: {e}");
-                    Ok(Next::Exit(1))
+            let top = a.mountpoint.as_deref().expect("checked");
+            let mount = |source: &str, dir: &str| {
+                let mut c = std::process::Command::new(&helper);
+                c.arg(source).arg(dir);
+                if !a.mount_options.is_empty() {
+                    c.args(["-o", &a.mount_options.join(",")]);
+                }
+                match c.status() {
+                    Ok(s) => s.code().unwrap_or(1),
+                    Err(e) => {
+                        eprintln!("hsctl: hyperstor-fuse: {e}");
+                        1
+                    }
                 }
             };
-        }
-        "dataset destroy" => {
-            let r = client
-                .delete_filesystem(pb::DeleteFilesystemRequest {
-                    dataset: dataset(),
+            let code = mount(&source, top);
+            if code != 0 || snap.is_some() {
+                return Ok(Next::Exit(code));
+            }
+            // Its children, each over its directory, parents first
+            // (D538): crossing into one is crossing a mount.
+            let all = client
+                .list_datasets(pb::ListDatasetsRequest {
+                    kind: "filesystem".into(),
                     ..Default::default()
                 })
                 .await?
                 .into_owned();
-            show(a, &r, || format!("filesystem {} deleted\n", dataset()));
+            for (kid, rel) in hyperstor_ctl::child_mounts(&all.datasets, &id) {
+                let dir = std::path::Path::new(top).join(&rel);
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    eprintln!("hsctl: {}: {e}", dir.display());
+                    return Ok(Next::Exit(1));
+                }
+                let code = mount(&format!("fs-{kid}"), &dir.to_string_lossy());
+                if code != 0 {
+                    return Ok(Next::Exit(code));
+                }
+            }
+            return Ok(Next::Exit(0));
+        }
+        "dataset destroy" => {
+            // With --recursive, its children first, the deepest first
+            // (D540); a refusal stops it, what came before is gone.
+            let mut order = Vec::new();
+            if a.recursive {
+                let r = client
+                    .list_datasets(pb::ListDatasetsRequest {
+                        under: dataset(),
+                        kind: "filesystem".into(),
+                        ..Default::default()
+                    })
+                    .await?
+                    .into_owned();
+                let root = dataset();
+                let mut kids: Vec<String> = r
+                    .datasets
+                    .iter()
+                    .map(|d| d.name.clone())
+                    .filter(|n| *n != root)
+                    .collect();
+                kids.sort_by_key(|n| std::cmp::Reverse((n.matches('/').count(), n.clone())));
+                order.extend(kids);
+            }
+            order.push(dataset());
+            for fs in order {
+                let r = client
+                    .delete_filesystem(pb::DeleteFilesystemRequest {
+                        dataset: fs.clone(),
+                        ..Default::default()
+                    })
+                    .await?
+                    .into_owned();
+                show(a, &r, || format!("filesystem {fs} deleted\n"));
+            }
         }
         "dataset snapshot" => {
             let name = a.name.clone();
@@ -4112,16 +4171,21 @@ where
                 .create_filesystem_snapshot(pb::CreateFilesystemSnapshotRequest {
                     dataset: dataset(),
                     name: name.clone(),
+                    recursive: a.recursive,
                     ..Default::default()
                 })
                 .await?
                 .into_owned();
             show(a, &r, || {
-                format!(
+                let mut out = format!(
                     "snapshot {}@{name} taken, epoch {}\n",
                     dataset(),
                     r.snapshot.epoch
-                )
+                );
+                for c in &r.children {
+                    out.push_str(&format!("snapshot {c}@{name} taken with it\n"));
+                }
+                out
             });
         }
         "dataset snapshots" => {

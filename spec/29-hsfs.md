@@ -48,6 +48,13 @@ filesystem ([00-filesystem.md](00-filesystem.md) F1–F12), volumes
 - A child filesystem is a directory of its parent with its own
   properties, snapshots and usage. Crossing into it is like crossing a
   mount: a rename or hard link across the boundary is refused (`EXDEV`).
+  As built (D537–D540): a filesystem of its own (its table, lineage and
+  inode numbers), named below a filesystem of its project, which must be
+  there; its layout its parent's unless given, its properties inherited
+  through its ancestors; mounted by `hsfs mount` of its parent over its
+  directory there, a FUSE mount of its own, so the kernel refuses
+  `EXDEV`; listed, snapshotted (`-r`, together) and destroyed (`-r`,
+  children first) with it, and a parent with children not destroyed.
 - Existing commands stay: `hsctl volume …` is the dataset
   commands with `type=volume`.
 - A name is unique in its project (D387): a new volume, clone or bucket
@@ -408,7 +415,10 @@ the pNFS export.
   the filesystem's id.
 - **Snapshot:** one `hyperstor-kv` timestamp for the metadata and one
   epoch for the chunks, taken in one transaction. Constant time. `-r`
-  takes the same timestamp for every child.
+  takes the same timestamp for every child (D539): each noted pending
+  with the group in one transaction, every write floor set, then all
+  ended in one transaction; a writer refused by a floor ends the whole
+  group, so the snapshots are crash-consistent across the children.
 - **Crash-consistent (D508).** File chunks carry the head epoch as
   their version, as a volume's do. A snapshot is noted as pending,
   its new epoch published as the lineage's write floor in the map and
