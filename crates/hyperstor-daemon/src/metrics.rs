@@ -72,6 +72,16 @@ pub struct ShardMetrics {
     pub scrub_holes_unchecked: AtomicU64,
     /// Objects a new primary pushed to members while peering (I61).
     pub peer_pushes: AtomicU64,
+    /// Dedup's pass (34-dedup.md §37.10.3, D546): chunk versions read,
+    /// those skipped as read this round at the same revision, and those
+    /// read again for a `DedupConvert`; bytes read; units converted to
+    /// references and content objects stored.
+    pub dedup_chunks_read: AtomicU64,
+    pub dedup_chunks_skipped: AtomicU64,
+    pub dedup_chunks_convert: AtomicU64,
+    pub dedup_read_bytes: AtomicU64,
+    pub dedup_units_converted: AtomicU64,
+    pub dedup_contents_stored: AtomicU64,
     /// Times the reactor's thread was held for [`crate::STALL`] or more,
     /// which delays every ping it answers (I188).
     pub stalls: AtomicU64,
@@ -321,6 +331,35 @@ pub fn render(node: u32, shards: &[(u32, Arc<ShardMetrics>)]) -> String {
                 ("holes", g(&m.scrub_holes)),
                 ("holes_repaired", g(&m.scrub_holes_repaired)),
                 ("peering", g(&m.peer_pushes)),
+            ]
+        },
+    );
+    family(
+        "hyperstor_dedup_chunks_total",
+        "counter",
+        "Dedup's pass: chunk versions read, skipped as read this round at the same revision, and read again because their content was stored by another unit (D546).",
+        &|m| {
+            vec![
+                ("read", g(&m.dedup_chunks_read)),
+                ("skipped", g(&m.dedup_chunks_skipped)),
+                ("convert", g(&m.dedup_chunks_convert)),
+            ]
+        },
+    );
+    family(
+        "hyperstor_dedup_read_bytes_total",
+        "counter",
+        "Dedup's pass: bytes read from the device (D546).",
+        &|m| vec![("", g(&m.dedup_read_bytes))],
+    );
+    family(
+        "hyperstor_dedup_units_total",
+        "counter",
+        "Dedup's pass: 64 KiB units converted to references, and content objects stored.",
+        &|m| {
+            vec![
+                ("converted", g(&m.dedup_units_converted)),
+                ("stored", g(&m.dedup_contents_stored)),
             ]
         },
     );

@@ -175,9 +175,17 @@ pub fn pools_text(s: &pb::GetStatusResponse) -> String {
         if p.capabilities {
             let _ = writeln!(o, "pool {}: requires capabilities", p.id);
         }
-        // Dedup on (34-dedup.md §37.10.7, D503), with its cold-after.
+        // Dedup on (34-dedup.md §37.10.7, D503), with its cold-after, and
+        // its round and rate where they aren't the defaults (D546).
         if let Some(c) = p.dedup_cold_after {
-            let _ = writeln!(o, "pool {}: dedup on, cold after {c} s", p.id);
+            let mut line = format!("pool {}: dedup on, cold after {c} s", p.id);
+            if let Some(h) = p.dedup_every_hours.filter(|h| *h != 24) {
+                line.push_str(&format!(", read again every {h} h"));
+            }
+            if let Some(r) = p.dedup_rate_mib.filter(|r| *r != 64) {
+                line.push_str(&format!(", at {r} MiB/s a device"));
+            }
+            let _ = writeln!(o, "{line}");
         }
         // A cache pool's grace other than the default, 60 s (D189).
         if p.kind == "cache" && p.cache_grace != 60 {

@@ -51,7 +51,12 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// that floor is the one of the read's first layer's branch, the reader's
 /// own (a clone's, D529), not that of the branch its chunk is named by.
 /// 24: dedup's sweeps ([`Msg::DedupSweep`]; 34-dedup.md §37.10.6, D494).
-pub const VERSION: u16 = 24;
+/// 25: a dedup lookup names its chunk version, and a content PG asks that
+/// chunk's PG to convert it ([`Msg::DedupConvert`]; §37.10.3, D546).
+pub const VERSION: u16 = 25;
+/// The first version that decodes [`Msg::DedupLookup`]'s `from` and
+/// [`Msg::DedupConvert`] (34-dedup.md §37.10.3, D546).
+pub const CONVERT_VERSION: u16 = 25;
 /// The first version whose map service runs dedup's sweeps and answers
 /// [`Msg::DedupSweep`] (34-dedup.md §37.10.6).
 pub const SWEEP_VERSION: u16 = 24;
@@ -653,11 +658,14 @@ pub enum Msg {
     /// holds `ids`' content objects (34-dedup.md §37.10.3): what it knows
     /// of each content id of `domain`, with where its unit is (a hash of
     /// the chunk version and the unit), answered by [`Msg::DedupLookupOk`].
-    /// Sent only to a node of [`REFS_VERSION`].
+    /// Sent only to a node of [`REFS_VERSION`]; `from`, the chunk
+    /// version's name and version in `to`'s pool, only to one of
+    /// [`CONVERT_VERSION`], which records it with a candidate.
     DedupLookup {
         to: Target,
         domain: u64,
         ids: Vec<([u8; 32], u64)>,
+        from: Option<(Vec<u8>, u64)>,
     },
     /// Per id, in order: [`DEDUP_NEW`] (now recorded as a candidate, or
     /// recorded at the same place before), [`DEDUP_SEEN`] (a unit
@@ -665,6 +673,18 @@ pub enum Msg {
     DedupLookupOk {
         answers: Vec<u8>,
     },
+    /// A content PG's primary to the primary of the PG `to` that holds
+    /// chunk version (`name`, `version`), recorded as a candidate, once
+    /// another unit stored its content (34-dedup.md §37.10.3, D546): the
+    /// next pass reads the chunk again, without waiting for its round.
+    /// Answered by [`Msg::DedupConvertOk`]; sent only to a node of
+    /// [`CONVERT_VERSION`].
+    DedupConvert {
+        to: Target,
+        name: Vec<u8>,
+        version: u64,
+    },
+    DedupConvertOk,
     /// A PG's primary to the map service's leader (34-dedup.md §37.10.6,
     /// D494): the dedup sweeps of `pool`, with the PGs it scanned whole
     /// and marked for, as (PG, its PG epoch, the pool's PG count, sweep),
@@ -1312,6 +1332,8 @@ mod kind {
     pub const DEVICE_SLOW: u16 = 131;
     pub const SLOW_STATE: u16 = 132;
     pub const SLOW_STATE_OK: u16 = 133;
+    pub const DEDUP_CONVERT: u16 = 134;
+    pub const DEDUP_CONVERT_OK: u16 = 135;
 }
 
 /// [`Msg::DedupLookupOk`]'s answers.
@@ -1551,6 +1573,8 @@ impl Msg {
             Msg::Digests { .. } | Msg::Holds { .. } => Sender::NodeOrMeta,
             Msg::DedupLookup { .. } => Sender::Node,
             Msg::DedupLookupOk { .. } => Sender::Any,
+            Msg::DedupConvert { .. } => Sender::Node,
+            Msg::DedupConvertOk => Sender::Any,
             Msg::DedupSweep { .. } => Sender::Node,
             Msg::DedupSweepOk { .. } => Sender::Any,
         }
@@ -1610,6 +1634,7 @@ impl Msg {
         match self {
             Msg::Digests { to, .. }
             | Msg::DedupLookup { to, .. }
+            | Msg::DedupConvert { to, .. }
             | Msg::Holds { to }
             | Msg::DropVersions { to, .. }
             | Msg::Exec { to, .. }
@@ -1674,6 +1699,8 @@ impl Msg {
             Msg::DedupLookupOk { .. } => DEDUP_LOOKUP_OK,
             Msg::DedupSweep { .. } => DEDUP_SWEEP,
             Msg::DedupSweepOk { .. } => DEDUP_SWEEP_OK,
+            Msg::DedupConvert { .. } => DEDUP_CONVERT,
+            Msg::DedupConvertOk => DEDUP_CONVERT_OK,
             Msg::DigestsOk => DIGESTS_OK,
             Msg::Heartbeat { .. } => HEARTBEAT,
             Msg::HeartbeatOk { .. } => HEARTBEAT_OK,
@@ -1819,6 +1846,7 @@ impl Msg {
                 | Msg::ReadRefsOk { .. }
                 | Msg::DedupLookupOk { .. }
                 | Msg::DedupSweepOk { .. }
+                | Msg::DedupConvertOk
                 | Msg::WatchOk { .. }
                 | Msg::Error { .. }
         )
@@ -1887,12 +1915,26 @@ impl Msg {
                 to.enc(e);
                 e.u8(u8::from(*deep));
             }
-            Msg::DedupLookup { to, domain, ids } => {
+            Msg::DedupLookup {
+                to,
+                domain,
+                ids,
+                from,
+            } => {
                 to.enc(e);
                 e.u64(*domain).seq(ids, |e, (id, at)| {
                     e.raw(id).u64(*at);
                 });
+                // Only when there is one: builds before it read no more.
+                if let Some((name, version)) = from {
+                    e.bytes(name).u64(*version);
+                }
             }
+            Msg::DedupConvert { to, name, version } => {
+                to.enc(e);
+                e.bytes(name).u64(*version);
+            }
+            Msg::DedupConvertOk => {}
             Msg::DedupLookupOk { answers } => {
                 e.bytes(answers);
             }
@@ -2546,7 +2588,18 @@ impl Msg {
                 ids: d.seq(40, |d| {
                     Ok((d.raw(32)?.try_into().expect("32 bytes"), d.u64()?))
                 })?,
+                from: if d.remaining() > 0 {
+                    Some((d.bytes()?.to_vec(), d.u64()?))
+                } else {
+                    None
+                },
             },
+            DEDUP_CONVERT => Msg::DedupConvert {
+                to: Target::dec(&mut d)?,
+                name: d.bytes()?.to_vec(),
+                version: d.u64()?,
+            },
+            DEDUP_CONVERT_OK => Msg::DedupConvertOk,
             DEDUP_LOOKUP_OK => Msg::DedupLookupOk {
                 answers: d.bytes()?.to_vec(),
             },
@@ -4283,7 +4336,20 @@ mod tests {
                 to,
                 domain: 3,
                 ids: vec![([1; 32], 7), ([2; 32], u64::MAX)],
+                from: None,
             },
+            Msg::DedupLookup {
+                to,
+                domain: 3,
+                ids: vec![([1; 32], 7)],
+                from: Some((vec![9; 28], 5)),
+            },
+            Msg::DedupConvert {
+                to,
+                name: vec![9; 24],
+                version: 0,
+            },
+            Msg::DedupConvertOk,
             Msg::DedupLookupOk {
                 answers: vec![DEDUP_NEW, DEDUP_SEEN, DEDUP_PRESENT],
             },

@@ -89,9 +89,48 @@ pub struct PoolChange {
     /// Whether clients need a sealed capability for what they ask of the
     /// pool (D371).
     pub capabilities: Option<bool>,
-    /// Dedup on, with its `cold-after` in seconds, or off (34-dedup.md
-    /// §37.10.7, D503).
-    pub dedup: Option<Option<u32>>,
+    /// Dedup on or off (34-dedup.md §37.10.7, D503, D546).
+    pub dedup: Option<DedupChange>,
+}
+
+/// How `SetPool` changes a pool's dedup (34-dedup.md §37.10.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DedupChange {
+    Off,
+    /// On, with the settings given; those not given keep the pool's own
+    /// if dedup is on already, else the defaults (D503, D546).
+    On {
+        cold_after: Option<u32>,
+        every_hours: Option<u16>,
+        rate_mib: Option<u16>,
+    },
+}
+
+impl DedupChange {
+    /// The settings this makes of `now`'s.
+    pub fn apply(
+        self,
+        now: Option<hyperstor_map::DedupSettings>,
+    ) -> Result<Option<hyperstor_map::DedupSettings>, String> {
+        let DedupChange::On {
+            cold_after,
+            every_hours,
+            rate_mib,
+        } = self
+        else {
+            return Ok(None);
+        };
+        let base = now.unwrap_or(hyperstor_map::DedupSettings::new(
+            hyperstor_map::DedupSettings::COLD_AFTER,
+        ));
+        let s = hyperstor_map::DedupSettings {
+            cold_after: cold_after.unwrap_or(base.cold_after),
+            every_hours: every_hours.unwrap_or(base.every_hours),
+            rate_mib: rate_mib.unwrap_or(base.rate_mib),
+        };
+        s.check()?;
+        Ok(Some(s))
+    }
 }
 
 /// What `SetScrubSettings` changes (28-scrub.md §31.2, D224); `None`
@@ -3970,6 +4009,7 @@ impl Meta {
             wanted.capabilities = c;
         }
         if let Some(d) = dedup {
+            let d = d.apply(info.dedup)?;
             if d.is_some() && info.dedup.is_none() {
                 self.check_dedup(&map, pool, info.kind)?;
             }
