@@ -116,6 +116,9 @@ const OPS_BY_LEADER: &str = "operations are started by the leader";
 const CLIENT_CLUSTER_READS: [&str; 1] = ["GetStatus"];
 
 /// Calls per second per caller, and the burst allowed (§23.3).
+/// Dedup's `cold-after` when `SetPool` turns it on without one: 24 h
+/// (34-dedup.md §37.10.10, D503).
+const DEDUP_COLD_AFTER: u32 = 86_400;
 const RATE: f64 = 200.0;
 const BURST: f64 = 1000.0;
 
@@ -1233,6 +1236,7 @@ pub fn status(
                 autoscale: p.autoscale,
                 cache_grace: p.cache_grace,
                 capabilities: p.capabilities,
+                dedup_cold_after: p.dedup,
                 scrub: scrub_pb(&p.scrub).into(),
                 pgs: pb::PgCounts {
                     clean: s.clean,
@@ -3112,6 +3116,14 @@ impl ClusterService for Api {
         if let Some(c) = req.capabilities {
             target.push_str(&format!(" capabilities={}", if c { "on" } else { "off" }));
         }
+        match req.dedup {
+            Some(true) => target.push_str(&format!(
+                " dedup=on cold-after={}",
+                req.dedup_cold_after.unwrap_or(DEDUP_COLD_AFTER)
+            )),
+            Some(false) => target.push_str(" dedup=off"),
+            None => {}
+        }
         if force {
             target.push_str(" force");
         }
@@ -3128,6 +3140,12 @@ impl ClusterService for Api {
         if let Some(n) = req.name {
             crate::check_pool_name(n).map_err(bad)?;
         }
+        if req.dedup_cold_after.is_some() && req.dedup != Some(true) {
+            return Err(bad("dedup_cold_after goes with dedup on".into()));
+        }
+        let dedup = req
+            .dedup
+            .map(|on| on.then(|| req.dedup_cold_after.unwrap_or(DEDUP_COLD_AFTER)));
         let domain = match req.domain {
             None => None,
             Some("device") => Some(Domain::Device),
@@ -3143,8 +3161,7 @@ impl ClusterService for Api {
             autoscale: req.autoscale,
             cache_grace: req.cache_grace,
             capabilities: req.capabilities,
-            // Set through the API in DD3 (34-dedup.md §37.10.9).
-            dedup: None,
+            dedup,
         };
         if change.classes.is_none()
             && change.name.is_none()
@@ -3153,9 +3170,10 @@ impl ClusterService for Api {
             && change.autoscale.is_none()
             && change.cache_grace.is_none()
             && change.capabilities.is_none()
+            && change.dedup.is_none()
         {
             return Err(bad(
-                "nothing to change: give classes, a name, a domain, a PG count, autoscale, a cache grace or capabilities"
+                "nothing to change: give classes, a name, a domain, a PG count, autoscale, a cache grace, capabilities or dedup"
                     .into(),
             ));
         }
