@@ -13782,6 +13782,111 @@ fn dataset_names_match_a_model() {
     .unwrap();
 }
 
+/// D540: a filesystem's destroy and a child's making that overlap don't
+/// both go on. The destroy marks the parent then looks for names claimed
+/// below it; the maker claims the child's name then looks for the mark.
+/// In every order of those four steps one of them sees the other. Marks
+/// below, siblings, other projects and stale claims aren't children; a
+/// stale mark is taken over, a fresh one refuses a second destroy.
+#[test]
+fn hsfs_destroys_and_children_meet() {
+    use hyperstor_s3::names::{Claim, GRACE, Holder, Names, Owner};
+    const PARENT: u128 = 0xd1;
+    const CHILD: u128 = 0xd2;
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    std::thread::spawn(move || {
+        block_on(async move {
+            let n = Names::open(Client::connect(meta, 5).await.unwrap());
+            let now = hyperstor_s3::now_ms();
+            let child = Holder {
+                owner: Owner::Filesystem(CHILD),
+                claimed_ms: now,
+            };
+            // Destroy: 0 marks, 1 looks below. Make: 2 claims, 3 looks
+            // for the mark. Each side's steps in its order.
+            let orders = [
+                [0, 1, 2, 3],
+                [0, 2, 1, 3],
+                [0, 2, 3, 1],
+                [2, 0, 1, 3],
+                [2, 0, 3, 1],
+                [2, 3, 0, 1],
+            ];
+            for (o, order) in orders.iter().enumerate() {
+                let project = 10 + o as u32;
+                let (mut destroy_sees, mut make_sees) = (false, false);
+                for step in order {
+                    match step {
+                        0 => assert!(
+                            n.mark_destroying(project, "home", PARENT, now)
+                                .await
+                                .unwrap()
+                        ),
+                        1 => {
+                            let below = n.claimed_below(project, "home", now).await.unwrap();
+                            destroy_sees = below == ["home/alice"];
+                        }
+                        2 => assert_eq!(
+                            n.claim(project, "home/alice", child, None).await.unwrap(),
+                            Claim::Claimed
+                        ),
+                        _ => make_sees = n.destroying(project, "home", PARENT, now).await.unwrap(),
+                    }
+                }
+                assert!(destroy_sees || make_sees, "order {order:?}");
+                assert!(n.unmark(project, "home", PARENT).await.unwrap());
+                assert!(!n.destroying(project, "home", PARENT, now).await.unwrap());
+            }
+            // What isn't a child being made.
+            let p = 20;
+            let old = Holder {
+                owner: Owner::Filesystem(3),
+                claimed_ms: now - GRACE,
+            };
+            n.claim(p, "home/alice", child, None).await.unwrap();
+            n.claim(p, "home/old", old, None).await.unwrap();
+            n.claim(p, "homer", child, None).await.unwrap();
+            n.claim(p + 1, "home/bob", child, None).await.unwrap();
+            assert!(
+                n.mark_destroying(p, "home/alice", CHILD, now)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                n.claimed_below(p, "home", now).await.unwrap(),
+                ["home/alice"]
+            );
+            assert!(
+                n.claimed_below(p, "home/alice", now)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            // One destroy at a time; another filesystem's mark isn't this one's.
+            assert!(n.mark_destroying(p, "home", PARENT, now).await.unwrap());
+            // (A mark written the same millisecond is taken as the
+            // first's own answer, lost and retried.)
+            assert!(!n.mark_destroying(p, "home", PARENT, now + 1).await.unwrap());
+            assert!(!n.destroying(p, "home", CHILD, now).await.unwrap());
+            assert!(!n.unmark(p, "home", CHILD).await.unwrap());
+            assert!(n.unmark(p, "home", PARENT).await.unwrap());
+            // A mark left by a destroy that stopped holds for GRACE, then
+            // is taken over.
+            assert!(
+                n.mark_destroying(p, "var", PARENT, now - GRACE)
+                    .await
+                    .unwrap()
+            );
+            assert!(!n.destroying(p, "var", PARENT, now).await.unwrap());
+            assert!(n.mark_destroying(p, "var", 9, now).await.unwrap());
+            assert!(n.destroying(p, "var", 9, now).await.unwrap());
+        })
+    })
+    .join()
+    .unwrap();
+}
+
 // hsfs metadata (29-hsfs.md §32.4, H2a).
 
 const HSFS_LAYOUT: hyperstor_fsmeta::Layout = hyperstor_fsmeta::Layout {

@@ -624,6 +624,9 @@ fn filesystems_have_children() {
         "{}",
         r.out
     );
+    // The refused destroy's mark is gone (D540): children are made.
+    c.hsfs(&["create", "acme/ml/home/bob"]).ok();
+    c.hsfs(&["destroy", "acme/ml/home/bob"]).ok();
     c.hsfs(&["create", "acme/ml/scratch"]).ok();
     c.hsfs(&["create", "acme/ml/scratch/a"]).ok();
     c.hsfs(&["create", "acme/ml/scratch/a/b"]).ok();
@@ -641,6 +644,9 @@ fn filesystems_have_children() {
         "{}",
         left.out
     );
+    // So is a done destroy's: the name is destroyed again at once.
+    c.hsfs(&["create", "acme/ml/scratch"]).ok();
+    c.hsfs(&["destroy", "acme/ml/scratch"]).ok();
 }
 
 /// The metadata server, started from its installed `fsmeta.env`.

@@ -425,6 +425,67 @@ impl Api {
         volume_result(rx.recv().await)
     }
 
+    /// The full names of filesystem `id`'s children (D537), and of the
+    /// names claimed below it lately that aren't yet: being made (D540).
+    async fn children_of(
+        &self,
+        id: u128,
+        info: &hyperstor_fsmeta::FsInfo,
+        dataset: &str,
+    ) -> Result<Vec<String>, ConnectError> {
+        let tenancy = self.tenancy().await?;
+        let entries = self.datasets(&tenancy).await?;
+        let mut out = Vec::new();
+        let mut known = Vec::new();
+        if let Some(e) = entries.iter().find(|e| e.id == Id::Filesystem(id)) {
+            let qualified = datasets::qualified(&entries);
+            for k in datasets::descendants(&entries, e) {
+                let i = entries.iter().position(|x| x.id == k.id).expect("listed");
+                out.push(datasets::full_name(&tenancy, k, qualified[i]));
+                known.push(k.name.clone());
+            }
+        }
+        let np = self.name_project(info.tenant, info.project).await?;
+        let below = match self
+            .name_op(NameOp::ClaimedBelow {
+                project: np,
+                name: info.name.clone(),
+            })
+            .await?
+        {
+            NameDone::Below(b) => b,
+            d => {
+                return Err(ConnectError::internal(format!(
+                    "a name scan answered {d:?}"
+                )));
+            }
+        };
+        // `tenant/project/` as the caller named this one.
+        let base = dataset.strip_suffix(info.name.as_str()).unwrap_or("");
+        for n in below {
+            if !known.contains(&n) {
+                out.push(format!("{base}{n} (being made)"));
+            }
+        }
+        Ok(out)
+    }
+
+    /// A name operation answering whether a mark held or was made.
+    async fn mark_op(&self, op: NameOp) -> Result<bool, ConnectError> {
+        match self.name_op(op).await? {
+            NameDone::Marked(m) | NameDone::Released(m) => Ok(m),
+            d => Err(ConnectError::internal(format!(
+                "a destroy's mark answered {d:?}"
+            ))),
+        }
+    }
+
+    /// The project as the name index keys it.
+    async fn name_project(&self, tenant: u32, project: u32) -> Result<u32, ConnectError> {
+        let tenancy = self.tenancy().await?;
+        Ok(tenancy.project_of(tenancy.tenant_of(tenant, project), project))
+    }
+
     async fn names_complete(&self) -> Result<bool, ConnectError> {
         match self.name_op(NameOp::Complete).await? {
             NameDone::Complete(c) => Ok(c),
@@ -1217,6 +1278,50 @@ impl DatasetService for Api {
         let owner = Owner::Filesystem(info.id);
         self.claim_name(tenant, project, name, owner, &who, OP, &target)
             .await?;
+        // With its name claimed, its parent is still there and not being
+        // destroyed (D540): a destroy that marked it first refuses this,
+        // one that marks it after finds this name claimed.
+        if let Some(Entry {
+            id: Id::Filesystem(pid),
+            name: pname,
+            ..
+        }) = &parent
+        {
+            let np = self.name_project(tenant, project).await?;
+            let gone = match self
+                .mark_op(NameOp::Destroying {
+                    project: np,
+                    name: pname.clone(),
+                    id: *pid,
+                })
+                .await
+            {
+                Ok(true) => Some("is being destroyed"),
+                Ok(false) => match self.fs_op(FsOp::Get(*pid)).await {
+                    Ok(FsDone::Got(Some(_))) => None,
+                    Ok(_) => Some("is gone"),
+                    Err(e) => {
+                        self.release_name(tenant, project, name, owner).await;
+                        return Err(e);
+                    }
+                },
+                Err(e) => {
+                    self.release_name(tenant, project, name, owner).await;
+                    return Err(e);
+                }
+            };
+            if let Some(why) = gone {
+                self.release_name(tenant, project, name, owner).await;
+                return refuse(with_reason(
+                    ConnectError::failed_precondition(format!(
+                        "{}: its parent {} {why}",
+                        req.dataset,
+                        req.dataset.rsplit_once('/').map(|x| x.0).unwrap_or("")
+                    )),
+                    "no_parent",
+                ));
+            }
+        }
         let r = self
             .fs_op(FsOp::Create {
                 info: info.clone(),
@@ -1291,31 +1396,59 @@ impl DatasetService for Api {
         let Some(info) = found else {
             return refuse(not_found(&format!("filesystem {}", req.dataset)));
         };
-        // Not while it has children (D540): destroyed first, each.
-        let tenancy = self.tenancy().await?;
-        let entries = self.datasets(&tenancy).await?;
-        if let Some(e) = entries.iter().find(|e| e.id == Id::Filesystem(id)) {
-            let kids = datasets::descendants(&entries, e);
-            if !kids.is_empty() {
-                let qualified = datasets::qualified(&entries);
-                let names: Vec<String> = kids
-                    .iter()
-                    .map(|k| {
-                        let i = entries.iter().position(|x| x.id == k.id).expect("listed");
-                        datasets::full_name(&tenancy, k, qualified[i])
-                    })
-                    .collect();
-                return refuse(with_reason(
-                    ConnectError::failed_precondition(format!(
-                        "filesystem {} has children: destroy them first ({})",
-                        req.dataset,
-                        names.join(", ")
-                    )),
-                    "has_children",
-                ));
-            }
+        // Not while it has children (D540): destroyed first, each. Marked
+        // being destroyed before they are looked for, so a child being
+        // made either is seen here, claimed, or sees the mark.
+        let np = self.name_project(info.tenant, info.project).await?;
+        let marked = NameOp::MarkDestroying {
+            project: np,
+            name: info.name.clone(),
+            id,
+        };
+        if !self.mark_op(marked).await? {
+            return refuse(with_reason(
+                ConnectError::failed_precondition(format!(
+                    "filesystem {} is being destroyed",
+                    req.dataset
+                )),
+                "in_use",
+            ));
         }
-        let r = self.fs_op_raw(FsOp::Delete(id)).await?;
+        let unmark = async || {
+            let op = NameOp::Unmark {
+                project: np,
+                name: info.name.clone(),
+                id,
+            };
+            if let Err(e) = self.mark_op(op).await {
+                eprintln!(
+                    "hyperstor-meta: filesystem {:032x}'s destroy mark not freed: {}",
+                    id,
+                    e.message.as_deref().unwrap_or("")
+                );
+            }
+        };
+        let kids = match self.children_of(id, &info, req.dataset).await {
+            Ok(k) => k,
+            Err(e) => {
+                unmark().await;
+                return Err(e);
+            }
+        };
+        if !kids.is_empty() {
+            unmark().await;
+            return refuse(with_reason(
+                ConnectError::failed_precondition(format!(
+                    "filesystem {} has children: destroy them first ({})",
+                    req.dataset,
+                    kids.join(", ")
+                )),
+                "has_children",
+            ));
+        }
+        let r = self.fs_op_raw(FsOp::Delete(id)).await;
+        unmark().await;
+        let r = r?;
         audit(
             &who,
             OP,
