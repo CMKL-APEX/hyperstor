@@ -878,9 +878,12 @@ tests = [
 
 [[milestone.item]]
 what = "Dedup DD3: logical usage with savings apart, hsctl, metrics, undo"
-spec = ["34-dedup.md §37.10.5", "D497", "I615"]
+spec = ["34-dedup.md §37.10.5", "D497", "I615", "D546", "I621"]
 status = "partial"
-tests = ["dedup::dedup_is_turned_on_and_off_with_hsctl"]
+tests = [
+    "dedup::dedup_is_turned_on_and_off_with_hsctl",
+    "cluster::a_pass_reads_a_cold_chunk_once_a_round_and_converts_when_told",
+]
 
 [[milestone.item]]
 what = "Expand signalled to the guest (the config-change event)"

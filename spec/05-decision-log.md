@@ -2423,3 +2423,13 @@ latest openraft helps, then chose.
 | # | Point | Answer | Result |
 |---|---|---|---|
 | 478 | openraft 0.10.2 in glidex-commons (late votes counted), an election back-off in hyperstor-meta and a moderate heartbeat change; or the back-off alone on 0.9 | All three | D544 |
+
+## Dedup passes' pace (#708) (2026-12-21)
+
+A test cluster showed passes re-reading every cold chunk every few
+seconds; the owner was asked with options before code.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 480 | Rounds and a rate per pool: a chunk read again unchanged once a round (default 24 h), at a rate a device (default 64 MiB/s) (recommended); a rate only, still reading constantly; rounds, a rate and the design's `convert`, so a first sighting converts without waiting a round | Rounds, a rate and `convert` | D546 |
+

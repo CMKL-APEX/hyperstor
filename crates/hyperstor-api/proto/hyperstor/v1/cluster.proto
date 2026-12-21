@@ -560,6 +560,11 @@ message Pool {
   // Dedup (34-dedup.md §37.10.7, D503): present while it is on, with the
   // seconds a unit stays unchanged before a pass may convert it.
   optional uint32 dedup_cold_after = 25 [json_name = "dedup_cold_after"];
+  // While dedup is on: a chunk the pass hashed is read again, unchanged,
+  // once in this many hours (D546).
+  optional uint32 dedup_every_hours = 26 [json_name = "dedup_every_hours"];
+  // While dedup is on: the most a pass reads per device, in MiB/s (D546).
+  optional uint32 dedup_rate_mib = 27 [json_name = "dedup_rate_mib"];
 }
 
 // A pool's scrub settings (28-scrub.md §31.2, 04-decisions.md D224).
@@ -811,8 +816,14 @@ message SetPoolRequest {
   // on-device index (format 6) on every device of a replicated pool.
   optional bool dedup = 11;
   // With dedup on: seconds a unit stays unchanged before a pass may
-  // convert it (D503); absent: 86400.
+  // convert it (D503); absent: the pool's own if dedup is on, else 86400.
   optional uint32 dedup_cold_after = 12 [json_name = "dedup_cold_after"];
+  // With dedup on: a chunk the pass hashed is read again, unchanged, once
+  // in this many hours, 1 to 720 (D546); absent: the pool's own, else 24.
+  optional uint32 dedup_every_hours = 13 [json_name = "dedup_every_hours"];
+  // With dedup on: the most a pass reads per device, 8 to 1024 MiB/s
+  // (D546); absent: the pool's own, else 64.
+  optional uint32 dedup_rate_mib = 14 [json_name = "dedup_rate_mib"];
 }
 
 message GetScrubStatusRequest {

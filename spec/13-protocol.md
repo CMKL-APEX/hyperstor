@@ -144,7 +144,13 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   the PGs it scanned and marked for a sweep, as (PG, PG epoch, PG
   count, sweep); answered `DedupSweepOk { running, complete }` (kind
   130) with the pool's running sweep and the last complete (D494,
-  D536, I614).
+  D536, I614). From version 25, `DedupLookup` may carry `from`, its
+  chunk version's name and version, appended, sent only to a node of
+  25; and `DedupConvert { to, name, version }` (kind 134), a content
+  PG's primary to the primary of that chunk's PG once another unit
+  stored the content, answered `DedupConvertOk` (kind 135): the chunk is
+  read again at the next pass. The map's format 32 carries pools' dedup
+  rounds and rates, only while one isn't the default (D546, I621).
 - **Security** per D25.
 
 ### 13.2 Transports (D30)

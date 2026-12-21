@@ -380,8 +380,13 @@ stores its content, but converts at its own next pass; domains are
 tenants (D492's default; realms and grants not yet); passes read at 64
 MiB/s a device and run every quarter of `cold-after`, between 1 and 10
 seconds apart, so a pool's PGs are walked often (fine for tests and
-small pools; DD3 sets a pace per pool). S3 objects and `hsfs` files
-come next.
+small pools). Since I621 (D546), a chunk version dealt with whole is
+read again at the same revision only once a round, per pool
+(`--dedup-every`, default 24 h), passes read at a rate per pool
+(`--dedup-rate`, default 64 MiB/s), and `convert` is sent: the lookup
+names the unit's chunk version, and the content PG's primary, once
+another unit stores the content, asks that chunk's PG to read it again
+at its next pass. S3 objects and `hsfs` files come next.
 
 Each PG's primary runs a **dedup pass** over its chunks on pools with
 dedup on, at a rate per device like deep scrub's (28-scrub.md), in its
@@ -570,7 +575,7 @@ map service's leader, frees those nothing refers to.
 | DD0 | Reference runs in the index (format 7, built: I604, I605); read replies carrying references, the client library reading content objects and caching references, the primary's path for older clients; an op that converts a unit (test-only caller) | Engine crash test with reference runs; reads through references across PGs, from a new client and an old one; a leased volume's write drops its cached references |
 | DD1 | Content objects, `lookup`/`store`/`convert`, the pass with cold detection, behind a pool setting (built for volume chunks: I609) | Cluster test: two volumes' cold copies become one content object; a write in between aborts a conversion |
 | DD2 | The sweep, candidates' trim (built: I614) | Randomized test against a model: passes, writes, snapshots, deletes, splits, primary changes and sweeps; no reference ever dangles, unreferenced content goes within two sweeps |
-| DD3 | Accounting, `hsctl` and UI, metrics, docs, `undo` (built so far: the pool switch in `hsctl` and its docs, I615) | End-to-end test; a measurement on the pilot against §37.7 |
+| DD3 | Accounting, `hsctl` and UI, metrics, docs, `undo` (built so far: the pool switch in `hsctl` and its docs, I615; passes paced by rounds and a rate, with `convert`, and their metrics, I621) | End-to-end test; a measurement on the pilot against §37.7 |
 
 #### 37.10.10 Answered
 

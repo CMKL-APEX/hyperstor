@@ -103,11 +103,10 @@ enum MetaCmd {
         bool,
         std::sync::mpsc::Sender<Result<(u64, bool), String>>,
     ),
-    /// Turns a pool's dedup on with a cold-after in seconds, or off
-    /// (34-dedup.md §37.10.7).
+    /// Changes a pool's dedup (34-dedup.md §37.10.7).
     Dedup(
         u32,
-        Option<u32>,
+        hyperstor_meta::DedupChange,
         std::sync::mpsc::Sender<Result<(u64, bool), String>>,
     ),
     /// Sets or removes a network (D284).
@@ -969,8 +968,27 @@ impl Cluster {
     /// Sets a pool's dedup (34-dedup.md §37.10.7): what the map service
     /// answers.
     fn dedup(&self, pool: u32, on: Option<u32>) -> Result<(u64, bool), String> {
+        self.dedup_change(
+            pool,
+            match on {
+                Some(c) => hyperstor_meta::DedupChange::On {
+                    cold_after: Some(c),
+                    every_hours: None,
+                    rate_mib: None,
+                },
+                None => hyperstor_meta::DedupChange::Off,
+            },
+        )
+    }
+
+    /// Changes a pool's dedup as `change` has it.
+    fn dedup_change(
+        &self,
+        pool: u32,
+        change: hyperstor_meta::DedupChange,
+    ) -> Result<(u64, bool), String> {
         let (tx, rx) = std::sync::mpsc::channel();
-        assert!(self.meta_tx.send(MetaCmd::Dedup(pool, on, tx)).is_ok());
+        assert!(self.meta_tx.send(MetaCmd::Dedup(pool, change, tx)).is_ok());
         rx.recv().unwrap()
     }
 
@@ -20985,6 +21003,148 @@ fn passes_make_two_volumes_cold_copies_one_content_object() {
         let unit = sh.read(&key, 0, 16 * B as u64).unwrap();
         assert!(unit[..] == data[0][16 * B..32 * B], "content on device {d}");
     }
+}
+
+/// Dedup's pace (34-dedup.md §37.10.3, D546): a pass reads a cold chunk
+/// version once, and not again at the same revision within its round
+/// (24 h by default), however often passes run; a unit whose content a
+/// later unit stores is converted at once all the same, its PG told by
+/// the content PG (`DedupConvert`); and once both refer to the content,
+/// reads stop again. The pool's rate and round are set and kept.
+#[test]
+fn a_pass_reads_a_cold_chunk_once_a_round_and_converts_when_told() {
+    use hyperstor_proto::Msg;
+    TREE_FORMAT.with(|f| f.set(true));
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    let t = std::time::Instant::now();
+    while let Err(e) = c.dedup(POOL, Some(0)) {
+        assert!(t.elapsed().as_secs() < 30, "dedup on: {e}");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    // A rate and round other than the defaults travel in the map and keep
+    // the cold-after given before.
+    c.dedup_change(
+        POOL,
+        hyperstor_meta::DedupChange::On {
+            cold_after: None,
+            every_hours: Some(48),
+            rate_mib: Some(128),
+        },
+    )
+    .unwrap();
+    let t = std::time::Instant::now();
+    let want = Some((0, 48, 128));
+    while c.published().pools[&POOL]
+        .dedup
+        .map(|d| (d.cold_after, d.every_hours, d.rate_mib))
+        != want
+    {
+        assert!(t.elapsed().as_secs() < 30, "the pace published");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let bad = c.dedup_change(
+        POOL,
+        hyperstor_meta::DedupChange::On {
+            cold_after: None,
+            every_hours: Some(0),
+            rate_mib: None,
+        },
+    );
+    assert!(bad.is_err(), "{bad:?}");
+    let sum =
+        |f: fn(&hyperstor_daemon::metrics::ShardMetrics) -> &std::sync::atomic::AtomicU64| -> u64 {
+            c.nodes
+                .iter()
+                .flatten()
+                .flat_map(|n| n.metrics.iter())
+                .map(|(_, m)| f(m).load(std::sync::atomic::Ordering::Relaxed))
+                .sum()
+        };
+    let read = || sum(|m| &m.dedup_chunks_read);
+    let skipped = || sum(|m| &m.dedup_chunks_skipped);
+    const B: usize = 4096;
+    let len = 64 * B as u64;
+    let unit = pattern(55, 16 * B);
+    let write = |name: &'static str, seed: u64| {
+        let unit = unit.clone();
+        with_client(meta, 5, move |cl| async move {
+            let v = cl
+                .create_volume(POOL, CHUNK as u64, None, name)
+                .await
+                .unwrap();
+            let a = cl.attach(v.id).await.unwrap();
+            // Unit 1 the same in both; the rest their own.
+            let mut d = pattern(seed, len as usize);
+            d[16 * B..32 * B].copy_from_slice(&unit);
+            a.write(0, d.clone()).await.unwrap();
+            let h = a.volume();
+            a.detach().await.unwrap();
+            ((h.lineage, h.head_epoch), d)
+        })
+    };
+    // Waits until reads hold still for 4 s of passes (every second) with
+    // chunks skipped meanwhile: what was read by then.
+    let settle = |what: &str| -> u64 {
+        let t = std::time::Instant::now();
+        loop {
+            let (r, k) = (read(), skipped());
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            if read() == r && skipped() > k {
+                return r;
+            }
+            assert!(
+                t.elapsed().as_secs() < 90,
+                "{what}: reads go on ({r} → {})",
+                read()
+            );
+        }
+    };
+    let (a, data_a) = write("a", 60);
+    let once = settle("one volume");
+    assert!(once >= 1, "the chunk was read");
+    // Its unit 1 is now a candidate. A second volume with the same unit:
+    // its pass stores the content, and the first chunk is read again at
+    // once, though its round is two days.
+    let (b, data_b) = write("b", 61);
+    let vols = [a, b];
+    let t = std::time::Instant::now();
+    let refs = with_client(meta, 6, move |cl| async move {
+        loop {
+            let mut refs = Vec::new();
+            for &(lineage, epoch) in &vols {
+                if let (Msg::ReadRefsOk { refs: r, .. }, _) =
+                    read_version_direct(&cl, lineage, epoch, len, Some(hyperstor_proto::VERSION))
+                        .await
+                {
+                    refs.push(r);
+                }
+            }
+            if refs.len() == 2 && refs.iter().all(|r| r.len() == 1) {
+                return refs;
+            }
+            assert!(t.elapsed().as_secs() < 60, "converted: {refs:?}");
+            hyperstor_reactor::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    });
+    assert_eq!(refs[0], refs[1], "one content object");
+    assert!(sum(|m| &m.dedup_chunks_convert) >= 1, "the first was told");
+    assert!(sum(|m| &m.dedup_units_converted) >= 2);
+    assert_eq!(sum(|m| &m.dedup_contents_stored), 1);
+    // Both changed revision by converting: each is read once more, then
+    // reads stop.
+    let after = settle("both converted");
+    assert!(after > once && after <= once + 8, "{once} then {after}");
+    for ((lineage, _), d) in vols.into_iter().zip([data_a, data_b]) {
+        let back = with_client(meta, 7, move |cl| async move {
+            let v = cl.attach(lineage).await.unwrap();
+            let r = v.read(0, len).await.unwrap();
+            v.detach().await.unwrap();
+            r
+        });
+        assert!(back == d, "volume {lineage:x} reads back");
+    }
+    c.stop();
 }
 
 /// Dedup DD2 (34-dedup.md §37.10.6, §37.10.9; D494, D504): sweeps free
