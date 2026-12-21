@@ -127,8 +127,8 @@ fn formats(c: &Cluster) -> Vec<(u64, Option<u64>)> {
         .collect()
 }
 
-/// `hsctl pool set --dedup on|off [--cold-after S]` (34-dedup.md
-/// §37.10.7): refused while a device of the pool lacks the on-device
+/// `hsctl pool set --dedup on|off [--cold-after S] [--dedup-every H]
+/// [--dedup-rate R]` (34-dedup.md §37.10.7, D546): refused while a device of the pool lacks the on-device
 /// index, naming it; once every device converted, on, shown by `status`
 /// and `pools --json`, and audited. With a cold-after of 0, two volumes
 /// holding the same data are deduplicated: the devices move to format 7
@@ -191,6 +191,53 @@ fn dedup_is_turned_on_and_off_with_hsctl() {
         let a = c.ctl(&["audit", "list", "--op", "SetPool"]).ok();
         a.has("dedup=on cold-after=0").then_some(())
     });
+    // The pace (D546): a round and rate set later keep the cold-after;
+    // out of range is refused; they go with --dedup on.
+    c.ctl(&["pool", "set", "--pool", "1", "--dedup-rate", "32"])
+        .expect(2);
+    let paced = c
+        .ctl(&[
+            "pool",
+            "set",
+            "--pool",
+            "1",
+            "--dedup",
+            "on",
+            "--dedup-every",
+            "48",
+            "--dedup-rate",
+            "32",
+        ])
+        .ok();
+    assert!(
+        paced.has("dedup on, read again every 48 h, at 32 MiB/s a device"),
+        "{}",
+        paced.out
+    );
+    let s = c.ctl(&["status"]);
+    assert!(
+        s.has("pool 1: dedup on, cold after 0 s, read again every 48 h, at 32 MiB/s a device"),
+        "{}",
+        s.out
+    );
+    assert!(
+        c.ctl(&["pools", "--json"])
+            .ok()
+            .has("\"dedup_rate_mib\":32"),
+    );
+    let slow = c
+        .ctl(&[
+            "pool",
+            "set",
+            "--pool",
+            "1",
+            "--dedup",
+            "on",
+            "--dedup-rate",
+            "4",
+        ])
+        .expect(1);
+    assert!(slow.has("outside 8-1024"), "{}", slow.out);
 
     // Two volumes with the same 8 MiB: a pass converts their cold units,
     // which moves the devices holding them to format 7.

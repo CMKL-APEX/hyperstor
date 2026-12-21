@@ -19,9 +19,17 @@
 //! content objects whose mark is two or more below it. As built in DD2,
 //! sweeps are per pool, for every domain in it, and the pass marks the
 //! content it converts to (rather than the content PG at its lookup).
+//!
+//! Pacing (D546): a chunk version is read once when it turns cold, and
+//! again at the same revision only once a round (the pool's
+//! `every_hours`), at the pool's rate; a content PG that stores a unit's
+//! content asks the candidate's PG to read its chunk again at its next
+//! pass (`DedupConvert`), so a first sighting converts without waiting
+//! for a round.
 
 use crate::{ReadKind, ShardState, Spans};
 use hyperstor_engine::{EngineError, Namespace, ObjKey};
+use hyperstor_meta::DedupSettings;
 use hyperstor_proto::{DEDUP_NEW, DEDUP_PRESENT, DEDUP_SEEN, Msg, Target, WireOp};
 use hyperstor_reactor::time::sleep;
 use std::cell::{Cell, RefCell};
@@ -34,14 +42,16 @@ const UNIT: usize = 16 * 4096;
 /// Candidates a content PG's primary keeps in memory, at most; the oldest
 /// half go when full (about 64 bytes each).
 const MAX_CANDIDATES: usize = 1 << 20;
-/// How fast a pass reads its device: as deep scrub's default (D224).
-const RATE_MIB: u64 = 64;
 /// Ids per lookup.
 const BATCH: usize = 256;
 
-/// (pool, content object name) → where the unit was, when, and the
-/// pool's running sweep then.
-type Candidates = HashMap<(u32, Vec<u8>), (u64, Instant, u64)>;
+/// (pool, content object name) → where the unit was, when, the pool's
+/// running sweep then, and its chunk version (name, version) if the
+/// lookup named it, to ask its PG to convert (D546).
+type Candidates = HashMap<(u32, Vec<u8>), Candidate>;
+
+/// A candidate: see [`Candidates`].
+type Candidate = (u64, Instant, u64, Option<(Vec<u8>, u64)>);
 
 /// A content object's attribute: the sweep that last marked it, a
 /// big-endian u64; absent counts as 0 (34-dedup.md §37.10.6).
@@ -64,6 +74,14 @@ pub(crate) struct State {
     /// Head chunk versions: the revision last seen and when it was first
     /// seen at it, to tell when one has held for `cold-after` (D503).
     seen: RefCell<HashMap<ObjKey, (u64, Instant)>>,
+    /// Chunk versions the pass dealt with whole: the revision and when
+    /// (D546). One isn't read again at that revision until its round has
+    /// passed, or a [`Msg::DedupConvert`] names it.
+    passed: RefCell<HashMap<ObjKey, (u64, Instant)>>,
+    /// Chunk versions a [`Msg::DedupConvert`] named since the pass last
+    /// began reading them: read at the next pass, and not recorded as
+    /// passed by a read that began before it came.
+    told: RefCell<BTreeSet<ObjKey>>,
     /// Content ids recorded by lookups this node answered as a content
     /// PG's primary: (pool, content object name) → where the unit was
     /// ([`unit_at`]) and when.
@@ -77,6 +95,10 @@ pub(crate) struct State {
     pub converted: Cell<u64>,
     pub stored: Cell<u64>,
     pub aborted: Cell<u64>,
+    /// Chunk versions read again for a [`Msg::DedupConvert`] (D546), and
+    /// those skipped as passed this round.
+    pub convert_asked: Cell<u64>,
+    pub skipped: Cell<u64>,
     /// Each pool's sweeps as last answered: (running, complete).
     sweeps: RefCell<HashMap<u32, (u64, u64)>>,
     /// PGs this node scanned and reported, as reported: (pool, PG) →
@@ -143,23 +165,24 @@ fn units(buf: &[u8], runs: &[(u64, u64)]) -> Vec<usize> {
 impl ShardState {
     /// Runs the pass over the PGs this device is primary of, in each pool
     /// with dedup on, again and again: every quarter of the pool's
-    /// `cold-after`, between a second and ten.
+    /// `cold-after`, between a second and ten. Each takes the chunk
+    /// versions newly cold, those whose round has passed and those a
+    /// `DedupConvert` named (D546).
     pub(crate) async fn dedup_passes(self: Rc<Self>) {
         loop {
-            let pools: Vec<(u32, u32)> = self
+            let pools: Vec<(u32, DedupSettings)> = self
                 .map()
                 .pools
                 .values()
-                .filter_map(|p| p.dedup.map(|c| (p.id, c)))
+                .filter_map(|p| p.dedup.map(|d| (p.id, d)))
                 .collect();
             // A pool turned on is noticed within this.
             let mut wait = Duration::from_secs(10);
-            for &(pool, cold) in &pools {
+            for &(pool, d) in &pools {
                 self.allow_references().await;
                 self.dedup_sweep(pool).await;
-                self.dedup_pool(pool, Duration::from_secs(cold.into()))
-                    .await;
-                wait = wait.min(Duration::from_secs((cold / 4).into()));
+                self.dedup_pool(pool, d).await;
+                wait = wait.min(Duration::from_secs((d.cold_after / 4).into()));
             }
             sleep(wait.max(Duration::from_secs(1))).await;
         }
@@ -190,7 +213,7 @@ impl ShardState {
     }
 
     /// One pass over the PGs of `pool` this device is primary of.
-    async fn dedup_pool(&self, pool: u32, cold: Duration) {
+    async fn dedup_pool(&self, pool: u32, d: DedupSettings) {
         if !self.shard.get().await.has_references() {
             return;
         }
@@ -202,13 +225,16 @@ impl ShardState {
             .map(|((_, pg), _)| *pg)
             .collect();
         for pg in pgs {
-            self.dedup_pg(pool, pg, cold).await;
+            self.dedup_pg(pool, pg, d).await;
         }
     }
 
     /// The pass over one PG: its volume chunk versions, cold ones hashed,
-    /// looked up and converted.
-    async fn dedup_pg(&self, pool: u32, pg: u32, cold: Duration) {
+    /// looked up and converted; those passed at the same revision this
+    /// round skipped (D546).
+    async fn dedup_pg(&self, pool: u32, pg: u32, d: DedupSettings) {
+        let cold = Duration::from_secs(d.cold_after.into());
+        let round = round(d);
         let keys: Vec<ObjKey> = self
             .shard
             .get()
@@ -239,28 +265,42 @@ impl ShardState {
                     continue;
                 }
             }
-            self.dedup_chunk(k).await;
+            let passed = self.dedup.passed.borrow().get(k).copied();
+            let told = self.dedup.told.borrow_mut().remove(k);
+            if !told && passed.is_some_and(|(r, at)| r == rev && now.duration_since(at) < round) {
+                self.dedup.skipped.set(self.dedup.skipped.get() + 1);
+                crate::metrics::ShardMetrics::add(&self.metrics.dedup_chunks_skipped, 1);
+                continue;
+            }
+            if self.dedup_chunk(k, d.rate_mib).await && !self.dedup.told.borrow().contains(k) {
+                self.dedup
+                    .passed
+                    .borrow_mut()
+                    .insert(k.clone(), (rev, Instant::now()));
+            }
         }
         // What this PG no longer holds is forgotten.
         let held: std::collections::HashSet<&ObjKey> = keys.iter().collect();
-        self.dedup
-            .seen
-            .borrow_mut()
-            .retain(|k, _| (k.pool, k.pg) != (pool, pg) || held.contains(k));
+        let mine = |k: &ObjKey| (k.pool, k.pg) != (pool, pg) || held.contains(k);
+        self.dedup.seen.borrow_mut().retain(|k, _| mine(k));
+        self.dedup.passed.borrow_mut().retain(|k, _| mine(k));
+        self.dedup.told.borrow_mut().retain(|k| mine(k));
     }
 
     /// Hashes one cold chunk version's units, looks them up, stores the
     /// content of those seen before, and converts those whose content
-    /// object exists, in one list on the revision read.
-    async fn dedup_chunk(&self, key: &ObjKey) {
+    /// object exists, in one list on the revision read, reading at
+    /// `rate_mib` MiB/s. Whether every unit was dealt with: looked up,
+    /// and converted where it could be; if not, the next pass tries again.
+    async fn dedup_chunk(&self, key: &ObjKey, rate_mib: u16) -> bool {
         let Some((lineage, chunk, branch)) = chunk_of(&key.name) else {
-            return;
+            return true;
         };
         let Some(domain) = self.dedup_domain(lineage, branch).await else {
-            return;
+            return false;
         };
         let Some(dkey) = self.dedup_key(domain).await else {
-            return;
+            return false;
         };
         let mut got = None;
         let r = async {
@@ -276,16 +316,18 @@ impl ShardState {
         }
         .await;
         let (Ok(buf), Some((rev, runs))) = (r, got) else {
-            return;
+            return false;
         };
-        // Paced as deep scrub reads (D224).
+        crate::metrics::ShardMetrics::add(&self.metrics.dedup_chunks_read, 1);
+        crate::metrics::ShardMetrics::add(&self.metrics.dedup_read_bytes, buf.len() as u64);
+        // Paced at the pool's rate (D546).
         sleep(Duration::from_micros(
-            buf.len() as u64 * 1_000_000 / (RATE_MIB << 20),
+            buf.len() as u64 * 1_000_000 / (u64::from(rate_mib.max(1)) << 20),
         ))
         .await;
         let units = units(&buf, &runs);
         if units.is_empty() {
-            return;
+            return true;
         }
         let ids: Vec<[u8; 32]> = units
             .iter()
@@ -296,20 +338,24 @@ impl ShardState {
             .zip(&units)
             .map(|(id, u)| (*id, unit_at(key, *u)))
             .collect();
-        let answers = self.dedup_lookup(key.pool, domain, &asked).await;
+        let answers = self
+            .dedup_lookup(key.pool, domain, &asked, (key.name.clone(), key.version))
+            .await;
+        let whole = answers.iter().all(Option::is_some);
         if !answers
             .iter()
             .any(|a| matches!(a, Some(DEDUP_PRESENT | DEDUP_SEEN)))
         {
-            return;
+            return whole;
         }
         // The content each reference names is marked with the running
         // sweep, as the leader has it now, before the reference is made:
         // so no sweep complete since can have missed it (§37.10.6). This
         // node's own PGs report a sweep only after this list is done.
         let Ok((sweep, _)) = self.client.dedup_sweep(key.pool, Vec::new()).await else {
-            return;
+            return false;
         };
+        let mut whole = whole;
         let mut ops = vec![WireOp::AssertRevision(rev)];
         for ((u, id), a) in units.iter().zip(&ids).zip(answers) {
             let data = &buf[u * UNIT..(u + 1) * UNIT];
@@ -317,6 +363,7 @@ impl ShardState {
             match a {
                 Some(DEDUP_PRESENT) => {
                     if self.mark(key.pool, &name, sweep).await != Marked::Yes {
+                        whole = false;
                         continue;
                     }
                 }
@@ -341,10 +388,19 @@ impl ShardState {
                         )
                         .await;
                     match stored {
-                        Ok(()) => self.dedup.stored.set(self.dedup.stored.get() + 1),
+                        Ok(()) => {
+                            self.dedup.stored.set(self.dedup.stored.get() + 1);
+                            crate::metrics::ShardMetrics::add(
+                                &self.metrics.dedup_contents_stored,
+                                1,
+                            );
+                        }
                         // Stored before, and marked by a later sweep.
                         Err(_) if self.mark(key.pool, &name, sweep).await == Marked::Yes => {}
-                        Err(_) => continue,
+                        Err(_) => {
+                            whole = false;
+                            continue;
+                        }
                     }
                 }
                 _ => continue,
@@ -358,7 +414,7 @@ impl ShardState {
             });
         }
         if ops.len() == 1 {
-            return;
+            return whole;
         }
         let n = ops.len() as u64 - 1;
         match self
@@ -366,19 +422,29 @@ impl ShardState {
             .exec_chunk(key.pool, lineage, chunk, branch, key.version, &ops)
             .await
         {
-            Ok(()) => self.dedup.converted.set(self.dedup.converted.get() + n),
+            Ok(()) => {
+                self.dedup.converted.set(self.dedup.converted.get() + n);
+                crate::metrics::ShardMetrics::add(&self.metrics.dedup_units_converted, n);
+                whole
+            }
             // A write since the read: the next pass tries again.
-            Err(_) => self.dedup.aborted.set(self.dedup.aborted.get() + 1),
+            Err(_) => {
+                self.dedup.aborted.set(self.dedup.aborted.get() + 1);
+                false
+            }
         }
     }
 
     /// What the content PGs' primaries know of `ids` of `domain` in
-    /// `pool`, in order; None for an id whose primary didn't answer.
+    /// `pool`, in order; None for an id whose primary didn't answer. The
+    /// units are chunk version `from`'s, named to primaries that record
+    /// it (D546).
     async fn dedup_lookup(
         &self,
         pool: u32,
         domain: u64,
         ids: &[([u8; 32], u64)],
+        from: (Vec<u8>, u64),
     ) -> Vec<Option<u8>> {
         let map = self.map();
         let Some(p) = map.pools.get(&pool) else {
@@ -403,6 +469,7 @@ impl ShardState {
             let Ok(conn) = self.peer(addr).await else {
                 continue;
             };
+            let from = (conn.version() >= hyperstor_proto::CONVERT_VERSION).then(|| from.clone());
             for part in at.chunks(BATCH) {
                 let ask = Msg::DedupLookup {
                     to: Target {
@@ -414,6 +481,7 @@ impl ShardState {
                     },
                     domain,
                     ids: part.iter().map(|i| ids[*i]).collect(),
+                    from: from.clone(),
                 };
                 if let Ok((Msg::DedupLookupOk { answers }, _)) = conn.call(&ask, &[]).await
                     && answers.len() == part.len()
@@ -429,12 +497,14 @@ impl ShardState {
 
     /// The answer to a [`Msg::DedupLookup`] at a content PG's primary:
     /// `present` if the content object is here, `seen` if a lookup
-    /// recorded it before, else `new`, now recorded.
+    /// recorded it before, else `new`, now recorded with the chunk
+    /// version `from`, if named.
     pub(crate) async fn dedup_answer(
         &self,
         to: Target,
         domain: u64,
         ids: Vec<([u8; 32], u64)>,
+        from: Option<(Vec<u8>, u64)>,
     ) -> Msg {
         if let Err(m) = self.check(&to, true).await {
             return m;
@@ -463,21 +533,84 @@ impl ShardState {
                     return DEDUP_PRESENT;
                 }
                 match cands.get(&(to.pool, name.clone())) {
-                    Some((was, _, _)) if was != at => DEDUP_SEEN,
+                    Some((was, ..)) if was != at => DEDUP_SEEN,
                     _ => {
-                        cands.insert((to.pool, name), (*at, now, sweep));
+                        cands.insert((to.pool, name), (*at, now, sweep, from.clone()));
                         DEDUP_NEW
                     }
                 }
             })
             .collect();
         if cands.len() > MAX_CANDIDATES {
-            let mut ages: Vec<Instant> = cands.values().map(|(_, t, _)| *t).collect();
+            let mut ages: Vec<Instant> = cands.values().map(|(_, t, ..)| *t).collect();
             ages.sort_unstable();
             let cut = ages[ages.len() / 2];
-            cands.retain(|_, (_, t, _)| *t > cut);
+            cands.retain(|_, (_, t, ..)| *t > cut);
         }
         Msg::DedupLookupOk { answers }
+    }
+
+    /// Content object `name` of `pool` was stored here, as its PG's
+    /// primary: its candidate, if it named its chunk version, is asked to
+    /// convert (34-dedup.md §37.10.3, D546), and is forgotten either way.
+    /// A request lost is made good by the candidate's next round.
+    pub(crate) async fn dedup_stored(&self, pool: u32, name: Vec<u8>) {
+        let Some((_, _, _, Some((chunk, version)))) =
+            self.dedup.candidates.borrow_mut().remove(&(pool, name))
+        else {
+            return;
+        };
+        let map = self.map();
+        let Some(p) = map.pools.get(&pool) else {
+            return;
+        };
+        let pg = p.pg_of_key(hyperstor_placement::NS_VOL, &chunk);
+        let Some(info) = map.pg(pool, pg) else {
+            return;
+        };
+        let to = Target {
+            pool,
+            pg,
+            map_epoch: map.epoch,
+            pg_epoch: info.epoch,
+            lease: 0,
+        };
+        if info.primary() == Some(self.me) {
+            self.dedup_convert(to, chunk, version).await;
+            return;
+        }
+        let Some(addr) = info.primary().and_then(|d| map.device_addr(d)) else {
+            return;
+        };
+        let Ok(conn) = self.peer(addr).await else {
+            return;
+        };
+        if conn.version() >= hyperstor_proto::CONVERT_VERSION {
+            let ask = Msg::DedupConvert {
+                to,
+                name: chunk,
+                version,
+            };
+            let _ = conn.call(&ask, &[]).await;
+        }
+    }
+
+    /// The answer to a [`Msg::DedupConvert`] at a PG's primary: chunk
+    /// version (`name`, `version`) is read again at the next pass, which
+    /// hashes it and converts what its lookups find present (D546).
+    pub(crate) async fn dedup_convert(&self, to: Target, name: Vec<u8>, version: u64) -> Msg {
+        if let Err(m) = self.check(&to, true).await {
+            return m;
+        }
+        let key = ObjKey::new(to.pool, to.pg, Namespace::Vol, name, version);
+        self.dedup.passed.borrow_mut().remove(&key);
+        if self.dedup.told.borrow_mut().insert(key) {
+            self.dedup
+                .convert_asked
+                .set(self.dedup.convert_asked.get() + 1);
+            crate::metrics::ShardMetrics::add(&self.metrics.dedup_chunks_convert, 1);
+        }
+        Msg::DedupConvertOk
     }
 
     /// This node's part in `pool`'s dedup sweeps (§37.10.6): asks the
@@ -530,7 +663,7 @@ impl ShardState {
         self.dedup
             .candidates
             .borrow_mut()
-            .retain(|(p, _), (_, _, sweep)| *p != pool || *sweep + 1 >= complete);
+            .retain(|(p, _), (_, _, sweep, _)| *p != pool || *sweep + 1 >= complete);
     }
 
     /// The PGs of `pool` this device is primary of, with each one's epoch
@@ -753,6 +886,16 @@ fn mark_of(attrs: &[(Vec<u8>, Vec<u8>)]) -> u64 {
         .iter()
         .find(|(k, _)| k == MARK)
         .map_or(0, |(_, v)| be_u64(v))
+}
+
+/// How long a chunk version passed at a revision isn't read again at it
+/// (D546): the pool's round, or `HS_DEDUP_ROUND_MS` in tests.
+fn round(d: DedupSettings) -> Duration {
+    std::env::var("HS_DEDUP_ROUND_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(u64::from(d.every_hours) * 3600))
 }
 
 /// Bytes as hex, for logs.
