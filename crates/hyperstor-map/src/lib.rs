@@ -200,10 +200,64 @@ pub struct PoolInfo {
     /// Whether the pool's reactors serve a client only what it has shown
     /// a sealed capability for (D371; 29-hsfs.md §32.6). Off: as before.
     pub capabilities: bool,
-    /// Dedup (34-dedup.md §37.10.7, D494): on with the seconds a head
-    /// chunk's revision must hold before the pass takes it (`cold-after`,
-    /// D503); None: off, as by default.
-    pub dedup: Option<u32>,
+    /// Dedup (34-dedup.md §37.10.7, D494): on with its settings; None:
+    /// off, as by default.
+    pub dedup: Option<DedupSettings>,
+}
+
+/// A pool's dedup settings while dedup is on (34-dedup.md §37.10.3, D503,
+/// D546).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DedupSettings {
+    /// The seconds a head chunk's revision must hold before the pass takes
+    /// it (`cold-after`, D503).
+    pub cold_after: u32,
+    /// A chunk version the pass hashed is read again, at the same
+    /// revision, once in this many hours: a round (D546).
+    pub every_hours: u16,
+    /// The most a pass reads, per device, in MiB a second (D546).
+    pub rate_mib: u16,
+}
+
+impl DedupSettings {
+    /// A day, as D503 has it.
+    pub const COLD_AFTER: u32 = 86_400;
+    /// A round a day, as scrub's interval (D224).
+    pub const EVERY_HOURS: u16 = 24;
+    /// As deep scrub's rate (D224).
+    pub const RATE_MIB: u16 = 64;
+
+    /// The defaults with `cold_after`.
+    pub fn new(cold_after: u32) -> Self {
+        DedupSettings {
+            cold_after,
+            every_hours: Self::EVERY_HOURS,
+            rate_mib: Self::RATE_MIB,
+        }
+    }
+
+    /// Whether the round and rate are the defaults: then the map needn't
+    /// carry them (format 32).
+    pub fn paced_by_default(&self) -> bool {
+        self.every_hours == Self::EVERY_HOURS && self.rate_mib == Self::RATE_MIB
+    }
+
+    /// Why the settings are out of range, if they are.
+    pub fn check(&self) -> Result<(), String> {
+        if !(1..=720).contains(&self.every_hours) {
+            return Err(format!(
+                "dedup every {} hours is outside 1-720",
+                self.every_hours
+            ));
+        }
+        if !(8..=1024).contains(&self.rate_mib) {
+            return Err(format!(
+                "a dedup rate of {} MiB/s is outside 8-1024",
+                self.rate_mib
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A pool's scrub settings (D224; 28-scrub.md §31.2). Every pool has
@@ -2436,7 +2490,15 @@ impl ClusterMap {
         // 30: hsfs write floors (D508), only while there are any.
         // 31: pools' dedup settings (34-dedup.md §37.10.7), only while a
         // pool has dedup on.
-        let format = if self.pools.values().any(|p| p.dedup.is_some()) {
+        // 32: their rounds and rates (D546), only while one isn't the
+        // default.
+        let format = if self
+            .pools
+            .values()
+            .any(|p| p.dedup.is_some_and(|d| !d.paced_by_default()))
+        {
+            32
+        } else if self.pools.values().any(|p| p.dedup.is_some()) {
             31
         } else if !self.fs_floors.is_empty() {
             30
@@ -2824,9 +2886,14 @@ impl ClusterMap {
         if format >= 31 {
             for p in self.pools.values() {
                 match p.dedup {
-                    Some(cold) => e.bool(true).u32(cold),
+                    Some(d) => e.bool(true).u32(d.cold_after),
                     None => e.bool(false),
                 };
+            }
+        }
+        if format >= 32 {
+            for d in self.pools.values().filter_map(|p| p.dedup) {
+                e.u16(d.every_hours).u16(d.rate_mib);
             }
         }
         e.into_vec()
@@ -2835,7 +2902,7 @@ impl ClusterMap {
     pub fn decode(b: &[u8]) -> Result<Self, DecodeError> {
         let mut d = Dec::new(b);
         let v = d.u32()?;
-        if !(1..=31).contains(&v) {
+        if !(1..=32).contains(&v) {
             return Err(DecodeError::Invalid {
                 field: "map version",
                 value: v as u64,
@@ -3250,7 +3317,17 @@ impl ClusterMap {
         }
         if v >= 31 {
             for p in m.pools.values_mut() {
-                p.dedup = if d.bool()? { Some(d.u32()?) } else { None };
+                p.dedup = if d.bool()? {
+                    Some(DedupSettings::new(d.u32()?))
+                } else {
+                    None
+                };
+            }
+        }
+        if v >= 32 {
+            for s in m.pools.values_mut().filter_map(|p| p.dedup.as_mut()) {
+                s.every_hours = d.u16()?;
+                s.rate_mib = d.u16()?;
             }
         }
         d.finish()?;
@@ -5162,8 +5239,9 @@ pool 1 v replicated size 2 min 1 pgs 8
         assert!(!m.host_may_attach("h1", m.volume_tenant(5, 9)));
     }
 
-    /// Dedup's pool setting (34-dedup.md §37.10.7) travels in format 30,
-    /// and only while a pool has dedup on.
+    /// Dedup's pool setting (34-dedup.md §37.10.7) travels in format 31,
+    /// and only while a pool has dedup on; a round or rate other than the
+    /// default in format 32 (D546), only while one is.
     #[test]
     fn pools_with_dedup_travel_only_while_one_has_it() {
         let mut m = parse_cluster(FILE).unwrap();
@@ -5171,12 +5249,41 @@ pool 1 v replicated size 2 min 1 pgs 8
         let format = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap());
         assert!(format(&before) < 31);
         let pool = *m.pools.keys().next().unwrap();
-        m.pools.get_mut(&pool).unwrap().dedup = Some(86_400);
+        m.pools.get_mut(&pool).unwrap().dedup = Some(DedupSettings::new(86_400));
         let b = m.encode();
         assert_eq!(format(&b), 31);
         let back = ClusterMap::decode(&b).unwrap();
         assert_eq!(back, m);
-        assert_eq!(back.pools[&pool].dedup, Some(86_400));
+        assert_eq!(back.pools[&pool].dedup, Some(DedupSettings::new(86_400)));
+        let paced = DedupSettings {
+            cold_after: 60,
+            every_hours: 6,
+            rate_mib: 16,
+        };
+        m.pools.get_mut(&pool).unwrap().dedup = Some(paced);
+        let b = m.encode();
+        assert_eq!(format(&b), 32);
+        assert_eq!(
+            ClusterMap::decode(&b).unwrap().pools[&pool].dedup,
+            Some(paced)
+        );
+        assert!(paced.check().is_ok());
+        assert!(
+            DedupSettings {
+                every_hours: 0,
+                ..paced
+            }
+            .check()
+            .is_err()
+        );
+        assert!(
+            DedupSettings {
+                rate_mib: 4,
+                ..paced
+            }
+            .check()
+            .is_err()
+        );
         m.pools.get_mut(&pool).unwrap().dedup = None;
         assert_eq!(m.encode(), before);
     }

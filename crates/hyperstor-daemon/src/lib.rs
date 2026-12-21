@@ -4007,8 +4007,17 @@ impl ShardState {
                 Msg::Digests { .. } if self.no_digests.get() => {
                     reply(&err(Code::Invalid, &self.map(), "unsupported request"), &[])
                 }
-                Msg::DedupLookup { to, domain, ids } => {
-                    let m = self.dedup_answer(to, domain, ids).await;
+                Msg::DedupLookup {
+                    to,
+                    domain,
+                    ids,
+                    from,
+                } => {
+                    let m = self.dedup_answer(to, domain, ids, from).await;
+                    reply(&m, &[]);
+                }
+                Msg::DedupConvert { to, name, version } => {
+                    let m = self.dedup_convert(to, name, version).await;
                     reply(&m, &[]);
                 }
                 Msg::Digests { to, deep } => {
@@ -4519,6 +4528,11 @@ impl ShardState {
             return send(err(code, &self.map(), why));
         }
         self.kv_wrote(&to, &key);
+        // A content object stored: its candidate's PG is told to convert
+        // (34-dedup.md §37.10.3, D546).
+        let stored = (key.ns == hyperstor_proto::NS_CAS
+            && ops.iter().any(|o| matches!(o, WireOp::Write { .. })))
+        .then(|| (self.clone(), to.pool, key.name.clone()));
         let pg_of = (to.pool, to.pg, to.pg_epoch);
         let decide =
             |me: &Self, okey: &ObjKey| match me.reads_before(pg_of, okey, &ops).and_then(|()| {
@@ -4560,10 +4574,15 @@ impl ShardState {
             };
         let done = self.decide_and_apply(instance, to, key, decide).await;
         spawn(async move {
-            send(match done.await {
+            let done = done.await;
+            let ok = done.is_ok();
+            send(match done {
                 Ok(()) => Msg::ExecOk,
                 Err(m) => m,
-            })
+            });
+            if ok && let Some((me, pool, name)) = stored {
+                me.dedup_stored(pool, name).await;
+            }
         });
     }
 

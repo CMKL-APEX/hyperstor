@@ -951,6 +951,9 @@ hyperstor_requests_total{node="0",device="0",kind="push"} 0
 | `hyperstor_push_holds_total` | Of those, objects written during all three tries: writes to the object are refused, and retried by the client, for one more read. Rare; a rise means an object written without pause is being recovered from a slow device |
 | `hyperstor_scrub_objects_total{kind}` | Scrub on the PGs a device leads: objects `compared`, those whose copies differed (`inconsistent`), then `repaired` or `unresolved` (no majority: look at the log). `damaged`: objects of this device whose deep scrub found a bad checksum. `holes`: objects whose copies held zeros where another copy had holes; `holes_repaired`: those replaced with `--hole-repair`. `peering`: objects a new primary pushed before it served (see [Failures and recovery](failures.md#scrub)) |
 | `hyperstor_scrub_pgs_total{kind="holes_unchecked"}` | PGs whose check of holes scrub skipped: a member didn't answer or is from before the check, or the PG changed while checking; the log says which |
+| `hyperstor_dedup_chunks_total{kind="read\|skipped\|convert"}` | Pools with dedup on: chunk versions a pass read, those it skipped as already read this round at the same revision, and those read again because another unit stored their content. `read` rising steadily on an unchanging pool means chunks change, or the round (`pool set --dedup-every`) is short |
+| `hyperstor_dedup_read_bytes_total` | Bytes dedup passes read from the device, at most the pool's `--dedup-rate` per device |
+| `hyperstor_dedup_units_total{kind="converted\|stored"}` | 64 KiB units dedup converted to references, and content objects it stored |
 | `hyperstor_device_objects` | Objects on the device |
 | `hyperstor_device_free_bytes`, `hyperstor_device_data_bytes` | Free space and data area |
 | `hyperstor_log_used_bytes`, `hyperstor_log_bytes` | Log in use since the last checkpoint, and its size |

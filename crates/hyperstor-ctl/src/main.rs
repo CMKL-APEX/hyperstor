@@ -1,6 +1,6 @@
 //! `hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]]
 //!               [--json | -o json|yaml] COMMAND
-//!               [--wait SECS] [--pool P] [--pg N] [--mib N] [--networks NAME[,NAME...]|none] [--device D] [--weight W|auto] [--nearfull PCT] [--backfillfull PCT] [--full PCT] [--node N] [--address A] [--class C] [--endpoints NET=ADDR[,NET=ADDR...]|none] [--classes C,C...|any] [--kind K] [--copies N] [--min N] [--pgs N] [--autoscale on|off] [--cache-grace SECS] [--capabilities on|off] [--dedup on|off] [--cold-after SECS] [--chunk B] [--domain D] [--size S] [--name N] [--id ID]
+//!               [--wait SECS] [--pool P] [--pg N] [--mib N] [--networks NAME[,NAME...]|none] [--device D] [--weight W|auto] [--nearfull PCT] [--backfillfull PCT] [--full PCT] [--node N] [--address A] [--class C] [--endpoints NET=ADDR[,NET=ADDR...]|none] [--classes C,C...|any] [--kind K] [--copies N] [--min N] [--pgs N] [--autoscale on|off] [--cache-grace SECS] [--capabilities on|off] [--dedup on|off] [--cold-after SECS] [--dedup-every HOURS] [--dedup-rate MIB] [--chunk B] [--domain D] [--size S] [--name N] [--id ID]
 //!               [--force] [--role R|default] [--ttl SECS] [--dry-run] [--serial S] [--file F] [--out FILE] [--raft ADDR] [--map ADDR[,ADDR...]]
 //!               [--epoch E] [--ts T] [--ids ID,ID...] [--group G] [--new-id ID] [--grace SECS] [--on-full keep|purge]
 //!               [--since AGO] [--principal P] [--op OP] [--limit N] [--retention-days N]`
@@ -39,7 +39,8 @@
 //! - `pool set --pool P [--classes C[,C...]|any] [--name N] [--domain
 //!   device|host|rack] [--pgs N [--wait SECS]] [--autoscale on|off]
 //!   [--cache-grace SECS] [--capabilities on|off] [--dedup on|off
-//!   [--cold-after SECS]] [--force]`: place pool P's
+//!   [--cold-after SECS] [--dedup-every HOURS] [--dedup-rate MIB]]
+//!   [--force]`: place pool P's
 //!   PGs on devices of those classes only, or on every device (D164),
 //!   with a copy per device, host or rack; or rename it; or split its PGs
 //!   to N, twice as many, PG by PG (D173, D187), with `--wait` until it
@@ -259,7 +260,7 @@ use hyperstor_ctl::*;
 mod login;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] status|nodes|pools|pgs|pg-grid|pg promote|pg objects|perf|top-volumes|advise|volumes|space|create-volume|delete-volume|io-test|out|in|weight|full-ratios|device add|device remove|device class|device endpoints|device upgrade|port list|port role|port lending|network list|network set|network remove|claim list|claim port|claim renew|claim release|pool create|pool set|pool copies|pool add-device|pool remove-device|pool delete|drain|token create|token list|token revoke|op list|op get|op watch|op cancel|cert list|cert revoke|cert show|cert renew|sealing-key list|sealing-key rotate|data-tls status|data-tls set|map backup|member list|member add|member remove|snapshot list|snapshot create|snapshot delete|snapshot group|snapshot group-delete|clone-volume|rollback-volume|flatten-volume|copy-volume|move-volume|expand-volume|write-volume|read-volume|dedup-estimate|enroll|trash list|trash restore|trash purge|trash settings|audit list|audit settings|kv holds|kv hold|kv release|scrub status|scrub pgs|scrub start|scrub set|s3 key create|s3 key list|s3 key revoke|s3 placement set|s3 placement list|s3 placement delete|s3 bucket list|s3 bucket show|s3 bucket delete|realm create|realm list|realm delete|realm tenant|realm pool|realm host|realm client|realm client-tokens|tenant create|tenant list|tenant rename|tenant delete|project create|project list|project rename|project delete|project move|dataset list|dataset get|dataset set|dataset inherit|dataset create|dataset destroy|dataset mount|dataset snapshot|dataset snapshots|dataset snapshot-destroy|dataset rollback|dataset clone|dataset flatten|admission offer|admission list|admission revoke|admission directories|admission end|admission staleness|admission pending|admission approve|admission reject|admission directory|cluster set-operator|auth login [--wait SECS] [--pool P] [--pg N] [--mib N] [--networks NAME[,NAME...]|none] [--device D] [--weight W|auto] [--nearfull PCT] [--backfillfull PCT] [--full PCT] [--node N] [--address A] [--class C] [--endpoints NET=ADDR[,NET=ADDR...]|none] [--classes C,C...|any] [--kind K] [--copies N] [--min N] [--pgs N] [--autoscale on|off] [--cache-grace SECS] [--capabilities on|off] [--dedup on|off] [--cold-after SECS] [--chunk B] [--domain D] [--size S] [--name N] [--id ID] [--force] [--role R] [--ttl SECS] [--holder H] [--host H] [--client C] [--exclusive] [--all] [--lending off|idle|always|default] [--mode off|allow|require] [--encrypt on|off] [--match subnet CIDR|ib PREFIX] [--trusted] [--transports tcp[,ib|,roce]] [--service-level N] [--dscp N] [--pfc-priority N] [--dry-run] [--serial S] [--file F] [--out FILE] [--raft ADDR] [--map ADDR[,ADDR...]] [--epoch E] [--ts T] [--ids ID,ID...] [--group G] [--new-id ID] [--grace SECS] [--on-full keep|purge] [--since AGO] [--principal P] [--op OP] [--limit N] [--retention-days N] [--offset O] [--sparse] [--sample N] [--rate MIB] [--index runs|tree] [--usage] [--overdue] [--differing] [--deep] [--heat read|write] [--hours N] [--deep-every N] [--hole-repair repair|report] [--deep-rate MIB] [--reason TEXT] [--tenant N] [--project N] [--directory-project ID] [--to N] [--realm R[,R...]|any] [--description TEXT] [--data-pool NAME] [--index-pool NAME] [--directory ISSUER] [--url URL] [--pin SHA256] [--ui URL] [--days N] [--minutes N] [--admit open|approval] [--cap POOL=BYTES[,POOL=BYTES...]|none] [--directory-pin SHA256] [--dataset D] [--recursive] [--property P[=V]]... [--under TENANT[/PROJECT]] [--mountpoint DIR] [--mount-option O]... [--target TENANT/PROJECT/NAME]";
+const USAGE: &str = "usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] status|nodes|pools|pgs|pg-grid|pg promote|pg objects|perf|top-volumes|advise|volumes|space|create-volume|delete-volume|io-test|out|in|weight|full-ratios|device add|device remove|device class|device endpoints|device upgrade|port list|port role|port lending|network list|network set|network remove|claim list|claim port|claim renew|claim release|pool create|pool set|pool copies|pool add-device|pool remove-device|pool delete|drain|token create|token list|token revoke|op list|op get|op watch|op cancel|cert list|cert revoke|cert show|cert renew|sealing-key list|sealing-key rotate|data-tls status|data-tls set|map backup|member list|member add|member remove|snapshot list|snapshot create|snapshot delete|snapshot group|snapshot group-delete|clone-volume|rollback-volume|flatten-volume|copy-volume|move-volume|expand-volume|write-volume|read-volume|dedup-estimate|enroll|trash list|trash restore|trash purge|trash settings|audit list|audit settings|kv holds|kv hold|kv release|scrub status|scrub pgs|scrub start|scrub set|s3 key create|s3 key list|s3 key revoke|s3 placement set|s3 placement list|s3 placement delete|s3 bucket list|s3 bucket show|s3 bucket delete|realm create|realm list|realm delete|realm tenant|realm pool|realm host|realm client|realm client-tokens|tenant create|tenant list|tenant rename|tenant delete|project create|project list|project rename|project delete|project move|dataset list|dataset get|dataset set|dataset inherit|dataset create|dataset destroy|dataset mount|dataset snapshot|dataset snapshots|dataset snapshot-destroy|dataset rollback|dataset clone|dataset flatten|admission offer|admission list|admission revoke|admission directories|admission end|admission staleness|admission pending|admission approve|admission reject|admission directory|cluster set-operator|auth login [--wait SECS] [--pool P] [--pg N] [--mib N] [--networks NAME[,NAME...]|none] [--device D] [--weight W|auto] [--nearfull PCT] [--backfillfull PCT] [--full PCT] [--node N] [--address A] [--class C] [--endpoints NET=ADDR[,NET=ADDR...]|none] [--classes C,C...|any] [--kind K] [--copies N] [--min N] [--pgs N] [--autoscale on|off] [--cache-grace SECS] [--capabilities on|off] [--dedup on|off] [--cold-after SECS] [--dedup-every HOURS] [--dedup-rate MIB] [--chunk B] [--domain D] [--size S] [--name N] [--id ID] [--force] [--role R] [--ttl SECS] [--holder H] [--host H] [--client C] [--exclusive] [--all] [--lending off|idle|always|default] [--mode off|allow|require] [--encrypt on|off] [--match subnet CIDR|ib PREFIX] [--trusted] [--transports tcp[,ib|,roce]] [--service-level N] [--dscp N] [--pfc-priority N] [--dry-run] [--serial S] [--file F] [--out FILE] [--raft ADDR] [--map ADDR[,ADDR...]] [--epoch E] [--ts T] [--ids ID,ID...] [--group G] [--new-id ID] [--grace SECS] [--on-full keep|purge] [--since AGO] [--principal P] [--op OP] [--limit N] [--retention-days N] [--offset O] [--sparse] [--sample N] [--rate MIB] [--index runs|tree] [--usage] [--overdue] [--differing] [--deep] [--heat read|write] [--hours N] [--deep-every N] [--hole-repair repair|report] [--deep-rate MIB] [--reason TEXT] [--tenant N] [--project N] [--directory-project ID] [--to N] [--realm R[,R...]|any] [--description TEXT] [--data-pool NAME] [--index-pool NAME] [--directory ISSUER] [--url URL] [--pin SHA256] [--ui URL] [--days N] [--minutes N] [--admit open|approval] [--cap POOL=BYTES[,POOL=BYTES...]|none] [--directory-pin SHA256] [--dataset D] [--recursive] [--property P[=V]]... [--under TENANT[/PROJECT]] [--mountpoint DIR] [--mount-option O]... [--target TENANT/PROJECT/NAME]";
 
 /// Prints with `ok` on success; a refusal the caller can act on (not
 /// found, invalid, claimed) as a message and exit 1. Not being allowed
@@ -435,10 +436,12 @@ struct Args {
     cache_grace: Option<u32>,
     /// `pool set --capabilities on|off` (D371).
     capabilities: Option<bool>,
-    /// `pool set --dedup on|off` and `--cold-after SECS` (34-dedup.md
-    /// §37.10.7, D503).
+    /// `pool set --dedup on|off`, `--cold-after SECS`, `--dedup-every
+    /// HOURS` and `--dedup-rate MIB` (34-dedup.md §37.10.7, D503, D546).
     dedup: Option<bool>,
     cold_after: Option<u32>,
+    dedup_every: Option<u32>,
+    dedup_rate: Option<u32>,
     /// `audit list`: how far back (seconds), whose, which operation, how many.
     since: Option<u64>,
     principal: Option<String>,
@@ -666,6 +669,8 @@ fn main() {
         capabilities: None,
         dedup: None,
         cold_after: None,
+        dedup_every: None,
+        dedup_rate: None,
         since: None,
         principal: None,
         op: None,
@@ -1016,6 +1021,8 @@ fn main() {
                 _ => usage(),
             },
             "--cold-after" => a.cold_after = Some(num(it.next())),
+            "--dedup-every" => a.dedup_every = Some(num(it.next())),
+            "--dedup-rate" => a.dedup_rate = Some(num(it.next())),
             "--capabilities" => match it.next().map(String::as_str) {
                 Some("on") => a.capabilities = Some(true),
                 Some("off") => a.capabilities = Some(false),
@@ -1321,7 +1328,8 @@ fn main() {
                 || a.autoscale.is_some()
                 || a.cache_grace.is_some()))
         || (!set && (a.capabilities.is_some() || a.dedup.is_some()))
-        || (a.cold_after.is_some() && a.dedup != Some(true))
+        || ((a.cold_after.is_some() || a.dedup_every.is_some() || a.dedup_rate.is_some())
+            && a.dedup != Some(true))
         || (cmd == "pool copies" && (a.pool.is_none() || a.copies.is_none() || a.min.is_none()))
         || (!create
             && ((a.kind.is_some()
@@ -2766,6 +2774,8 @@ where
                     capabilities: a.capabilities,
                     dedup: a.dedup,
                     dedup_cold_after: a.cold_after,
+                    dedup_every_hours: a.dedup_every,
+                    dedup_rate_mib: a.dedup_rate,
                     ..Default::default()
                 })
                 .await;
@@ -2784,10 +2794,19 @@ where
                         );
                     }
                     match a.dedup {
-                        Some(true) => what.push(format!(
-                            "dedup on, cold after {} s",
-                            a.cold_after.unwrap_or(86_400)
-                        )),
+                        Some(true) => {
+                            let mut d = "dedup on".to_string();
+                            if let Some(c) = a.cold_after {
+                                d.push_str(&format!(", cold after {c} s"));
+                            }
+                            if let Some(h) = a.dedup_every {
+                                d.push_str(&format!(", read again every {h} h"));
+                            }
+                            if let Some(r) = a.dedup_rate {
+                                d.push_str(&format!(", at {r} MiB/s a device"));
+                            }
+                            what.push(d);
+                        }
                         Some(false) => what.push("dedup off".to_string()),
                         None => {}
                     }

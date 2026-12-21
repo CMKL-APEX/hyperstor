@@ -116,9 +116,6 @@ const OPS_BY_LEADER: &str = "operations are started by the leader";
 const CLIENT_CLUSTER_READS: [&str; 1] = ["GetStatus"];
 
 /// Calls per second per caller, and the burst allowed (§23.3).
-/// Dedup's `cold-after` when `SetPool` turns it on without one: 24 h
-/// (34-dedup.md §37.10.10, D503).
-const DEDUP_COLD_AFTER: u32 = 86_400;
 const RATE: f64 = 200.0;
 const BURST: f64 = 1000.0;
 
@@ -1236,7 +1233,9 @@ pub fn status(
                 autoscale: p.autoscale,
                 cache_grace: p.cache_grace,
                 capabilities: p.capabilities,
-                dedup_cold_after: p.dedup,
+                dedup_cold_after: p.dedup.map(|d| d.cold_after),
+                dedup_every_hours: p.dedup.map(|d| u32::from(d.every_hours)),
+                dedup_rate_mib: p.dedup.map(|d| u32::from(d.rate_mib)),
                 scrub: scrub_pb(&p.scrub).into(),
                 pgs: pb::PgCounts {
                     clean: s.clean,
@@ -3117,10 +3116,18 @@ impl ClusterService for Api {
             target.push_str(&format!(" capabilities={}", if c { "on" } else { "off" }));
         }
         match req.dedup {
-            Some(true) => target.push_str(&format!(
-                " dedup=on cold-after={}",
-                req.dedup_cold_after.unwrap_or(DEDUP_COLD_AFTER)
-            )),
+            Some(true) => {
+                target.push_str(" dedup=on");
+                if let Some(c) = req.dedup_cold_after {
+                    target.push_str(&format!(" cold-after={c}"));
+                }
+                if let Some(h) = req.dedup_every_hours {
+                    target.push_str(&format!(" every={h}h"));
+                }
+                if let Some(r) = req.dedup_rate_mib {
+                    target.push_str(&format!(" rate={r}MiB/s"));
+                }
+            }
             Some(false) => target.push_str(" dedup=off"),
             None => {}
         }
@@ -3140,12 +3147,27 @@ impl ClusterService for Api {
         if let Some(n) = req.name {
             crate::check_pool_name(n).map_err(bad)?;
         }
-        if req.dedup_cold_after.is_some() && req.dedup != Some(true) {
-            return Err(bad("dedup_cold_after goes with dedup on".into()));
+        let paced = req.dedup_cold_after.is_some()
+            || req.dedup_every_hours.is_some()
+            || req.dedup_rate_mib.is_some();
+        if paced && req.dedup != Some(true) {
+            return Err(bad(
+                "dedup_cold_after, dedup_every_hours and dedup_rate_mib go with dedup on".into(),
+            ));
         }
-        let dedup = req
-            .dedup
-            .map(|on| on.then(|| req.dedup_cold_after.unwrap_or(DEDUP_COLD_AFTER)));
+        let narrow = |v: Option<u32>, what: &str| -> Result<Option<u16>, ConnectError> {
+            v.map(|v| u16::try_from(v).map_err(|_| bad(format!("{what} {v} is too large"))))
+                .transpose()
+        };
+        let dedup = match req.dedup {
+            None => None,
+            Some(false) => Some(crate::DedupChange::Off),
+            Some(true) => Some(crate::DedupChange::On {
+                cold_after: req.dedup_cold_after,
+                every_hours: narrow(req.dedup_every_hours, "dedup_every_hours")?,
+                rate_mib: narrow(req.dedup_rate_mib, "dedup_rate_mib")?,
+            }),
+        };
         let domain = match req.domain {
             None => None,
             Some("device") => Some(Domain::Device),
