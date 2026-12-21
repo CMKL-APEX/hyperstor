@@ -393,6 +393,7 @@ meta's ReDB through a dedicated table written only by mgmt's identity.
 | Pools | kind (replicated, EC, cache, D45), fullness against D27's thresholds (usable free and total space, D156, I193), PG states | create, change (classes, name, domain, a split, autoscale, a cache pool's grace), the devices it uses, thresholds, delete (forced: with its volumes, after a dry run) |
 | PGs | a state map by pool (D154: a cell per PG, sent again only when the map changes; by failure domain later), each cell shaded by the bytes on its primary (D155) | pick a PG for its acting and up sets |
 | Volumes | size, allocated, lease holder, QoS and class (D46), snapshots and clones | create, expand, snapshot, clone, flatten, QoS, delete to trash |
+| Filesystems (D547–D550) | hsfs filesystems as a tree, each child below its parent (D537): pool, layout, clone origin; snapshots; properties with where each comes from; how to mount it (D549); no usage yet (D548) | create (a child below one), destroy (`-r`), snapshot (with its children), roll back to the newest, clone, flatten, set and inherit properties |
 | Hosts and exports | bare-metal identities, NVMe-oF exports, allowlists | export, revoke, rotate CHAP |
 | S3 (later) | buckets, access keys | create, revoke |
 | Operations | running and recent operations with progress | cancel |
@@ -405,6 +406,48 @@ meta's ReDB through a dedicated table written only by mgmt's identity.
 
 - **Every action shows its `hsctl` command**, so the UI teaches
   the CLI.
+- **The Filesystems page** (D547–D550; 29-hsfs.md §32.2, §32.7), as
+  the Volumes page is built (a table, a panel per row, dialogs):
+  - **The list** is `ListDatasets` of kind `filesystem` in the realm,
+    tenant or project acted in, as a tree: a child (`acme/ml/home/alice`)
+    below its parent, folded by default past the first level. Each row:
+    its name, pool, chunk and stripe, a clone's origin (`origin@snap`, or
+    flattening), when it was made. No usage column (D548). `Dataset`
+    gains those for a filesystem (`chunk`, `stripe`, `origin`,
+    `created_ms`), which the map service has with each one, rather than
+    a call per row.
+  - **Its panel**: its snapshots (`ListFilesystemSnapshots`, newest
+    first, with when each was taken); its properties
+    (`GetDatasetProperties`), each with its source (set here, inherited
+    from a parent filesystem, project or tenant, or the default); and
+    how to mount it (D549).
+  - **Mounting** (D549): the page mounts nothing, it shows what to run
+    as root on a host: `hsfs mount NAME DIR`, which mounts the children
+    too; `/etc/fstab` lines, one per filesystem, parents first, each
+    child's mountpoint below its parent's (`fs-ID DIR/alice fuse.hsfs
+    _netdev,nofail 0 0`), since a line mounts one filesystem; and a
+    snapshot's read-only mount, `hsfs mount NAME@SNAP DIR`. The host
+    needs FUSE over io_uring and the cluster a metadata server
+    (mount.fuse.hsfs.md).
+  - **Actions**, each a dialog showing its `hsctl` command, offered to
+    those whose roles allow it (`storage-admin` for every change, as
+    mgmt's policy says; rollback and deleting a snapshot ask for a fresh
+    login, D511, D519): create, in a tenant and project or below a
+    filesystem, its pool, chunk and stripe defaulting to what it would
+    inherit; snapshot, with a box for its children (`recursive`); roll
+    back to the newest snapshot; clone a snapshot to a name in the
+    origin's tenant, followed on the Operations page; flatten a clone;
+    delete a snapshot; destroy, with a box for its children, destroyed
+    deepest first as `hsfs destroy -r` does, stopping at the first
+    refusal; set and inherit properties. Refusals show their reason
+    (`has_children`, `has_clones`, `filesystem_not_empty`, `no_parent`).
+  - **Typed names** (D550): rolling back, and destroying with children,
+    are enabled once the filesystem's name is typed; the rollback dialog
+    says that mounted clients see the rolled-back tree at once and that
+    what was written since the snapshot is gone.
+  - **Browser tests**, as the other pages': the tree, a child made, a
+    snapshot with children, a rollback refused until the name is typed,
+    the mount lines, and a viewer offered no change.
 - **Charts** come from mgmt's sampled counters (1 s to 5 s, kept 1 h).
   Grafana dashboards ship as JSON for longer history.
 - **Under glidex**, mgmt runs as well (D305, amending D50): people sign
