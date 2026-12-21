@@ -226,7 +226,7 @@ tests = [
 
 [[milestone.item]]
 what = "Freed space discarded on the device (a deallocate on a drive, a punched hole in a file) in batches after each checkpoint, only where still free; on by default, hyperstord --no-discard turns it off per device; a start after a clean superblock discards only what the log freed"
-spec = ["08-engine.md §7.4", "D275", "I322", "G58", "D545", "I620"]
+spec = ["08-engine.md §7.4", "D275", "I322", "G58", "D545", "I622"]
 status = "done"
 tests = [
     "cluster::devices_discard_freed_blocks_unless_told_not_to",
