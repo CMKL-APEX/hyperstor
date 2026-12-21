@@ -205,6 +205,12 @@ const PAGE_MAGIC: u64 = 0x4853_434b_5047_3031; // "HSCKPG01"
 /// superblock's checksum, with a checksum of its own, so builds from before
 /// it read the superblock as before and leave the copy alone.
 const DIR_COPY_MAGIC: u64 = 0x4853_434b_4350_5931; // "HSCKCPY1"
+/// Whether every block free at the superblock's checkpoint has been
+/// discarded (D545): a record after the superblock's checksum and the
+/// directory's copy, with a checksum of its own, which builds from before
+/// it read past. Absent or damaged, the shard's free space is discarded
+/// whole at the next start, as before.
+const DISC_MAGIC: u64 = 0x4853_4449_5343_3031; // "HSDISC01"
 /// A checkpoint page is cut once it holds this much: small enough that a
 /// change rewrites little, large enough that the directory stays small
 /// (about 100 bytes a page).
@@ -283,6 +289,9 @@ struct Super {
     chain: u32,
     /// The block-map tree, on a device formatted for it (HS22).
     tree: Option<TreeRec>,
+    /// Every block free at `head_lsn` has been discarded (D545): written
+    /// only by [`Shard::seal_discards`], never with a checkpoint.
+    clean: bool,
 }
 
 /// What a superblock records of a shard's block-map tree.
@@ -385,6 +394,12 @@ impl Super {
             let crc = crc32c(&e.as_slice()[at..]);
             e.u32(crc);
         }
+        if self.clean {
+            let at = e.len();
+            e.u64(DISC_MAGIC).u8(1);
+            let crc = crc32c(&e.as_slice()[at..]);
+            e.u32(crc);
+        }
         assert!(e.len() <= BLOCK);
         AlignedBuf::from_slice(e.as_slice())
     }
@@ -478,6 +493,7 @@ impl Super {
                 v2,
                 chain,
                 tree,
+                clean: false,
             })
         };
         let mut s = parse(&mut d).ok()?;
@@ -499,9 +515,28 @@ impl Super {
                 .then_some(runs)
                 .ok_or(DecodeError::Checksum)
         };
-        if let (Some(c), Ok(runs)) = (s.ckpt.as_mut(), copy(&mut d)) {
-            c.copy = runs;
+        // Then whether its free space was discarded (D545), after the copy
+        // or where the copy would be. A damaged record is no record: the
+        // free space is discarded again, which is safe.
+        let mut at = d.position();
+        if let Ok(runs) = copy(&mut d) {
+            if let Some(c) = s.ckpt.as_mut() {
+                c.copy = runs;
+            }
+            at = d.position();
         }
+        let mut d = Dec::new(buf.get(at..)?);
+        let clean = |d: &mut Dec<'_>| -> Result<bool, DecodeError> {
+            if d.u64()? != DISC_MAGIC {
+                return Err(DecodeError::Magic(0));
+            }
+            let flags = d.u8()?;
+            let end = d.position();
+            (crc32c(&buf[at..at + end]) == d.u32()?)
+                .then_some(flags & 1 == 1)
+                .ok_or(DecodeError::Checksum)
+        };
+        s.clean = clean(&mut d).unwrap_or(false);
         Some(s)
     }
 }
@@ -528,6 +563,18 @@ struct Discards {
     next: BTreeMap<u64, u64>,
     sealing: BTreeMap<u64, u64>,
     ready: BTreeMap<u64, u64>,
+    /// What the last checkpoint's superblock freed (the pages and
+    /// directory it replaced): ready once another superblock names a
+    /// checkpoint, the next one's or [`Shard::seal_discards`]'s copy, so
+    /// both slots name one that doesn't need them.
+    after_seal: BTreeMap<u64, u64>,
+    /// Blocks taken for discards not yet done.
+    taken: u64,
+    /// What was freed while the last checkpoint was written, which its
+    /// pages may already show (paged checkpoints, D105): replay from it
+    /// can't tell, so a superblock isn't clean while any waits (D545).
+    /// Discarded as `next` is, after the next checkpoint.
+    window: BTreeMap<u64, u64>,
 }
 
 /// Adds `[s, s + n)` to merged runs.
@@ -606,6 +653,8 @@ struct Seal {
     pages: BTreeMap<Option<ObjKey>, PageLoc>,
     /// Extents of the pages it replaced, freed once it is named.
     free: Vec<(u64, u64)>,
+    /// The superblock, for [`Shard::seal_discards`] to name again.
+    rec: Super,
 }
 
 /// A changed page being written. It is cut into pieces of about
@@ -699,6 +748,19 @@ pub struct IndexMiss {
     pub pno: u64,
     pub want: Option<u32>,
     pub meta: bool,
+}
+
+/// What [`Shard::seal_discards`] did (D545).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscardSeal {
+    /// Nothing: something freed before the checkpoint still waits, or a
+    /// checkpoint, a commit round or a discard is under way.
+    NotNow,
+    /// The checkpoint named again: what it freed is ready to discard.
+    Named,
+    /// The superblock says every block free at its checkpoint is
+    /// discarded.
+    Clean,
 }
 
 /// What deep scrub did about a damaged index page (D453).
@@ -968,6 +1030,10 @@ pub struct Shard {
     index_checkpointed: u64,
     /// Freed blocks to discard (D275); `None`: off.
     discards: Option<Discards>,
+    /// The superblock last written, which [`Shard::seal_discards`] names
+    /// again; and whether this open found a clean one (D545).
+    cur_super: Option<Super>,
+    opened_clean: bool,
     /// Blocks discarded since opened.
     discarded: u64,
     checkpoint_slices: u64,
@@ -1265,6 +1331,7 @@ impl Shard {
             v2,
             chain: 0,
             tree,
+            clean: false,
         };
         let buf = s.encode();
         let zero = AlignedBuf::zeroed(BLOCK);
@@ -1382,6 +1449,8 @@ impl Shard {
             index_rewritten: 0,
             index_checkpointed: 0,
             discards: None,
+            cur_super: Some(sup.clone()),
+            opened_clean: false,
             discarded: 0,
             checkpoint_slices: 0,
             checkpoint_forced: 0,
@@ -1501,6 +1570,21 @@ impl Shard {
                 .collect();
             sh.dev.write_batch(&io)?;
             sh.dev.flush()?;
+        }
+        // A clean superblock (D545): the space free at its checkpoint was
+        // discarded, so only what the log freed since is queued, and what
+        // this open's checkpoint frees. What the run before wrote after
+        // that checkpoint and nothing named (a commit never acknowledged,
+        // a checkpoint's pages or tree pages not yet named) isn't known
+        // here and waits until it is written again: a drive's spare area,
+        // never data.
+        if sup.clean {
+            let mut d = Discards::default();
+            for &(s, n) in &fx.freed {
+                add_run(&mut d.next, s, n);
+            }
+            sh.discards = Some(d);
+            sh.opened_clean = true;
         }
         let salt = sh.salt;
         sh.salt = random_u32();
@@ -3733,6 +3817,10 @@ impl Shard {
         for loc in f.written.values() {
             for &(s, n) in &loc.runs {
                 self.alloc.free(s, n);
+                // Written, never named: discarded at once.
+                if let Some(d) = self.discards.as_mut() {
+                    add_run(&mut d.ready, s, n);
+                }
             }
         }
         // The bounds are the last checkpoint's pages again; a mark on a
@@ -3755,7 +3843,9 @@ impl Shard {
     /// Starts or stops discarding freed blocks (D275). Started right after
     /// opening, while nothing is in the log since the checkpoint every open
     /// writes, every free block is queued too, so space freed before a
-    /// crash, or by a build without discards, is discarded once.
+    /// crash, or by a build without discards, is discarded once; unless the
+    /// open found a clean superblock (D545), whose free space was discarded
+    /// already, and which queued what the log freed since.
     pub fn set_discard(&mut self, on: bool) {
         if !on {
             self.discards = None;
@@ -3771,6 +3861,74 @@ impl Shard {
             }
         }
         self.discards = Some(d);
+    }
+
+    /// Whether this open found a clean superblock (D545): only what the
+    /// log freed since its checkpoint was queued to discard.
+    pub fn opened_clean(&self) -> bool {
+        self.opened_clean
+    }
+
+    /// The free extents, as runs of blocks. For tests and diagnostics.
+    pub fn free_extents(&self) -> Vec<(u64, u64)> {
+        self.alloc.free_within(0, u64::MAX)
+    }
+
+    /// Names the last checkpoint again in a new superblock, once nothing
+    /// freed before it waits for a discard (D545), so a start after a crash
+    /// discards only what the log frees since, not every free block. Two
+    /// steps, each a superblock written and flushed: the first (`dup` set)
+    /// lets go of what the checkpoint itself freed, which then waits for
+    /// discards; the second marks the superblock clean. A checkpoint's
+    /// superblock is never clean, so each checkpoint needs both again.
+    /// Does nothing while a checkpoint or commit round runs, a discard is
+    /// taken, or anything freed before the checkpoint is queued.
+    pub fn seal_discards(&mut self, dup: bool) -> Result<DiscardSeal, EngineError> {
+        self.check()?;
+        let Some(d) = self.discards.as_ref() else {
+            return Ok(DiscardSeal::NotNow);
+        };
+        if self.in_flight
+            || self.fuzzy.is_some()
+            || self.sealing.is_some()
+            || !d.ready.is_empty()
+            || !d.sealing.is_empty()
+            || !d.window.is_empty()
+            || d.taken > 0
+        {
+            return Ok(DiscardSeal::NotNow);
+        }
+        let Some(mut sup) = self.cur_super.clone() else {
+            return Ok(DiscardSeal::NotNow);
+        };
+        let step = if !d.after_seal.is_empty() {
+            if !dup {
+                return Ok(DiscardSeal::NotNow);
+            }
+            DiscardSeal::Named
+        } else if sup.clean {
+            return Ok(DiscardSeal::Clean);
+        } else {
+            DiscardSeal::Clean
+        };
+        sup.seq = self.super_seq + 1;
+        sup.clean = step == DiscardSeal::Clean;
+        let buf = sup.encode();
+        let io: Vec<(u64, &[u8])> = super_slots(&self.region, self.v2, sup.seq)
+            .into_iter()
+            .map(|at| (at, &buf[..]))
+            .collect();
+        if let Err(e) = self.dev.write_batch(&io).and_then(|()| self.dev.flush()) {
+            self.poisoned = true;
+            return Err(e.into());
+        }
+        self.super_seq = sup.seq;
+        self.cur_super = Some(sup);
+        if let Some(d) = self.discards.as_mut() {
+            let after = std::mem::take(&mut d.after_seal);
+            merge_runs(&mut d.ready, after);
+        }
+        Ok(step)
     }
 
     /// Up to `max_blocks` of freed blocks ready to discard (D275), as runs
@@ -3806,12 +3964,17 @@ impl Shard {
                 out.push((fs, fn_));
             }
         }
+        d.taken += out.iter().map(|r| r.1).sum::<u64>();
         out
     }
 
     /// Discards made for [`Shard::take_discards`]'s runs have ended, well
     /// (`ok`) or not: the blocks are free again.
     pub fn discards_done(&mut self, runs: &[(u64, u64)], ok: bool) {
+        if let Some(d) = self.discards.as_mut() {
+            let n: u64 = runs.iter().map(|r| r.1).sum();
+            d.taken = d.taken.saturating_sub(n);
+        }
         for &(s, n) in runs {
             self.alloc.free(s, n);
             if ok {
@@ -4184,6 +4347,8 @@ impl Shard {
         if let Some(d) = self.discards.as_mut() {
             let next = std::mem::take(&mut d.next);
             merge_runs(&mut d.sealing, next);
+            let window = std::mem::take(&mut d.window);
+            merge_runs(&mut d.sealing, window);
         }
         if self.meta.is_none() && !self.pages.contains_key(&None) {
             // A new shard: the first page is always written.
@@ -4516,9 +4681,11 @@ impl Shard {
                 next_number: self.index.next_number,
                 meta: f.meta_root,
             }),
+            clean: false,
         };
         let buf = sup.encode();
         self.sealing = Some(Seal {
+            rec: sup.clone(),
             sup: super_slots(&self.region, self.v2, sup.seq)
                 .into_iter()
                 .map(|at| (at, AlignedBuf::from_slice(&buf)))
@@ -4541,9 +4708,11 @@ impl Shard {
             ckpt,
             pages,
             mut free,
+            rec,
             ..
         } = seal;
         self.super_seq = seq;
+        self.cur_super = Some(rec);
         self.head_lsn = head_lsn;
         if let Some(m) = &self.meta {
             m.get().durable();
@@ -4555,6 +4724,10 @@ impl Shard {
             while r.len() as u64 > keep {
                 let p = r.pop().expect("over the limit");
                 self.alloc.free(p, 1);
+                // Never named by a superblock: discarded at once.
+                if let Some(d) = self.discards.as_mut() {
+                    add_run(&mut d.ready, p, 1);
+                }
             }
         }
         if let Some(old) = self.ckpt.replace(ckpt) {
@@ -4562,13 +4735,19 @@ impl Shard {
             free.extend(old.copy);
         }
         free.append(&mut self.legacy_blob);
-        // Blocks freed before this checkpoint began are discarded now;
-        // what it frees waits for the next one.
+        // Blocks freed before this checkpoint began are discarded now,
+        // and what the one before it freed; what it frees waits for the
+        // next superblock (D545), so the older slot never names a
+        // checkpoint whose pages are gone.
         if let Some(d) = self.discards.as_mut() {
             let sealing = std::mem::take(&mut d.sealing);
             merge_runs(&mut d.ready, sealing);
+            let before = std::mem::take(&mut d.after_seal);
+            merge_runs(&mut d.ready, before);
+            let window = std::mem::take(&mut d.next);
+            merge_runs(&mut d.window, window);
             for &(s, n) in &free {
-                add_run(&mut d.next, s, n);
+                add_run(&mut d.after_seal, s, n);
             }
         }
         for (s, n) in free {
@@ -5122,7 +5301,7 @@ impl Shard {
             index_rewritten: self.index_rewritten,
             index_checkpointed: self.index_checkpointed,
             discard_queued_blocks: self.discards.as_ref().map_or(0, |d| {
-                [&d.next, &d.sealing, &d.ready]
+                [&d.next, &d.window, &d.sealing, &d.ready, &d.after_seal]
                     .iter()
                     .flat_map(|m| m.values())
                     .sum()
@@ -6355,6 +6534,7 @@ mod tests {
             v2: false,
             chain: 0,
             tree: None,
+            clean: false,
         };
         dev.write((region.start + sup.seq % 2) * BLOCK as u64, &sup.encode())
             .unwrap();
@@ -6418,6 +6598,7 @@ mod tests {
             v2: true,
             chain: 3,
             tree: None,
+            clean: false,
         };
         let without = sup.encode();
         sup.ckpt.as_mut().unwrap().copy = vec![(310, 1)];
@@ -6631,6 +6812,137 @@ mod tests {
             sh.discards_done(&more, true);
         }
         assert_eq!(sh.stats().discard_queued_blocks, 0);
+    }
+
+    /// Takes and does every discard ready.
+    fn drain(sh: &mut Shard) {
+        while let Some(more) = Some(sh.take_discards(u64::MAX)).filter(|r| !r.is_empty()) {
+            sh.discards_done(&more, true);
+        }
+    }
+
+    /// Drains discards and seals them until the superblock is clean.
+    fn seal_clean(sh: &mut Shard) {
+        for _ in 0..4 {
+            drain(sh);
+            if sh.seal_discards(true).unwrap() == DiscardSeal::Clean {
+                return;
+            }
+        }
+        panic!("the superblock never became clean");
+    }
+
+    /// The record after the checksum and the copy (D545): absent in a
+    /// superblock from before, read past by builds from before, and a
+    /// damaged one reads as not clean.
+    #[test]
+    fn a_superblock_says_whether_its_free_space_was_discarded() {
+        for copy in [Vec::new(), vec![(310, 1)]] {
+            let mut sup = Super {
+                seq: 5,
+                device_id: 7,
+                shard: 0,
+                salt: 9,
+                head_lsn: 40,
+                ckpt: Some(Ckpt {
+                    runs: vec![(300, 1)],
+                    len: 120,
+                    crc: 77,
+                    copy,
+                }),
+                v2: true,
+                chain: 3,
+                tree: None,
+                clean: false,
+            };
+            let old = sup.encode();
+            assert!(
+                !Super::decode(&old).unwrap().clean,
+                "from before: not clean"
+            );
+            sup.clean = true;
+            let new = sup.encode();
+            assert_eq!(Super::decode(&new), Some(sup.clone()));
+            let end = old.iter().rposition(|&b| b != 0).unwrap() + 1;
+            assert_eq!(new[..end], old[..end], "builds from before read the same");
+            for i in 0..13 {
+                let mut damaged = new.to_vec();
+                damaged[end + i] ^= 1;
+                let read = Super::decode(&damaged).unwrap();
+                assert!(!read.clean, "a damaged record (byte {i}) isn't clean");
+                assert_eq!(read.ckpt, sup.ckpt, "the rest reads as before");
+            }
+        }
+    }
+
+    /// A start after a clean superblock queues only what the log freed
+    /// since (D545); after any other, every free block, as before.
+    #[test]
+    fn a_clean_restart_discards_only_what_the_log_freed() {
+        let region = Region {
+            start: 0,
+            blocks: 2048,
+            log_blocks: 64,
+        };
+        let dev: Arc<dyn BlockDev> = Arc::new(MemDev::new(2048 * BLOCK as u64));
+        Shard::format(dev.clone(), region, 7, 0).unwrap();
+        let mut sh = Shard::open(dev.clone(), region, 7, 0).unwrap();
+        assert!(!sh.opened_clean());
+        sh.set_discard(true);
+        put(&mut sh, &key(2), 0, vec![2; 8 * BLOCK]);
+        let kept: Vec<(u64, u64)> = sh.index.used_extents().collect();
+        put(&mut sh, &key(1), 0, vec![1; 64 * BLOCK]);
+        sh.checkpoint().unwrap();
+        // Not while discards wait.
+        assert_eq!(sh.seal_discards(true).unwrap(), DiscardSeal::NotNow);
+        seal_clean(&mut sh);
+        assert_eq!(sh.seal_discards(true).unwrap(), DiscardSeal::Clean, "stays");
+        // Freed after the clean superblock's checkpoint: in the log only.
+        let freed: Vec<u64> = sh
+            .index
+            .used_extents()
+            .filter(|e| !kept.contains(e))
+            .flat_map(|(s, n)| s..s + n)
+            .collect();
+        assert_eq!(freed.len(), 64);
+        sh.commit(vec![OpList {
+            key: key(1),
+            ops: vec![Op::Delete],
+        }])
+        .unwrap();
+        drop(sh);
+        // A crash: the clean superblock is the newest.
+        let mut sh = Shard::open(dev.clone(), region, 7, 0).unwrap();
+        assert!(sh.opened_clean());
+        sh.set_discard(true);
+        let mut queued = Vec::new();
+        while let Some(more) = Some(sh.take_discards(u64::MAX)).filter(|r| !r.is_empty()) {
+            queued.extend(more.iter().flat_map(|&(s, n)| s..s + n));
+            sh.discards_done(&more, true);
+        }
+        for b in &freed {
+            assert!(queued.contains(b), "block {b}: freed by the log, queued");
+        }
+        let free = sh.stats().free_blocks;
+        assert!(
+            (queued.len() as u64) < free / 2,
+            "{} of {free} free blocks queued: not the whole free space",
+            queued.len()
+        );
+        // The open's checkpoint isn't clean: the next start queues all.
+        drop(sh);
+        let mut sh = Shard::open(dev, region, 7, 0).unwrap();
+        assert!(!sh.opened_clean());
+        sh.set_discard(true);
+        let mut n = 0;
+        while let Some(more) = Some(sh.take_discards(u64::MAX)).filter(|r| !r.is_empty()) {
+            n += more.iter().map(|r| r.1).sum::<u64>();
+            sh.discards_done(&more, true);
+        }
+        assert!(
+            n >= sh.stats().free_blocks - 16,
+            "{n}: the whole free space"
+        );
     }
 
     fn put(sh: &mut Shard, k: &ObjKey, off: u64, data: Vec<u8>) {

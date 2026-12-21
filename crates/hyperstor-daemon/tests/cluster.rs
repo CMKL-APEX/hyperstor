@@ -1079,6 +1079,87 @@ fn devices_discard_freed_blocks_unless_told_not_to() {
     copies_agree(&map, devs, &chunks);
 }
 
+/// D545: a device whose freed space is all discarded marks its superblock
+/// clean, and a node started again on it discards only what its log
+/// freed since, not its whole free space; a device with discards off
+/// never marks it.
+#[test]
+fn a_restarted_node_discards_only_what_it_freed_since() {
+    NO_DISCARD.with(|d| *d.borrow_mut() = vec![1000]);
+    let mut c = Cluster::start(3, 1);
+    let meta = c.meta_addr;
+    std::thread::spawn(move || {
+        block_on(async move {
+            let cl = Client::connect(meta, 5).await.unwrap();
+            for round in 0..3u8 {
+                cl.write(POOL, 1, 0, pattern(70 + round as u64, 16 * CHUNK as usize))
+                    .await
+                    .unwrap();
+            }
+            wait_backfilled(&cl).await;
+        })
+    })
+    .join()
+    .unwrap();
+    let get =
+        |c: &Cluster, n: usize, f: fn(&metrics::ShardMetrics) -> &std::sync::atomic::AtomicU64| {
+            f(&c.nodes[n].as_ref().unwrap().metrics[0].1).load(std::sync::atomic::Ordering::Relaxed)
+        };
+    // Once nothing freed before the last checkpoint waits, two superblock
+    // writes a second or so apart (what was freed since waits for the
+    // next checkpoint, and the log has it); a checkpoint in between
+    // starts them again, so a few tries.
+    let mut clean = false;
+    for _ in 0..5 {
+        let t = std::time::Instant::now();
+        while get(&c, 0, |m| &m.discarded_bytes) == 0 {
+            assert!(
+                t.elapsed().as_secs() < 30,
+                "freed space was never discarded"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        c.kill(0);
+        let d = c.stopped[&0][0].clone();
+        clean = hyperstor_engine::open(&copy(&d))
+            .unwrap()
+            .1
+            .pop()
+            .unwrap()
+            .opened_clean();
+        c.restart(0);
+        if clean {
+            break;
+        }
+    }
+    assert!(clean, "the superblock was never marked clean");
+    // Started on a clean superblock: what the log freed, not the free space.
+    let t = std::time::Instant::now();
+    while get(&c, 0, |m| &m.free_bytes) == 0 {
+        assert!(t.elapsed().as_secs() < 30, "no metrics after the restart");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let free = get(&c, 0, |m| &m.free_bytes);
+    let discarded = get(&c, 0, |m| &m.discarded_bytes) + get(&c, 0, |m| &m.discard_queued_bytes);
+    assert!(
+        discarded < free / 4,
+        "{discarded} bytes discarded or queued of {free} free: not the whole free space"
+    );
+    let map = c.published();
+    let (_, devs) = c.stop();
+    let d1000 = &devs.iter().find(|(id, _)| *id == 1000).unwrap().1;
+    let no_discard = hyperstor_engine::open(&copy(d1000))
+        .unwrap()
+        .1
+        .pop()
+        .unwrap();
+    assert!(!no_discard.opened_clean(), "--no-discard: never clean");
+    let chunks: Vec<(u128, u64)> = (0..16u64).map(|c| (1, c)).collect();
+    copies_agree(&map, devs, &chunks);
+}
+
 /// D274: devices of the first shard format, as every device was before
 /// v0.0.8, convert only when asked, each at its node's next start, in a
 /// rolling restart that keeps serving; what they held reads back the same.

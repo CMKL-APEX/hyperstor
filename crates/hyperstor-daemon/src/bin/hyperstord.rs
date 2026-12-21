@@ -32,7 +32,9 @@
 //! Every device discards the blocks it frees, in batches after each
 //! checkpoint (a deallocate on a drive, a punched hole in a file;
 //! 04-decisions.md D275); `--no-discard` names devices that don't, for
-//! drives that handle a discard slowly, or `all`.
+//! drives that handle a discard slowly, or `all`. A start discards the
+//! free space once more only if it wasn't all discarded before the stop
+//! (D545).
 //! `--api ADDR[,ADDR...] --identity DIR`: the node fetches the cluster's
 //! sealing keys from the cluster API at those addresses, tried in turn, as
 //! the identity in DIR (the node's own `node-N.crt` and `node-N.key`, else

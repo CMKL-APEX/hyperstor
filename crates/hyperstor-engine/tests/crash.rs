@@ -333,8 +333,160 @@ fn discard_some(sh: &mut Shard, d: &Arc<dyn BlockDev>, rng: &mut SmallRng) {
     if ok {
         let n: u64 = runs.iter().map(|r| r.1).sum();
         DISCARDED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        track_discarded(&runs);
     }
     sh.discards_done(&runs, ok);
+}
+
+/// Superblocks marked clean (D545), and opens that found one.
+static SEALED_CLEAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CLEAN_OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What [`TRACK`] runs keep of each block: the last time (a count of
+/// events) acknowledged state held it, and the last time it was
+/// discarded.
+#[derive(Default)]
+struct Track {
+    now: u64,
+    used: std::collections::HashMap<u64, u64>,
+    discarded: std::collections::HashMap<u64, u64>,
+    written: std::collections::HashMap<u64, u64>,
+}
+
+/// A device that notes each block written, for [`TRACK`] runs: a block
+/// written again after acknowledged state let it go is in use, or was
+/// written for something no superblock named before a crash (a commit
+/// never acknowledged, a tree page), which D545 leaves to be discarded
+/// once written again.
+struct TrackDev(Arc<dyn BlockDev>);
+
+fn track_written(off: u64, len: usize) {
+    TRACKED.with(|t| {
+        let mut t = t.borrow_mut();
+        t.now += 1;
+        let now = t.now;
+        let b = off / BLOCK as u64;
+        for b in b..b + (len / BLOCK) as u64 {
+            t.written.insert(b, now);
+        }
+    });
+}
+
+impl BlockDev for TrackDev {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+    fn read(&self, off: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.0.read(off, buf)
+    }
+    fn write(&self, off: u64, buf: &[u8]) -> std::io::Result<()> {
+        track_written(off, buf.len());
+        self.0.write(off, buf)
+    }
+    fn flush(&self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+    fn write_batch(&self, writes: &[(u64, &[u8])]) -> std::io::Result<()> {
+        for (off, buf) in writes {
+            track_written(*off, buf.len());
+        }
+        self.0.write_batch(writes)
+    }
+    fn read_batch(&self, reads: &mut [(u64, &mut [u8])]) -> std::io::Result<()> {
+        self.0.read_batch(reads)
+    }
+    fn discard(&self, off: u64, len: u64) -> std::io::Result<()> {
+        self.0.discard(off, len)
+    }
+}
+
+/// The device a run uses over `fd`: noting writes in [`TRACK`] runs.
+fn dev_of(fd: &Arc<FaultDev>) -> Arc<dyn BlockDev> {
+    if TRACK.with(|t| t.get()) {
+        Arc::new(TrackDev(fd.clone()))
+    } else {
+        fd.clone()
+    }
+}
+
+fn track_discarded(runs: &[(u64, u64)]) {
+    if TRACK.with(|t| t.get()) {
+        TRACKED.with(|t| {
+            let mut t = t.borrow_mut();
+            t.now += 1;
+            let now = t.now;
+            for &(s, n) in runs {
+                for b in s..s + n {
+                    t.discarded.insert(b, now);
+                }
+            }
+        });
+    }
+}
+
+/// Notes the blocks acknowledged state holds now.
+fn track_used(sh: &Shard) {
+    if TRACK.with(|t| t.get()) {
+        TRACKED.with(|t| {
+            let mut t = t.borrow_mut();
+            t.now += 1;
+            let now = t.now;
+            for (s, n) in sh.index().used_extents() {
+                for b in s..s + n {
+                    t.used.insert(b, now);
+                }
+            }
+        });
+    }
+}
+
+/// After a recovery (D545): every discard queued is done, then no free
+/// block that acknowledged state held may have gone undiscarded since.
+/// A clean superblock's open queues only what the log freed, so this
+/// shows nothing freed is lost to it; any other open queues all.
+fn check_discarded_once(sh: &mut Shard, d: &Arc<dyn BlockDev>, seed: u64) {
+    if !TRACK.with(|t| t.get()) {
+        return;
+    }
+    if sh.opened_clean() {
+        CLEAN_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    // What the open's checkpoint freed waits for another superblock:
+    // the daemon's discarder names it again once the rest is done.
+    for _ in 0..2 {
+        loop {
+            let runs = sh.take_discards(u64::MAX);
+            if runs.is_empty() {
+                break;
+            }
+            for &(s, n) in &runs {
+                d.discard(s * BLOCK as u64, n * BLOCK as u64).unwrap();
+            }
+            track_discarded(&runs);
+            sh.discards_done(&runs, true);
+        }
+        sh.seal_discards(true).unwrap();
+    }
+    TRACKED.with(|t| {
+        let t = t.borrow();
+        for (s, n) in sh.free_extents() {
+            for b in s..s + n {
+                if let Some(&u) = t.used.get(&b) {
+                    let gone = t.discarded.get(&b).copied().unwrap_or(0);
+                    if t.written.get(&b).is_some_and(|&w| w > u) {
+                        continue;
+                    }
+                    assert!(
+                        gone > u,
+                        "seed {seed}: block {b} held at {u}, free now, not discarded since \
+                         (last {gone}); opened clean: {}",
+                        sh.opened_clean()
+                    );
+                }
+            }
+        }
+    });
+    track_used(sh);
 }
 
 /// Blocks the model's comparisons read through references (format 7).
@@ -351,6 +503,9 @@ static CONVERTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 static CONVERT_CRASHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 thread_local! {
+    /// Runs check that recovery discards every freed block (D545).
+    static TRACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TRACKED: std::cell::RefCell<Track> = std::cell::RefCell::new(Track::default());
     /// Runs format devices of the first shard format, as before v0.0.8.
     static FIRST_FORMAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TREE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -419,11 +574,12 @@ fn open_shard(d: &Arc<dyn BlockDev>) -> Result<Shard, EngineError> {
 /// crashes checked.
 fn run(seed: u64) -> usize {
     let mut rng = SmallRng::seed_from_u64(seed);
+    TRACKED.with(|t| *t.borrow_mut() = Track::default());
     PAGE.with(|p| p.set([None, Some(256), Some(2048)][seed as usize % 3]));
     let keys = keys();
     let len = 1024 * BLOCK as u64;
     let fd = Arc::new(FaultDev::new(len));
-    let d: Arc<dyn BlockDev> = fd.clone();
+    let d: Arc<dyn BlockDev> = dev_of(&fd);
     format(
         &d,
         &DeviceConfig {
@@ -472,6 +628,7 @@ fn run(seed: u64) -> usize {
     let mut fd = fd;
     let mut d = d;
     let mut sh = open_shard(&d).unwrap();
+    check_discarded_once(&mut sh, &d, seed);
     let mut model: Model = BTreeMap::new();
     let mut crashes = 0;
     for _round in 0..6 {
@@ -517,8 +674,21 @@ fn run(seed: u64) -> usize {
                             "seed {seed}: diverged before any crash after batch {batch:#?}: {e}"
                         );
                     }
+                    track_used(&sh);
                     if rng.random_bool(0.4) {
                         discard_some(&mut sh, &d, &mut rng);
+                    }
+                    // As the daemon's discarder does once nothing waits
+                    // (D545); power may go out in its writes too. Only in
+                    // these runs, so the others draw the same numbers.
+                    if TRACK.with(|t| t.get()) && rng.random_bool(0.3) {
+                        match sh.seal_discards(rng.random_bool(0.7)) {
+                            Ok(DiscardSeal::Clean) => {
+                                SEALED_CLEAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
                     }
                     if sh.stats().pending_blocks > 0 && rng.random_bool(0.3) {
                         // Power may go out here too; the state is then
@@ -545,7 +715,7 @@ fn run(seed: u64) -> usize {
         let img = fd.crash_image(|_| rng.random_bool(p));
         drop(sh);
         fd = Arc::new(FaultDev::from_image(img));
-        d = fd.clone();
+        d = dev_of(&fd);
         // Sometimes lose power again during recovery.
         if rng.random_bool(0.3) {
             fd.fail_after(rng.random_range(0..20));
@@ -553,7 +723,7 @@ fn run(seed: u64) -> usize {
                 let p = rng.random_range(0.0..1.0);
                 let img = fd.crash_image(|_| rng.random_bool(p));
                 fd = Arc::new(FaultDev::from_image(img));
-                d = fd.clone();
+                d = dev_of(&fd);
             } else {
                 fd.fail_after(u64::MAX);
             }
@@ -578,7 +748,7 @@ fn run(seed: u64) -> usize {
                     let p = rng.random_range(0.0..1.0);
                     let img = fd.crash_image(|_| rng.random_bool(p));
                     fd = Arc::new(FaultDev::from_image(img));
-                    d = fd.clone();
+                    d = dev_of(&fd);
                 }
             }
         }
@@ -600,7 +770,7 @@ fn run(seed: u64) -> usize {
                     let p = rng.random_range(0.0..1.0);
                     let img = fd.crash_image(|_| rng.random_bool(p));
                     fd = Arc::new(FaultDev::from_image(img));
-                    d = fd.clone();
+                    d = dev_of(&fd);
                 }
             }
         }
@@ -659,6 +829,7 @@ fn run(seed: u64) -> usize {
             o.revision = Some(sh.stat(k).unwrap().revision);
         }
         fd.fail_after(u64::MAX);
+        check_discarded_once(&mut sh, &d, seed);
     }
     crashes
 }
@@ -690,7 +861,9 @@ fn run_seeds(label: &str) {
         // a full run other tests' crashes hid this).
         let meta_trees =
             TREE.with(|t| t.get()) || FORMAT_4.with(|f| f.get()) || FORMAT_5.with(|f| f.get());
-        if !meta_trees {
+        // Runs that track discards (D545) draw other numbers: the count
+        // is the other tests' to check.
+        if !meta_trees && !TRACK.with(|t| t.get()) {
             assert!(mid > 50, "crashes during fuzzy checkpoints were exercised");
         }
         assert!(discarded > 0, "freed blocks were discarded");
@@ -739,6 +912,35 @@ fn random_crashes_with_references_to_content() {
     let n = REFERENCED.load(std::sync::atomic::Ordering::Relaxed);
     eprintln!("blocks read through references: {n}");
     assert!(n > 1000, "references were exercised");
+}
+
+/// D545: recovery discards every block acknowledged state held and then
+/// freed, whether the superblock it opens is clean (only what the log
+/// freed is queued) or not (all free space is); and no block in use is
+/// discarded (the device zeros discarded blocks, so the model's
+/// comparison sees one).
+#[test]
+fn random_crashes_discard_every_freed_block_once() {
+    TRACK.with(|t| t.set(true));
+    run_seeds("discarded once");
+    let sealed = SEALED_CLEAN.load(std::sync::atomic::Ordering::Relaxed);
+    let clean = CLEAN_OPENS.load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!("superblocks marked clean: {sealed}; opens of a clean one: {clean}");
+    assert!(
+        sealed > 100 && clean > 50,
+        "clean superblocks were exercised"
+    );
+}
+
+/// The same with block maps and metadata in trees (format 7).
+#[test]
+fn random_crashes_discard_every_freed_block_once_with_trees() {
+    TRACK.with(|t| t.set(true));
+    TREE.with(|f| f.set(true));
+    REFS.with(|f| f.set(true));
+    run_seeds("discarded once, trees");
+    let clean = CLEAN_OPENS.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(clean > 50, "clean superblocks were exercised");
 }
 
 /// HS22 X2c: devices converted to the block-map tree during recovery,

@@ -2414,3 +2414,13 @@ latest openraft helps, then chose.
 | # | Point | Answer | Result |
 |---|---|---|---|
 | 478 | openraft 0.10.2 in glidex-commons (late votes counted), an election back-off in hyperstor-meta and a moderate heartbeat change; or the back-off alone on 0.9 | All three | D544 |
+
+## Discards at every start (#709) (2026-12-21)
+
+Every `hyperstord` start discarded each device's whole free space (D275's
+discard after a crash, and every start looked like one); the owner was
+asked with options before code.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 479 | Drop the start's full discard and add `hsctl device trim` for space freed while discards were off or lost (recommended); remember in the checkpoint whether the discard queue was empty, so the full discard runs only after a crash or a run with discards off; keep it, paced | Remember in the checkpoint | D545 |

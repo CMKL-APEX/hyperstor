@@ -890,8 +890,16 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
                         st.read_timeout.set(read_timeout);
                         st.kind.set(kind);
                         *st.networks.borrow_mut() = networks;
-                        // Before any commit: the free space is queued too.
+                        // Before any commit: the free space is queued too,
+                        // unless it was discarded before the stop (D545).
                         st.shard.get_mut().await.set_discard(discard);
+                        if discard && st.shard.get().await.opened_clean() {
+                            eprintln!(
+                                "hyperstord: device {}: its free space was discarded before it \
+                                 stopped; only what the log freed since is discarded (D545)",
+                                st.me
+                            );
+                        }
                         st.shard.get_mut().await.set_index_cache(index_cache);
                         st.index_cache_cap.set(index_cache_cap);
                         st.size_index_cache().await;
@@ -1548,6 +1556,10 @@ const DISCARD_BATCH: u64 = 256 << 20 >> 12;
 const DISCARD_EVERY: Duration = Duration::from_secs(1);
 const DISCARD_PAUSE: Duration = Duration::from_millis(10);
 const DISCARD_RETRY: Duration = Duration::from_secs(60);
+/// At most this often a device names its checkpoint again so that what
+/// the checkpoint freed can be discarded, on the way to a clean superblock
+/// (D545): a superblock written and flushed each time.
+const DISCARD_SEAL_EVERY: Duration = Duration::from_secs(30);
 
 /// Whether `e` says the device takes no discards at all, rather than that
 /// one failed.
@@ -8302,7 +8314,10 @@ impl ShardState {
     /// a thread of its own, so neither the reactor nor commits wait for a
     /// drive that discards slowly. The blocks stay out of the allocator
     /// until their discard ends. A device that takes no discards is told
-    /// once and left alone.
+    /// once and left alone. Once nothing freed before the last checkpoint
+    /// waits, the superblock is written again and marked clean (D545), so
+    /// a start after a stop or crash discards only what the log freed
+    /// since.
     async fn discarder(self: Rc<Self>) {
         let (jobs, todo) = std::sync::mpsc::channel::<Vec<(u64, u64)>>();
         let (done_tx, mut done) = channel::<(Vec<(u64, u64)>, std::io::Result<()>)>();
@@ -8324,9 +8339,23 @@ impl ShardState {
             self.shard.get_mut().await.set_discard(false);
             return;
         }
+        let mut named: Option<std::time::Instant> = None;
         loop {
             let runs = self.shard.get_mut().await.take_discards(DISCARD_BATCH);
             if runs.is_empty() {
+                let dup = named.is_none_or(|t| t.elapsed() >= DISCARD_SEAL_EVERY);
+                let r = self.shard.get_mut().await.seal_discards(dup);
+                match r {
+                    Ok(hyperstor_engine::DiscardSeal::Named) => {
+                        named = Some(std::time::Instant::now());
+                    }
+                    Ok(_) => {}
+                    // The shard is failed: its next commit says so.
+                    Err(e) => eprintln!(
+                        "hyperstord: device {}: writing its superblock for discards failed: {e}",
+                        self.me
+                    ),
+                }
                 sleep(DISCARD_EVERY).await;
                 continue;
             }
