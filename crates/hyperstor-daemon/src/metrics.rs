@@ -815,8 +815,18 @@ mod tests {
         let region = hyperstor_client::rpc::verbs::region_bytes().is_some();
         assert_eq!(
             t.matches("# TYPE ").count(),
-            41 + timed + 2 * region as usize
+            44 + timed + 2 * region as usize
         );
+        // Dedup's pass (D546).
+        for kind in ["read", "skipped", "convert"] {
+            assert!(t.contains(&format!(
+                "hyperstor_dedup_chunks_total{{node=\"4\",device=\"4000\",kind=\"{kind}\"}} 0\n"
+            )));
+        }
+        assert!(t.contains("hyperstor_dedup_read_bytes_total{node=\"4\",device=\"4000\"} 0\n"));
+        assert!(t.contains(
+            "hyperstor_dedup_units_total{node=\"4\",device=\"4000\",kind=\"stored\"} 0\n"
+        ));
         assert!(t.contains("# TYPE hyperstor_write_zero_blocks_total counter\n"));
         assert_eq!(t.contains("hyperstor_rdma_in_place_total"), region);
         // Histograms are cumulative and end at +Inf with the count.
