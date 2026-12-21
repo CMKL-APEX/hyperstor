@@ -139,7 +139,7 @@ measurement, by a recorded run.
 | Dedup DD0: reference runs in the index (format 7), clients read content objects and cache references | Done |
 | Dedup DD1: content objects, lookup/store/convert, the pass over cold data | In progress |
 | Dedup DD2: the sweep frees unreferenced content, per pool, two sweeps after the last reference goes; candidates trimmed | Done |
-| Dedup DD3: logical usage with savings apart, hsctl, metrics, undo | Planned |
+| Dedup DD3: logical usage with savings apart, hsctl, metrics, undo | In progress |
 | Expand signalled to the guest (the config-change event) | Planned |
 | Fencing one volume of a shared client: a lease identity per attached volume, with delegates acting under it | Done |
 | Client readahead | Planned |

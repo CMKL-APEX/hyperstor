@@ -557,6 +557,9 @@ message Pool {
   // Whether the pool's storage nodes serve a client only what it has
   // shown a sealed capability for (04-decisions.md D371).
   bool capabilities = 24;
+  // Dedup (34-dedup.md §37.10.7, D503): present while it is on, with the
+  // seconds a unit stays unchanged before a pass may convert it.
+  optional uint32 dedup_cold_after = 25 [json_name = "dedup_cold_after"];
 }
 
 // A pool's scrub settings (28-scrub.md §31.2, 04-decisions.md D224).
@@ -804,6 +807,12 @@ message SetPoolRequest {
   // pool (D371). Set only once every storage node and client runs a
   // build that reads map format 22.
   optional bool capabilities = 10;
+  // Turns dedup on or off (34-dedup.md §37.10.7, D503). On needs the
+  // on-device index (format 6) on every device of a replicated pool.
+  optional bool dedup = 11;
+  // With dedup on: seconds a unit stays unchanged before a pass may
+  // convert it (D503); absent: 86400.
+  optional uint32 dedup_cold_after = 12 [json_name = "dedup_cold_after"];
 }
 
 message GetScrubStatusRequest {
