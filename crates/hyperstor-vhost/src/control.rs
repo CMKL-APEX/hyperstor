@@ -371,6 +371,9 @@ pub struct ListedFs {
     /// Opens of files and directories it holds now; None while it is
     /// being mounted again after a restart (D488).
     pub opens: Option<usize>,
+    /// Its children on its device (D551): each one's id, its name below
+    /// it, and whether it is served.
+    pub children: Vec<(u128, String, bool)>,
 }
 
 fn listed_fs(f: ListedFs) -> Value {
@@ -383,6 +386,11 @@ fn listed_fs(f: ListedFs) -> Value {
         "reactor": f.reactor,
         "opens": f.opens,
         "mounting": f.opens.is_none(),
+        "children": f.children.iter().map(|(id, path, served)| json!({
+            "filesystem": format!("{id:032x}"),
+            "path": path,
+            "served": served,
+        })).collect::<Vec<_>>(),
     })
 }
 

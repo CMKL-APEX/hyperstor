@@ -1766,6 +1766,19 @@ tests = [
 ]
 
 [[milestone.item]]
+what = "hsfs H3, part 7: a filesystem's children served to a VM on its one virtio-fs device: hyperstor-vhost mounts them with it, each over its directory, made if missing; a lookup of it answers the child's root marked a submount, which the guest's kernel mounts there, so renames across fail (EXDEV) and the directory can't be removed (EBUSY); the same children in the same slots after a restart"
+spec = ["29-hsfs.md §32.2", "29-hsfs.md §32.4", "D551", "D554", "G80", "I626"]
+status = "done"
+# In real guests (HS_VM=1): vm_virtiofs::guests_mount_hsfs_over_virtio_fs
+# (G80) and, for D554's mounts over FUSE with hsfs mount,
+# vm_mount::hsfs_mounts_through_each_distributions_mount_and_fstab,
+# tracked above.
+tests = [
+    "hyperstor_fsmeta::info::tests::children_are_those_named_below_in_the_same_project",
+    "virtiofs::a_filesystems_children_are_submounts_of_its_device",
+]
+
+[[milestone.item]]
 what = "The web UI's Filesystems page: a tenant's or project's filesystems as a tree, each listed with its layout, a clone's origin and when it was made; a panel with its snapshots, its properties and their sources, and how to mount it (hsfs mount, fstab lines, a snapshot read only); create, create below, snapshot with children, roll back and destroy with children once the name is typed, clone, flatten, delete a snapshot, set and inherit properties, each showing its hsctl command, for storage administrators"
 spec = ["19-administration.md §23.7", "D547", "D548", "D549", "D550", "I624"]
 status = "done"

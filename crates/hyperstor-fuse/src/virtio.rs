@@ -10,7 +10,8 @@
 //! process ids mean nothing here, so no supplementary groups are read.
 
 use crate::abi::{self, op};
-use crate::fs::{FuseFs, Reply};
+use crate::fs::Reply;
+use crate::tree::Serve;
 
 /// The most a write carries, and a read answers: 1 MiB, as the FUSE
 /// mount's.
@@ -21,7 +22,8 @@ pub const MAX_WRITE: u32 = 1 << 20;
 pub const MAX_REQUEST: usize = MAX_WRITE as usize + 4096;
 
 /// The answer to `INIT`: what the guest offers of asynchronous reads, big
-/// writes, parallel directory operations and `max_pages`, nothing that
+/// writes, parallel directory operations, `max_pages` and submounts
+/// (a filesystem's children, D551), nothing that
 /// needs a notification queue or a DAX window (neither is offered by
 /// Cloud Hypervisor), and writes of up to [`MAX_WRITE`].
 fn init(i: &abi::InitIn) -> Result<abi::InitOut, i32> {
@@ -35,6 +37,7 @@ fn init(i: &abi::InitIn) -> Result<abi::InitOut, i32> {
         | f::BIG_WRITES
         | f::PARALLEL_DIROPS
         | f::MAX_PAGES
+        | f::SUBMOUNTS
         | f::INIT_EXT;
     Ok(abi::InitOut {
         major: abi::MAJOR,
@@ -52,7 +55,7 @@ fn init(i: &abi::InitIn) -> Result<abi::InitOut, i32> {
 /// The answer to one request, `msg` being the chain's readable part:
 /// an out header and its body, or None for a request that has none
 /// (`forget`, `interrupt`) or that can't be read.
-pub async fn request(fs: &FuseFs, msg: &[u8]) -> Option<Vec<u8>> {
+pub async fn request(fs: &impl Serve, msg: &[u8]) -> Option<Vec<u8>> {
     let h = abi::InHeader::decode(msg)?;
     let end = (h.len as usize).clamp(abi::IN_HEADER, msg.len());
     let rest = &msg[abi::IN_HEADER..end];
@@ -68,7 +71,7 @@ pub async fn request(fs: &FuseFs, msg: &[u8]) -> Option<Vec<u8>> {
         }
     } else {
         let (arg, payload) = abi::split(h.opcode, rest);
-        fs.handle(&h, arg, payload).await
+        fs.serve_request(&h, arg, payload).await
     };
     let (error, body) = match r {
         Reply::None => return None,
@@ -93,7 +96,8 @@ mod tests {
     #[test]
     fn init_takes_what_the_guest_offers_but_io_uring() {
         use abi::init as f;
-        let offered = f::ASYNC_READ | f::BIG_WRITES | f::MAX_PAGES | f::OVER_IO_URING;
+        let offered =
+            f::ASYNC_READ | f::BIG_WRITES | f::MAX_PAGES | f::SUBMOUNTS | f::OVER_IO_URING;
         let o = init(&abi::InitIn {
             major: 7,
             minor: 41,
@@ -103,7 +107,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             o.flags,
-            f::ASYNC_READ | f::BIG_WRITES | f::MAX_PAGES | f::INIT_EXT
+            f::ASYNC_READ | f::BIG_WRITES | f::MAX_PAGES | f::SUBMOUNTS | f::INIT_EXT
         );
         assert_eq!(
             (o.minor, o.max_readahead, o.max_pages),

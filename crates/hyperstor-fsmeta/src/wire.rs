@@ -206,6 +206,10 @@ pub enum Op {
     /// alone once it is flattened (D532, D533). Servers from before
     /// refuse it.
     Info,
+    /// The filesystem's children, every depth (D537): those of its tenant
+    /// and project named below it, answered [`Answer::Children`]. A VM's
+    /// device serves them with it (D551). Servers from before refuse it.
+    Children,
 }
 
 /// A lock call's own part; its session is the request's.
@@ -270,6 +274,7 @@ impl Op {
             Op::Snapshot { .. } => "snapshot",
             Op::Skipped => "skipped",
             Op::Info => "info",
+            Op::Children => "children",
         }
     }
 }
@@ -333,6 +338,9 @@ pub enum Answer {
     },
     /// The filesystem's record.
     Info(FsInfo),
+    /// Its children: each one's id and its name below the filesystem
+    /// (`a`, `a/b`), parents first.
+    Children(Vec<(u128, String)>),
 }
 
 fn want_code(w: Want) -> u8 {
@@ -598,6 +606,7 @@ impl Request {
             Op::Snapshot { name } => e.u16(32).bytes(name),
             Op::Skipped => e.u16(33),
             Op::Info => e.u16(34),
+            Op::Children => e.u16(35),
             Op::Close {
                 ino,
                 writing,
@@ -808,6 +817,7 @@ impl Request {
             },
             33 => Op::Skipped,
             34 => Op::Info,
+            35 => Op::Children,
             v => {
                 return Err(DecodeError::Invalid {
                     field: "metadata operation",
@@ -907,6 +917,9 @@ pub fn encode_answer(a: &FsResult<Answer>) -> Vec<u8> {
             e.u64(*lo).u64(*hi);
         }),
         Answer::Info(info) => e.u8(13).bytes(&info.encode()),
+        Answer::Children(c) => e.u8(14).seq(c, |e, (id, name)| {
+            e.u128(*id).str(name);
+        }),
     };
     e.into_vec()
 }
@@ -997,6 +1010,7 @@ pub fn decode_answer(b: &[u8]) -> Result<std::result::Result<Answer, Errno>, Dec
             skipped: d.seq(16, |d| Ok((d.u64()?, d.u64()?)))?,
         },
         13 => Answer::Info(FsInfo::decode(d.bytes()?).map_err(corrupt)?),
+        14 => Answer::Children(d.seq(20, |d| Ok((d.u128()?, d.str()?.to_string())))?),
         v => {
             return Err(DecodeError::Invalid {
                 field: "metadata answer",
@@ -1186,6 +1200,7 @@ mod tests {
             },
             Op::Skipped,
             Op::Info,
+            Op::Children,
         ]
     }
 
@@ -1289,6 +1304,7 @@ mod tests {
                 },
                 clone: None,
             }),
+            Answer::Children(vec![(7, "a".into()), (8, "a/b".into())]),
             Answer::Done,
             Answer::Attr(attr.clone()),
             Answer::Entry(12, attr),

@@ -289,6 +289,18 @@ impl Mount {
         self.session
     }
 
+    /// The filesystem's children, every depth, each with its name below
+    /// it, parents first (D537, D551); none from a server from before.
+    pub async fn children(&self) -> Result<Vec<(u128, String)>, Errno> {
+        match self.call(&Creds::root(), Op::Children).await {
+            Ok(Answer::Children(c)) => Ok(c),
+            Ok(_) => Err(Errno::Io),
+            // Refused as an operation it doesn't know.
+            Err(Errno::Inval) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Shows snapshot `name` from now on (D510): a mount made read only,
     /// turned to the snapshot before it is used. `ENOENT` if the
     /// filesystem has no snapshot of that name, `EROFS` for a mount that
