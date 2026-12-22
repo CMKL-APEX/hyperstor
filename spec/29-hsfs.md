@@ -54,7 +54,8 @@ filesystem ([00-filesystem.md](00-filesystem.md) F1–F12), volumes
   through its ancestors; mounted by `hsfs mount` of its parent over its
   directory there, a FUSE mount of its own, so the kernel refuses
   `EXDEV`; listed, snapshotted (`-r`, together) and destroyed (`-r`,
-  children first) with it, and a parent with children not destroyed.
+  children first) with it, and a parent with children not destroyed,
+  nor while a child is being made (a mark in the name index, I622).
 - Existing commands stay: `hsctl volume …` is the dataset
   commands with `type=volume`.
 - A name is unique in its project (D387): a new volume, clone or bucket

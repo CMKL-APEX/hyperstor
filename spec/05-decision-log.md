@@ -2443,3 +2443,14 @@ seconds; the owner was asked with options before code.
 |---|---|---|---|
 | 480 | Rounds and a rate per pool: a chunk read again unchanged once a round (default 24 h), at a rate a device (default 64 MiB/s) (recommended); a rate only, still reading constantly; rounds, a rate and the design's `convert`, so a first sighting converts without waiting a round | Rounds, a rate and `convert` | D546 |
 
+## The web UI's Filesystems page (#714) (2026-12-21)
+
+hsfs had no page in the web UI; the owner asked for one, then was asked
+with options before the design:
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 481 | A Filesystems page of its own, as the Volumes page (recommended); or one Datasets page for volumes, filesystems and buckets, as `hsfs list` | Its own page | D547 |
+| 482 | No usage on the first page, added with usage over children (#713) (recommended); or a usage API first | No usage yet | D548 |
+| 483 | Show the commands to mount it, `hsfs mount` and fstab lines (recommended); or nothing | Show the commands | D549 |
+| 484 | Rollback (and destroying with children) confirmed by typing the name (recommended); or a plain confirm, as the Volumes page's | Typed name | D550 |

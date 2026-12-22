@@ -724,8 +724,9 @@ hsfs snapshot -r acme/ml/home@monday  # it and its children, at one point in tim
   acme/ml/home` lists a filesystem with its children. `hsfs snapshot -r
   acme/ml/home@monday` snapshots it and every child at one point in
   time, or none of them if one is refused. `hsfs destroy` refuses a
-  filesystem with children (`has_children`, naming them); `hsfs destroy
-  -r` destroys the children first. Rollback, clone and flatten act on
+  filesystem with children (`has_children`, naming them, and those
+  being made); a child isn't made while its parent is being destroyed.
+  `hsfs destroy -r` destroys the children first. Rollback, clone and flatten act on
   one filesystem alone. Not yet: VMs over virtio-fs see the filesystem
   without its children.
 - **Filesystem snapshots** are crash-consistent: every write
