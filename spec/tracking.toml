@@ -1777,6 +1777,11 @@ tests = [
     "browser::filesystems_a_tree_a_child_made_snapshots_with_children_rollback_typed_mount_lines_and_a_viewer_s",
 ]
 
+[[milestone.item]]
+what = "hsfs usage and quotas: referenced and snapshot-only bytes per filesystem from the primaries' 30 s walk, files counted per kv range, used summed over children when read; refquota and quota enforced by the metadata servers from the latest counts (EDQUOT on growth); df shows the nearest limit"
+spec = ["29-hsfs.md §32.12", "D552", "D556", "D557", "D558", "D559", "D560", "D561"]
+status = "planned"
+
 [[milestone]]
 id = "HS15"
 title = "Tenancy: quotas and fair share between tenants"
