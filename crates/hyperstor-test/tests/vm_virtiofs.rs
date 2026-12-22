@@ -7,7 +7,9 @@
 //! supplementary group, A's read-only mount refuses writes, an fstab line
 //! mounts with `mount -a`, and a file A holds open takes writes across a
 //! restart of `hyperstor-vhost`. Guest B reads what A closed, its size
-//! right after the open (close-to-open across VMs).
+//! right after the open (close-to-open across VMs). The filesystem's
+//! children are served on the same devices (D551, host check G80): A's
+//! kernel mounts each over its directory, renames across are refused.
 //!
 //! Needs `HS_VM=1`, `/dev/kvm` (directly, or through `sudo -n`), the
 //! images, Cloud Hypervisor and its firmware in `HS_VM_IMAGES` (default
@@ -45,6 +47,22 @@ head -c 3000000 /dev/urandom > /tmp/blob
 cp /tmp/blob /mnt/hs/blob || fail "cp"
 echo 3 > /proc/sys/vm/drop_caches
 cmp -s /tmp/blob /mnt/hs/blob && say "blob ok" || say "blob differs"
+# The filesystem's children (D551; host check G80): mounts of their own
+# over their directories, the guest's kernel mounting each as it is
+# reached.
+ls /mnt/hs/alice/x > /dev/null || fail "ls alice/x"
+say "sub $(awk '$2 == "/mnt/hs/alice" {print $3}' /proc/mounts) $(awk '$2 == "/mnt/hs/alice/x" {print $3}' /proc/mounts)"
+[ "$(stat -c %d /mnt/hs)" != "$(stat -c %d /mnt/hs/alice)" ] && [ "$(stat -c %d /mnt/hs/alice)" != "$(stat -c %d /mnt/hs/alice/x)" ] && say "sub devices differ"
+echo "alice's" > /mnt/hs/alice/notes && echo "x's" > /mnt/hs/alice/x/notes || fail "sub write"
+echo 3 > /proc/sys/vm/drop_caches
+say "sub read $(cat /mnt/hs/alice/notes) $(cat /mnt/hs/alice/x/notes)"
+say "sub rename $(python3 -c 'import os
+try:
+    os.rename("/mnt/hs/blob", "/mnt/hs/alice/blob")
+    print("done")
+except OSError as e:
+    print(e.strerror)')"
+if rmdir /mnt/hs/alice 2>/tmp/e; then say "sub rmdir done"; else say "sub rmdir refused $(cat /tmp/e)"; fi
 # A user in a group only as a supplementary group (G78).
 groupadd -g 3000 team && useradd -M -u 2001 -U -G team alice || fail "useradd"
 mkdir /mnt/hs/team && chgrp 3000 /mnt/hs/team && chmod 2770 /mnt/hs/team || fail "team"
@@ -85,11 +103,16 @@ wait_file /mnt/hs/restarted
 echo after >&3 || say "write after the restart failed"
 exec 3>&-
 say "long $(cat /mnt/hs/long | tr '\n' ' ')"
+# The tag mounted again while its children are mounted (G80): what the
+# second mount shows, recorded. Then the children unmounted, so the
+# fstab line mounts the filesystem.
+mkdir -p /mnt/again && mount -t virtiofs vma /mnt/again && say "again $(ls /mnt/again | tr '\n' ' ')" && umount /mnt/again
+umount /mnt/hs/alice/x /mnt/hs/alice || fail "umount the children"
 # An fstab line.
 echo "vma /mnt/fstab virtiofs defaults 0 0" >> /etc/fstab
 mkdir -p /mnt/fstab
 if mount -a && grep -q ' /mnt/fstab virtiofs ' /proc/mounts; then say "fstab ok"; else say "fstab failed"; fi
-say "fstab read $(cat /mnt/fstab/c | tr '\n' ' ')"
+say "fstab read $(cat /mnt/fstab/c 2>&1 | tr '\n' ' ')"
 umount /mnt/fstab /mnt/ro /mnt/hs && say "unmounted"
 say done
 poweroff
@@ -319,6 +342,9 @@ fn guests_mount_hsfs_over_virtio_fs() {
         );
     }
     let (c, _fsmeta, fs) = with_filesystem("vm-virtiofs");
+    // Children, served on the same devices (D551).
+    c.hsfs(&["create", "acme/ml/home/alice"]).ok();
+    c.hsfs(&["create", "acme/ml/home/alice/x"]).ok();
     let svc = Service::start(&c, "vmfs", &[]);
     let attach = |name: &str, readonly: bool| {
         let r = svc.ctl(json!({"id": 1, "op": "fs_attach", "args": {
@@ -389,6 +415,19 @@ fn guests_mount_hsfs_over_virtio_fs() {
         has(lines, n, "HS unmounted");
     }
     has(&a, &na, "HS blob ok");
+    // G80: the guest's kernel mounts each child where its device marks
+    // it, a superblock of its own, and refuses renames across.
+    has(&a, &na, "HS sub virtiofs virtiofs");
+    has(&a, &na, "HS sub devices differ");
+    has(&a, &na, "HS sub read alice's x's");
+    has(&a, &na, "HS sub rename Invalid cross-device link");
+    let rmdir = a.iter().find(|l| l.starts_with("HS sub rmdir")).cloned();
+    let again = a.iter().find(|l| l.starts_with("HS again")).cloned();
+    eprintln!("G80: {rmdir:?}, {again:?}");
+    assert!(
+        rmdir.as_deref().is_some_and(|l| l.contains("refused")),
+        "{na}: the child's directory was removed: {rmdir:?}"
+    );
     assert!(
         a.iter()
             .any(|l| l.starts_with("HS ro write refused") && l.ends_with("Read-only file system")),

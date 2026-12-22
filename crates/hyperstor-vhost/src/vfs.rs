@@ -9,7 +9,7 @@
 //! (D292), and stays there: its opens are that reactor's.
 
 use crate::device::{Segments, Shared, read_stream, write_stream};
-use hyperstor_fuse::FuseFs;
+use hyperstor_fuse::Tree;
 use hyperstor_fuse::virtio::MAX_REQUEST;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -19,9 +19,9 @@ use vm_memory::GuestMemoryMmap;
 /// virtio-fs's tag: at most 36 bytes, padded with zeros.
 pub const TAG_MAX: usize = 36;
 
-/// A filesystem's mount, served to one VM.
+/// A filesystem's mount, served to one VM, with its children's (D551).
 pub struct FsDev {
-    pub ffs: Rc<FuseFs>,
+    pub tree: Tree,
     /// The filesystem mounted.
     pub filesystem: u128,
 }
@@ -96,7 +96,7 @@ pub(crate) async fn serve(
     let Some(msg) = read_stream(mem, &segs.readable, 0, readable.min(MAX_REQUEST as u64)) else {
         return 0;
     };
-    let Some(mut answer) = hyperstor_fuse::virtio::request(&fs.ffs, &msg).await else {
+    let Some(mut answer) = hyperstor_fuse::virtio::request(&fs.tree, &msg).await else {
         return 0;
     };
     if answer.len() as u64 > writable {

@@ -59,7 +59,9 @@ filesystem ([00-filesystem.md](00-filesystem.md) F1–F12), volumes
   their properties shown (`get -r`) and their snapshots of a name
   deleted (`snapshot-destroy -r`, the deepest first) with it (#713).
   Made only in a project (D553). A VM sees them as submounts of its
-  one virtio-fs device (D551, to build).
+  one virtio-fs device (D551, I626): `hyperstor-vhost` mounts them with
+  the filesystem, each over its directory there, and the guest's kernel
+  mounts each where its device marks it.
 - Existing commands stay: `hsctl volume …` is the dataset
   commands with `type=volume`.
 - A name is unique in its project (D387): a new volume, clone or bucket
@@ -150,6 +152,19 @@ mounts them again, and a file handle carries its open's mode, so the
 guest's open files are opened again from it (D488). No DAX window and
 no notification queue: Cloud Hypervisor offers neither, and Linux's
 driver has no notification queue.
+
+The filesystem's children come with it on the same device (D551, I626),
+each a mount of its own with its own session. A child is served over
+its directory in its nearest ancestor, made there if missing, as
+`hsfs mount` mounts it on a host (D538): a lookup of that directory
+answers the child's root marked a submount (`FUSE_ATTR_SUBMOUNT`), and
+the guest's kernel mounts it there, a superblock of its own, so renames
+and links across fail (`EXDEV`). Each mount on the device is a slot,
+its node ids carrying the slot in their top 16 bits; the filesystem's
+are slot 0, its node ids its inode numbers as before. A restart serves
+the same children in the same slots, as the guest holds their node ids;
+a child made after the attach is seen once the VM's device is attached
+again. Needs virtio-fs submounts in the guest's kernel (G80).
 
 The preloaded library is a fast path, never the only one: what it
 doesn't catch falls through to the mount, and both go through the same
@@ -618,6 +633,17 @@ Part of HS14, in stages. N0 (22-nfs.md §26.10) needs H0–H2.
   `SIGKILL` end a waiter at once, and the holder's exit hands the lock
   on within 0.2 to 1 s. The tests are `vm_virtiofs` and `vm_mount`,
   with `HS_VM=1`.
+- **G80. A filesystem's children as virtio-fs submounts** (D551, I626).
+  That a guest's kernel offers `FUSE_SUBMOUNTS` on virtio-fs, mounts a
+  directory whose attributes are marked `FUSE_ATTR_SUBMOUNT` as a
+  superblock of its own when it is reached (its own `st_dev`, a line in
+  `/proc/mounts`), refuses renames across it (`EXDEV`), and refuses
+  removing the directory it covers. **Checked on Ubuntu 26.04 (7.0)
+  and Fedora 45 (7.2) under Cloud Hypervisor (2026-12-22, I626):** all
+  of the above. Found: while a tag's children are mounted, mounting the
+  same tag again in the guest showed a child's root, not the
+  filesystem's; the docs say to mount each tag once. The test is
+  `vm_virtiofs`, with `HS_VM=1`.
 
 ### 32.12 Usage and quotas (D552, D556–D561)
 
