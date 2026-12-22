@@ -27,8 +27,9 @@ pub use device::{
 };
 pub use hyperstor_codec::IoBuf;
 pub use shard::{
-    CheckpointLayout, DEFER_MAX, DIGEST_CACHE_MIN, DigestPart, Digesting, IndexMiss, IndexPage,
-    IndexRepair, IndexStats, MAX_READ, OpenTimes, ReadPlan, Region, Round, Shard, ShardStats,
+    CheckpointLayout, DEFER_MAX, DIGEST_CACHE_MIN, DigestPart, Digesting, DiscardSeal, IndexMiss,
+    IndexPage, IndexRepair, IndexStats, MAX_READ, OpenTimes, ReadPlan, Region, Round, Shard,
+    ShardStats,
 };
 pub use tree::mapleaf::{Crcs, Reference, UNIT_BLOCKS};
 pub use types::{

@@ -89,7 +89,12 @@ eighth of the free space at a time. A block is freed only once the commit
 that frees it is durable, and recovery drops only commits never
 acknowledged, so a freed block is never needed again; a block reused in
 the meantime is skipped. **The cost:** a little free space held while a
-batch runs. The crash test discards at random points on a device that
+batch runs. **Clean superblocks** (D545): a start queues the whole free
+space once, unless the newest superblock says it was discarded. Once
+nothing freed before the last checkpoint waits, the device writes its
+superblock again naming the same checkpoint (so what that checkpoint
+freed can go too), then once more with a `clean` record after its
+checksum; a start that finds it clean queues only what replay frees. The crash test discards at random points on a device that
 zeros what it discards; discarding a reused block instead fails it at
 once.
 
