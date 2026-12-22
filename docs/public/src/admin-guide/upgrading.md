@@ -152,6 +152,14 @@ leader last. What changed since rc2:
 
 ### While members are still on v0.0.8
 
+- **`hsctl member list` shows `-` for BEHIND and STATE** while a v0.0.8
+  member leads: it doesn't report them. Wait instead for `hsctl status
+  --wait 300` and for the member to answer, then go on; once the leader
+  runs v0.0.9 the columns come back.
+- **A write may fail once as the leader restarts** (a test of the
+  rolling upgrade saw one request in about 170 fail, retried by the
+  client, with no stalled election).
+
 The map service's members go last, so for a while new hosts talk to old
 members:
 
