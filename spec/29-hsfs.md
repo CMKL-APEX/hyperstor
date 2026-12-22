@@ -55,7 +55,11 @@ filesystem ([00-filesystem.md](00-filesystem.md) F1–F12), volumes
   directory there, a FUSE mount of its own, so the kernel refuses
   `EXDEV`; listed, snapshotted (`-r`, together) and destroyed (`-r`,
   children first) with it, and a parent with children not destroyed,
-  nor while a child is being made (a mark in the name index, I622).
+  nor while a child is being made (a mark in the name index, I622);
+  their properties shown (`get -r`) and their snapshots of a name
+  deleted (`snapshot-destroy -r`, the deepest first) with it (#713).
+  Made only in a project (D553). A VM sees them as submounts of its
+  one virtio-fs device (D551, to build).
 - Existing commands stay: `hsctl volume …` is the dataset
   commands with `type=volume`.
 - A name is unique in its project (D387): a new volume, clone or bucket

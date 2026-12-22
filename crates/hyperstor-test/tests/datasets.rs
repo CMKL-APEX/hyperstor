@@ -626,6 +626,61 @@ fn filesystems_have_children() {
     assert!(!c.hsfs(&["snapshots", "acme/ml/home"]).ok().has("tuesday"));
     c.hsfs(&["rollback", "-r", "acme/ml/home@monday"]).expect(2);
 
+    // Properties of it and its children, each after its parent, in one
+    // table (#713).
+    let r = c.hsfs(&["get", "-r", "quota", "acme/ml/home"]).ok();
+    let rows: Vec<&str> = r.out.lines().collect();
+    assert!(
+        rows.len() == 4
+            && rows[0].starts_with("DATASET")
+            && rows[1].starts_with("acme/ml/home ")
+            && rows[2].starts_with("acme/ml/home/alice ")
+            && rows[3].starts_with("acme/ml/home/alice/work "),
+        "{}",
+        r.out
+    );
+
+    // A snapshot deleted with its children's of its name, the deepest
+    // first (#713); children without it are passed by, and the one
+    // named must have it.
+    let r = c
+        .hsfs(&["snapshot-destroy", "-r", "acme/ml/home@monday"])
+        .ok();
+    let at = |s: &str| r.out.find(s).unwrap_or_else(|| panic!("{s}: {}", r.out));
+    assert!(
+        at("acme/ml/home/alice/work@monday deleted") < at("acme/ml/home/alice@monday deleted")
+            && at("acme/ml/home/alice@monday deleted") < at("snapshot acme/ml/home@monday deleted"),
+        "{}",
+        r.out
+    );
+    for fs in [
+        "acme/ml/home",
+        "acme/ml/home/alice",
+        "acme/ml/home/alice/work",
+    ] {
+        assert!(!c.hsfs(&["snapshots", fs]).ok().has("monday"), "{fs}");
+    }
+    let r = c.hsfs(&["snapshot-destroy", "-r", "acme/ml/home@tuesday"]);
+    assert!(r.code == 1 && r.has("has no snapshot tuesday"), "{}", r.out);
+    assert!(
+        c.hsfs(&["snapshots", "acme/ml/home/alice"])
+            .ok()
+            .has("tuesday")
+    );
+    // On filesystems with no deletion pending (with no metadata server
+    // here, one waits for ever: `in_use`).
+    c.hsfs(&["create", "acme/ml/proj"]).ok();
+    c.hsfs(&["create", "acme/ml/proj/x"]).ok();
+    c.hsfs(&["snapshot", "acme/ml/proj@wednesday"]).ok();
+    let r = c
+        .hsfs(&["snapshot-destroy", "-r", "acme/ml/proj@wednesday"])
+        .ok();
+    assert!(
+        r.has("acme/ml/proj@wednesday deleted") && !r.has("proj/x"),
+        "{}",
+        r.out
+    );
+
     // Destroyed children first.
     let r = c.hsfs(&["destroy", "acme/ml/home"]);
     assert!(

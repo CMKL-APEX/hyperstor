@@ -1243,7 +1243,11 @@ fn main() {
             }))
         || (cmd == "dataset destroy" && !a.properties.is_empty())
         // With its children (D539, D540): a snapshot or a destroy.
-        || (a.recursive && !matches!(cmd.as_str(), "dataset snapshot" | "dataset destroy"))
+        || (a.recursive
+            && !matches!(
+                cmd.as_str(),
+                "dataset snapshot" | "dataset destroy" | "dataset get" | "dataset snapshot-destroy"
+            ))
         // Snapshots (D508): one is named, the list takes nothing more.
         || (matches!(
             cmd.as_str(),
@@ -2290,6 +2294,39 @@ where
 }
 
 /// Prints `v` as JSON or YAML when asked, else `text`.
+/// The full names of filesystem `fs`'s children, each of every one
+/// below it (D537), in no order.
+async fn children_of<T>(
+    client: &DatasetServiceClient<T>,
+    fs: &str,
+) -> Result<Vec<String>, connectrpc::ConnectError>
+where
+    T: connectrpc::client::ClientTransport,
+    <T::ResponseBody as http_body::Body>::Error:
+        std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let r = client
+        .list_datasets(pb::ListDatasetsRequest {
+            under: fs.to_string(),
+            kind: "filesystem".into(),
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    Ok(r.datasets
+        .iter()
+        .map(|d| d.name.clone())
+        .filter(|n| n != fs)
+        .collect())
+}
+
+/// Children the deepest first, then by name backwards (D540): each
+/// before its parent.
+fn deepest_first(mut kids: Vec<String>) -> Vec<String> {
+    kids.sort_by_key(|n| std::cmp::Reverse((n.matches('/').count(), n.clone())));
+    kids
+}
+
 fn show<T: serde::Serialize>(a: &Args, v: &T, text: impl FnOnce() -> String) {
     if a.yaml {
         print!("{}", to_yaml(&serde_json::to_value(v).expect("json")));
@@ -3954,15 +3991,30 @@ where
             show(a, &r, || hyperstor_ctl::datasets_text(&r));
         }
         "dataset get" => {
-            let r = client
-                .get_dataset_properties(pb::GetDatasetPropertiesRequest {
-                    dataset: dataset(),
-                    names: a.properties.clone(),
-                    ..Default::default()
-                })
-                .await?
-                .into_owned();
-            show(a, &r, || hyperstor_ctl::dataset_properties_text(&r));
+            // With --recursive, its children's too, each after its parent
+            // (#713): one table, or one JSON document each.
+            let mut names = vec![dataset()];
+            if a.recursive {
+                names.extend(children_of(&client, &dataset()).await?);
+                names[1..].sort();
+            }
+            for (i, name) in names.iter().enumerate() {
+                let r = client
+                    .get_dataset_properties(pb::GetDatasetPropertiesRequest {
+                        dataset: name.clone(),
+                        names: a.properties.clone(),
+                        ..Default::default()
+                    })
+                    .await?
+                    .into_owned();
+                show(a, &r, || {
+                    let t = hyperstor_ctl::dataset_properties_text(&r);
+                    match i {
+                        0 => t,
+                        _ => t.split_once('\n').map_or(t.clone(), |x| x.1.to_string()),
+                    }
+                });
+            }
         }
         "dataset set" => {
             // One call each, in order: what came before a refusal is set.
@@ -4135,23 +4187,7 @@ where
             // (D540); a refusal stops it, what came before is gone.
             let mut order = Vec::new();
             if a.recursive {
-                let r = client
-                    .list_datasets(pb::ListDatasetsRequest {
-                        under: dataset(),
-                        kind: "filesystem".into(),
-                        ..Default::default()
-                    })
-                    .await?
-                    .into_owned();
-                let root = dataset();
-                let mut kids: Vec<String> = r
-                    .datasets
-                    .iter()
-                    .map(|d| d.name.clone())
-                    .filter(|n| *n != root)
-                    .collect();
-                kids.sort_by_key(|n| std::cmp::Reverse((n.matches('/').count(), n.clone())));
-                order.extend(kids);
+                order = deepest_first(children_of(&client, &dataset()).await?);
             }
             order.push(dataset());
             for fs in order {
@@ -4200,20 +4236,49 @@ where
         }
         "dataset snapshot-destroy" => {
             let name = a.name.clone();
-            let r = client
-                .delete_filesystem_snapshot(pb::DeleteFilesystemSnapshotRequest {
-                    dataset: dataset(),
-                    name: name.clone(),
-                    ..Default::default()
-                })
-                .await?
-                .into_owned();
-            show(a, &r, || {
-                format!(
-                    "snapshot {}@{name} deleted; its data is freed in the background\n",
-                    dataset()
-                )
-            });
+            // With --recursive, the snapshot of that name of each child
+            // that has one too, the deepest first, as destroy's (#713);
+            // the filesystem named must have it, and a refusal stops it.
+            let mut order = Vec::new();
+            if a.recursive {
+                let has = |fs: String| {
+                    let client = &client;
+                    let name = &name;
+                    async move {
+                        let r = client
+                            .list_filesystem_snapshots(pb::ListFilesystemSnapshotsRequest {
+                                dataset: fs.clone(),
+                                ..Default::default()
+                            })
+                            .await?
+                            .into_owned();
+                        Ok::<_, connectrpc::ConnectError>(
+                            r.snapshots.iter().any(|s| s.name == *name).then_some(fs),
+                        )
+                    }
+                };
+                if has(dataset()).await?.is_none() {
+                    eprintln!("hsctl: {} has no snapshot {name}", dataset());
+                    return Ok(Next::Exit(1));
+                }
+                for fs in deepest_first(children_of(&client, &dataset()).await?) {
+                    order.extend(has(fs).await?);
+                }
+            }
+            order.push(dataset());
+            for fs in order {
+                let r = client
+                    .delete_filesystem_snapshot(pb::DeleteFilesystemSnapshotRequest {
+                        dataset: fs.clone(),
+                        name: name.clone(),
+                        ..Default::default()
+                    })
+                    .await?
+                    .into_owned();
+                show(a, &r, || {
+                    format!("snapshot {fs}@{name} deleted; its data is freed in the background\n")
+                });
+            }
         }
         "dataset rollback" => {
             let name = a.name.clone();
