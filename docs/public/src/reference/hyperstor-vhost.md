@@ -177,6 +177,19 @@ mount -t virtiofs vm1-home /mnt
   the old process can't write once it does. If the session expired
   meanwhile, the mount gets a new one and the guest's locks are gone.
   `list` shows `"mounting": true` until the mount is back.
+- **Children:** a filesystem's children come with it on the same
+  device, each mounted over its directory (made if missing), as
+  `hsfs mount` does on a host: in the guest, `/mnt/alice` is a mount of
+  its own once reached, listed in `/proc/mounts`, so renames and links
+  across fail (`EXDEV`) and its directory can't be removed. Each child
+  is a mount of its own here too, with its own session; `list` shows
+  them under `children`. The children are those there at the attach,
+  and a restart serves the same ones: a child made later is seen once
+  the filesystem is attached again. Needs a guest kernel with virtio-fs
+  submounts (checked on Ubuntu 26.04 and Fedora 45). Mount each tag once in a guest:
+  while its children are mounted, Linux mounting the same tag a second
+  time may show a child there instead of the filesystem; bind-mount the
+  first mount instead.
 - **Locks** hold between VMs and hosts, as on a FUSE mount
   ([`mount.fuse.hsfs`](mount.fuse.hsfs.md)), with one difference: in a
   VM, a process waiting for a lock can't be interrupted, not even
