@@ -644,3 +644,113 @@ Part of HS14, in stages. N0 (22-nfs.md §26.10) needs H0–H2.
   same tag again in the guest showed a child's root, not the
   filesystem's; the docs say to mount each tag once. The test is
   `vm_virtiofs`, with `HS_VM=1`.
+
+### 32.12 Usage and quotas (D552, D556–D561)
+
+Designed, not built (#724). What a filesystem uses, and the limits on
+it, with the same meanings as ZFS's and the same counting as volumes'
+(20-tenants.md §24.4).
+
+**What is counted.**
+
+| Count | Of | From |
+|---|---|---|
+| `referenced` | Bytes the filesystem's head reads from branches it owns | The walk (D556) |
+| `snapshots` | Bytes its branches hold that its head doesn't read: kept by its snapshots, or by its clones through them | The walk (D556) |
+| `used` | `referenced` + `snapshots` + each child's `used` | Summed when read (D560) |
+| `files` | Its head's inodes, directories included, as `df -i` counts them | kv's per-range counts (D557) |
+
+- **Bytes come from the walk (D556).** Every 30 s each PG's primary
+  already walks its copy of the PG for volumes (D335, D338). It walks
+  file chunks too (`Namespace::Fs`, named by lineage, inode, chunk and
+  branch, D362), laying each chunk's versions over each other.
+  - A block is `referenced` if the head reads that version. The head
+    reads every epoch, newest first, up to the head epoch.
+  - The head doesn't read what a cut hides, nor epochs a rollback
+    skipped (D523). A cut is a truncate, a punched hole, or an unlinked
+    file a snapshot still keeps. The walk learns a cut from the chunk's
+    fences, which record the range and the epoch (D483, D508).
+  - Every other version's blocks count as `snapshots`.
+  - The map service sends primaries the skipped epochs and the chains
+    of filesystems with clones or rollbacks, as it sends heads for
+    volumes (D338). Any other lineage is one filesystem on branch 0,
+    reading all its epochs.
+  - Counts are logical bytes of one copy, at most 30 s old (D339);
+    deduplicated blocks count as if not shared (D497).
+- **Files come from kv (D557).** A transaction that makes or frees an
+  inode also puts a delta of ±1 under a random key in that inode row's
+  range, as a bucket's writes count its objects (D257). The range's
+  primary folds the deltas; splits and merges carry them. `files` is the
+  sum over the filesystem's table's ranges. No row is written by every
+  create, so creates in one directory don't take turns on a counter
+  (D471). No limit on files yet; a `filequota` can come later on these
+  counts.
+- **Attributed when read (D560).** The map service's leader resolves
+  each lineage and branch to its filesystem, as it does a volume's from
+  the catalog it reads every 30 s (D335).
+  - A clone counts only what its own branch holds. Blocks it reads
+    through its origin's snapshot count to the origin (D336).
+  - A filesystem being destroyed counts until its data is freed (D337).
+  - `used` sums the children by their names when read (D537), so a
+    child made, destroyed or moved changes its ancestors' `used` at
+    once.
+  - Usage belongs to the filesystem and so to its owning tenant and
+    project (HS15's sums per pool and project include it), whoever
+    mounts it, so sharing a filesystem with other tenants (#717)
+    moves no usage.
+  - Per-uid and per-gid counts can be added beside these later (D559).
+    They would be deltas keyed by uid and gid on the same transactions,
+    plus the walk's bytes split by inode owner, which needs the
+    inodes' owners and is not designed yet.
+
+**Limits.**
+
+| Property | Limits | Counting |
+|---|---|---|
+| `refquota` | The filesystem's `referenced` | Its head alone |
+| `quota` | The filesystem's `used` | With snapshots and every child |
+
+- **Enforced at the metadata servers, from the latest counts (D558).**
+  - Every 30 s the leader compares each filesystem's counts with the
+    `refquota` set on it. It also compares each filesystem's `used`
+    with the `quota` set on that filesystem or inherited from an
+    ancestor.
+  - Filesystems over a limit go in the map as a set, with which limit
+    each passed, like a pool past `full` (D27). Every metadata server
+    learns the set with the map.
+  - For a filesystem in the set, the metadata server refuses `EDQUOT` to
+    anything that would make bytes or inodes: making an inode (create,
+    `mkdir`, `mknod`, `symlink`), raising a file's high-water mark (the
+    `Mark` a write past it asks first, §32.4), and growing a file by
+    `setattr` or `fallocate`.
+  - Overwrites within a file's size, reads, deletes, truncates, hard
+    links, renames and snapshot deletes keep working, so a tenant can
+    always free space.
+  - Writes already past the mark when the limit is passed, and up to
+    30 s of others, go through: a limit may be overshot by that much,
+    as HS15's tenant quotas may.
+  - A `quota` on a filesystem also refuses in its children, which its
+    `used` sums.
+  - HS15's quotas per pool and project, and per pool and tenant, apply
+    to filesystems too, through the same set.
+- **What `df` shows (D561).**
+  - `statfs` in a mount answers the filesystem's `referenced` as used.
+  - Its size is `referenced` plus what is left: the least of what its
+    `refquota` leaves, what each `quota` on it or an ancestor leaves,
+    and the pool's free space.
+  - Without a limit, the pool's usable and free space (D159).
+  - `files` is the inodes used; the inodes free are as before (2^40).
+  - This replaces the nominal petabyte (§32.4). The metadata server
+    answers it from the counts it learns with the map.
+
+**Open, to check when building.**
+
+- That a chunk's fences sit beside its versions in the index's order,
+  so the walk sees them without a second pass, as D338 found for
+  versions. If not, the leader sends primaries the cuts of filesystems
+  with snapshots.
+- That a delta in a transaction's write set is folded the same way as
+  one in a one-row batch (25-kv-ranges.md §28.9, 32-kv-transactions.md
+  §35).
+- The walk's cost with file chunks added: measured as D338's was
+  (02-benchmarks.md, 2026-11-15).
