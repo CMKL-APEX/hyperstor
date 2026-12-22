@@ -1,8 +1,8 @@
 //! FUSE requests as virtio-fs carries them (H2e; 29-hsfs.md §32.4): each
 //! request is one descriptor chain, the guest's request in its readable
 //! part and room for the answer in its writable part. The handshake is
-//! the guest's `INIT`, answered here; everything else is [`FuseFs`]'s, as
-//! over `/dev/fuse`.
+//! the guest's `INIT`, answered here; everything else is
+//! [`crate::fs::FuseFs`]'s, as over `/dev/fuse`.
 //!
 //! The guest's kernel checks permissions itself (virtio-fs mounts with
 //! `default_permissions`), then the metadata server again with the
