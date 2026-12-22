@@ -20074,9 +20074,8 @@ fn connections_kept_from_off_authenticate_under_allow() {
                     sleep(Duration::from_millis(50)).await;
                 }
             }
-            // A call fetches a newer map, which a node's `StaleMap` asks for.
             while cl.map().data_tls != hyperstor_meta::DataTls::Allow {
-                let _ = cl.read(POOL, 77, 0, 4096).await;
+                let _ = cl.refresh_map().await;
                 assert!(Instant::now() < until, "the client never saw `allow`");
                 sleep(Duration::from_millis(50)).await;
             }
