@@ -163,14 +163,19 @@ fn dedup_is_turned_on_and_off_with_hsctl() {
         c.kill_node(n);
         c.start_node(n);
     }
-    // Sweeps every 2 s, not daily, so savings are measured (D551).
-    c.stop_meta();
-    c.start_meta_with_env(&[], &[("HS_DEDUP_SWEEP_MS", "2000")]);
     wait_for("every device at format 6", 120, || {
         let f = formats(&c);
         f.iter().all(|d| d.1 == Some(6)).then_some(())
     });
+    // Sweeps every 2 s, not daily, so savings are measured (D551).
+    c.stop_meta();
+    c.start_meta_with_env(&[], &[("HS_DEDUP_SWEEP_MS", "2000")]);
     c.ctl(&["status", "--wait", "120"]).ok();
+    // The restarted map service learns the formats from the nodes again.
+    wait_for("every device's format reported again", 120, || {
+        let f = formats(&c);
+        f.iter().all(|d| d.1 == Some(6)).then_some(())
+    });
 
     let on = c
         .ctl(&[
@@ -329,6 +334,9 @@ fn dedup_is_turned_on_and_off_with_hsctl() {
     // both volumes still read as written, and it is audited.
     let undo = wait_for("undo accepted", 30, || {
         let r = c.ctl(&["pool", "dedup", "undo", "--pool", "1", "--wait", "300"]);
+        if r.code != 0 {
+            eprintln!("undo: exit {}: {}", r.code, r.out);
+        }
         (r.code == 0).then_some(r)
     });
     assert!(undo.has("undoing dedup over"), "{}", undo.out);

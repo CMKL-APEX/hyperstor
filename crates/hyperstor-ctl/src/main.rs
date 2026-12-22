@@ -2911,10 +2911,10 @@ where
                     op.total, op.id, op.id
                 )
             });
-            return Ok(match a.wait {
-                Some(_) => Next::Follow(op.id),
-                None => Next::Exit(0),
-            });
+            return match a.wait {
+                Some(_) => follow(&ops, op.id, a).await,
+                None => Ok(Next::Exit(0)),
+            };
         }
         "pool delete" => {
             let Some(pool) = a.pool else {
