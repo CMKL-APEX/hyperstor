@@ -101,7 +101,7 @@ pub fn bytes_text(b: u64) -> String {
     format!("{v:.1} {}", UNITS[u])
 }
 
-/// Dedup's savings in a pool (D551, 34-dedup.md §37.10.5), as its last
+/// Dedup's savings in a pool (D555, 34-dedup.md §37.10.5), as its last
 /// sweep that measured them found them: `None` until one did.
 fn dedup_saved(p: &pb::Pool) -> Option<String> {
     let (r, c) = (p.dedup_referenced_bytes?, p.dedup_content_bytes?);
@@ -220,7 +220,7 @@ pub fn pools_text(s: &pb::GetStatusResponse) -> String {
             let _ = writeln!(o, "{line}");
         } else if let Some(saved) = dedup_saved(p).filter(|_| p.dedup_content_bytes > Some(0)) {
             // Dedup off with content left: references read as before, and
-            // sweeps free what nothing names (D551).
+            // sweeps free what nothing names (D555).
             let _ = writeln!(o, "pool {}: dedup off, {saved}", p.id);
         }
         // A cache pool's grace other than the default, 60 s (D189).
@@ -2756,7 +2756,7 @@ pub fn networks_said(networks: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
-    /// Dedup's savings (D551): with dedup on, on its line; with it off,
+    /// Dedup's savings (D555): with dedup on, on its line; with it off,
     /// only while content objects are left; nothing before a sweep
     /// measured.
     #[test]

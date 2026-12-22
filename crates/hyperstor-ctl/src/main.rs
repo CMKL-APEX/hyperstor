@@ -52,7 +52,7 @@
 //! - `pool dedup undo --pool P [--wait SECS]`: give pool P's
 //!   deduplicated data back blocks of its own, as an operation, refused
 //!   while dedup is on; it stops at nearfull and goes on when run again
-//!   (D551);
+//!   (D555);
 //! - `pool delete --pool P [--dry-run] [--force [--wait SECS]]`: delete
 //!   pool P, which must hold no volume, snapshot or trash (D176); it
 //!   leaves the map at once and devices delete its data (D181);
@@ -1149,7 +1149,7 @@ fn main() {
                     }
                     _ => matches!(sub, Some("list" | "get" | "watch" | "cancel")),
                 };
-                // Three words: `pool dedup undo` (D551).
+                // Three words: `pool dedup undo` (D555).
                 let third = (arg == "pool" && sub == Some("dedup")).then(|| it.next());
                 if !ok || third.is_some_and(|w| w.map(String::as_str) != Some("undo")) {
                     hint(format!(

@@ -53,12 +53,12 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// 24: dedup's sweeps ([`Msg::DedupSweep`]; 34-dedup.md §37.10.6, D494).
 /// 25: a dedup lookup names its chunk version, and a content PG asks that
 /// chunk's PG to convert it ([`Msg::DedupConvert`]; §37.10.3, D546).
-/// 26: dedup's accounting and `undo` (D551): [`Msg::DedupSweep`]'s
+/// 26: dedup's accounting and `undo` (D555): [`Msg::DedupSweep`]'s
 /// `bytes`, [`Msg::DedupSweepOk`]'s `pool`, and [`Msg::DedupUndo`].
 pub const VERSION: u16 = 26;
 /// The first version that decodes [`Msg::DedupSweep`]'s `bytes` and
 /// answers its [`Msg::DedupSweepOk`] with `pool`, and the first whose
-/// nodes answer [`Msg::DedupUndo`] (34-dedup.md §37.10.5, §37.10.7; D551).
+/// nodes answer [`Msg::DedupUndo`] (34-dedup.md §37.10.5, §37.10.7; D555).
 pub const ACCOUNTING_VERSION: u16 = 26;
 /// The first version that decodes [`Msg::DedupLookup`]'s `from` and
 /// [`Msg::DedupConvert`] (34-dedup.md §37.10.3, D546).
@@ -701,7 +701,7 @@ pub enum Msg {
     /// `bytes`, sent only to a member of [`ACCOUNTING_VERSION`] (and then
     /// always, empty for an ask), gives per PG of `pgs`, in order, the
     /// bytes its reference runs name and the bytes of its own content
-    /// objects, as its scan found them (§37.10.5, D551).
+    /// objects, as its scan found them (§37.10.5, D555).
     DedupSweep {
         pool: u32,
         pgs: Vec<(u32, u64, u32, u64)>,
@@ -714,14 +714,14 @@ pub enum Msg {
     /// `pool`, only answering a [`Msg::DedupSweep`] that carried `bytes`:
     /// what the last complete sweep measured, bytes referenced and bytes
     /// in content objects (`None` until one did), and whether the pool is
-    /// swept with dedup off, as it is while it holds content (D551).
+    /// swept with dedup off, as it is while it holds content (D555).
     DedupSweepOk {
         running: u64,
         complete: u64,
         pool: Option<SweptPool>,
     },
     /// The map service's leader to the primary of PG `to`, for `hsctl
-    /// pool dedup undo` (34-dedup.md §37.10.7, D551): rewrite up to
+    /// pool dedup undo` (34-dedup.md §37.10.7, D555): rewrite up to
     /// `max_bytes` of the PG's referenced blocks back into blocks of their
     /// own. Answered by [`Msg::DedupUndoOk`]; sent only to a node of
     /// [`ACCOUNTING_VERSION`].
@@ -1372,7 +1372,7 @@ mod kind {
 }
 
 /// A pool's sweeps as [`Msg::DedupSweepOk`] describes them to a node of
-/// [`ACCOUNTING_VERSION`] (D551).
+/// [`ACCOUNTING_VERSION`] (D555).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SweptPool {
     /// Bytes the pool's reference runs name and bytes in its content

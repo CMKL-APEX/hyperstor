@@ -1379,7 +1379,7 @@ export type Pool = Message<"hyperstor.v1.Pool"> & {
   dedupRateMib?: number | undefined;
 
   /**
-   * Dedup's accounting (§37.10.5, D551), as the pool's last sweep that
+   * Dedup's accounting (§37.10.5, D555), as the pool's last sweep that
    * measured it found it, also after dedup is turned off: bytes its
    * reference runs name, bytes in its content objects (saved by dedup is
    * the first less the second), and that sweep's number. Absent until a
@@ -1592,7 +1592,7 @@ export type PoolJson = {
   dedup_rate_mib?: number;
 
   /**
-   * Dedup's accounting (§37.10.5, D551), as the pool's last sweep that
+   * Dedup's accounting (§37.10.5, D555), as the pool's last sweep that
    * measured it found it, also after dedup is turned off: bytes its
    * reference runs name, bytes in its content objects (saved by dedup is
    * the first less the second), and that sweep's number. Absent until a
@@ -10654,7 +10654,7 @@ export const ClusterService: GenService<{
   },
   /**
    * Gives a pool's deduplicated blocks back their own blocks (34-dedup.md
-   * §37.10.7, 04-decisions.md D551): as an operation, its PGs' primaries
+   * §37.10.7, 04-decisions.md D555): as an operation, its PGs' primaries
    * rewrite what their reference runs name, at the pool's dedup rate; it
    * stops, failed, once the pool is nearfull, saying how much is left,
    * and can be started again. The content objects left go at the pool's

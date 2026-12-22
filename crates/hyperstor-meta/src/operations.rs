@@ -122,7 +122,7 @@ pub enum Work {
         name: String,
     },
     /// A pool's deduplicated blocks given back blocks of their own
-    /// (34-dedup.md §37.10.7, D551): done once no PG's reference runs
+    /// (34-dedup.md §37.10.7, D555): done once no PG's reference runs
     /// name any; stops, failed, once the pool is nearfull.
     DedupUndo { pool: u32 },
 }

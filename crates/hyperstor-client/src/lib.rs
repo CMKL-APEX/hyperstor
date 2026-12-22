@@ -1171,7 +1171,7 @@ impl Client {
     /// scan counted, bytes referenced and bytes in its content objects,
     /// sent only to a leader of [`hyperstor_proto::ACCOUNTING_VERSION`],
     /// which answers what the pool's last sweep measured and whether it
-    /// is swept with dedup off (D551); `None` from a leader before.
+    /// is swept with dedup off (D555); `None` from a leader before.
     pub async fn dedup_sweep(
         &self,
         pool: u32,

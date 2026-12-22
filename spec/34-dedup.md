@@ -489,7 +489,7 @@ ones.
   it held them (D336, logical). Quotas and usage use logical bytes, so
   one tenant's deletes never move another's usage.
 - The pool shows **saved by dedup**: bytes referenced minus bytes in
-  content objects, from the last sweep (D551, which narrows D497 to the
+  content objects, from the last sweep (D555, which narrows D497 to the
   pool for now). Built in DD3 (I625): each PG's primary counts, in its
   sweep's scan, the bytes its reference runs name (every version, as
   logical usage counts them) and the bytes of its own content objects,
@@ -515,7 +515,7 @@ now, rather than under one map epoch; a PG's primary peers it before
 its scan; marks are the content object's attribute `m`, one operation
 list per content id and PG rather than a batched `mark`; and a pool
 whose dedup is turned off is swept only while it still holds content
-objects (D551): while its last sweep found some, or none has measured it
+objects (D555): while its last sweep found some, or none has measured it
 since dedup was on; one measured empty isn't, until dedup is on again.
 Its nodes ask the leader at each pass while it is, and hourly while it
 isn't. Sweeps run daily (`HS_DEDUP_SWEEP_MS` in tests).
@@ -555,8 +555,8 @@ map service's leader, frees those nothing refers to.
   (D492).
 - **Off:** passes stop; references stay and read as before, and sweeps
   go on while the pool holds content, freeing what nothing names any
-  more (§37.10.6, D551). `hsctl pool dedup undo --pool P` (`UndoDedup`,
-  D551, built in DD3: I625) rewrites references back to blocks, as an
+  more (§37.10.6, D555). `hsctl pool dedup undo --pool P` (`UndoDedup`,
+  D555, built in DD3: I625) rewrites references back to blocks, as an
   operation (AD3) for a whole pool, refused while dedup is on: in
   rounds, each PG's primary rewrites what its reference runs name, read
   from the content objects, into blocks of the chunk version's own, at

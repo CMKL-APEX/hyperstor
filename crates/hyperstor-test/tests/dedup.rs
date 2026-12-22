@@ -133,7 +133,7 @@ fn formats(c: &Cluster) -> Vec<(u64, Option<u64>)> {
 /// and `pools --json`, and audited. With a cold-after of 0, two volumes
 /// holding the same data are deduplicated: the devices move to format 7
 /// and both read back as written. `pool dedup undo` is refused while
-/// dedup is on (D551); off is shown and audited, and then undo gives the
+/// dedup is on (D555); off is shown and audited, and then undo gives the
 /// blocks back as an operation, the volumes reading as written.
 #[test]
 fn dedup_is_turned_on_and_off_with_hsctl() {
@@ -167,7 +167,7 @@ fn dedup_is_turned_on_and_off_with_hsctl() {
         let f = formats(&c);
         f.iter().all(|d| d.1 == Some(6)).then_some(())
     });
-    // Sweeps every 2 s, not daily, so savings are measured (D551).
+    // Sweeps every 2 s, not daily, so savings are measured (D555).
     c.stop_meta();
     c.start_meta_with_env(&[], &[("HS_DEDUP_SWEEP_MS", "2000")]);
     c.ctl(&["status", "--wait", "120"]).ok();
@@ -286,7 +286,7 @@ fn dedup_is_turned_on_and_off_with_hsctl() {
         );
     }
 
-    // What dedup saved (D551): measured by a sweep, shown by `status`
+    // What dedup saved (D555): measured by a sweep, shown by `status`
     // and `pools`, at least the 8 MiB the second volume shares.
     let measured = || {
         let pools = c.ctl(&["pools", "--json"]).ok();

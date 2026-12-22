@@ -51,9 +51,9 @@ enum MetaCmd {
     SafeBehind(std::time::Duration),
     /// How often a pool with dedup on is swept (34-dedup.md §37.10.6).
     SweepEvery(std::time::Duration),
-    /// Each pool's sweeps, with what the last measured (D551).
+    /// Each pool's sweeps, with what the last measured (D555).
     Sweeps(std::sync::mpsc::Sender<std::collections::BTreeMap<u32, hyperstor_meta::sweeps::Sweep>>),
-    /// A round of `UndoDedup` on a pool (D551).
+    /// A round of `UndoDedup` on a pool (D555).
     UndoRound(
         u32,
         std::sync::mpsc::Sender<Result<hyperstor_meta::UndoRound, String>>,
@@ -997,14 +997,14 @@ impl Cluster {
         )
     }
 
-    /// Each pool's dedup sweeps, as the map service keeps them (D551).
+    /// Each pool's dedup sweeps, as the map service keeps them (D555).
     fn sweeps(&self) -> std::collections::BTreeMap<u32, hyperstor_meta::sweeps::Sweep> {
         let (tx, rx) = std::sync::mpsc::channel();
         assert!(self.meta_tx.send(MetaCmd::Sweeps(tx)).is_ok());
         rx.recv().unwrap()
     }
 
-    /// One round of `UndoDedup` on `pool` (D551).
+    /// One round of `UndoDedup` on `pool` (D555).
     fn undo_round(&self, pool: u32) -> Result<hyperstor_meta::UndoRound, String> {
         let (tx, rx) = std::sync::mpsc::channel();
         assert!(self.meta_tx.send(MetaCmd::UndoRound(pool, tx)).is_ok());
@@ -21363,7 +21363,7 @@ fn a_pass_reads_a_cold_chunk_once_a_round_and_converts_when_told() {
     c.stop();
 }
 
-/// Dedup DD3 (34-dedup.md §37.10.5, §37.10.7; D551): a sweep measures
+/// Dedup DD3 (34-dedup.md §37.10.5, §37.10.7; D555): a sweep measures
 /// what dedup saved in the pool, as the leader answers it; `undo` is
 /// refused while dedup is on; with it off, rounds of `undo` give every
 /// referenced block back a block of its own, both volumes read as written,

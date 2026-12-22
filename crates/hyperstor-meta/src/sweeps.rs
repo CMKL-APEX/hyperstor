@@ -1,6 +1,6 @@
 //! Dedup's sweeps (34-dedup.md §37.10.6; D494, D504): one per pool with
 //! dedup on, or with dedup off while it still holds content objects
-//! (D551), for every domain whose content objects it holds. The leader
+//! (D555), for every domain whose content objects it holds. The leader
 //! numbers them; each PG's primary scans its PG's reference runs and marks
 //! the content objects they name with the running sweep, then reports the
 //! PG. A sweep is complete when every PG of the pool has reported it under
@@ -14,7 +14,7 @@
 //! free less, never more: a content object's mark is only raised, and
 //! freeing asks for one at most two below the last sweep complete.
 //!
-//! Each PG's report also counts its bytes (D551, §37.10.5): those its
+//! Each PG's report also counts its bytes (D555, §37.10.5): those its
 //! reference runs name and those of its own content objects. When every
 //! PG of a sweep counted, their sums are the pool's, kept with its
 //! numbers until the next sweep measures again: `saved by dedup` is the
@@ -34,7 +34,7 @@ pub const EVERY: Duration = Duration::from_secs(24 * 3600);
 /// A pool's sweeps: the one running and the last complete; `running` is
 /// `complete` while none runs. Both start at 0, which no sweep is.
 /// `measured`: bytes referenced and bytes in content objects, as the last
-/// complete sweep that every PG counted for found them (D551).
+/// complete sweep that every PG counted for found them (D555).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Sweep {
     pub running: u64,
@@ -48,7 +48,7 @@ impl Sweep {
         self.running > self.complete
     }
 
-    /// Whether the pool is swept with dedup off (D551): it was swept
+    /// Whether the pool is swept with dedup off (D555): it was swept
     /// before, and its content objects weren't all gone when last
     /// measured (or it hasn't been measured), or a sweep is running.
     pub fn swept_off(&self) -> bool {
@@ -63,7 +63,7 @@ impl Sweep {
 }
 
 /// PGs' byte counts for a sweep: (pool, PG) → (sweep, bytes referenced,
-/// bytes in content objects), as each PG's report gave them (D551).
+/// bytes in content objects), as each PG's report gave them (D555).
 pub type Counts = HashMap<(u32, u32), (u64, u64, u64)>;
 
 /// Notes the counts of `pool`'s PGs `pgs`, in the order of `bytes`.
@@ -75,7 +75,7 @@ pub fn count(counts: &mut Counts, pool: u32, pgs: &[(u32, u64, u32, u64)], bytes
 
 /// The pool's bytes for `sweep`, summed over its PGs, if every PG of
 /// `pool` in `map` counted for it (a PG reported by a node from before
-/// D551 counted nothing).
+/// D555 counted nothing).
 pub fn measured(counts: &Counts, map: &ClusterMap, pool: u32, sweep: u64) -> Option<(u64, u64)> {
     let p = map.pools.get(&pool)?;
     let mut sum = (0u64, 0u64);

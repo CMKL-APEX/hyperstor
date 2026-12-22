@@ -112,9 +112,9 @@ pub(crate) struct State {
     pub freed_objects: Cell<u64>,
     pub dangling: Cell<u64>,
     /// Pools with dedup off: when to ask the leader again whether they are
-    /// swept (D551). Asked at every pass while they are, else hourly.
+    /// swept (D555). Asked at every pass while they are, else hourly.
     off_asked: RefCell<HashMap<u32, Instant>>,
-    /// Bytes `undo` rewrote back into blocks of their own (D551).
+    /// Bytes `undo` rewrote back into blocks of their own (D555).
     pub undone: Cell<u64>,
 }
 
@@ -122,7 +122,7 @@ pub(crate) struct State {
 type Contents = BTreeSet<(u64, [u8; 32])>;
 
 /// How long a pool with dedup off that isn't swept waits before the leader
-/// is asked again (D551): a new leader may find content left.
+/// is asked again (D555): a new leader may find content left.
 const OFF_ASK_AGAIN: Duration = Duration::from_secs(3600);
 
 /// The `.meta` object that holds domain `domain`'s key (§37.10.1): read
@@ -182,7 +182,7 @@ impl ShardState {
     /// `DedupConvert` named (D546).
     ///
     /// A pool with dedup off is still swept while the leader says it holds
-    /// content objects (D551): asked at each pass while it does, hourly
+    /// content objects (D555): asked at each pass while it does, hourly
     /// while it doesn't.
     pub(crate) async fn dedup_passes(self: Rc<Self>) {
         loop {
@@ -660,7 +660,7 @@ impl ShardState {
         Msg::DedupConvertOk
     }
 
-    /// The answer to a [`Msg::DedupUndo`] at PG `to`'s primary (D551,
+    /// The answer to a [`Msg::DedupUndo`] at PG `to`'s primary (D555,
     /// §37.10.7): its object versions' reference runs rewritten into
     /// blocks of their own, chunk version by chunk version, until about
     /// `max_bytes` are, paced at the pool's dedup rate (the default while
@@ -776,12 +776,12 @@ impl ShardState {
     /// This node's part in `pool`'s dedup sweeps (§37.10.6): asks the
     /// leader for them; while one runs, scans each PG it is primary of and
     /// hasn't reported for it, marks the content the PG's references name,
-    /// and reports the PG with its bytes (D551); once one is complete,
+    /// and reports the PG with its bytes (D555); once one is complete,
     /// frees what its content PGs hold that two sweeps in a row left
     /// unmarked.
     ///
     /// For a pool with dedup off, only if the leader says it is swept so
-    /// (it still holds content objects, D551); whether it did.
+    /// (it still holds content objects, D555); whether it did.
     async fn dedup_sweep(&self, pool: u32) -> bool {
         let on = self
             .map()
@@ -874,7 +874,7 @@ impl ShardState {
     /// The PG is peered first, so its members hold what this copy does.
     /// If the PG was scanned whole at `epoch`, as its primary: the bytes
     /// its reference runs name and the bytes of its own content objects,
-    /// as the scan found them (D551, §37.10.5).
+    /// as the scan found them (D555, §37.10.5).
     async fn sweep_pg(&self, pool: u32, pg: u32, epoch: u64, sweep: u64) -> Option<(u64, u64)> {
         let info = self.map().pg(pool, pg).cloned()?;
         if info.epoch != epoch || !self.peer_pg(pool, pg, &info).await {

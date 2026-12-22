@@ -948,7 +948,7 @@ pub fn status_for(
     }
 }
 
-/// Each pool's dedup accounting (D551, 34-dedup.md §37.10.5): bytes
+/// Each pool's dedup accounting (D555, 34-dedup.md §37.10.5): bytes
 /// referenced and bytes in content objects, as its last sweep measured.
 pub fn dedup_accounting(
     s: &mut pb::GetStatusResponse,
@@ -1596,7 +1596,7 @@ impl ClusterService for Api {
         };
         let records = self.scrub_records().await?;
         scrub_health(&mut s, &map, &records, crate::unix_now());
-        // Dedup's accounting, from the last sweep that measured (D551).
+        // Dedup's accounting, from the last sweep that measured (D555).
         let (reply, rx) = oneshot();
         if self.tx.send(Admin::DedupSweeps(reply)).is_ok()
             && let Some(sweeps) = rx.recv().await

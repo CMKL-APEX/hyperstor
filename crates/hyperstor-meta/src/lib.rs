@@ -425,10 +425,10 @@ pub enum Admin {
     LeaderView(hyperstor_reactor::chan::OneSender<Option<LeaderView>>),
     /// Each PG's last scrubs (D227): the leader's, else this member's copy.
     ScrubRecords(hyperstor_reactor::chan::OneSender<scrubs::Records>),
-    /// Each pool's dedup sweeps, with what the last measured (D551), as
+    /// Each pool's dedup sweeps, with what the last measured (D555), as
     /// this member's copy of the store has them.
     DedupSweeps(hyperstor_reactor::chan::OneSender<BTreeMap<u32, sweeps::Sweep>>),
-    /// One round of `UndoDedup` (D551, 34-dedup.md §37.10.7): the
+    /// One round of `UndoDedup` (D555, 34-dedup.md §37.10.7): the
     /// primaries of `pool`'s PGs with references left each rewrite a
     /// batch, unless the pool is nearfull. Only the leader.
     DedupUndo {
@@ -1727,7 +1727,7 @@ pub struct Meta {
     /// When each PG's primary was last asked to scrub it now (D229, D230),
     /// and whether deep.
     scrub_asked: RefCell<HashMap<(u32, u32), (Instant, bool)>>,
-    /// `UndoDedup`'s last word from each PG (D551): bytes its reference
+    /// `UndoDedup`'s last word from each PG (D555): bytes its reference
     /// runs still name.
     undo_left: RefCell<BTreeMap<(u32, u32), u64>>,
 }
@@ -1797,7 +1797,7 @@ struct MapAddrs {
     record: std::sync::mpsc::Sender<()>,
 }
 
-/// What a round of `UndoDedup` did ([`Admin::DedupUndo`], D551).
+/// What a round of `UndoDedup` did ([`Admin::DedupUndo`], D555).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UndoRound {
     /// The pool's PGs whose reference runs name nothing, as their
@@ -1818,7 +1818,7 @@ pub struct UndoRound {
 /// About the most a device rewrites in one round of `UndoDedup` (asked of
 /// each PG's primary, which stops past it): a second at the default rate,
 /// so a pool past nearfull takes little more (about this much per device)
-/// before the next round stops (D551).
+/// before the next round stops (D555).
 pub const UNDO_BATCH: u64 = 64 << 20;
 
 /// The leader's dedup sweeps in one lead term ([`Meta::dedup_sweep`]).
@@ -2367,7 +2367,7 @@ impl Meta {
     /// under the map's PG epoch and count, starts the next when its time
     /// comes, and answers the pool's numbers. Only the leader; a pool
     /// with dedup off is swept only while it still holds content objects
-    /// ([`sweeps::Sweep::swept_off`], D551), else its numbers stay.
+    /// ([`sweeps::Sweep::swept_off`], D555), else its numbers stay.
     ///
     /// `bytes`, from a node of [`hyperstor_proto::ACCOUNTING_VERSION`],
     /// counts each PG's bytes; a sweep that ends with every PG counted is
@@ -2505,7 +2505,7 @@ impl Meta {
     }
 
     /// Each pool's sweeps as this member's copy of the store has them, with
-    /// what the last measured (D551); without a store, the leader's own.
+    /// what the last measured (D555); without a store, the leader's own.
     pub fn dedup_sweeps(&self) -> BTreeMap<u32, sweeps::Sweep> {
         match &*self.sweep_store.borrow() {
             Some(db) => sweeps::load(db).unwrap_or_default(),
@@ -2519,7 +2519,7 @@ impl Meta {
         }
     }
 
-    /// A round of `UndoDedup` on `pool` (D551, 34-dedup.md §37.10.7):
+    /// A round of `UndoDedup` on `pool` (D555, 34-dedup.md §37.10.7):
     /// refused while the pool has dedup on; nothing asked once it is
     /// nearfull. Else the primary of each PG with references left (each
     /// PG, once every one said none is left, to be sure) rewrites up to
@@ -9851,7 +9851,7 @@ mod tests {
         ));
     }
 
-    /// D551: `UndoDedup`'s round is refused for a pool with dedup on and
+    /// D555: `UndoDedup`'s round is refused for a pool with dedup on and
     /// a pool that isn't there, and asks nothing once the pool is
     /// nearfull, saying so; pools' sweeps are answered with what the last
     /// measured.

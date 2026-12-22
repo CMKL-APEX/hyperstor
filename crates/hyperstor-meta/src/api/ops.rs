@@ -617,7 +617,7 @@ impl Runner {
         }
     }
 
-    /// Follows `UndoDedup` on `pool` (D551, 34-dedup.md §37.10.7): rounds
+    /// Follows `UndoDedup` on `pool` (D555, 34-dedup.md §37.10.7): rounds
     /// of [`crate::Admin::DedupUndo`] until every PG says none of its
     /// blocks is a reference (twice), each round's progress recorded.
     /// Ends failed once the pool is nearfull, or if dedup is turned on;

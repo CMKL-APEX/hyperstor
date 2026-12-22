@@ -2462,7 +2462,7 @@ owner was asked what was left open before code.
 
 | # | Point | Answer | Result |
 |---|---|---|---|
-| 485 | Where *saved by dedup* shows: `hsctl status` and `hsctl pools`, per pool (recommended); also per domain (tenant); also as a metric | Per pool, in `status` and `pools` | D551 (amends D497) |
-| 486 | Sweeps on a pool with dedup off: while it still holds content objects, so space comes back after an undo or as volumes go (recommended); only after an undo | While content remains | D551 |
-| 487 | What `undo` covers: a whole pool, refused while dedup is on (recommended); a pool or one volume | A whole pool | D551 |
-| 488 | When an undo fills the pool: stop at nearfull, say what is left, start again later (recommended); stop at backfillfull; pause and go on by itself | Stop at nearfull | D551 |
+| 489 | Where *saved by dedup* shows: `hsctl status` and `hsctl pools`, per pool (recommended); also per domain (tenant); also as a metric | Per pool, in `status` and `pools` | D555 (amends D497) |
+| 490 | Sweeps on a pool with dedup off: while it still holds content objects, so space comes back after an undo or as volumes go (recommended); only after an undo | While content remains | D555 |
+| 491 | What `undo` covers: a whole pool, refused while dedup is on (recommended); a pool or one volume | A whole pool | D555 |
+| 492 | When an undo fills the pool: stop at nearfull, say what is left, start again later (recommended); stop at backfillfull; pause and go on by itself | Stop at nearfull | D555 |
