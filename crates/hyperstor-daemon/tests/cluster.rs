@@ -20043,7 +20043,9 @@ fn connections_kept_from_off_authenticate_under_allow() {
             // services by their certificate's role (D479).
             let s = Store::open(cl.clone(), STORE);
             let t = s.create_table(b"t", POOL, POOL).await.unwrap();
-            s.apply(&t, b"r", Batch::new().put(b"c", b"1")).await.unwrap();
+            s.apply(&t, b"r", Batch::new().put(b"c", b"1"))
+                .await
+                .unwrap();
             let map = cl.map();
             for d in map.devices.keys() {
                 let conn = cl.conn(map.device_addr(*d).unwrap()).await.unwrap();
@@ -20095,7 +20097,9 @@ fn connections_kept_from_off_authenticate_under_allow() {
             }
             // The same client, on the connections it kept: served, by its
             // certificate.
-            s.apply(&t, b"r", Batch::new().put(b"c", b"2")).await.unwrap();
+            s.apply(&t, b"r", Batch::new().put(b"c", b"2"))
+                .await
+                .unwrap();
             assert_eq!(s.get(&t, b"r", b"c").await.unwrap(), Some(b"2".to_vec()));
             step_tx.send("done").unwrap();
         })
@@ -20147,10 +20151,11 @@ fn hsfs_mounts_carry_sealed_capabilities() {
     let asks = c.pki.identity(Role::Meta, "1");
     std::thread::spawn(move || {
         block_on(async move {
-            // Not until every node starts TLS: a connection a node opened
-            // bare, in mode `off`, stays bare under `allow`, and without
-            // its certificate the member's writes to the table would be
-            // refused where capabilities are required.
+            // Not until every node starts TLS: a node still in `off` by
+            // its map refuses TLS, a connection it refused is asked again
+            // only after 5 s (D562), and without its certificate the
+            // member's writes to the table would be refused where
+            // capabilities are required.
             let hello = hyperstor_proto::Msg::Hello {
                 min_version: hyperstor_proto::OLDEST_VERSION,
                 max_version: hyperstor_proto::VERSION,

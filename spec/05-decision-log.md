@@ -2479,3 +2479,12 @@ owner was asked what was left open before code.
 | 491 | What `undo` covers: a whole pool, refused while dedup is on (recommended); a pool or one volume | A whole pool | D555 |
 | 492 | When an undo fills the pool: stop at nearfull, say what is left, start again later (recommended); stop at backfillfull; pause and go on by itself | Stop at nearfull | D555 |
 
+## Connections kept bare from `off` (2026-12-22)
+
+Found while fixing #659: after `off` → `allow`, service connections kept
+bare were refused by pools that require capabilities. The owner was asked
+with options before code.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 497 | Callers make kept bare connections again once the mode isn't `off` (recommended), with or without refusing capabilities while the mode is `off`; or a retry after a refusal; or an operator step | The first, without the refusal | D562 |
