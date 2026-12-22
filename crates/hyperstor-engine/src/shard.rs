@@ -5391,6 +5391,20 @@ impl Shard {
         Some(out)
     }
 
+    /// How many of object `key`'s blocks read from content objects
+    /// (dedup, format 7); none if it doesn't exist: what dedup's
+    /// accounting counts as referenced (34-dedup.md §37.10.5, D555).
+    pub fn referenced_blocks(&self, key: &ObjKey) -> Option<u64> {
+        let o = self.index.objects.get(key)?;
+        Some(
+            o.blocks
+                .references()
+                .iter()
+                .map(|(_, r)| r.crcs.len() as u64)
+                .sum(),
+        )
+    }
+
     /// The blocks object `key` holds, as (first block, count) in order,
     /// contiguous ones merged; none if it doesn't exist. What isn't in
     /// them is a hole, which a layered read passes through (issue #158).

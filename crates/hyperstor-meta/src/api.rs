@@ -948,6 +948,23 @@ pub fn status_for(
     }
 }
 
+/// Each pool's dedup accounting (D555, 34-dedup.md §37.10.5): bytes
+/// referenced and bytes in content objects, as its last sweep measured.
+pub fn dedup_accounting(
+    s: &mut pb::GetStatusResponse,
+    sweeps: &BTreeMap<u32, crate::sweeps::Sweep>,
+) {
+    for p in &mut s.pools {
+        if let Some(sw) = sweeps.get(&p.id)
+            && let Some((r, c)) = sw.measured
+        {
+            p.dedup_referenced_bytes = Some(r);
+            p.dedup_content_bytes = Some(c);
+            p.dedup_sweep = Some(sw.complete);
+        }
+    }
+}
+
 /// Each pool's usable total and free bytes (D156), from what its devices
 /// reported: the devices placement may use for it, grouped by its failure
 /// domain, as much as it can hold with one shard of each PG per domain
@@ -1579,6 +1596,13 @@ impl ClusterService for Api {
         };
         let records = self.scrub_records().await?;
         scrub_health(&mut s, &map, &records, crate::unix_now());
+        // Dedup's accounting, from the last sweep that measured (D555).
+        let (reply, rx) = oneshot();
+        if self.tx.send(Admin::DedupSweeps(reply)).is_ok()
+            && let Some(sweeps) = rx.recv().await
+        {
+            dedup_accounting(&mut s, &sweeps);
+        }
         // The leader's holds; a follower's status goes without (D518).
         let (reply, rx) = oneshot();
         if self.tx.send(Admin::ListKvHolds { reply }).is_ok()
@@ -1674,6 +1698,74 @@ impl ClusterService for Api {
         );
         match op {
             Ok((o, _)) => Ok(pb::StartScrubResponse {
+                operation: buffa::MessageField::some(ops::op_pb(&o)),
+                ..Default::default()
+            }
+            .into()),
+            Err(e) => Err(self.store_error(e, OPS_BY_LEADER).await),
+        }
+    }
+
+    async fn undo_dedup(
+        &self,
+        ctx: RequestContext,
+        req: ServiceRequest<'_, pb::UndoDedupRequest>,
+    ) -> ServiceResult<pb::UndoDedupResponse> {
+        let target = format!("pool {} dedup undo", req.pool);
+        let who = self.authorize(&ctx, "UndoDedup", &target, true)?;
+        let refuse = |e: ConnectError| {
+            audit(
+                &who,
+                "UndoDedup",
+                &target,
+                &format!("failed: {}", e.message.as_deref().unwrap_or("")),
+            );
+            Err(e)
+        };
+        let (map, ..) = self.published().await?;
+        let Some(pool) = map.pools.get(&req.pool) else {
+            return refuse(ConnectError::not_found(format!("no pool {}", req.pool)));
+        };
+        if pool.id == hyperstor_map::META_POOL {
+            return refuse(with_reason(
+                ConnectError::invalid_argument(".meta has no dedup".to_string()),
+                "invalid_argument",
+            ));
+        }
+        if pool.dedup.is_some() {
+            return refuse(with_reason(
+                ConnectError::failed_precondition(format!(
+                    "pool {} has dedup on: turn it off first (hsctl pool set --pool {} --dedup off)",
+                    req.pool, req.pool
+                )),
+                "dedup_on",
+            ));
+        }
+        let total = map.pgs.range((req.pool, 0)..=(req.pool, u32::MAX)).count() as u32;
+        let op = self
+            .admin
+            .runner
+            .create(
+                crate::operations::Work::DedupUndo { pool: req.pool },
+                target.clone(),
+                total,
+                format!("{total} PG(s) to undo"),
+                who.clone(),
+                None,
+            )
+            .await;
+        audit(
+            &who,
+            "UndoDedup",
+            &target,
+            &match &op {
+                Ok((o, true)) => format!("ok, {total} PG(s), operation {} started", o.meta.id),
+                Ok((o, false)) => format!("ok, operation {} already running", o.meta.id),
+                Err(e) => format!("failed: {e:?}"),
+            },
+        );
+        match op {
+            Ok((o, _)) => Ok(pb::UndoDedupResponse {
                 operation: buffa::MessageField::some(ops::op_pb(&o)),
                 ..Default::default()
             }

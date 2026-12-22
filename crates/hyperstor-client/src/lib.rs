@@ -1103,6 +1103,17 @@ impl Client {
         msg: &Msg,
         payload: &[u8],
     ) -> Result<rpc::Reply, ClientError> {
+        self.call_meta_as(|_| msg.clone(), payload).await
+    }
+
+    /// [`Self::call_meta_with`] with the message made for each member
+    /// tried, from the protocol version its connection speaks: for a
+    /// message whose newer fields an older member can't decode.
+    pub async fn call_meta_as(
+        &self,
+        msg: impl Fn(u16) -> Msg,
+        payload: &[u8],
+    ) -> Result<rpc::Reply, ClientError> {
         let tries = 2 * self.members.borrow().len() + 2;
         let mut last = None;
         for _ in 0..tries {
@@ -1110,7 +1121,7 @@ impl Client {
             let reply = match self.member_conn(addr).await {
                 // A member that doesn't answer is let go: the next is tried.
                 Ok(conn) => conn
-                    .call_within(msg, payload, rpc::CALL_TIMEOUT)
+                    .call_within(&msg(conn.version()), payload, rpc::CALL_TIMEOUT)
                     .await
                     .map_err(ClientError::Rpc),
                 Err(e) => Err(e),
@@ -1155,13 +1166,33 @@ impl Client {
     /// service's leader, with the PGs this primary scanned and marked for
     /// (PG, PG epoch, the pool's PG count, sweep): `(running, complete)`.
     /// Asked once; a node retries at its next pass.
+    ///
+    /// With each PG, `bytes` (in the same order, or empty) gives what its
+    /// scan counted, bytes referenced and bytes in its content objects,
+    /// sent only to a leader of [`hyperstor_proto::ACCOUNTING_VERSION`],
+    /// which answers what the pool's last sweep measured and whether it
+    /// is swept with dedup off (D555); `None` from a leader before.
     pub async fn dedup_sweep(
         &self,
         pool: u32,
         pgs: Vec<(u32, u64, u32, u64)>,
-    ) -> Result<(u64, u64), ClientError> {
-        match self.call_meta(&Msg::DedupSweep { pool, pgs }).await? {
-            (Msg::DedupSweepOk { running, complete }, _) => Ok((running, complete)),
+        bytes: Vec<(u64, u64)>,
+    ) -> Result<(u64, u64, Option<hyperstor_proto::SweptPool>), ClientError> {
+        let ask = |v: u16| Msg::DedupSweep {
+            pool,
+            pgs: pgs.clone(),
+            bytes: (v >= hyperstor_proto::ACCOUNTING_VERSION && bytes.len() == pgs.len())
+                .then(|| bytes.clone()),
+        };
+        match self.call_meta_as(ask, &[]).await? {
+            (
+                Msg::DedupSweepOk {
+                    running,
+                    complete,
+                    pool,
+                },
+                _,
+            ) => Ok((running, complete, pool)),
             (Msg::Error { code, detail, .. }, _) => Err(ClientError::Server { code, detail }),
             (m, _) => Err(ClientError::Rpc(RpcError::Protocol(format!(
                 "unexpected {m:?}"

@@ -121,6 +121,10 @@ pub enum Work {
         fs: u128,
         name: String,
     },
+    /// A pool's deduplicated blocks given back blocks of their own
+    /// (34-dedup.md §37.10.7, D555): done once no PG's reference runs
+    /// name any; stops, failed, once the pool is nearfull.
+    DedupUndo { pool: u32 },
 }
 
 /// Volume ids as 32 hex digits: serde can't buffer a `u128` in a tagged
@@ -179,6 +183,7 @@ impl Work {
             Work::MoveProject { .. } => "move-project",
             Work::CloneFilesystem { .. } => "clone-filesystem",
             Work::FlattenFilesystem { .. } => "flatten-filesystem",
+            Work::DedupUndo { .. } => "dedup-undo",
         }
     }
 }

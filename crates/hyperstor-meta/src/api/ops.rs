@@ -412,6 +412,9 @@ impl Runner {
                     )
                     .await;
                 }
+                Work::DedupUndo { pool } => {
+                    me.follow_undo(&op, pool).await;
+                }
                 Work::DeletePool { pool } => {
                     let r = me.delete_pool(&op, pool).await;
                     me.finish(&op, r, format!("pool {pool} deleted")).await;
@@ -614,6 +617,84 @@ impl Runner {
         }
     }
 
+    /// Follows `UndoDedup` on `pool` (D555, 34-dedup.md §37.10.7): rounds
+    /// of [`crate::Admin::DedupUndo`] until every PG says none of its
+    /// blocks is a reference (twice), each round's progress recorded.
+    /// Ends failed once the pool is nearfull, or if dedup is turned on;
+    /// cancelled, the primaries finish their batch and nothing more is
+    /// asked. Resumed by a new leader from its first round.
+    async fn follow_undo(&self, op: &Op, pool: u32) {
+        let mut rewritten = 0u64;
+        let mut left = 0u64;
+        loop {
+            let id = op.meta.id.clone();
+            match self.store(move |s| s.get(&id)).await {
+                Ok(Some(o)) if o.cancelling() => {
+                    let m = format!(
+                        "cancelled; {rewritten} byte(s) rewritten, {left} still deduplicated"
+                    );
+                    self.end_cancelled(op, m).await;
+                    return;
+                }
+                Ok(Some(o)) if o.running() => {}
+                // Ended elsewhere, or no longer this member's to follow.
+                _ => return,
+            }
+            let (reply, rx) = oneshot();
+            if self.tx.send(Admin::DedupUndo { pool, reply }).is_err() {
+                return;
+            }
+            let r = match rx.recv().await {
+                Some(Ok(r)) => r,
+                Some(Err(_)) | None if !self.leads().await => return,
+                Some(Err(e)) => {
+                    self.finish(op, Some(Err((crate::VolumeFault::InUse, e))), String::new())
+                        .await;
+                    return;
+                }
+                None => return,
+            };
+            rewritten += r.rewritten;
+            left = r.left;
+            if let Some(why) = r.nearfull {
+                let e = format!(
+                    "stopped: {why}; {left} byte(s) still deduplicated, {rewritten} rewritten: \
+                     free space or add devices, then run it again"
+                );
+                self.finish(op, Some(Err((crate::VolumeFault::InUse, e))), String::new())
+                    .await;
+                return;
+            }
+            if r.finished {
+                let done = format!(
+                    "pool {pool}: no deduplicated blocks left, {rewritten} byte(s) rewritten; \
+                     its content objects go at its next sweeps"
+                );
+                self.finish(op, Some(Ok(())), done).await;
+                return;
+            }
+            let id = op.meta.id.clone();
+            let message = format!(
+                "{} of {} PG(s) done, {left} byte(s) still deduplicated, {rewritten} rewritten",
+                r.done, r.total
+            );
+            let _ = self
+                .store(move |s| {
+                    s.update(&id, |o| {
+                        if o.running() {
+                            o.status.done = r.done.into();
+                            o.status.total = r.total.into();
+                            o.status.message = message;
+                        }
+                    })
+                })
+                .await;
+            if r.rewritten == 0 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+
     /// Records how it ended (none: the map service stopped, and a new
     /// leader resumes it), audited under the call that started it. One
     /// that fails once a cancel was asked (I474) ends cancelled: a copy whose
@@ -684,6 +765,7 @@ impl Runner {
             Work::Purge { .. } => "PurgeFromTrash",
             Work::CloneFilesystem { .. } => "CloneFilesystem",
             Work::FlattenFilesystem { .. } => "FlattenFilesystem",
+            Work::DedupUndo { .. } => "UndoDedup",
         };
         let (id, m) = (&o.meta.id, &o.status.message);
         audit(
