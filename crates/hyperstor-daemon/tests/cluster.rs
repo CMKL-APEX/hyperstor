@@ -51,6 +51,13 @@ enum MetaCmd {
     SafeBehind(std::time::Duration),
     /// How often a pool with dedup on is swept (34-dedup.md §37.10.6).
     SweepEvery(std::time::Duration),
+    /// Each pool's sweeps, with what the last measured (D551).
+    Sweeps(std::sync::mpsc::Sender<std::collections::BTreeMap<u32, hyperstor_meta::sweeps::Sweep>>),
+    /// A round of `UndoDedup` on a pool (D551).
+    UndoRound(
+        u32,
+        std::sync::mpsc::Sender<Result<hyperstor_meta::UndoRound, String>>,
+    ),
     /// Holds a timestamp by name (D513): the safe point then.
     KvHold(String, u64, std::sync::mpsc::Sender<Result<u64, String>>),
     /// Releases a hold.
@@ -585,6 +592,15 @@ impl Cluster {
                         }
                         MetaCmd::SafeBehind(d) => meta.set_safe_behind(d),
                         MetaCmd::SweepEvery(d) => meta.set_sweep_every(d),
+                        MetaCmd::Sweeps(tx) => {
+                            let _ = tx.send(meta.dedup_sweeps());
+                        }
+                        MetaCmd::UndoRound(pool, tx) => {
+                            let meta = meta.clone();
+                            spawn(async move {
+                                let _ = tx.send(meta.dedup_undo_round(pool).await);
+                            });
+                        }
                         MetaCmd::KvHold(name, ts, tx) => {
                             let meta = meta.clone();
                             spawn(async move {
@@ -979,6 +995,20 @@ impl Cluster {
                 None => hyperstor_meta::DedupChange::Off,
             },
         )
+    }
+
+    /// Each pool's dedup sweeps, as the map service keeps them (D551).
+    fn sweeps(&self) -> std::collections::BTreeMap<u32, hyperstor_meta::sweeps::Sweep> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(self.meta_tx.send(MetaCmd::Sweeps(tx)).is_ok());
+        rx.recv().unwrap()
+    }
+
+    /// One round of `UndoDedup` on `pool` (D551).
+    fn undo_round(&self, pool: u32) -> Result<hyperstor_meta::UndoRound, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(self.meta_tx.send(MetaCmd::UndoRound(pool, tx)).is_ok());
+        rx.recv().unwrap()
     }
 
     /// Changes a pool's dedup as `change` has it.
@@ -21333,6 +21363,183 @@ fn a_pass_reads_a_cold_chunk_once_a_round_and_converts_when_told() {
     c.stop();
 }
 
+/// Dedup DD3 (34-dedup.md §37.10.5, §37.10.7; D551): a sweep measures
+/// what dedup saved in the pool, as the leader answers it; `undo` is
+/// refused while dedup is on; with it off, rounds of `undo` give every
+/// referenced block back a block of its own, both volumes read as written,
+/// no reference is left, and the pool, still swept while it holds content,
+/// frees it, measured empty at last.
+#[test]
+fn sweeps_measure_savings_and_undo_gives_blocks_back() {
+    use hyperstor_proto::Msg;
+    use std::time::{Duration, Instant};
+    const B: usize = 4096;
+    const UNIT: usize = 16 * B;
+    const UNITS: usize = 4;
+    const KIB: u64 = 1024;
+    TREE_FORMAT.with(|f| f.set(true));
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    let t = Instant::now();
+    while let Err(e) = c.dedup(POOL, Some(0)) {
+        assert!(t.elapsed().as_secs() < 30, "dedup on: {e}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(
+        c.meta_tx
+            .send(MetaCmd::SweepEvery(Duration::from_secs(1)))
+            .is_ok()
+    );
+    let data: Vec<u8> = (0..UNITS as u64)
+        .flat_map(|p| pattern(9100 + p, UNIT))
+        .collect();
+    let d = data.clone();
+    // Two volumes of the same units, until both are references whole;
+    // the content objects they name.
+    let (vols, names) = with_client(meta, 101, move |cl| async move {
+        let mut vols = Vec::new();
+        for name in ["a", "b"] {
+            let v = cl
+                .create_volume(POOL, d.len() as u64, None, name)
+                .await
+                .unwrap();
+            let a = cl.attach(v.id).await.unwrap();
+            a.write(0, d.clone()).await.unwrap();
+            let h = a.volume();
+            a.detach().await.unwrap();
+            vols.push((h.id, h.lineage, h.head_epoch));
+        }
+        let t = Instant::now();
+        let mut names = std::collections::BTreeSet::new();
+        loop {
+            let mut whole = 0;
+            for &(_, lineage, epoch) in &vols {
+                if let (Msg::ReadRefsOk { refs, .. }, _) = read_version_direct(
+                    &cl,
+                    lineage,
+                    epoch,
+                    (UNITS * UNIT) as u64,
+                    Some(hyperstor_proto::VERSION),
+                )
+                .await
+                    && refs.iter().map(|r| r.crcs.len()).sum::<usize>() == UNITS * 16
+                {
+                    whole += 1;
+                    names.extend(
+                        refs.iter()
+                            .map(|r| hyperstor_engine::cas_name(r.domain, &r.content)),
+                    );
+                }
+            }
+            if whole == 2 {
+                break;
+            }
+            assert!(t.elapsed().as_secs() < 90, "not converted");
+            hyperstor_reactor::time::sleep(Duration::from_millis(250)).await;
+        }
+        (vols, names)
+    });
+    assert_eq!(names.len(), UNITS, "one content object a unit");
+    // Measured: two volumes' units referenced, one copy of each held.
+    let (referenced, content) = ((2 * UNITS * UNIT) as u64, (UNITS * UNIT) as u64);
+    with_client(meta, 102, move |cl| async move {
+        let t = Instant::now();
+        loop {
+            let (_, _, info) = cl.dedup_sweep(POOL, Vec::new(), Vec::new()).await.unwrap();
+            let info = info.expect("a leader of this version answers what it measured");
+            if info.measured == Some((referenced, content)) {
+                assert!(!info.swept_off, "dedup is on");
+                break;
+            }
+            assert!(t.elapsed().as_secs() < 90, "not measured: {info:?}");
+            hyperstor_reactor::time::sleep(Duration::from_millis(250)).await;
+        }
+    });
+    let sw = c.sweeps()[&POOL];
+    assert_eq!(sw.measured, Some((referenced, content)));
+    assert_eq!(sw.saved(), Some(UNITS as u64 * 64 * KIB));
+
+    let e = c.undo_round(POOL).unwrap_err();
+    assert!(e.contains("has dedup on"), "{e}");
+    c.dedup(POOL, None).unwrap();
+    let t = Instant::now();
+    let mut rewritten = 0;
+    loop {
+        // Refused until the map with dedup off is published.
+        let r = match c.undo_round(POOL) {
+            Err(e) if e.contains("has dedup on") && t.elapsed().as_secs() < 30 => {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            r => r.unwrap(),
+        };
+        assert_eq!(r.nearfull, None);
+        rewritten += r.rewritten;
+        if r.finished {
+            assert_eq!((r.done, r.left), (r.total, 0));
+            break;
+        }
+        assert!(t.elapsed().as_secs() < 60, "undo: {r:?}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(rewritten, referenced, "every referenced block, once");
+    let d = data.clone();
+    let names2 = names.clone();
+    with_client(meta, 103, move |cl| async move {
+        for &(id, lineage, epoch) in &vols {
+            let v = cl.volume(id).await.unwrap().unwrap();
+            let got = cl
+                .read_at(POOL, v.lineage, &v.layers(), 0, d.len() as u64)
+                .await
+                .unwrap();
+            assert!(got == d, "volume {id:x} reads as written");
+            match read_version_direct(
+                &cl,
+                lineage,
+                epoch,
+                d.len() as u64,
+                Some(hyperstor_proto::VERSION),
+            )
+            .await
+            {
+                (Msg::ReadRefsOk { refs, .. }, _) => {
+                    assert!(refs.is_empty(), "volume {id:x}: references left")
+                }
+                (Msg::ReadOk { .. }, _) => {}
+                (m, _) => panic!("volume {id:x}: {m:?}"),
+            }
+        }
+        // Swept with dedup off while content is left: freed, and the
+        // pool measured empty, then no longer swept.
+        let t = Instant::now();
+        loop {
+            let (_, _, info) = cl.dedup_sweep(POOL, Vec::new(), Vec::new()).await.unwrap();
+            let info = info.unwrap();
+            let mut left = 0;
+            for name in &names2 {
+                if cl
+                    .lookup(POOL, hyperstor_proto::NS_CAS, name, b"", None, 0)
+                    .await
+                    .unwrap()
+                    .is_some()
+                {
+                    left += 1;
+                }
+            }
+            if left == 0 && info.measured == Some((0, 0)) && !info.swept_off {
+                break;
+            }
+            assert!(
+                t.elapsed().as_secs() < 180,
+                "content not freed: {left} left, {info:?}"
+            );
+            hyperstor_reactor::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
+    assert_eq!(c.sweeps()[&POOL].saved(), Some(0));
+    c.stop();
+}
+
 /// Dedup DD2 (34-dedup.md §37.10.6, §37.10.9; D494, D504): sweeps free
 /// content objects no reference names, two sweeps after the last goes,
 /// and never one a reference names. Part one: a unit two volumes share
@@ -21379,7 +21586,9 @@ fn sweep_round(seed: u64) {
     let size = (UNITS * UNIT) as u64;
     // The sweeps complete, as the leader has them.
     let complete = |cl: std::rc::Rc<Client>| async move {
-        cl.dedup_sweep(POOL, Vec::new()).await.map_or(0, |s| s.1)
+        cl.dedup_sweep(POOL, Vec::new(), Vec::new())
+            .await
+            .map_or(0, |s| s.1)
     };
     // Waits until `n` more sweeps complete.
     let sweeps = move |n: u64| {

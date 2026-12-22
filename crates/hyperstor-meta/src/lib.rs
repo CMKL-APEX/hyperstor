@@ -425,6 +425,16 @@ pub enum Admin {
     LeaderView(hyperstor_reactor::chan::OneSender<Option<LeaderView>>),
     /// Each PG's last scrubs (D227): the leader's, else this member's copy.
     ScrubRecords(hyperstor_reactor::chan::OneSender<scrubs::Records>),
+    /// Each pool's dedup sweeps, with what the last measured (D551), as
+    /// this member's copy of the store has them.
+    DedupSweeps(hyperstor_reactor::chan::OneSender<BTreeMap<u32, sweeps::Sweep>>),
+    /// One round of `UndoDedup` (D551, 34-dedup.md §37.10.7): the
+    /// primaries of `pool`'s PGs with references left each rewrite a
+    /// batch, unless the pool is nearfull. Only the leader.
+    DedupUndo {
+        pool: u32,
+        reply: hyperstor_reactor::chan::OneSender<Result<UndoRound, String>>,
+    },
     /// `StartScrub`'s progress (D229): asks the primaries of `pool`'s
     /// `pgs` (every PG if empty) not yet scrubbed since `since` (Unix
     /// seconds; deep if `deep`) to scrub them now, and answers how many
@@ -1717,6 +1727,9 @@ pub struct Meta {
     /// When each PG's primary was last asked to scrub it now (D229, D230),
     /// and whether deep.
     scrub_asked: RefCell<HashMap<(u32, u32), (Instant, bool)>>,
+    /// `UndoDedup`'s last word from each PG (D551): bytes its reference
+    /// runs still name.
+    undo_left: RefCell<BTreeMap<(u32, u32), u64>>,
 }
 
 /// Whether to ask PG `k`'s primary to scrub it now (`deep` or light),
@@ -1784,12 +1797,37 @@ struct MapAddrs {
     record: std::sync::mpsc::Sender<()>,
 }
 
+/// What a round of `UndoDedup` did ([`Admin::DedupUndo`], D551).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UndoRound {
+    /// The pool's PGs whose reference runs name nothing, as their
+    /// primaries last said, of how many.
+    pub done: u32,
+    pub total: u32,
+    /// Bytes the PGs' reference runs still name, as last said (PGs not
+    /// heard from yet not counted).
+    pub left: u64,
+    /// Bytes rewritten this round.
+    pub rewritten: u64,
+    /// Every PG said none is left in two rounds in a row: done.
+    pub finished: bool,
+    /// Why the round asked nothing: the pool is nearfull.
+    pub nearfull: Option<String>,
+}
+
+/// About the most a device rewrites in one round of `UndoDedup` (asked of
+/// each PG's primary, which stops past it): a second at the default rate,
+/// so a pool past nearfull takes little more (about this much per device)
+/// before the next round stops (D551).
+pub const UNDO_BATCH: u64 = 64 << 20;
+
 /// The leader's dedup sweeps in one lead term ([`Meta::dedup_sweep`]).
 #[derive(Default)]
 struct SweepState {
     term: u64,
     pools: BTreeMap<u32, (sweeps::Sweep, Instant)>,
     reports: sweeps::Reports,
+    counts: sweeps::Counts,
 }
 
 /// Where the leader keeps scrub records ([`Meta::keep_scrubs`]).
@@ -2099,6 +2137,7 @@ impl Meta {
             sweep_every: Cell::new(sweeps::EVERY),
             map_addrs: RefCell::new(None),
             scrub_asked: RefCell::new(HashMap::new()),
+            undo_left: RefCell::default(),
         })
     }
 
@@ -2327,13 +2366,21 @@ impl Meta {
     /// the running sweep, ends it once every PG of the pool reported it
     /// under the map's PG epoch and count, starts the next when its time
     /// comes, and answers the pool's numbers. Only the leader; a pool
-    /// without dedup isn't swept (its numbers stay).
+    /// with dedup off is swept only while it still holds content objects
+    /// ([`sweeps::Sweep::swept_off`], D551), else its numbers stay.
+    ///
+    /// `bytes`, from a node of [`hyperstor_proto::ACCOUNTING_VERSION`],
+    /// counts each PG's bytes; a sweep that ends with every PG counted is
+    /// measured (§37.10.5). Such a node is answered what the pool's last
+    /// sweep measured and whether it is swept with dedup off.
     pub async fn dedup_sweep(
         self: Rc<Self>,
         pool: u32,
         pgs: Vec<(u32, u64, u32, u64)>,
+        bytes: Option<Vec<(u64, u64)>>,
     ) -> hyperstor_proto::Msg {
-        use hyperstor_proto::{Code, Msg};
+        use hyperstor_proto::{Code, Msg, SweptPool};
+        let new_node = bytes.is_some();
         let map_epoch = self.published.borrow().epoch;
         if !self.leads() {
             return Msg::Error {
@@ -2356,6 +2403,7 @@ impl Meta {
                     term,
                     pools: kept.into_iter().map(|(p, s)| (p, (s, now))).collect(),
                     reports: sweeps::Reports::new(),
+                    counts: sweeps::Counts::new(),
                 };
             }
             let now = Instant::now();
@@ -2363,11 +2411,20 @@ impl Meta {
                 .pools
                 .entry(pool)
                 .or_insert((sweeps::Sweep::default(), now));
-            let ours: Vec<_> = pgs
-                .into_iter()
-                .filter(|(_, _, _, s)| *s == cur.running && cur.runs())
-                .collect();
+            let mut ours = Vec::new();
+            let mut counted = Vec::new();
+            for (i, r) in pgs.into_iter().enumerate() {
+                if r.3 == cur.running && cur.runs() {
+                    if let Some(b) = bytes.as_ref().and_then(|b| b.get(i)) {
+                        counted.push(*b);
+                    }
+                    ours.push(r);
+                }
+            }
             sweeps::note(&mut st.reports, pool, &ours);
+            if counted.len() == ours.len() {
+                sweeps::count(&mut st.counts, pool, &ours, &counted);
+            }
             (cur, since)
         };
         let on = self
@@ -2376,19 +2433,29 @@ impl Meta {
             .pools
             .get(&pool)
             .is_some_and(|p| p.dedup.is_some());
+        let answer = |s: sweeps::Sweep| Msg::DedupSweepOk {
+            running: s.running,
+            complete: s.complete,
+            pool: new_node.then_some(SweptPool {
+                measured: s.measured,
+                swept_off: !on && s.swept_off(),
+            }),
+        };
         let all_in = {
             let st = self.sweep_state.borrow();
             sweeps::all_reported(&st.reports, &self.published.borrow(), pool, cur.running)
         };
-        let next = on
+        let next = (on || cur.swept_off())
             .then(|| sweeps::step(cur, all_in, since.elapsed(), self.sweep_every.get()))
             .flatten();
-        let Some(next) = next else {
-            return Msg::DedupSweepOk {
-                running: cur.running,
-                complete: cur.complete,
-            };
+        let Some(mut next) = next else {
+            return answer(cur);
         };
+        if next.complete > cur.complete {
+            let st = self.sweep_state.borrow();
+            next.measured =
+                sweeps::measured(&st.counts, &self.published.borrow(), pool, next.complete);
+        }
         if let Err(detail) = self.write_sweep(pool, next).await {
             return Msg::Error {
                 code: if self.leads() {
@@ -2413,19 +2480,212 @@ impl Meta {
         let s = sweeps::Sweep {
             running: e.0.running.max(next.running),
             complete: e.0.complete.max(next.complete),
+            measured: if next.complete > e.0.complete {
+                next.measured
+            } else {
+                e.0.measured
+            },
         };
         if s.complete > e.0.complete {
             e.1 = Instant::now();
-            eprintln!(
-                "hyperstor-meta: pool {pool}: dedup sweep {} complete",
-                s.complete
-            );
+            match s.measured {
+                Some((r, c)) => eprintln!(
+                    "hyperstor-meta: pool {pool}: dedup sweep {} complete: {r} bytes referenced, {c} in content objects",
+                    s.complete
+                ),
+                None => eprintln!(
+                    "hyperstor-meta: pool {pool}: dedup sweep {} complete",
+                    s.complete
+                ),
+            }
         }
         e.0 = s;
-        Msg::DedupSweepOk {
-            running: s.running,
-            complete: s.complete,
+        drop(st);
+        answer(s)
+    }
+
+    /// Each pool's sweeps as this member's copy of the store has them, with
+    /// what the last measured (D551); without a store, the leader's own.
+    pub fn dedup_sweeps(&self) -> BTreeMap<u32, sweeps::Sweep> {
+        match &*self.sweep_store.borrow() {
+            Some(db) => sweeps::load(db).unwrap_or_default(),
+            None => self
+                .sweep_state
+                .borrow()
+                .pools
+                .iter()
+                .map(|(p, (s, _))| (*p, *s))
+                .collect(),
         }
+    }
+
+    /// A round of `UndoDedup` on `pool` (D551, 34-dedup.md §37.10.7):
+    /// refused while the pool has dedup on; nothing asked once it is
+    /// nearfull. Else the primary of each PG with references left (each
+    /// PG, once every one said none is left, to be sure) rewrites up to
+    /// [`UNDO_BATCH`], the devices at once, each its PGs one by one until
+    /// it has rewritten that much (the rest wait for the next round). A
+    /// primary that doesn't answer (moved, down, from before) is asked
+    /// again at the next round.
+    pub async fn dedup_undo_round(self: Rc<Self>, pool: u32) -> Result<UndoRound, String> {
+        use hyperstor_proto::{Msg, Target};
+        if !self.leads() {
+            return Err(self.not_leader());
+        }
+        let map = self.published.borrow().clone();
+        let Some(p) = map.pools.get(&pool) else {
+            return Err(format!("no pool {pool}"));
+        };
+        // Off in the published map too: nodes stop their passes only
+        // once they see it.
+        let working_on = self
+            .map
+            .borrow()
+            .pools
+            .get(&pool)
+            .is_some_and(|w| w.dedup.is_some());
+        if p.dedup.is_some() || working_on {
+            return Err(format!(
+                "pool {pool} has dedup on: turn it off first (hsctl pool set --pool {pool} --dedup off)"
+            ));
+        }
+        let pgs: Vec<u32> = map
+            .pgs
+            .range((pool, 0)..=(pool, u32::MAX))
+            .map(|(k, _)| k.1)
+            .collect();
+        let total = pgs.len() as u32;
+        let tally = |left: &BTreeMap<(u32, u32), u64>| -> (u32, u64, bool) {
+            let mut done = 0;
+            let mut bytes = 0;
+            for g in &pgs {
+                match left.get(&(pool, *g)) {
+                    Some(0) => done += 1,
+                    Some(b) => bytes += b,
+                    None => {}
+                }
+            }
+            (done, bytes, done == total)
+        };
+        let (verify, ask) = {
+            let mut left = self.undo_left.borrow_mut();
+            left.retain(|(p, g), _| *p != pool || pgs.contains(g));
+            let (_, _, all) = tally(&left);
+            let ask: Vec<u32> = pgs
+                .iter()
+                .copied()
+                .filter(|g| all || left.get(&(pool, *g)) != Some(&0))
+                .collect();
+            (all, ask)
+        };
+        let devices = fullness::devices(&map, &self.space.borrow());
+        if let Some((l, d)) = fullness::pool(&map, pool, &devices)
+            && l >= fullness::Level::Nearfull
+        {
+            let (done, left, _) = tally(&self.undo_left.borrow());
+            let used = d.and_then(|d| devices.get(&d)).map_or(0.0, |x| x.1);
+            return Ok(UndoRound {
+                done,
+                total,
+                left,
+                rewritten: 0,
+                finished: false,
+                nearfull: Some(format!(
+                    "pool {pool} is nearfull (device {} is {used:.1}% used, past {:.1}%)",
+                    d.map_or("?".into(), |d| d.to_string()),
+                    map.full_ratios.nearfull as f64 / 10.0
+                )),
+            });
+        }
+        let mut by: BTreeMap<u32, Vec<(u32, u64)>> = BTreeMap::new();
+        for g in ask {
+            if let Some(info) = map.pg(pool, g)
+                && let Some(d) = info.primary()
+            {
+                by.entry(d).or_default().push((g, info.epoch));
+            }
+        }
+        let mut waits = Vec::new();
+        for (d, pgs) in by {
+            let Some(addr) = map.device_addr(d) else {
+                continue;
+            };
+            let (tx, rx) = hyperstor_reactor::chan::oneshot();
+            let (me, map_epoch) = (self.clone(), map.epoch);
+            hyperstor_reactor::spawn(async move {
+                let mut out = Vec::new();
+                let mut done = 0u64;
+                let c = me.versioned_conn(addr).await;
+                for (pg, pg_epoch) in pgs {
+                    // A device's round ends with a batch's worth: the rest
+                    // wait for the next round, after the next fullness check.
+                    if done >= UNDO_BATCH {
+                        break;
+                    }
+                    let asked = async {
+                        let c = c.as_ref()?;
+                        if c.version() < hyperstor_proto::ACCOUNTING_VERSION {
+                            return None;
+                        }
+                        let to = Target {
+                            pool,
+                            pg,
+                            map_epoch,
+                            pg_epoch,
+                            lease: 0,
+                        };
+                        let ask = Msg::DedupUndo {
+                            to,
+                            max_bytes: UNDO_BATCH,
+                        };
+                        match c.call(&ask, &[]).await.ok()? {
+                            (Msg::DedupUndoOk { rewritten, left }, _) => Some((rewritten, left)),
+                            _ => None,
+                        }
+                    };
+                    let r = hyperstor_reactor::time::timeout(Duration::from_secs(300), asked)
+                        .await
+                        .ok()
+                        .flatten();
+                    done += r.map_or(0, |(w, _)| w);
+                    out.push((pg, r));
+                }
+                let _ = tx.send(out);
+            });
+            waits.push(rx);
+        }
+        let mut rewritten = 0;
+        let mut all_none = true;
+        for rx in waits {
+            let Some(out) = rx.recv().await else {
+                continue;
+            };
+            let mut left = self.undo_left.borrow_mut();
+            for (pg, r) in out {
+                match r {
+                    Some((w, l)) => {
+                        rewritten += w;
+                        if l > 0 {
+                            all_none = false;
+                        }
+                        left.insert((pool, pg), l);
+                    }
+                    None => {
+                        all_none = false;
+                        left.remove(&(pool, pg));
+                    }
+                }
+            }
+        }
+        let (done, left, all) = tally(&self.undo_left.borrow());
+        Ok(UndoRound {
+            done,
+            total,
+            left,
+            rewritten,
+            finished: verify && all && all_none,
+            nearfull: None,
+        })
     }
 
     /// Writes a pool's sweep numbers to the replicated store, if kept
@@ -4973,6 +5233,15 @@ impl Meta {
                 Admin::ScrubRecords(reply) => {
                     let _ = reply.send(self.scrub_records());
                 }
+                Admin::DedupSweeps(reply) => {
+                    let _ = reply.send(self.dedup_sweeps());
+                }
+                Admin::DedupUndo { pool, reply } => {
+                    let me = self.clone();
+                    hyperstor_reactor::spawn(async move {
+                        let _ = reply.send(me.dedup_undo_round(pool).await);
+                    });
+                }
                 Admin::ScrubNow {
                     pool,
                     pgs,
@@ -6110,6 +6379,36 @@ impl Meta {
             }
             sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    /// A connection to `addr` that knows the protocol version its node
+    /// speaks: the shared one if it said `Hello`, else one of its own that
+    /// does (with the cluster's data TLS mode `off`, the shared one
+    /// doesn't). `None` if the node can't be reached.
+    async fn versioned_conn(&self, addr: SocketAddr) -> Option<hyperstor_rpc::Conn> {
+        if let Ok(c) = self.conn(addr).await
+            && c.version() > 0
+        {
+            return Some(c);
+        }
+        let tls = {
+            let mode = self.map.borrow().data_tls;
+            self.tls
+                .borrow()
+                .as_ref()
+                .filter(|_| mode != DataTls::Off)
+                .map(|t| t.calling(mode == DataTls::Require))
+        };
+        let hello = hyperstor_proto::Msg::Hello {
+            min_version: hyperstor_proto::OLDEST_VERSION,
+            max_version: hyperstor_proto::VERSION,
+            id: 0,
+            instance: 0,
+        };
+        hyperstor_rpc::Conn::open(addr, hyperstor_rpc::CONNECT_TIMEOUT, &hello, tls.as_ref())
+            .await
+            .ok()
+            .map(|(c, _)| c)
     }
 
     async fn conn(&self, addr: SocketAddr) -> Result<hyperstor_rpc::Conn, hyperstor_rpc::RpcError> {
@@ -7502,10 +7801,10 @@ pub async fn serve(listener: hyperstor_reactor::net::TcpListener, meta: Rc<Meta>
                     continue;
                 }
                 // Answered later too: the store may be written first.
-                if let Ok(Msg::DedupSweep { pool, pgs }) = msg {
+                if let Ok(Msg::DedupSweep { pool, pgs, bytes }) = msg {
                     let (meta, tx) = (meta.clone(), tx.clone());
                     spawn(async move {
-                        let reply = meta.clone().dedup_sweep(pool, pgs).await;
+                        let reply = meta.clone().dedup_sweep(pool, pgs, bytes).await;
                         let reply = meta.redirect_for(local, reply);
                         let _ = tx.send(encode_frame(h.req, &reply, &[]).into());
                     });
@@ -9550,6 +9849,38 @@ mod tests {
             m.set_scrub(999, six, false),
             Err(ScrubRefused::Invalid(_))
         ));
+    }
+
+    /// D551: `UndoDedup`'s round is refused for a pool with dedup on and
+    /// a pool that isn't there, and asks nothing once the pool is
+    /// nearfull, saying so; pools' sweeps are answered with what the last
+    /// measured.
+    #[test]
+    fn dedup_undo_stops_at_nearfull_and_is_refused_with_dedup_on() {
+        use hyperstor_proto::Msg;
+        let mut mp = map();
+        mp.pools.get_mut(&2).unwrap().dedup = Some(DedupSettings::new(60));
+        let m = Meta::new(mp);
+        hyperstor_reactor::block_on(async move {
+            let e = m.clone().dedup_undo_round(2).await.unwrap_err();
+            assert!(e.contains("has dedup on"), "{e}");
+            let e = m.clone().dedup_undo_round(9).await.unwrap_err();
+            assert!(e.contains("no pool 9"), "{e}");
+            let devices: Vec<u32> = m.published.borrow().devices.keys().copied().collect();
+            for &d in &devices {
+                m.handle(Ok(Msg::DeviceSpace {
+                    device: d,
+                    total_bytes: 1000,
+                    free_bytes: 100,
+                }));
+            }
+            let r = m.clone().dedup_undo_round(1).await.unwrap();
+            let why = r.nearfull.as_deref().unwrap_or_default();
+            assert!(why.contains("pool 1 is nearfull"), "{r:?}");
+            assert!(why.contains("90.0% used, past 85.0%"), "{r:?}");
+            assert_eq!((r.rewritten, r.finished, r.total), (0, false, 64));
+            assert!(m.dedup_sweeps().is_empty(), "never swept");
+        });
     }
 
     /// D27, D182: ratios are set together or one at a time, checked; a

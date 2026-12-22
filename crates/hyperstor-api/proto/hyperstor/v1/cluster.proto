@@ -157,6 +157,15 @@ service ClusterService {
   // splits. Write.
   rpc SetPool(SetPoolRequest) returns (SetPoolResponse);
 
+  // Gives a pool's deduplicated blocks back their own blocks (34-dedup.md
+  // §37.10.7, 04-decisions.md D551): as an operation, its PGs' primaries
+  // rewrite what their reference runs name, at the pool's dedup rate; it
+  // stops, failed, once the pool is nearfull, saying how much is left,
+  // and can be started again. The content objects left go at the pool's
+  // next sweeps. Refused while the pool has dedup on, and for .meta.
+  // Write.
+  rpc UndoDedup(UndoDedupRequest) returns (UndoDedupResponse);
+
   // Sets a replicated pool's copies (`size`) and the copies a write needs
   // (`min`) (24-pools-and-devices.md §27.3.5, D287). More copies add a
   // member to each PG, which backfills; fewer drop each PG's last-ranked
@@ -565,6 +574,14 @@ message Pool {
   optional uint32 dedup_every_hours = 26 [json_name = "dedup_every_hours"];
   // While dedup is on: the most a pass reads per device, in MiB/s (D546).
   optional uint32 dedup_rate_mib = 27 [json_name = "dedup_rate_mib"];
+  // Dedup's accounting (§37.10.5, D551), as the pool's last sweep that
+  // measured it found it, also after dedup is turned off: bytes its
+  // reference runs name, bytes in its content objects (saved by dedup is
+  // the first less the second), and that sweep's number. Absent until a
+  // sweep measured the pool.
+  optional uint64 dedup_referenced_bytes = 28 [json_name = "dedup_referenced_bytes"];
+  optional uint64 dedup_content_bytes = 29 [json_name = "dedup_content_bytes"];
+  optional uint64 dedup_sweep = 30 [json_name = "dedup_sweep"];
 }
 
 // A pool's scrub settings (28-scrub.md §31.2, 04-decisions.md D224).
@@ -1054,6 +1071,14 @@ message SetPoolResponse {
   uint64 map_epoch = 1 [json_name = "map_epoch"];
   // The set mixes hard disks and flash (only when forced).
   bool mixed_kinds = 2 [json_name = "mixed_kinds"];
+}
+
+message UndoDedupRequest {
+  uint32 pool = 1;
+}
+
+message UndoDedupResponse {
+  Operation operation = 1;
 }
 
 message SetPoolCopiesRequest {

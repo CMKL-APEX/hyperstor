@@ -151,6 +151,17 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   stored the content, answered `DedupConvertOk` (kind 135): the chunk is
   read again at the next pass. The map's format 32 carries pools' dedup
   rounds and rates, only while one isn't the default (D546, I621).
+  From version 26 (D551, I625), `DedupSweep` carries `bytes`, appended
+  and sent only to a leader of 26 (always then, empty for an ask): per
+  PG reported, bytes its reference runs name and bytes of its own
+  content objects; such a node is answered `DedupSweepOk` with `pool`
+  appended: what the last sweep measured (bytes referenced, bytes in
+  content objects, if it did) and whether the pool is swept with dedup
+  off. `DedupUndo { to, max_bytes }` (kind 136), the map service's
+  leader to a PG's primary, for `UndoDedup`: rewrite up to `max_bytes`
+  of what the PG's reference runs name into blocks of their own;
+  answered `DedupUndoOk { rewritten, left }` (kind 137), `left` the
+  bytes its reference runs still name.
 - **Security** per D25.
 
 ### 13.2 Transports (D30)

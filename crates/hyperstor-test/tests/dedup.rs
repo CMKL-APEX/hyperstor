@@ -132,7 +132,9 @@ fn formats(c: &Cluster) -> Vec<(u64, Option<u64>)> {
 /// index, naming it; once every device converted, on, shown by `status`
 /// and `pools --json`, and audited. With a cold-after of 0, two volumes
 /// holding the same data are deduplicated: the devices move to format 7
-/// and both read back as written. Off is shown and audited too.
+/// and both read back as written. `pool dedup undo` is refused while
+/// dedup is on (D551); off is shown and audited, and then undo gives the
+/// blocks back as an operation, the volumes reading as written.
 #[test]
 fn dedup_is_turned_on_and_off_with_hsctl() {
     let mut c = Cluster::all_in_one("dedupset", 3);
@@ -161,6 +163,9 @@ fn dedup_is_turned_on_and_off_with_hsctl() {
         c.kill_node(n);
         c.start_node(n);
     }
+    // Sweeps every 2 s, not daily, so savings are measured (D551).
+    c.stop_meta();
+    c.start_meta_with_env(&[], &[("HS_DEDUP_SWEEP_MS", "2000")]);
     wait_for("every device at format 6", 120, || {
         let f = formats(&c);
         f.iter().all(|d| d.1 == Some(6)).then_some(())
@@ -276,6 +281,39 @@ fn dedup_is_turned_on_and_off_with_hsctl() {
         );
     }
 
+    // What dedup saved (D551): measured by a sweep, shown by `status`
+    // and `pools`, at least the 8 MiB the second volume shares.
+    let measured = || {
+        let pools = c.ctl(&["pools", "--json"]).ok();
+        let v: serde_json::Value = serde_json::from_str(&pools.out).unwrap();
+        let p1 = v["pools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"].as_u64() == Some(1))
+            .unwrap()
+            .clone();
+        let num = |k: &str| {
+            p1[k]
+                .as_u64()
+                .or_else(|| p1[k].as_str().and_then(|s| s.parse().ok()))
+        };
+        Some((num("dedup_referenced_bytes")?, num("dedup_content_bytes")?))
+    };
+    wait_for("savings measured", 120, || {
+        measured().filter(|(r, c)| *r >= c + (8 << 20))
+    });
+    let s = c.ctl(&["status"]).ok();
+    assert!(
+        s.has(", saved ") && s.has("of content objects) at sweep"),
+        "{}",
+        s.out
+    );
+    assert!(c.ctl(&["pools"]).ok().has(", saved "));
+    let refused = c.ctl(&["pool", "dedup", "undo", "--pool", "1"]).expect(1);
+    assert!(refused.has("has dedup on"), "{}", refused.out);
+    c.ctl(&["pool", "dedup", "undo"]).expect(2);
+    c.ctl(&["pool", "dedup", "redo", "--pool", "1"]).expect(2);
     let off = c
         .ctl(&["pool", "set", "--pool", "1", "--dedup", "off"])
         .ok();
@@ -285,5 +323,40 @@ fn dedup_is_turned_on_and_off_with_hsctl() {
     wait_for("dedup off in the audit log", 20, || {
         let a = c.ctl(&["audit", "list", "--op", "SetPool"]).ok();
         a.has("dedup=off").then_some(())
+    });
+
+    // Undo, with dedup off: an operation that gives the blocks back;
+    // both volumes still read as written, and it is audited.
+    let undo = wait_for("undo accepted", 30, || {
+        let r = c.ctl(&["pool", "dedup", "undo", "--pool", "1", "--wait", "300"]);
+        (r.code == 0).then_some(r)
+    });
+    assert!(undo.has("undoing dedup over"), "{}", undo.out);
+    for id in [&a, &b] {
+        let out = c.scratch.path(&format!("undone-{id}.raw"));
+        c.ctl(&[
+            "read-volume",
+            "--id",
+            id,
+            "--size",
+            "8M",
+            "--out",
+            out.to_str().unwrap(),
+        ])
+        .ok();
+        assert!(
+            std::fs::read(&out).unwrap() == data,
+            "volume {id} reads back after undo"
+        );
+    }
+    wait_for("undo in the audit log", 20, || {
+        let a = c.ctl(&["audit", "list", "--op", "UndoDedup"]).ok();
+        a.has("pool 1 dedup undo").then_some(())
+    });
+    // Swept with dedup off while content is left: freed, and measured
+    // empty, the pool shows no savings any more.
+    wait_for("content freed", 120, || {
+        let s = c.ctl(&["status"]).ok();
+        (!s.has("pool 1: dedup off, saved")).then_some(())
     });
 }

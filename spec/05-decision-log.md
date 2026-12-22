@@ -2454,3 +2454,15 @@ with options before the design:
 | 482 | No usage on the first page, added with usage over children (#713) (recommended); or a usage API first | No usage yet | D548 |
 | 483 | Show the commands to mount it, `hsfs mount` and fstab lines (recommended); or nothing | Show the commands | D549 |
 | 484 | Rollback (and destroying with children) confirmed by typing the name (recommended); or a plain confirm, as the Volumes page's | Typed name | D550 |
+
+## Dedup accounting and undo (DD3) (2026-12-22)
+
+DD3's accounting and `undo` were designed in §37.10.5 and §37.10.7; the
+owner was asked what was left open before code.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 485 | Where *saved by dedup* shows: `hsctl status` and `hsctl pools`, per pool (recommended); also per domain (tenant); also as a metric | Per pool, in `status` and `pools` | D551 (amends D497) |
+| 486 | Sweeps on a pool with dedup off: while it still holds content objects, so space comes back after an undo or as volumes go (recommended); only after an undo | While content remains | D551 |
+| 487 | What `undo` covers: a whole pool, refused while dedup is on (recommended); a pool or one volume | A whole pool | D551 |
+| 488 | When an undo fills the pool: stop at nearfull, say what is left, start again later (recommended); stop at backfillfull; pause and go on by itself | Stop at nearfull | D551 |
