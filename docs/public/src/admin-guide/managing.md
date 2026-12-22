@@ -735,8 +735,9 @@ hsfs snapshot -r acme/ml/home@monday  # it and its children, at one point in tim
   filesystem with children (`has_children`, naming them, and those
   being made); a child isn't made while its parent is being destroyed.
   `hsfs destroy -r` destroys the children first. Rollback, clone and flatten act on
-  one filesystem alone. Not yet: VMs over virtio-fs see the filesystem
-  without its children.
+  one filesystem alone. A VM over virtio-fs sees the children too, on
+  the filesystem's one device, each a mount of its own in the guest
+  ([hyperstor-vhost](../reference/hyperstor-vhost.md#filesystems)).
 - **Filesystem snapshots** are crash-consistent: every write
   acknowledged before `hsfs snapshot` is in it, and none after. Taking
   one is constant time; its names are unique in the filesystem. Mount

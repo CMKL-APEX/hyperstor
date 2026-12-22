@@ -2864,11 +2864,13 @@ impl ShardState {
         // isn't `off` (D373).
         let tls = self.calling_tls(addr);
         let map = self.map();
-        // One kept bare from before `require` is made again (D377), and
-        // one in plaintext from before its sessions were encrypted (D405).
-        if tls.as_ref().is_some_and(|t| t.required) {
-            self.peers.close_if(addr, |c| c.peer().is_none());
-        }
+        // One kept bare from before the mode left `off` or was `require`
+        // is made again (D377, D562), and one in plaintext from before
+        // its sessions were encrypted (D405).
+        let calling = tls.is_some();
+        self.peers.close_if(addr, |c| {
+            hyperstor_client::bare_from_before(&map, c, calling)
+        });
         self.peers.close_if(addr, |c| {
             hyperstor_client::plaintext_from_before(&map, addr, c)
         });
@@ -2888,6 +2890,7 @@ impl ShardState {
                     rdma,
                 )
                 .await?;
+                c.set_opened_off(map.data_tls == hyperstor_meta::DataTls::Off);
                 // The node the map has there, and no other (D377).
                 hyperstor_client::expected_peer(&map, addr, &c)?;
                 Ok(c)
@@ -2985,11 +2988,11 @@ impl ShardState {
             instance: 0,
         };
         let map = self.map();
-        // One kept bare from before `require` is made again (D377), and
-        // one in plaintext from before its sessions were encrypted (D405).
-        if tls.required {
-            self.pings.close_if(addr, |c| c.peer().is_none());
-        }
+        // One kept bare from before the mode left `off` or was `require`
+        // is made again (D377, D562), and one in plaintext from before
+        // its sessions were encrypted (D405).
+        self.pings
+            .close_if(addr, |c| hyperstor_client::bare_from_before(&map, c, true));
         self.pings.close_if(addr, |c| {
             hyperstor_client::plaintext_from_before(&map, addr, c)
         });

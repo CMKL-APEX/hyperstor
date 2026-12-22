@@ -74,6 +74,9 @@ pub mod init {
     pub const AUTO_INVAL_DATA: u64 = 1 << 12;
     pub const PARALLEL_DIROPS: u64 = 1 << 18;
     pub const MAX_PAGES: u64 = 1 << 22;
+    /// Directories marked [`super::ATTR_SUBMOUNT`] are mounts of their
+    /// own (virtio-fs, D551).
+    pub const SUBMOUNTS: u64 = 1 << 27;
     pub const INIT_EXT: u64 = 1 << 30;
     pub const OVER_IO_URING: u64 = 1 << 41;
 }
@@ -90,6 +93,9 @@ pub mod fattr {
     pub const ATIME_NOW: u32 = 1 << 7;
     pub const MTIME_NOW: u32 = 1 << 8;
 }
+
+/// `fuse_attr.flags`: the directory is the root of a submount (D551).
+pub const ATTR_SUBMOUNT: u32 = 1 << 0;
 
 /// `fuse_getattr_in.getattr_flags`: `fh` names an open.
 pub const GETATTR_FH: u32 = 1;
