@@ -199,6 +199,16 @@ jobs:
       if: success() || failure()
       working-directory: crates/hyperstor-mgmt/ui
       run: bun install --frozen-lockfile && bun run build
+    # Its unit tests (ui/tests), their results written as cargo's for the
+    # tracking check (ui/cargo-log.ts).
+    - name: Unit tests of the web UI
+      if: (success() || failure()) && steps.ui.outcome == 'success'
+      working-directory: crates/hyperstor-mgmt/ui
+      run: |
+        mkdir -p test-results
+        bun test --reporter=junit --reporter-outfile=test-results/junit.xml || failed=1
+        bun cargo-log.ts
+        exit ${failed:-0}
     - name: Browser tests of the web UI
       id: browser
       if: (success() || failure()) && steps.ui.outcome == 'success'
@@ -223,6 +233,7 @@ jobs:
       run: >-
         python3 scripts/tracking.py check target/test.log
         $(test -f crates/hyperstor-mgmt/e2e/test-results/cargo.log && echo crates/hyperstor-mgmt/e2e/test-results/cargo.log)
+        $(test -f crates/hyperstor-mgmt/ui/test-results/cargo.log && echo crates/hyperstor-mgmt/ui/test-results/cargo.log)
         >> "$GITHUB_STEP_SUMMARY"
     - name: Check the command-line reference against the binaries
       run: python3 scripts/cli-docs-check.py target/release

@@ -882,8 +882,8 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "Dedup DD3: logical usage with savings apart, hsctl, metrics, undo"
-spec = ["34-dedup.md §37.10.5", "34-dedup.md §37.10.7", "D497", "I615", "D546", "I621", "D555", "I625", "D556", "I628"]
+what = "Dedup DD3: logical usage with savings apart, hsctl, web UI, metrics, undo"
+spec = ["34-dedup.md §37.10.5", "34-dedup.md §37.10.7", "D497", "I615", "D546", "I621", "D555", "I625", "D556", "I628", "D557", "I629"]
 status = "partial"
 tests = [
     "dedup::dedup_is_turned_on_and_off_with_hsctl",
@@ -894,6 +894,13 @@ tests = [
     "hyperstor_ctl::tests::pools_show_what_dedup_saved",
     "hyperstor_meta::api::ops::tests::an_undo_that_stops_moving_fails_and_one_that_moves_goes_on",
     "hyperstor_daemon::dedup::tests::a_candidate_lives_two_rounds_and_two_passes",
+    "browser::dedup_a_pool_s_state_and_savings_its_settings_undo_typed_as_an_operation_and_a_viewer_s",
+    "ui::dedup::bytes_read_as_hsctl_s",
+    "ui::dedup::savings_show_as_hsctl_s_not_0_before_a_sweep_measured_them",
+    "ui::dedup::a_pool_s_settings_show_while_dedup_is_on",
+    "ui::dedup::the_settings_dialog_sends_what_changed_as_hsctl_pool_set",
+    "ui::dedup::a_round_and_a_rate_out_of_range_are_refused_before_they_are_sent",
+    "ui::dedup::an_undo_waits_for_dedup_off",
 ]
 
 [[milestone.item]]

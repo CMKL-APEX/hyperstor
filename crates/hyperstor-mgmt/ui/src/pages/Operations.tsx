@@ -1,10 +1,15 @@
-// Running and recent operations (drains, flattens, purges; finished ones
-// are kept a week) with their progress; cancel a drain (operators). In a
-// realm, those on its tenants' volumes and one's own (D283).
+// Running and recent operations (drains, flattens, purges, dedup undos;
+// finished ones are kept a week) with their progress; cancel those that
+// stop part way (operators). In a realm, those on its tenants' volumes
+// and one's own (D283).
 import { useState } from "react";
 import { ops } from "../api";
 import { OperationState, type Operation } from "../gen/hyperstor/v1/admin_pb";
 import { ActionDialog, Card, Cli, ErrorText, Pill, Table, fmtTime, realmOf, td, useCan, usePoll, useRealm, Button } from "../ui";
+
+// The kinds that stop part way when cancelled, as the map service
+// allows (D121, D555); the others run to their end.
+const CANCELLABLE = new Set(["drain", "remove-device", "copy", "move", "scrub", "dedup-undo"]);
 
 const STATE: Record<number, [string, "ok" | "warn" | "error" | "muted"]> = {
   [OperationState.RUNNING]: ["running", "warn"],
@@ -53,7 +58,7 @@ export default function Operations() {
               <td className={`${td} text-xs`}>{o.createdBy}</td>
               <td className={`${td} whitespace-normal`}>{o.message}</td>
               <td className={td}>
-                {!realm && can("operate") && o.state === OperationState.RUNNING && o.kind === "drain" && <Button onClick={() => setCancel(o)}>Cancel</Button>}
+                {!realm && can("operate") && o.state === OperationState.RUNNING && CANCELLABLE.has(o.kind) && <Button onClick={() => setCancel(o)}>Cancel</Button>}
               </td>
             </tr>
           );
@@ -72,7 +77,13 @@ export default function Operations() {
             if (done) list.reload();
           }}
         >
-          <p className="text-sm">A cancelled drain brings the node's devices back in.</p>
+          <p className="text-sm">
+            {cancel.kind === "drain"
+              ? "A cancelled drain brings the node's devices back in."
+              : cancel.kind === "dedup-undo"
+                ? "What it rewrote stays; started again, it goes on from what is left."
+                : "It stops part way, undoing what it can."}
+          </p>
         </ActionDialog>
       )}
     </Card>

@@ -1017,6 +1017,58 @@ test("filesystems: a tree, a child made, snapshots with children, rollback typed
     await expect(page.getByRole("button", { name: b, exact: true })).toHaveCount(0);
 });
 
+test("dedup: a pool's state and savings, its settings, undo typed as an operation, and a viewer's", async ({ page }) => {
+  await logIn(page, "ann");
+  await page.getByRole("link", { name: "Pools" }).click();
+  const dialog = page.getByRole("dialog");
+  const pool = page.getByTestId("pool-1");
+  // Off, never measured: no savings shown, not 0 (D557).
+  await expect(page.getByTestId("pool-1-dedup")).toHaveText("off");
+  await expect(page.getByTestId("pool-1-saved")).toHaveCount(0);
+  // Its settings: on with a round and a rate, as hsctl pool set; out of
+  // range is refused before it is sent.
+  await pool.getByRole("button", { name: "Dedup", exact: true }).click();
+  await expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled();
+  await dialog.getByLabel(/dedup on/).check();
+  await expect(dialog.getByText("hsctl pool set --pool 1 --dedup on", { exact: true })).toBeVisible();
+  await dialog.getByLabel(/^Round/).fill("721");
+  await expect(dialog).toContainText("Round (hours): a whole number from 1 to 720");
+  await expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled();
+  await dialog.getByLabel(/^Round/).fill("48");
+  await dialog.getByLabel(/^Rate/).fill("128");
+  await expect(dialog.getByText("hsctl pool set --pool 1 --dedup on --dedup-every 48 --dedup-rate 128")).toBeVisible();
+  // The cluster's devices have no on-device index: the API says so.
+  await dialog.getByRole("button", { name: "Save" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("on-device index");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  // Undo, with dedup off: the pool's name typed, then an operation.
+  await pool.getByRole("button", { name: "Undo dedup" }).click();
+  await expect(dialog.getByText("hsctl pool dedup undo --pool 1")).toBeVisible();
+  const label = (await dialog.getByText(/^Type .+ to undo dedup in it$/).textContent())!;
+  const name = /^Type (.+) to undo dedup in it$/.exec(label)![1];
+  const submit = dialog.getByRole("button", { name: "Undo dedup" });
+  await expect(submit).toBeDisabled();
+  await dialog.getByLabel(/^Type /).fill(`${name}x`);
+  await expect(submit).toBeDisabled();
+  await dialog.getByLabel(/^Type /).fill(name);
+  await submit.click();
+  const notice = page.getByText(/Undoing dedup in pool 1: operation [0-9a-f]+/);
+  await expect(notice).toBeVisible();
+  const opId = /operation ([0-9a-f]+)/.exec((await notice.textContent())!)![1];
+  await page.getByRole("link", { name: "Operations" }).click();
+  const op = page.getByTestId(`op-${opId}`);
+  await expect(op).toContainText("dedup-undo");
+  await expect(op).toContainText("pool 1 dedup undo");
+  // Nothing was deduplicated: done once every PG says so twice.
+  await expect(op).toContainText("done", { timeout: 60_000 });
+  await page.getByRole("button", { name: "Log out" }).click();
+  // A viewer sees the state, and no action.
+  await logIn(page, "bob");
+  await page.getByRole("link", { name: "Pools" }).click();
+  await expect(page.getByTestId("pool-1-dedup")).toHaveText("off");
+  for (const b of ["Dedup", "Undo dedup"]) await expect(page.getByRole("button", { name: b, exact: true })).toHaveCount(0);
+});
+
 test("tenancy: a security administrator alone reads realms and tenants", async ({ page }) => {
   // bob: security-admin, and no read role (I413).
   await logIn(page, "ann");
