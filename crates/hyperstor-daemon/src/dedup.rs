@@ -111,7 +111,19 @@ pub(crate) struct State {
     pub marked: Cell<u64>,
     pub freed_objects: Cell<u64>,
     pub dangling: Cell<u64>,
+    /// Pools with dedup off: when to ask the leader again whether they are
+    /// swept (D555). Asked at every pass while they are, else hourly.
+    off_asked: RefCell<HashMap<u32, Instant>>,
+    /// Bytes `undo` rewrote back into blocks of their own (D555).
+    pub undone: Cell<u64>,
 }
+
+/// Content objects as (domain, content id).
+type Contents = BTreeSet<(u64, [u8; 32])>;
+
+/// How long a pool with dedup off that isn't swept waits before the leader
+/// is asked again (D555): a new leader may find content left.
+const OFF_ASK_AGAIN: Duration = Duration::from_secs(3600);
 
 /// The `.meta` object that holds domain `domain`'s key (§37.10.1): read
 /// and written by the cluster's services alone.
@@ -168,21 +180,52 @@ impl ShardState {
     /// `cold-after`, between a second and ten. Each takes the chunk
     /// versions newly cold, those whose round has passed and those a
     /// `DedupConvert` named (D546).
+    ///
+    /// A pool with dedup off is still swept while the leader says it holds
+    /// content objects (D555): asked at each pass while it does, hourly
+    /// while it doesn't.
     pub(crate) async fn dedup_passes(self: Rc<Self>) {
         loop {
-            let pools: Vec<(u32, DedupSettings)> = self
-                .map()
+            let map = self.map();
+            let pools: Vec<(u32, DedupSettings)> = map
                 .pools
                 .values()
                 .filter_map(|p| p.dedup.map(|d| (p.id, d)))
                 .collect();
+            let off: Vec<u32> = map
+                .pools
+                .values()
+                .filter(|p| p.dedup.is_none() && p.id != hyperstor_meta::META_POOL)
+                .map(|p| p.id)
+                .collect();
+            drop(map);
             // A pool turned on is noticed within this.
             let mut wait = Duration::from_secs(10);
             for &(pool, d) in &pools {
+                self.dedup.off_asked.borrow_mut().remove(&pool);
                 self.allow_references().await;
                 self.dedup_sweep(pool).await;
                 self.dedup_pool(pool, d).await;
                 wait = wait.min(Duration::from_secs((d.cold_after / 4).into()));
+            }
+            let now = Instant::now();
+            self.dedup
+                .off_asked
+                .borrow_mut()
+                .retain(|p, _| off.contains(p));
+            for pool in off {
+                let due = self
+                    .dedup
+                    .off_asked
+                    .borrow()
+                    .get(&pool)
+                    .is_none_or(|t| *t <= now);
+                if !due {
+                    continue;
+                }
+                let swept = self.dedup_sweep(pool).await;
+                let next = if swept { now } else { now + OFF_ASK_AGAIN };
+                self.dedup.off_asked.borrow_mut().insert(pool, next);
             }
             sleep(wait.max(Duration::from_secs(1))).await;
         }
@@ -352,7 +395,11 @@ impl ShardState {
         // sweep, as the leader has it now, before the reference is made:
         // so no sweep complete since can have missed it (§37.10.6). This
         // node's own PGs report a sweep only after this list is done.
-        let Ok((sweep, _)) = self.client.dedup_sweep(key.pool, Vec::new()).await else {
+        let Ok((sweep, ..)) = self
+            .client
+            .dedup_sweep(key.pool, Vec::new(), Vec::new())
+            .await
+        else {
             return false;
         };
         let mut whole = whole;
@@ -613,33 +660,162 @@ impl ShardState {
         Msg::DedupConvertOk
     }
 
+    /// The answer to a [`Msg::DedupUndo`] at PG `to`'s primary (D555,
+    /// §37.10.7): its object versions' reference runs rewritten into
+    /// blocks of their own, chunk version by chunk version, until about
+    /// `max_bytes` are, paced at the pool's dedup rate (the default while
+    /// dedup is off). A version written meanwhile is left for the next
+    /// batch. Answers what was rewritten and what the PG's reference runs
+    /// still name.
+    pub(crate) async fn dedup_undo(&self, to: Target, max_bytes: u64) -> Msg {
+        if let Err(m) = self.check(&to, true).await {
+            return m;
+        }
+        let (pool, pg) = (to.pool, to.pg);
+        let rate = self
+            .map()
+            .pools
+            .get(&pool)
+            .and_then(|p| p.dedup)
+            .map_or(DedupSettings::RATE_MIB, |d| d.rate_mib);
+        let keys: Vec<ObjKey> = self
+            .off_reactor(crate::IndexPath::Background, |sh| {
+                sh.list_pg(pool, pg)
+                    .into_iter()
+                    .filter(|k| k.ns != Namespace::Cas)
+                    .filter(|k| sh.referenced_blocks(k).unwrap_or(0) > 0)
+                    .collect()
+            })
+            .await;
+        let mut rewritten = 0u64;
+        for key in keys {
+            if rewritten >= max_bytes {
+                break;
+            }
+            rewritten += self.undo_chunk(&key, rate).await;
+        }
+        let left: u64 = self
+            .off_reactor(crate::IndexPath::Background, |sh| {
+                sh.list_pg(pool, pg)
+                    .iter()
+                    .filter(|k| k.ns != Namespace::Cas)
+                    .map(|k| sh.referenced_blocks(k).unwrap_or(0) * 4096)
+                    .sum()
+            })
+            .await;
+        self.dedup.undone.set(self.dedup.undone.get() + rewritten);
+        Msg::DedupUndoOk { rewritten, left }
+    }
+
+    /// Rewrites volume chunk version `key`'s referenced blocks into blocks
+    /// of its own, read from their content objects, in one operation list
+    /// that asserts the revision read (a write since: nothing, left for
+    /// the next batch). The bytes rewritten.
+    async fn undo_chunk(&self, key: &ObjKey, rate_mib: u16) -> u64 {
+        let Some((lineage, chunk, branch)) = chunk_of(&key.name) else {
+            return 0;
+        };
+        let mut rev = None;
+        let r = async {
+            let (mut plan, mut buf) = self
+                .device_read_planned(ReadKind::Background, &Spans::off(), |sh| {
+                    let st = sh.stat(key).ok_or(EngineError::NotFound)?;
+                    rev = Some(st.revision);
+                    sh.read_begin(key, 0, st.size.div_ceil(4096) * 4096)
+                })
+                .await?;
+            let lb0 = plan.first_block();
+            let refs = plan.take_references();
+            if !refs.is_empty() {
+                self.fill_references(plan.pool(), lb0, &refs, &mut buf)
+                    .await?;
+            }
+            plan.finish(buf).map(|b| (lb0, refs, b))
+        }
+        .await;
+        let (Ok((lb0, refs, buf)), Some(rev)) = (r, rev) else {
+            return 0;
+        };
+        // Runs next to each other go in one write.
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for (lb, r) in &refs {
+            let n = r.crcs.len() as u64;
+            match runs.last_mut() {
+                Some((l, c)) if *l + *c == *lb => *c += n,
+                _ => runs.push((*lb, n)),
+            }
+        }
+        let mut ops = vec![WireOp::AssertRevision(rev)];
+        let mut bytes = 0u64;
+        for (lb, n) in runs {
+            let at = ((lb - lb0) * 4096) as usize;
+            let len = (n * 4096) as usize;
+            ops.push(WireOp::Write {
+                off: lb * 4096,
+                data: buf[at..at + len].to_vec(),
+            });
+            bytes += n * 4096;
+        }
+        if bytes == 0 {
+            return 0;
+        }
+        sleep(Duration::from_micros(
+            bytes * 1_000_000 / (u64::from(rate_mib.max(1)) << 20),
+        ))
+        .await;
+        match self
+            .client
+            .exec_chunk(key.pool, lineage, chunk, branch, key.version, &ops)
+            .await
+        {
+            Ok(()) => bytes,
+            Err(_) => 0,
+        }
+    }
+
     /// This node's part in `pool`'s dedup sweeps (§37.10.6): asks the
     /// leader for them; while one runs, scans each PG it is primary of and
     /// hasn't reported for it, marks the content the PG's references name,
-    /// and reports the PG; once one is complete, frees what its content
-    /// PGs hold that two sweeps in a row left unmarked.
-    async fn dedup_sweep(&self, pool: u32) {
-        let Ok(mut s) = self.client.dedup_sweep(pool, Vec::new()).await else {
-            return;
+    /// and reports the PG with its bytes (D555); once one is complete,
+    /// frees what its content PGs hold that two sweeps in a row left
+    /// unmarked.
+    ///
+    /// For a pool with dedup off, only if the leader says it is swept so
+    /// (it still holds content objects, D555); whether it did.
+    async fn dedup_sweep(&self, pool: u32) -> bool {
+        let on = self
+            .map()
+            .pools
+            .get(&pool)
+            .is_some_and(|p| p.dedup.is_some());
+        let Ok((running, complete, info)) =
+            self.client.dedup_sweep(pool, Vec::new(), Vec::new()).await
+        else {
+            return false;
         };
+        if !on && !info.is_some_and(|i| i.swept_off) {
+            return false;
+        }
+        let mut s = (running, complete);
         self.dedup.sweeps.borrow_mut().insert(pool, s);
-        let (running, complete) = s;
         if running > complete {
             let mut done = Vec::new();
+            let mut bytes = Vec::new();
             for (pg, epoch, count) in self.primary_pgs(pool) {
                 let k = (pool, pg);
                 if self.dedup.reported.borrow().get(&k) == Some(&(epoch, count, running)) {
                     continue;
                 }
-                if self.sweep_pg(pool, pg, epoch, running).await {
+                if let Some(b) = self.sweep_pg(pool, pg, epoch, running).await {
                     done.push((pg, epoch, count, running));
+                    bytes.push(b);
                 }
             }
             if !done.is_empty() {
-                let Ok(now) = self.client.dedup_sweep(pool, done.clone()).await else {
-                    return;
+                let Ok((r, c, _)) = self.client.dedup_sweep(pool, done.clone(), bytes).await else {
+                    return true;
                 };
-                s = now;
+                s = (r, c);
                 self.dedup.sweeps.borrow_mut().insert(pool, s);
                 let mut r = self.dedup.reported.borrow_mut();
                 for (pg, epoch, count, sweep) in done {
@@ -649,7 +825,7 @@ impl ShardState {
         }
         let complete = s.1;
         let Some(max) = hyperstor_meta::sweeps::free_at_most(complete) else {
-            return;
+            return true;
         };
         for (pg, _, _) in self.primary_pgs(pool) {
             if self.dedup.freed.borrow().get(&(pool, pg)) >= Some(&complete) {
@@ -664,6 +840,7 @@ impl ShardState {
             .candidates
             .borrow_mut()
             .retain(|(p, _), (_, _, sweep, _)| *p != pool || *sweep + 1 >= complete);
+        true
     }
 
     /// The PGs of `pool` this device is primary of, with each one's epoch
@@ -695,25 +872,29 @@ impl ShardState {
     /// name, as this device's copy holds them, whole at one moment (an
     /// `Absorb` moving references between versions can't pass the scan).
     /// The PG is peered first, so its members hold what this copy does.
-    /// Whether the PG was scanned whole at `epoch`, as its primary.
-    async fn sweep_pg(&self, pool: u32, pg: u32, epoch: u64, sweep: u64) -> bool {
-        let Some(info) = self.map().pg(pool, pg).cloned() else {
-            return false;
-        };
+    /// If the PG was scanned whole at `epoch`, as its primary: the bytes
+    /// its reference runs name and the bytes of its own content objects,
+    /// as the scan found them (D555, §37.10.5).
+    async fn sweep_pg(&self, pool: u32, pg: u32, epoch: u64, sweep: u64) -> Option<(u64, u64)> {
+        let info = self.map().pg(pool, pg).cloned()?;
         if info.epoch != epoch || !self.peer_pg(pool, pg, &info).await {
-            return false;
+            return None;
         }
-        let ids: BTreeSet<(u64, [u8; 32])> = self
+        let (ids, bytes): (Contents, (u64, u64)) = self
             .off_reactor(crate::IndexPath::Background, |sh| {
                 let mut ids = BTreeSet::new();
+                let (mut referenced, mut content) = (0u64, 0u64);
                 for k in sh.list_pg(pool, pg) {
-                    if k.ns != Namespace::Cas
-                        && let Some(r) = sh.referenced(&k)
-                    {
+                    if k.ns == Namespace::Cas {
+                        content += sh.stat(&k).map_or(0, |s| s.blocks) * 4096;
+                    } else if let Some(r) = sh.referenced(&k) {
+                        if !r.is_empty() {
+                            referenced += sh.referenced_blocks(&k).unwrap_or(0) * 4096;
+                        }
                         ids.extend(r);
                     }
                 }
-                ids
+                (ids, (referenced, content))
             })
             .await;
         for (domain, id) in ids {
@@ -729,10 +910,10 @@ impl ShardState {
                     );
                 }
                 // Not reported: scanned again at the next pass.
-                Marked::Unknown => return false,
+                Marked::Unknown => return None,
             }
         }
-        self.still_primary(pool, pg, epoch)
+        self.still_primary(pool, pg, epoch).then_some(bytes)
     }
 
     /// Marks content object `name` of `pool` with `sweep`, unless a later

@@ -1838,9 +1838,9 @@ impl OperationService for Api {
         let target = format!("operation {}", req.id);
         let who = self.authorize(&ctx, "CancelOperation", &target, true)?;
         let op = self.op(req.id).await?;
-        // A drain, a removal, a copy, a move or a scrub stops part way: a
-        // flatten, a purge, a pool's delete or a project's move runs to its
-        // end (D121).
+        // A drain, a removal, a copy, a move, a scrub or a dedup undo
+        // stops part way: a flatten, a purge, a pool's delete or a
+        // project's move runs to its end (D121).
         if !matches!(
             op.spec.work,
             Work::Drain { .. }
@@ -1848,6 +1848,7 @@ impl OperationService for Api {
                 | Work::Copy { .. }
                 | Work::Move { .. }
                 | Work::Scrub { .. }
+                | Work::DedupUndo { .. }
         ) {
             return Err(with_reason(
                 ConnectError::failed_precondition(format!(
