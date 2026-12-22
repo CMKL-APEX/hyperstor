@@ -130,6 +130,14 @@ it out or in, removing it (its plan first) and draining a node; on
 **Pools**, creating a pool, changing it, choosing the devices it uses and
 deleting it (what it holds listed first); on **Volumes**, creating,
 expanding, snapshotting, cloning, flattening and deleting volumes; on
+**Filesystems**, a tenant's or project's filesystems as a tree, each
+child below its parent, with each one's snapshots, properties and how to
+mount it (the `hsfs mount` command and `/etc/fstab` lines to run on a
+host: the page mounts nothing), and creating filesystems (below another
+too), snapshotting them (their children too), rolling back, cloning,
+flattening, deleting snapshots, destroying (their children too, deepest
+first) and setting properties; rolling back, and destroying with
+children, wait for the filesystem's name to be typed; on
 **Networks**, adding, changing and removing networks, setting a device's
 endpoints and a port's role (see [Several
 networks](planning.md#several-networks)). It shows only what your roles

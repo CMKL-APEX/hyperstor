@@ -97,6 +97,11 @@ fn main() {
     }
     // A trusted directory: its tenant and project made here by its feed
     // (D306), linked; HS_TRUST_POLL_MS (global-setup.ts) pulls it fast.
+    // A filesystem and its child (D537), for the Filesystems page.
+    for fs in ["lab/web/home", "lab/web/home/alice"] {
+        c.ctl(&["dataset", "create", "--dataset", fs, "--property", "pool=1"])
+            .ok();
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

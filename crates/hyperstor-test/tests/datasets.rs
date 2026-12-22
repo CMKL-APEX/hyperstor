@@ -437,6 +437,17 @@ fn filesystems_are_made_in_projects_and_deleted_empty() {
     );
     let id = fs["id"].as_str().unwrap().to_string();
     assert_eq!(id.len(), 32, "{list}");
+    // Its layout and when it was made, listed with it (D547); no origin.
+    assert_eq!(
+        (&fs["chunk"], &fs["stripe"], &fs["origin"]),
+        (&(4 << 20).into(), &4.into(), &serde_json::Value::Null),
+        "{list}"
+    );
+    let made_ms = fs["created_ms"]
+        .as_str()
+        .and_then(|v| v.parse::<u64>().ok())
+        .or(fs["created_ms"].as_u64());
+    assert!(made_ms.is_some_and(|ms| ms > 0), "{list}");
     assert!(made.has(&id), "{}", made.out);
     let got = json(&c.hsfs(&["get", "all", "acme/ml/home", "--json"]).ok().out);
     let prop = |n: &str| {
@@ -736,6 +747,22 @@ fn filesystems_are_cloned_and_deleted_after_their_clones() {
     assert!(made.has("acme/-/copy cloning"), "{}", made.out);
     let all = c.hsfs(&["list", "-t", "filesystem", "acme"]).ok();
     assert!(all.has("acme/default/copy"), "{}", all.out);
+    // Listed with its origin (D547) until flattened.
+    let origin = |fs: &str| {
+        let list = json(
+            &c.hsfs(&["list", "-t", "filesystem", "acme", "--json"])
+                .ok()
+                .out,
+        );
+        list["datasets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == fs)
+            .unwrap_or_else(|| panic!("{fs}: {list}"))["origin"]
+            .clone()
+    };
+    assert_eq!(origin("acme/default/copy"), "acme/default/home@monday");
     let r = c.hsfs(&["clone", "acme/default/home@monday", "acme/-/copy"]);
     assert!(r.code == 1 && r.has("unique in its project"), "{}", r.out);
 
@@ -775,8 +802,10 @@ fn filesystems_are_cloned_and_deleted_after_their_clones() {
         "{}",
         r.out
     );
+    assert_eq!(origin("acme/default/copy2"), "acme/default/copy@tuesday");
     let done = c.hsfs(&["flatten", "acme/default/copy2"]).ok();
     assert!(done.has(": done ("), "{}", done.out);
+    assert_eq!(origin("acme/default/copy2"), serde_json::Value::Null);
     let r = c.hsfs(&["get", "all", "acme/default/copy2"]).ok();
     assert!(r.has("copy2"), "{}", r.out);
 
