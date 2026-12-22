@@ -12,6 +12,7 @@ import { ClusterService, TrashService } from "./gen/hyperstor/v1/cluster_pb";
 import {
   AuditService,
   CaService,
+  DatasetService,
   ErrorInfoSchema,
   MemberService,
   NodeService,
@@ -188,6 +189,8 @@ export const audit = client(AuditService);
 export const s3 = client(S3Service);
 export const realms = client(RealmService);
 export const tenants = client(TenantService);
+/** Datasets and hsfs filesystems (D547). */
+export const datasets = client(DatasetService);
 /** Trust in glidex directories (D306): offers, directories, the operator. */
 export const trust = client(TrustService);
 /** Every realm the person may see, not only the one they act in. */

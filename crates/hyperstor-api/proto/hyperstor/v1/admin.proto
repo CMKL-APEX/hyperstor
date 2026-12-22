@@ -1179,6 +1179,16 @@ message Dataset {
   // A volume's pool, or a bucket's or filesystem's data pool.
   uint32 pool = 7;
   string pool_name = 8 [json_name = "pool_name"];
+  // A filesystem's (D547), from its own record; 0 or empty for a volume
+  // or a bucket. Bytes per chunk of its new files, and placement groups
+  // per stripe group.
+  uint32 chunk = 9;
+  uint32 stripe = 10;
+  // A clone's origin, `tenant/project/name@snapshot`, until it is
+  // flattened (D532); empty for any other.
+  string origin = 11;
+  // When it was made (Unix ms).
+  uint64 created_ms = 12 [json_name = "created_ms"];
 }
 
 message ListDatasetsRequest {

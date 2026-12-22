@@ -16,6 +16,7 @@ use hyperstor_api::proto::hyperstor::v1 as pb;
 use hyperstor_api::{DatasetService, DatasetServiceExt};
 use hyperstor_reactor::chan::oneshot;
 use hyperstor_s3::names::{Claim, Holder, Owner};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(super) fn register(api: Arc<Api>, router: connectrpc::Router) -> connectrpc::Router {
@@ -48,7 +49,17 @@ impl Api {
     /// Every live dataset: buckets and volumes not in the trash, with their
     /// tenant and project as the records say now (D300, D303).
     pub(super) async fn datasets(&self, tenancy: &Tenancy) -> Result<Vec<Entry>, ConnectError> {
+        Ok(self.datasets_with(tenancy).await?.0)
+    }
+
+    /// As [`Self::datasets`], with each filesystem's own record (its
+    /// layout, when it was made, what it was cloned from), by its id.
+    pub(super) async fn datasets_with(
+        &self,
+        tenancy: &Tenancy,
+    ) -> Result<(Vec<Entry>, HashMap<u128, hyperstor_fsmeta::FsInfo>), ConnectError> {
         let mut out = Vec::new();
+        let mut infos = HashMap::new();
         let BucketDone::List(buckets) = self.bucket_op(BucketOp::List { tenant: None }).await?
         else {
             return Err(ConnectError::internal("a bucket list answered otherwise"));
@@ -73,9 +84,10 @@ impl Api {
                 id: Id::Filesystem(f.id),
                 tenant,
                 project: tenancy.project_of(tenant, f.project),
-                name: f.name,
+                name: f.name.clone(),
                 pool: f.layout.pool,
             });
+            infos.insert(f.id, f);
         }
         let (map, ..) = self.published().await?;
         for &pool in map.pools.keys().filter(|&&p| p != hyperstor_map::META_POOL) {
@@ -98,7 +110,7 @@ impl Api {
                 });
             }
         }
-        Ok(out)
+        Ok((out, infos))
     }
 
     /// Claims `name` in `tenant`'s `project` for `owner` before it is made
@@ -853,7 +865,7 @@ impl DatasetService for Api {
             }
         };
         let tenancy = self.tenancy().await?;
-        let entries = self.datasets(&tenancy).await?;
+        let (entries, infos) = self.datasets_with(&tenancy).await?;
         // Under a filesystem: it and its children (D537).
         let mut only: Option<Vec<Id>> = None;
         let under = match req.under {
@@ -884,6 +896,15 @@ impl DatasetService for Api {
         let (map, ..) = self.published().await?;
         let names = self.realm_names(&scope).await;
         let qualified = datasets::qualified(&entries);
+        // A filesystem by its id, by its full name: a clone's origin.
+        let fs_names: HashMap<u128, String> = entries
+            .iter()
+            .zip(&qualified)
+            .filter_map(|(e, &q)| match e.id {
+                Id::Filesystem(id) => Some((id, datasets::full_name(&tenancy, e, q))),
+                _ => None,
+            })
+            .collect();
         let mut out: Vec<pb::Dataset> = entries
             .iter()
             .zip(qualified)
@@ -908,7 +929,7 @@ impl DatasetService for Api {
                 realm: names.realm_name(e.tenant),
                 pool: e.pool,
                 pool_name: pool_name(&map, &e.pool.to_string()),
-                ..Default::default()
+                ..filesystem_fields(e, &infos, &fs_names)
             })
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1954,6 +1975,39 @@ fn fs_snapshot(s: &hyperstor_fsmeta::snapshot::Snapshot) -> pb::FilesystemSnapsh
         name: String::from_utf8_lossy(&s.name).into_owned(),
         epoch: s.epoch,
         created_ms: s.created_ms,
+        ..Default::default()
+    }
+}
+
+/// A filesystem's fields of its [`pb::Dataset`] (D547): its layout, when
+/// it was made, and a clone's origin until flattened (D532), from its own
+/// record; none for a volume or a bucket.
+fn filesystem_fields(
+    e: &Entry,
+    infos: &HashMap<u128, hyperstor_fsmeta::FsInfo>,
+    names: &HashMap<u128, String>,
+) -> pb::Dataset {
+    let Id::Filesystem(id) = e.id else {
+        return pb::Dataset::default();
+    };
+    let Some(f) = infos.get(&id) else {
+        return pb::Dataset::default();
+    };
+    let origin = match &f.clone {
+        Some(c) if !f.flattened() => {
+            let name = names
+                .get(&c.origin)
+                .cloned()
+                .unwrap_or_else(|| format!("{:032x}", c.origin));
+            format!("{name}@{}", String::from_utf8_lossy(&c.snapshot))
+        }
+        _ => String::new(),
+    };
+    pb::Dataset {
+        chunk: f.layout.chunk,
+        stripe: f.layout.stripe,
+        origin,
+        created_ms: f.created_ms,
         ..Default::default()
     }
 }

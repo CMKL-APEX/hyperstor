@@ -27,6 +27,7 @@ import Overview from "./pages/Overview";
 import Nodes from "./pages/Nodes";
 import Pools from "./pages/Pools";
 import Volumes from "./pages/Volumes";
+import Filesystems from "./pages/Filesystems";
 import Advisor from "./pages/Advisor";
 import Operations from "./pages/Operations";
 import Members from "./pages/Members";
@@ -107,6 +108,7 @@ const PAGES = [
   ["/nodes", "Nodes"],
   ["/pools", "Pools"],
   ["/volumes", "Volumes"],
+  ["/filesystems", "Filesystems"],
   ["/s3", "Object storage"],
   ["/advisor", "Advisor"],
   ["/trash", "Trash"],
@@ -118,9 +120,9 @@ const PAGES = [
   ["/audit", "Audit"],
 ] as const;
 
-/** What someone acting in a realm sees (D265): its volumes, buckets,
+/** What someone acting in a realm sees (D265): its volumes, filesystems, buckets,
  * keys and placements, its trash, and its people's grants. */
-const REALM_PAGES = new Set(["/volumes", "/s3", "/trash", "/operations", "/security"]);
+const REALM_PAGES = new Set(["/volumes", "/filesystems", "/s3", "/trash", "/operations", "/security"]);
 
 /** The realm the person acts in: someone with roles only in realms picks
  * one of theirs (the first, at first); someone with cluster-wide roles
@@ -337,6 +339,7 @@ function Shell() {
         {narrow ? (
           <Routes key={realm ?? ""}>
             <Route path="/volumes" element={<Volumes />} />
+            <Route path="/filesystems" element={<Filesystems />} />
             <Route path="/trash" element={<Trash />} />
             <Route path="/s3" element={<ObjectStorage />} />
             <Route path="/operations" element={<Operations />} />
@@ -349,6 +352,7 @@ function Shell() {
           <Route path="/nodes" element={<Nodes />} />
           <Route path="/pools" element={<Pools />} />
           <Route path="/volumes" element={<Volumes />} />
+          <Route path="/filesystems" element={<Filesystems />} />
           <Route path="/advisor" element={<Advisor />} />
           <Route path="/trash" element={<Trash />} />
           <Route path="/s3" element={<ObjectStorage />} />

@@ -949,6 +949,74 @@ test("tenancy: a viewer sees realms and tenants with no actions", async ({ page 
     await expect(page.getByRole("button", { name: b, exact: true })).toHaveCount(0);
 });
 
+test("filesystems: a tree, a child made, snapshots with children, rollback typed, mount lines, and a viewer's", async ({ page }) => {
+  await logIn(page, "ann");
+  await page.getByRole("link", { name: "Filesystems" }).click();
+  const dialog = page.getByRole("dialog");
+  // A child below its parent, folded until unfolded.
+  const home = page.getByTestId("fs-lab/web/home");
+  await expect(home).toContainText("(1 below)");
+  await expect(page.getByTestId("fs-lab/web/home/alice")).toHaveCount(0);
+  await home.getByRole("button", { name: "unfold lab/web/home" }).click();
+  await expect(page.getByTestId("fs-lab/web/home/alice")).toBeVisible();
+  // A child made below it: its layout inherited through it.
+  await home.getByRole("button", { name: "Create below" }).click();
+  await expect(dialog.getByLabel(/^Name/)).toHaveValue("lab/web/home/");
+  await dialog.getByLabel(/^Name/).fill("lab/web/home/bob");
+  await expect(dialog.getByText("hsctl dataset create --dataset lab/web/home/bob")).toBeVisible();
+  await dialog.getByRole("button", { name: "Create" }).click();
+  const bob = page.getByTestId("fs-lab/web/home/bob");
+  await expect(bob).toContainText("4.0 MiB");
+  await expect(home).not.toContainText("below)");
+  // A snapshot of it and its children, at one moment.
+  await home.getByRole("button", { name: "Snapshot" }).click();
+  await dialog.getByLabel("Name").fill("monday");
+  await dialog.getByLabel(/children's too/).check();
+  await expect(dialog.getByText("hsctl dataset snapshot --dataset lab/web/home --name monday --recursive")).toBeVisible();
+  await dialog.getByRole("button", { name: "Take snapshot" }).click();
+  await expect(page.getByText(/Snapshot lab\/web\/home@monday, and of 2 below it/)).toBeVisible();
+  await expect(page.getByTestId("fs-snapshot-monday")).toBeVisible();
+  await bob.getByRole("button", { name: "Details" }).click();
+  await expect(page.getByTestId("panel-lab/web/home/bob").getByTestId("fs-snapshot-monday")).toBeVisible();
+  await home.getByRole("button", { name: "Details" }).click();
+  // Rolling back waits for the name typed.
+  const panel = page.getByTestId("panel-lab/web/home");
+  await panel.getByTestId("fs-snapshot-monday").getByRole("button", { name: "Roll back" }).click();
+  await expect(dialog).toContainText("what was written since that snapshot is gone");
+  await expect(dialog.getByRole("button", { name: "Roll back" })).toBeDisabled();
+  await dialog.getByLabel(/^Type lab\/web\/home/).fill("lab/web/hom");
+  await expect(dialog.getByRole("button", { name: "Roll back" })).toBeDisabled();
+  await dialog.getByLabel(/^Type lab\/web\/home/).fill("lab/web/home");
+  await expect(dialog.getByRole("button", { name: "Roll back" })).toBeEnabled();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  // Its properties, each with where it comes from.
+  await expect(panel.getByTestId("prop-pool")).toBeVisible();
+  // How to mount it: hsfs mount, and fstab lines parents first.
+  await expect(panel.getByTestId("mount-cmd")).toHaveText("hsfs mount lab/web/home /mnt/home");
+  const fstab = (await panel.getByTestId("fstab").textContent())!.split("\n");
+  expect(fstab).toHaveLength(3);
+  expect(fstab[0]).toMatch(/^fs-[0-9a-f]{32} {2}\/mnt\/home {2}fuse\.hsfs {2}_netdev,nofail {2}0 {2}0$/);
+  expect(fstab[1]).toContain("/mnt/home/alice ");
+  expect(fstab[2]).toContain("/mnt/home/bob ");
+  await expect(panel.getByTestId("mount-snapshot")).toHaveText("hsfs mount lab/web/home@monday /mnt/home-monday");
+  // A parent with children is destroyed only with them, named first.
+  await home.getByRole("button", { name: "Destroy" }).click();
+  await dialog.getByRole("button", { name: "Destroy" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("has_children");
+  await dialog.getByLabel(/children too/).check();
+  await expect(dialog.getByRole("button", { name: "Destroy" })).toBeDisabled();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await page.getByRole("button", { name: "Log out" }).click();
+  // A viewer sees them, and no action.
+  await logIn(page, "bob");
+  await page.getByRole("link", { name: "Filesystems" }).click();
+  await expect(home).toBeVisible();
+  await home.getByRole("button", { name: "Details" }).click();
+  await expect(page.getByTestId("panel-lab/web/home").getByTestId("fstab")).toBeVisible();
+  for (const b of ["Create filesystem", "Create below", "Snapshot", "Destroy", "Roll back", "Clone", "Set", "Inherit"])
+    await expect(page.getByRole("button", { name: b, exact: true })).toHaveCount(0);
+});
+
 test("tenancy: a security administrator alone reads realms and tenants", async ({ page }) => {
   // bob: security-admin, and no read role (I413).
   await logIn(page, "ann");
