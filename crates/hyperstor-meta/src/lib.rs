@@ -6419,7 +6419,7 @@ impl Meta {
         let mode = self.map.borrow().data_tls;
         // And one kept bare from before the mode left `off`, or whose
         // node refused TLS a while ago, where this member can
-        // authenticate (D377, D545).
+        // authenticate (D377, D562).
         let calling = self.tls.borrow().is_some();
         if let Some(c) = self.conns.borrow().get(&addr)
             && !c.is_dead()
@@ -6435,7 +6435,7 @@ impl Meta {
             c.kill();
         }
         // One in plaintext from before its sessions were encrypted is
-        // made again (D405), and one bare from before (D545).
+        // made again (D405), and one bare from before (D562).
         if let Some(c) = self.conns.borrow().get(&addr)
             && (hyperstor_client::plaintext_from_before(&self.map.borrow(), addr, c)
                 || hyperstor_client::bare_from_before(&self.map.borrow(), c, calling))

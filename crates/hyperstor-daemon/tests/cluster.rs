@@ -20015,7 +20015,7 @@ fn hsfs_children_are_snapshotted_together() {
     .unwrap();
 }
 
-/// D545: a connection a cluster service opened bare while the data
+/// D562: a connection a cluster service opened bare while the data
 /// path's TLS was `off` (its node refused TLS then) is made again, with its
 /// certificate, once the mode is `allow`, so a pool that then requires
 /// capabilities serves it its tables (D479) without a restart.

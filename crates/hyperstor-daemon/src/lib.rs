@@ -2865,7 +2865,7 @@ impl ShardState {
         let tls = self.calling_tls(addr);
         let map = self.map();
         // One kept bare from before the mode left `off` or was `require`
-        // is made again (D377, D545), and one in plaintext from before
+        // is made again (D377, D562), and one in plaintext from before
         // its sessions were encrypted (D405).
         let calling = tls.is_some();
         self.peers.close_if(addr, |c| {
@@ -2989,7 +2989,7 @@ impl ShardState {
         };
         let map = self.map();
         // One kept bare from before the mode left `off` or was `require`
-        // is made again (D377, D545), and one in plaintext from before
+        // is made again (D377, D562), and one in plaintext from before
         // its sessions were encrypted (D405).
         self.pings
             .close_if(addr, |c| hyperstor_client::bare_from_before(&map, c, true));

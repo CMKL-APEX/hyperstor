@@ -883,7 +883,7 @@ impl Conn {
     }
 
     /// Notes that the caller's map said the cluster's mode was `off` when
-    /// the connection was made (D545): a peer in `off` refuses TLS, so
+    /// the connection was made (D562): a peer in `off` refuses TLS, so
     /// such a connection is bare whatever the peer does now.
     pub fn set_opened_off(&self, off: bool) {
         self.inner.opened_off.set(off);

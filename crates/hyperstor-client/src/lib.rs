@@ -359,13 +359,13 @@ pub fn plaintext_from_before(map: &ClusterMap, addr: std::net::SocketAddr, c: &C
 }
 
 /// How long after a peer refused TLS, in mode `allow`, an idle bare
-/// connection to it is made again (D545): a peer that is still in `off`
+/// connection to it is made again (D562): a peer that is still in `off`
 /// by its own map, or has no certificate, is asked at most this often.
 pub const TLS_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether `c`, kept by a caller that can authenticate (`calling`), is
 /// bare though it could now be authenticated, and is made again (D377,
-/// D545). In `require` every bare one is: it is refused everything but
+/// D562). In `require` every bare one is: it is refused everything but
 /// `Hello`, `Ping` and `StartTls`. In `allow`, an idle one to a peer that
 /// speaks TLS, made while the caller's map said `off`, made without asking
 /// (the caller had no identity yet), or refused at least [`TLS_RETRY`]
@@ -1433,7 +1433,7 @@ impl Client {
         let rdma = rdma_class(&map, addr.ip());
         // A connection kept bare from before the mode left `off`, or
         // whose peer refused TLS a while ago, is made again where this
-        // client has a certificate to show (D377, D545).
+        // client has a certificate to show (D377, D562).
         let calling = tls.is_some();
         self.conns
             .close_if(addr, |c| bare_from_before(&map, c, calling));
