@@ -2454,3 +2454,16 @@ with options before the design:
 | 482 | No usage on the first page, added with usage over children (#713) (recommended); or a usage API first | No usage yet | D548 |
 | 483 | Show the commands to mount it, `hsfs mount` and fstab lines (recommended); or nothing | Show the commands | D549 |
 | 484 | Rollback (and destroying with children) confirmed by typing the name (recommended); or a plain confirm, as the Volumes page's | Typed name | D550 |
+
+## hsfs H3's follow-ups (#713) (2026-12-22)
+
+Four of #713's follow-ups needed the owner's choice first; each was asked
+with options and a recommendation:
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 485 | VMs see children as submounts of one virtio-fs device (recommended); or one device per child; or not for now | Submounts in one device | D551 |
+| 486 | Usage designed first, with quotas, as its own work (recommended); or summed on read now; or left with quotas | Design first | D552 |
+| 487 | Children refused below a filesystem in no project (recommended); or names claimed in project 0; or the gap documented | Refuse children there | D553 |
+| 488 | Mounting children tested in a VM (recommended); or on hs-dev with setup; or skipped | In a VM test | D554 |
+

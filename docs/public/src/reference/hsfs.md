@@ -9,20 +9,20 @@ Run with no command, it prints the usage line, on standard error, with
 status 2.
 
 ```text
-usage: hsfs [--api ADDR] [--tls DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] list [-r] [-t volume|filesystem|bucket] [TENANT[/PROJECT[/FILESYSTEM]]] | get all|PROPERTY[,PROPERTY...] DATASET | set PROPERTY=VALUE... DATASET | inherit PROPERTY... DATASET | create [-o pool=P] [-o chunk=B] [-o stripe=N] TENANT/PROJECT/NAME | destroy [-r] DATASET | snapshot [-r] FILESYSTEM@NAME | snapshots FILESYSTEM | snapshot-destroy FILESYSTEM@NAME | rollback FILESYSTEM@NAME | clone FILESYSTEM@NAME TENANT/PROJECT/NAME | flatten FILESYSTEM | mount [-o OPTION[,OPTION...]] FILESYSTEM MOUNTPOINT
+usage: hsfs [--api ADDR] [--tls DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] list [-r] [-t volume|filesystem|bucket] [TENANT[/PROJECT[/FILESYSTEM]]] | get [-r] all|PROPERTY[,PROPERTY...] DATASET | set PROPERTY=VALUE... DATASET | inherit PROPERTY... DATASET | create [-o pool=P] [-o chunk=B] [-o stripe=N] TENANT/PROJECT/NAME | destroy [-r] DATASET | snapshot [-r] FILESYSTEM@NAME | snapshots FILESYSTEM | snapshot-destroy [-r] FILESYSTEM@NAME | rollback FILESYSTEM@NAME | clone FILESYSTEM@NAME TENANT/PROJECT/NAME | flatten FILESYSTEM | mount [-o OPTION[,OPTION...]] FILESYSTEM MOUNTPOINT
 ```
 
 | Command | Does |
 |---|---|
 | `list [-r] [-t KIND] [TENANT[/PROJECT[/FILESYSTEM]]]` | `hsctl dataset list`: every dataset reached, or those below a tenant or project, or a filesystem and its children (`-r` or not), of one kind with `-t` |
-| `get all\|P[,P...] DATASET` | `hsctl dataset get`: the properties of a tenant, a project or a dataset, with where each comes from |
+| `get [-r] all\|P[,P...] DATASET` | `hsctl dataset get`: the properties of a tenant, a project or a dataset, with where each comes from; `-r` a filesystem's children's too, each after its parent, in one table |
 | `set P=V... DATASET` | `hsctl dataset set`: sets each, in order |
 | `inherit P... DATASET` | `hsctl dataset inherit`: clears each, which is then inherited |
 | `create [-o P=V]... TENANT/PROJECT/NAME` | `hsctl dataset create`: makes a filesystem, its files' layout from `-o pool=`, `-o chunk=` and `-o stripe=`, or else inherited; other properties are set after, with `set`. `acme/ml/home/alice` is a child of `acme/ml/home`, which must be there |
 | `destroy [-r] DATASET` | `hsctl dataset destroy`: deletes an empty filesystem without snapshots, clones or children; `-r` deletes its children first |
 | `snapshot [-r] FILESYSTEM@NAME` | `hsctl dataset snapshot`: takes a crash-consistent snapshot, every write acknowledged before it in it; `-r` takes one of each child too, at the same point in time |
 | `snapshots FILESYSTEM` | `hsctl dataset snapshots`: its snapshots, oldest first |
-| `snapshot-destroy FILESYSTEM@NAME` | `hsctl dataset snapshot-destroy`: deletes a snapshot; its data is freed in the background. Not `destroy FILESYSTEM@NAME`, which would name a filesystem by its id |
+| `snapshot-destroy [-r] FILESYSTEM@NAME` | `hsctl dataset snapshot-destroy`: deletes a snapshot; its data is freed in the background; `-r` its children's of that name too, the deepest first, passing by those without one. Not `destroy FILESYSTEM@NAME`, which would name a filesystem by its id |
 | `rollback FILESYSTEM@NAME` | `hsctl dataset rollback`: rolls the filesystem back to its newest snapshot, live, and answers once done |
 | `clone FILESYSTEM@NAME TENANT/PROJECT/NAME` | `hsctl dataset clone --wait 86400`: makes a new filesystem from the snapshot, in a project of the same tenant, and answers once its metadata is copied and it mounts |
 | `flatten FILESYSTEM` | `hsctl dataset flatten --wait 86400`: copies what a clone still reads through its origin's snapshot into its own data, live, and answers once its origin has forgotten it: that snapshot and the origin can then be deleted |
