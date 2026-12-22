@@ -4,7 +4,9 @@
 //! it as an all-in-one cluster with a metadata server, and a filesystem is
 //! mounted with `mount -t fuse.hsfs`, through an `/etc/fstab` line, with
 //! `mount -a`, through systemd's unit for that line, and, after a reboot,
-//! at boot, while the cluster's own services start beside it. A kernel
+//! at boot, while the cluster's own services start beside it; then, with
+//! `hsfs mount`, the filesystem and its children, each a mount of its own
+//! (D538, D554). A kernel
 //! without FUSE over io_uring (Debian 13's 6.12) has its mounts refused by
 //! the helper, naming why; Debian 13 with its backports kernel mounts.
 //!
@@ -147,6 +149,24 @@ PY
 fallocate -l 4194304 /mnt/a/h && [ "$(stat -c %s /mnt/b/h)" = 4194304 ] && say "fallocate grow ok"
 fallocate -c -o 0 -l 4096 /mnt/a/h 2> /tmp/err || say "fallocate collapse $(head -1 /tmp/err)"
 umount /mnt/a /mnt/b
+# Children (D538, D554): `hsfs mount` mounts each over its directory,
+# parents first, as root, with FUSE over io_uring; renames across are
+# refused. Mounted alone, a child is its own root, its children below.
+{ hsfs create acme/ml/home/alice && hsfs create acme/ml/home/alice/x; } > /dev/null || fail "children: create"
+mkdir -p /mnt/c /mnt/d
+hsfs mount acme/ml/home /mnt/c 2> /tmp/err || { cat /tmp/err > /dev/ttyS0; fail "children: hsfs mount"; }
+say "children $(awk '$3 == "fuse.hsfs" && $2 ~ "^/mnt/c" {print $2}' /proc/mounts | tr '\n' ' ')"
+echo "alice's" > /mnt/c/alice/n && echo "x's" > /mnt/c/alice/x/n || fail "children: write"
+say "children rename $(python3 -c 'import os
+try:
+    os.rename("/mnt/c/alice/n", "/mnt/c/n")
+    print("done")
+except OSError as e:
+    print(e.strerror)')"
+umount /mnt/c/alice/x /mnt/c/alice /mnt/c || fail "children: umount"
+hsfs mount acme/ml/home/alice /mnt/d 2> /tmp/err || { cat /tmp/err > /dev/ttyS0; fail "children: mount alice"; }
+say "children alone $(cat /mnt/d/n) $(cat /mnt/d/x/n)"
+umount /mnt/d/x /mnt/d || fail "children: umount alice"
 say "wanted-by $(systemctl show -p WantedBy --value mnt-b.mount)"
 cp "$seed/boot.sh" /opt/hs/
 cat > /etc/systemd/system/g64-boot.service <<UNIT
@@ -481,6 +501,18 @@ fn check(d: &Distro, images: &Path, seed: &Path, scratch: &Scratch) {
     has(&first, d.name, "HS fallocate punch ok");
     has(&first, d.name, "HS fallocate grow ok");
     has(&first, d.name, "HS fallocate collapse");
+    // D554: a filesystem's children mounted with it.
+    has(
+        &first,
+        d.name,
+        "HS children /mnt/c /mnt/c/alice /mnt/c/alice/x",
+    );
+    has(
+        &first,
+        d.name,
+        "HS children rename Invalid cross-device link",
+    );
+    has(&first, d.name, "HS children alone alice's x's");
     // A signal ends a waiter's wait: the kernel passes INTERRUPT on
     // (D498), unlike virtio-fs (D502). `timeout` signals it after 3 s.
     for w in ["interrupted", "killed"] {

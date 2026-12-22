@@ -1,4 +1,4 @@
-// The Pools page's dedup (D557): what a pool's state and savings read
+// The Pools page's dedup (D564): what a pool's state and savings read
 // as, what its settings dialog sends, and when an undo may start.
 import { describe, expect, test } from "bun:test";
 import { bytesText, dedupChange, dedupForm, dedupSettings, savedCell, undoBlocked, type DedupPool } from "../src/dedup";

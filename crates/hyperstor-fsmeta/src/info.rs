@@ -69,6 +69,25 @@ pub struct CloneOf {
     pub chain: Vec<(u32, u64)>,
 }
 
+/// `parent`'s children in `all`, every depth (D537): the filesystems of
+/// its tenant and project whose names are below its own, each with its
+/// name below it, parents first. None in project 0, whose filesystems
+/// have none (D553).
+pub fn children(parent: &FsInfo, all: &[FsInfo]) -> Vec<(u128, String)> {
+    if parent.project == 0 {
+        return Vec::new();
+    }
+    let prefix = format!("{}/", parent.name);
+    let mut out: Vec<(u128, String)> = all
+        .iter()
+        .filter(|i| i.tenant == parent.tenant && i.project == parent.project)
+        .filter_map(|i| Some((i.id, i.name.strip_prefix(&prefix)?.to_string())))
+        .filter(|(_, n)| !n.is_empty())
+        .collect();
+    out.sort_by(|a, b| (a.1.matches('/').count(), &a.1).cmp(&(b.1.matches('/').count(), &b.1)));
+    out
+}
+
 impl FsInfo {
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Enc::new();
@@ -148,6 +167,39 @@ impl FsInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn children_are_those_named_below_in_the_same_project() {
+        let fs = |id: u128, name: &str, tenant: u32, project: u32| FsInfo {
+            id,
+            name: name.into(),
+            tenant,
+            project,
+            lineage: id,
+            created_ms: 0,
+            layout: Layout {
+                pool: 1,
+                chunk: 4096,
+                stripe: 1,
+            },
+            clone: None,
+        };
+        let all = [
+            fs(1, "home", 1, 2),
+            fs(2, "home/b/x", 1, 2),
+            fs(3, "home/b", 1, 2),
+            fs(4, "home/a", 1, 2),
+            fs(5, "homework", 1, 2),
+            fs(6, "home/c", 1, 3),
+            fs(7, "home/d", 9, 2),
+        ];
+        assert_eq!(
+            children(&all[0], &all),
+            vec![(4, "a".into()), (3, "b".into()), (2, "b/x".into())]
+        );
+        assert_eq!(children(&all[2], &all), vec![(2, "x".into())]);
+        assert!(children(&fs(8, "home", 1, 0), &[fs(9, "home/a", 1, 0)]).is_empty());
+    }
 
     #[test]
     fn records_and_table_names_round_trip() {

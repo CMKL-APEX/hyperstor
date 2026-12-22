@@ -259,3 +259,126 @@ fn locks_hold_between_vms_and_across_a_restart() {
     drop((g1, g2));
     svc.stop();
 }
+
+/// The id `hsfs create` answers.
+fn made_id(out: &str) -> String {
+    out.split(|ch: char| !ch.is_ascii_hexdigit())
+        .find(|w| w.len() == 32)
+        .unwrap_or_else(|| panic!("{out}"))
+        .to_string()
+}
+
+/// A name's bytes as FUSE sends them.
+fn z(name: &str) -> Vec<u8> {
+    let mut v = name.as_bytes().to_vec();
+    v.push(0);
+    v
+}
+
+/// D551: a filesystem's children served on its device, each over its
+/// directory, made there if missing: a lookup of it answers the child's
+/// root, marked a submount, in a slot of its own (its node ids' top 16
+/// bits); a child's child likewise. What is written through a child is
+/// the child's own; renames across are refused (`EXDEV`), and the
+/// directory covered can't be removed or renamed (`EBUSY`). A restart
+/// serves the same children in the same slots, so the guest's node ids
+/// still name them. A read-only device serves them too.
+#[test]
+fn a_filesystems_children_are_submounts_of_its_device() {
+    const EXDEV: i32 = 18;
+    const EBUSY: i32 = 16;
+    let (c, _server, fs) = with_filesystem("virtiofs-children");
+    let alice = made_id(&c.hsfs(&["create", "acme/ml/home/alice"]).ok().out);
+    let x = made_id(&c.hsfs(&["create", "acme/ml/home/alice/x"]).ok().out);
+    let mut svc = Service::start(&c, "vfs-c", &[]);
+    let sock = socket(&fs_attach(&svc, &fs, "vm1", false));
+    let l = svc.ctl(json!({"id": 1, "op": "list"}));
+    assert_eq!(
+        l["ok"]["filesystems"][0]["children"],
+        json!([
+            {"filesystem": alice, "path": "alice", "served": true},
+            {"filesystem": x, "path": "alice/x", "served": true},
+        ]),
+        "{l}"
+    );
+    let mut g = FsGuest::connect(&sock);
+    g.init();
+    let (a, attr) = g.lookup(ROOT, "alice").unwrap();
+    assert_eq!(a, 1 << 48 | ROOT, "alice's root, slot 1");
+    assert_eq!(attr.flags & abi::ATTR_SUBMOUNT, abi::ATTR_SUBMOUNT);
+    assert_eq!((attr.ino, attr.mode & 0o170000), (ROOT, 0o040000));
+    let (ax, attr) = g.lookup(a, "x").unwrap();
+    assert_eq!(ax, 2 << 48 | ROOT, "x's root, slot 2");
+    assert_eq!(attr.flags & abi::ATTR_SUBMOUNT, abi::ATTR_SUBMOUNT);
+    // The parent's own: node ids as before, and no mark.
+    let (top_file, tfh) = g.create(ROOT, "top", O_RDWR).unwrap();
+    assert_eq!(top_file >> 48, 0);
+    g.on_handle(op::RELEASE, top_file, tfh).unwrap();
+    let d = g.mkdir(ROOT, "plain").unwrap();
+    assert_eq!(g.lookup(ROOT, "plain").unwrap().1.flags, 0);
+    assert_eq!(d >> 48, 0);
+    // Written through alice: alice's.
+    let (f, fh) = g.create(a, "notes", O_RDWR).unwrap();
+    assert_eq!(f >> 48, 1);
+    g.write(f, fh, 0, b"alice's\n").unwrap();
+    g.on_handle(op::FLUSH, f, fh).unwrap();
+    g.on_handle(op::RELEASE, f, fh).unwrap();
+    assert_eq!(g.getattr(f).unwrap().size, 8);
+    // Across a child: refused.
+    let mut w = abi::Writer::default();
+    abi::RenameIn {
+        newdir: a,
+        flags: 0,
+    }
+    .encode(op::RENAME, &mut w);
+    let to: Vec<u8> = [z("top"), z("moved")].concat();
+    assert_eq!(g.call(op::RENAME, ROOT, &w.0, &to, 0).0, EXDEV);
+    let link = f.to_ne_bytes();
+    let room = abi::EntryOut::SIZE as u32;
+    assert_eq!(g.call(op::LINK, ROOT, &link, &z("l"), room).0, EXDEV);
+    // The directory covered: as a mountpoint.
+    assert_eq!(g.call(op::RMDIR, ROOT, &[], &z("alice"), 0).0, EBUSY);
+    let mut w = abi::Writer::default();
+    abi::RenameIn {
+        newdir: ROOT,
+        flags: 0,
+    }
+    .encode(op::RENAME, &mut w);
+    let away: Vec<u8> = [z("alice"), z("bob")].concat();
+    assert_eq!(g.call(op::RENAME, ROOT, &w.0, &away, 0).0, EBUSY);
+    let over: Vec<u8> = [z("plain"), z("alice")].concat();
+    assert_eq!(g.call(op::RENAME, ROOT, &w.0, &over, 0).0, EBUSY);
+    // Alice's own mount has it at her root.
+    let own = socket(&fs_attach(&svc, &alice, "alice", true));
+    let mut ga = FsGuest::connect(&own);
+    ga.init();
+    let (n, attr) = ga.lookup(ROOT, "notes").unwrap();
+    assert_eq!((n, attr.size), (attr.ino, 8));
+    assert_eq!(
+        ga.lookup(ROOT, "x").unwrap().1.flags & abi::ATTR_SUBMOUNT,
+        abi::ATTR_SUBMOUNT
+    );
+    drop(ga);
+    // A restart: the same slots.
+    svc.restart();
+    let state = std::fs::read_to_string(svc.dir.join("state.json")).unwrap();
+    assert!(state.contains("\"path\":\"alice/x\""), "{state}");
+    wait_for("the mounts again", 30, || {
+        let l = svc.ctl(json!({"id": 1, "op": "list"}));
+        let fss = l["ok"]["filesystems"].as_array()?.clone();
+        fss.iter().all(|f| f["mounting"] == false).then_some(())
+    });
+    drop(g);
+    let mut g = FsGuest::connect(&sock);
+    assert_eq!(g.getattr(f).unwrap().size, 8);
+    assert_eq!(g.lookup(a, "x").unwrap().0, ax);
+    drop(g);
+    // Read only: the children too.
+    let ro = socket(&fs_attach(&svc, &fs, "vm1ro", true));
+    let mut g = FsGuest::connect(&ro);
+    g.init();
+    assert_eq!(g.lookup(ROOT, "alice").unwrap().0, a);
+    assert_eq!(g.lookup(a, "notes").unwrap().1.size, 8);
+    drop(g);
+    svc.stop();
+}

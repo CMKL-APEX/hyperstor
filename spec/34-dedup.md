@@ -419,7 +419,7 @@ own budget.
 
 Candidates cost about 1.2 GiB of table per TiB of unique cold data at
 64 KiB, on devices. Each pass refreshes its candidates; the sweep drops
-those not refreshed in two sweeps nor in two of the pool's rounds (D556),
+those not refreshed in two sweeps nor in two of the pool's rounds (D563),
 since a unit is looked up once a round.
 
 #### 37.10.4 Reads, writes and the engine's other paths
@@ -539,7 +539,7 @@ map service's leader, frees those nothing refers to.
 4. **Free:** content PGs delete content objects marked neither `s` nor
    `s − 1`: two sweeps must miss an object before it goes, against a
    bug in either (D504). Candidates not refreshed in two sweeps nor two
-   rounds go too (D556).
+   rounds go too (D563).
 
 - **Cost:** index reads only, about 16 million reference runs per TiB
   deduplicated, plus one small marking write per content object.
@@ -599,7 +599,7 @@ map service's leader, frees those nothing refers to.
 | DD0 | Reference runs in the index (format 7, built: I604, I605); read replies carrying references, the client library reading content objects and caching references, the primary's path for older clients; an op that converts a unit (test-only caller) | Engine crash test with reference runs; reads through references across PGs, from a new client and an old one; a leased volume's write drops its cached references |
 | DD1 | Content objects, `lookup`/`store`/`convert`, the pass with cold detection, behind a pool setting (built for volume chunks: I609) | Cluster test: two volumes' cold copies become one content object; a write in between aborts a conversion |
 | DD2 | The sweep, candidates' trim (built: I614) | Randomized test against a model: passes, writes, snapshots, deletes, splits, primary changes and sweeps; no reference ever dangles, unreferenced content goes within two sweeps |
-| DD3 | Accounting, `hsctl` and UI, metrics, docs, `undo` (built so far: the pool switch in `hsctl` and its docs, I615; passes paced by rounds and a rate, with `convert`, and their metrics, I621; savings per pool and `undo`, I625; stuck undos end and candidates live two rounds, I628; the web UI's dedup state, savings, settings and `undo`, D557, I629) | End-to-end test; a measurement on the pilot against §37.7 |
+| DD3 | Accounting, `hsctl` and UI, metrics, docs, `undo` (built so far: the pool switch in `hsctl` and its docs, I615; passes paced by rounds and a rate, with `convert`, and their metrics, I621; savings per pool and `undo`, I625; stuck undos end and candidates live two rounds, I628; the web UI's dedup state, savings, settings and `undo`, D564, I629) | End-to-end test; a measurement on the pilot against §37.7 |
 
 #### 37.10.10 Answered
 

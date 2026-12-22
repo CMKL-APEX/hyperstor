@@ -1,4 +1,4 @@
-// Dedup on the Pools page (D557, 34-dedup.md §37.10.5–§37.10.7): what a
+// Dedup on the Pools page (D564, 34-dedup.md §37.10.5–§37.10.7): what a
 // pool's state and savings read as, what its settings dialog sends, and
 // when an undo may start. Plain functions, as hsctl's, tested with
 // `bun test` (dedup.test.ts).

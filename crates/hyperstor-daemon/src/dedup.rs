@@ -852,7 +852,7 @@ impl ShardState {
             }
         }
         // Candidates no lookup refreshed in the last two sweeps, nor in
-        // two of the pool's rounds (§37.10.3, D556): a unit is looked up
+        // two of the pool's rounds (§37.10.3, D563): a unit is looked up
         // once a round, so a shorter life would drop a unique unit's
         // candidate before its next lookup refreshes it.
         let keep = self
@@ -1106,7 +1106,7 @@ fn round(d: DedupSettings) -> Duration {
         .unwrap_or(Duration::from_secs(u64::from(d.every_hours) * 3600))
 }
 
-/// How long a candidate lives without a refresh, sweeps aside (D556):
+/// How long a candidate lives without a refresh, sweeps aside (D563):
 /// two rounds, and two of the passes' waits (at most 10 s, a quarter of
 /// `cold-after`) for the pass that looks it up.
 fn candidate_life(d: DedupSettings) -> Duration {
@@ -1144,7 +1144,7 @@ mod tests {
         );
     }
 
-    /// D556: a candidate outlives two of its pool's rounds and two
+    /// D563: a candidate outlives two of its pool's rounds and two
     /// passes' waits, so a unique unit's next lookup (once a round)
     /// refreshes it before the sweep can drop it.
     #[test]

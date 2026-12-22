@@ -7,7 +7,7 @@
 // there, as health's links do. Each pool shows its dedup and what dedup
 // saved at its last sweep; storage administrators turn dedup on and off,
 // set its cold-after, round and rate, and undo it, typing the pool's
-// name (D557).
+// name (D564).
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { cluster } from "../api";

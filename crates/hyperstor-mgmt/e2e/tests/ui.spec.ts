@@ -1022,7 +1022,7 @@ test("dedup: a pool's state and savings, its settings, undo typed as an operatio
   await page.getByRole("link", { name: "Pools" }).click();
   const dialog = page.getByRole("dialog");
   const pool = page.getByTestId("pool-1");
-  // Off, never measured: no savings shown, not 0 (D557).
+  // Off, never measured: no savings shown, not 0 (D564).
   await expect(page.getByTestId("pool-1-dedup")).toHaveText("off");
   await expect(page.getByTestId("pool-1-saved")).toHaveCount(0);
   // Its settings: on with a round and a rate, as hsctl pool set; out of
