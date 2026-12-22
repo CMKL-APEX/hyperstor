@@ -2455,6 +2455,18 @@ with options before the design:
 | 483 | Show the commands to mount it, `hsfs mount` and fstab lines (recommended); or nothing | Show the commands | D549 |
 | 484 | Rollback (and destroying with children) confirmed by typing the name (recommended); or a plain confirm, as the Volumes page's | Typed name | D550 |
 
+## hsfs H3's follow-ups (#713) (2026-12-22)
+
+Four of #713's follow-ups needed the owner's choice first; each was asked
+with options and a recommendation:
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 485 | VMs see children as submounts of one virtio-fs device (recommended); or one device per child; or not for now | Submounts in one device | D551 |
+| 486 | Usage designed first, with quotas, as its own work (recommended); or summed on read now; or left with quotas | Design first | D552 |
+| 487 | Children refused below a filesystem in no project (recommended); or names claimed in project 0; or the gap documented | Refuse children there | D553 |
+| 488 | Mounting children tested in a VM (recommended); or on hs-dev with setup; or skipped | In a VM test | D554 |
+
 ## Dedup accounting and undo (DD3) (2026-12-22)
 
 DD3's accounting and `undo` were designed in §37.10.5 and §37.10.7; the
@@ -2466,3 +2478,4 @@ owner was asked what was left open before code.
 | 490 | Sweeps on a pool with dedup off: while it still holds content objects, so space comes back after an undo or as volumes go (recommended); only after an undo | While content remains | D555 |
 | 491 | What `undo` covers: a whole pool, refused while dedup is on (recommended); a pool or one volume | A whole pool | D555 |
 | 492 | When an undo fills the pool: stop at nearfull, say what is left, start again later (recommended); stop at backfillfull; pause and go on by itself | Stop at nearfull | D555 |
+

@@ -2028,7 +2028,7 @@ pub fn dataset_properties_text(r: &pb::GetDatasetPropertiesResponse) -> String {
 }
 
 /// `hsfs`'s usage line (29-hsfs.md §32.4, D361).
-pub const HSFS_USAGE: &str = "usage: hsfs [--api ADDR] [--tls DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] list [-r] [-t volume|filesystem|bucket] [TENANT[/PROJECT[/FILESYSTEM]]] | get all|PROPERTY[,PROPERTY...] DATASET | set PROPERTY=VALUE... DATASET | inherit PROPERTY... DATASET | create [-o pool=P] [-o chunk=B] [-o stripe=N] TENANT/PROJECT/NAME | destroy [-r] DATASET | snapshot [-r] FILESYSTEM@NAME | snapshots FILESYSTEM | snapshot-destroy FILESYSTEM@NAME | rollback FILESYSTEM@NAME | clone FILESYSTEM@NAME TENANT/PROJECT/NAME | flatten FILESYSTEM | mount [-o OPTION[,OPTION...]] FILESYSTEM MOUNTPOINT";
+pub const HSFS_USAGE: &str = "usage: hsfs [--api ADDR] [--tls DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] list [-r] [-t volume|filesystem|bucket] [TENANT[/PROJECT[/FILESYSTEM]]] | get [-r] all|PROPERTY[,PROPERTY...] DATASET | set PROPERTY=VALUE... DATASET | inherit PROPERTY... DATASET | create [-o pool=P] [-o chunk=B] [-o stripe=N] TENANT/PROJECT/NAME | destroy [-r] DATASET | snapshot [-r] FILESYSTEM@NAME | snapshots FILESYSTEM | snapshot-destroy [-r] FILESYSTEM@NAME | rollback FILESYSTEM@NAME | clone FILESYSTEM@NAME TENANT/PROJECT/NAME | flatten FILESYSTEM | mount [-o OPTION[,OPTION...]] FILESYSTEM MOUNTPOINT";
 
 /// Options of `hsfs` that take a value, passed to `hsctl` as they
 /// are.
@@ -2116,8 +2116,13 @@ pub fn hsfs_args(argv: &[String]) -> Result<Vec<String>, String> {
         return Err("-t is for list".into());
     }
     // A list of a filesystem has its children already.
-    if recursive && !matches!(verb, "snapshot" | "destroy" | "list") {
-        return Err("-r is for snapshot, destroy and list".into());
+    if recursive
+        && !matches!(
+            verb,
+            "snapshot" | "destroy" | "list" | "get" | "snapshot-destroy"
+        )
+    {
+        return Err("-r is for snapshot, snapshot-destroy, destroy, get and list".into());
     }
     if !made.is_empty() && verb != "create" {
         return Err("-o NAME=VALUE is for create".into());
@@ -3226,6 +3231,15 @@ mod tests {
         assert_eq!(
             ok("list -r acme/ml/home"),
             "dataset list --under acme/ml/home"
+        );
+        // And with them (#713): their properties, their snapshots deleted.
+        assert_eq!(
+            ok("get -r quota acme/ml/home"),
+            "dataset get --dataset acme/ml/home --property quota --recursive"
+        );
+        assert_eq!(
+            ok("snapshot-destroy -r acme/ml/home@monday"),
+            "dataset snapshot-destroy --dataset acme/ml/home --name monday --recursive"
         );
         assert_eq!(
             ok("flatten acme/dev/home-test"),

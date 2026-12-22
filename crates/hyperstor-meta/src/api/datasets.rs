@@ -337,6 +337,17 @@ impl Api {
                 // A child's parent is there already (D537).
                 let parent = match datasets::parent_name(name) {
                     None => None,
+                    // Only in a project (D553): one in none claims no
+                    // name, so no destroy's mark guards it (D540, I622).
+                    Some(_) if p == 0 => {
+                        return Err(with_reason(
+                            ConnectError::failed_precondition(format!(
+                                "{dataset}: child filesystems are made in a project; \
+                                 its tenant has no default project"
+                            )),
+                            "no_project",
+                        ));
+                    }
                     Some(pn) => {
                         let found = entries.iter().find(|e| {
                             e.id.kind() == Kind::Filesystem
