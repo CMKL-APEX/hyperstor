@@ -2479,3 +2479,13 @@ owner was asked what was left open before code.
 | 491 | What `undo` covers: a whole pool, refused while dedup is on (recommended); a pool or one volume | A whole pool | D555 |
 | 492 | When an undo fills the pool: stop at nearfull, say what is left, start again later (recommended); stop at backfillfull; pause and go on by itself | Stop at nearfull | D555 |
 
+## Dedup's follow-ups and the rest of DD3 (2026-12-22)
+
+Asked with options and a recommendation after #719:
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 493 | Candidates: kept two rounds of their pool plus a margin (recommended); refreshed without reads from a hash kept with the round; left as is | Two rounds | D556 |
+| 494 | The web UI: shows and manages dedup, with `undo` behind a typed name (recommended); shows only; none for now | Show and manage | D557 |
+| 495 | DD3's measurement: on a glidex-dev test cluster on `main` first, then apex decided apart (recommended); roll `main` to apex with dedup on one test pool; later | Test cluster first | Plan (no decision) |
+
