@@ -144,6 +144,20 @@ pub struct FsState {
     /// Its session at the metadata servers, which the next process
     /// resumes, its locks and opens kept (D499); 0 for none.
     pub session: u64,
+    /// The filesystem's children served with it on its device (D551), in
+    /// their slots' order: the next process serves the same, whatever
+    /// was made or destroyed since, as the guest holds their node ids.
+    pub children: Vec<FsChild>,
+}
+
+/// A child of a filesystem served on its device (D551).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FsChild {
+    pub filesystem: u128,
+    /// Its name below the filesystem: where it is mounted (`a`, `a/b`).
+    pub path: String,
+    /// Its session, as [`FsState::session`]; 0 while not mounted.
+    pub session: u64,
 }
 
 /// The epoch after `e`, never 0 (which names none, D488).
@@ -175,7 +189,7 @@ impl State {
             .filesystems
             .iter()
             .map(|f| {
-                serde_json::json!({
+                let mut j = serde_json::json!({
                     "name": f.name,
                     "filesystem": format!("{:032x}", f.filesystem),
                     "readonly": f.readonly,
@@ -183,7 +197,22 @@ impl State {
                     "gid": f.owner.gid,
                     "epoch": f.epoch,
                     "session": format!("{:016x}", f.session),
-                })
+                });
+                // Left out when none, as in a file from before D551.
+                if !f.children.is_empty() {
+                    j["children"] = f
+                        .children
+                        .iter()
+                        .map(|c| {
+                            serde_json::json!({
+                                "filesystem": format!("{:032x}", c.filesystem),
+                                "path": c.path,
+                                "session": format!("{:016x}", c.session),
+                            })
+                        })
+                        .collect();
+                }
+                j
             })
             .collect();
         serde_json::json!({
@@ -266,6 +295,17 @@ impl State {
                     .and_then(|v| u64::from_str_radix(v, 16).ok())
                     .ok_or_else(|| format!("filesystem mount {name}: session"))?,
             };
+            let mut children = Vec::new();
+            for c in f["children"].as_array().into_iter().flatten() {
+                let bad = || format!("filesystem mount {name}: a child");
+                let id = |v: &serde_json::Value| v.as_str().map(str::to_string).ok_or_else(bad);
+                children.push(FsChild {
+                    filesystem: u128::from_str_radix(&id(&c["filesystem"])?, 16)
+                        .map_err(|_| bad())?,
+                    path: id(&c["path"])?,
+                    session: u64::from_str_radix(&id(&c["session"])?, 16).map_err(|_| bad())?,
+                });
+            }
             filesystems.push(FsState {
                 name,
                 filesystem,
@@ -273,6 +313,7 @@ impl State {
                 owner: Owner { uid, gid },
                 epoch,
                 session,
+                children,
             });
         }
         Ok(State {
@@ -302,6 +343,8 @@ struct ServedFs {
     epoch: u16,
     /// Its session (D499), once mounted.
     session: Rc<Cell<u64>>,
+    /// Its children served with it (D551), once mounted.
+    children: Rc<RefCell<Vec<FsChild>>>,
     /// The reactor its mount is on; it stays there.
     home: usize,
     /// Mounted: false while a restart is still mounting it again, its
@@ -1158,6 +1201,7 @@ impl Service {
                     owner: f.owner,
                     epoch: f.epoch,
                     session: f.session.get(),
+                    children: f.children.borrow().clone(),
                 })
                 .collect(),
         };
@@ -1644,6 +1688,52 @@ impl Service {
 /// cluster can't serve it yet (D488, D486).
 const REMOUNT_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Mounts `filesystem` for mount `name` as slot `slot` of its device
+/// (D551), resuming session `resume` if not 0 (D499) or, once it ended,
+/// with a new one: served, its session kept alive. Its server and its
+/// session.
+async fn mount_one(
+    client: &Rc<Client>,
+    name: &str,
+    filesystem: u128,
+    readonly: bool,
+    epoch: u16,
+    resume: u64,
+    slot: u16,
+) -> Result<(Rc<hyperstor_fuse::FuseFs>, u64), hyperstor_fsmeta::client::MountError> {
+    use hyperstor_fsmeta::client::{Mount, MountError};
+    let m = match Mount::mount_with(client.clone(), filesystem, readonly, true, resume).await {
+        Err(MountError::Refused(hyperstor_fsmeta::Errno::Stale)) if resume != 0 => {
+            eprintln!(
+                "hyperstor-vhost: filesystem mount {name}: session {resume:x} of {filesystem:032x} ended; mounted with a new one, without the guest's locks"
+            );
+            Mount::mount_with(client.clone(), filesystem, readonly, true, 0).await
+        }
+        m => m,
+    }?;
+    let session = m.session();
+    let m = Rc::new(m);
+    hyperstor_reactor::spawn(m.clone().keep_alive());
+    let opts = hyperstor_fuse::Options {
+        max_write: hyperstor_fuse::virtio::MAX_WRITE,
+        // The guest's processes aren't this host's.
+        proc_groups: false,
+        notify: false,
+        fh_epoch: epoch,
+        slot: Some(slot),
+        ..Default::default()
+    };
+    let ffs = Rc::new(hyperstor_fuse::FuseFs::new(m, opts));
+    if session == resume
+        && let Err(e) = ffs.load_held().await
+    {
+        // Its closes then don't let go of the locks it had; its
+        // session's end does.
+        eprintln!("hyperstor-vhost: filesystem mount {name}: its locks: {e:?}");
+    }
+    Ok((ffs, session))
+}
+
 impl Service {
     /// Mounts `filesystem` for a VM as `name` and opens its socket (D487);
     /// for a name attached here already to the same filesystem, mode and
@@ -1686,8 +1776,8 @@ impl Service {
         }
         let home = self.least_loaded();
         let epoch = 1;
-        let session = self
-            .mount_fs(home, &name, filesystem, readonly, epoch, 0)
+        let (session, children) = self
+            .mount_fs(home, &name, filesystem, readonly, epoch, 0, None)
             .await?;
         let listener = match bind_shared(&socket, 0o660, owner.gid) {
             Ok(l) => l,
@@ -1703,6 +1793,7 @@ impl Service {
             owner,
             epoch,
             session,
+            children,
         };
         if let Err(e) = self.serve_fs(f, home, listener, true) {
             self.unmount_fs(home, &name).await;
@@ -1723,7 +1814,10 @@ impl Service {
     /// reactor's client, its file handles numbered `epoch` (D488).
     /// With `resume`, the session an earlier process had: resumed, with
     /// the guest's locks and opens (D499), or, once it ended, a new one.
-    /// The session it mounted with.
+    /// With it its children (D551): `known`, as an earlier process served
+    /// them, else those it has now. The session it mounted with, and its
+    /// children's.
+    #[allow(clippy::too_many_arguments)]
     async fn mount_fs(
         &self,
         home: usize,
@@ -1732,7 +1826,8 @@ impl Service {
         readonly: bool,
         epoch: u16,
         resume: u64,
-    ) -> Result<u64, (&'static str, String)> {
+        known: Option<Vec<FsChild>>,
+    ) -> Result<(u64, Vec<FsChild>), (&'static str, String)> {
         let spec = self.reactors.spec();
         let name = name.to_string();
         self.reactors
@@ -1740,55 +1835,90 @@ impl Service {
                 let client = reactors::client(&spec)
                     .await
                     .map_err(|e| ("unavailable", e))?;
-                use hyperstor_fsmeta::client::{Mount, MountError};
-                let m = match Mount::mount_with(client.clone(), filesystem, readonly, true, resume)
-                    .await
-                {
-                    Err(MountError::Refused(hyperstor_fsmeta::Errno::Stale)) if resume != 0 => {
-                        eprintln!(
-                            "hyperstor-vhost: filesystem mount {name}: session {resume:x} ended; mounted with a new one, without the guest's locks"
-                        );
-                        Mount::mount_with(client, filesystem, readonly, true, 0).await
-                    }
-                    m => m,
-                }
-                .map_err(|e| mount_refused(filesystem, &e))?;
-                let session = m.session();
-                let m = Rc::new(m);
-                hyperstor_reactor::spawn(m.clone().keep_alive());
-                let opts = hyperstor_fuse::Options {
-                    max_write: hyperstor_fuse::virtio::MAX_WRITE,
-                    // The guest's processes aren't this host's.
-                    proc_groups: false,
-                    notify: false,
-                    fh_epoch: epoch,
-                    ..Default::default()
+                let (ffs, top_session) =
+                    mount_one(&client, &name, filesystem, readonly, epoch, resume, 0)
+                        .await
+                        .map_err(|e| mount_refused(filesystem, &e))?;
+                let kids = match known {
+                    Some(k) => k,
+                    None => match ffs.mount().children().await {
+                        Ok(c) => c
+                            .into_iter()
+                            .map(|(filesystem, path)| FsChild {
+                                filesystem,
+                                path,
+                                session: 0,
+                            })
+                            .collect(),
+                        Err(e) => {
+                            eprintln!(
+                                "hyperstor-vhost: filesystem mount {name}: its children: {e:?}; served without them"
+                            );
+                            Vec::new()
+                        }
+                    },
                 };
-                let ffs = Rc::new(hyperstor_fuse::FuseFs::new(m, opts));
-                if session == resume
-                    && let Err(e) = ffs.load_held().await
-                {
-                    // Its closes then don't let go of the locks it had;
-                    // its session's end does.
-                    eprintln!("hyperstor-vhost: filesystem mount {name}: its locks: {e:?}");
+                let mut tree = hyperstor_fuse::Tree::new(ffs);
+                let mut children = Vec::new();
+                for k in kids {
+                    let slot = tree.next_slot();
+                    let m = mount_one(
+                        &client,
+                        &name,
+                        k.filesystem,
+                        readonly,
+                        epoch,
+                        k.session,
+                        slot,
+                    )
+                    .await;
+                    let (fs, session) = match m {
+                        Ok((f, s)) => (Some(f), s),
+                        Err(e) => {
+                            eprintln!(
+                                "hyperstor-vhost: filesystem mount {name}: child {}: {e}",
+                                k.path
+                            );
+                            (None, 0)
+                        }
+                    };
+                    let session = match tree.add(&k.path, fs.clone(), !readonly).await {
+                        Ok(()) => session,
+                        Err(e) => {
+                            eprintln!("hyperstor-vhost: filesystem mount {name}: child {e}");
+                            if let Some(f) = fs {
+                                let _ = f.mount().unmount().await;
+                            }
+                            0
+                        }
+                    };
+                    children.push(FsChild { session, ..k });
                 }
-                vfs::hold_fs(&name, Rc::new(vfs::FsDev { ffs, filesystem }));
-                Ok(session)
+                vfs::hold_fs(
+                    &name,
+                    Rc::new(vfs::FsDev {
+                        tree,
+                        filesystem,
+                    }),
+                );
+                Ok((top_session, children))
             })
             .await
             .unwrap_or_else(|| Err(("internal", "its reactor stopped".into())))
     }
 
     /// Lets go of mount `name` on reactor `home`: its opens' writes
-    /// committed, its session ended.
+    /// committed, its sessions ended, its children's too.
     async fn unmount_fs(&self, home: usize, name: &str) {
         let name = name.to_string();
         self.reactors
             .run_on(home, move || async move {
                 if let Some(f) = vfs::drop_fs(&name) {
-                    let _ = f.ffs.commit_all().await;
-                    if let Err(e) = f.ffs.mount().unmount().await {
-                        eprintln!("hyperstor-vhost: filesystem mount {name}: unmount: {e:?}");
+                    for ffs in f.tree.mounts() {
+                        let _ = ffs.commit_all().await;
+                        if let Err(e) = ffs.mount().unmount().await {
+                            eprintln!("hyperstor-vhost: filesystem mount {name}: unmount: {e:?}");
+                        }
                     }
                 }
             })
@@ -1832,6 +1962,7 @@ impl Service {
                 // The last process's until this one's mount says (D499),
                 // so a restart meanwhile still resumes it.
                 session: Rc::new(Cell::new(f.session)),
+                children: Rc::new(RefCell::new(f.children)),
                 home,
                 mounted,
                 socket,
@@ -1861,6 +1992,9 @@ impl Service {
         let home = self.least_loaded();
         let (name, filesystem, readonly, epoch, resume) =
             (f.name.clone(), f.filesystem, f.readonly, f.epoch, f.session);
+        // The same children in the same slots (D551), whatever was made
+        // since: the guest holds their node ids.
+        let known = f.children.clone();
         if let Err(e) = self.serve_fs(f, home, listener, false) {
             eprintln!("hyperstor-vhost: filesystem mount {name}: dropped: {e}");
             return;
@@ -1871,10 +2005,18 @@ impl Service {
             let mut tries = 0u32;
             let r = loop {
                 match svc
-                    .mount_fs(home, &name, filesystem, readonly, epoch, resume)
+                    .mount_fs(
+                        home,
+                        &name,
+                        filesystem,
+                        readonly,
+                        epoch,
+                        resume,
+                        Some(known.clone()),
+                    )
                     .await
                 {
-                    Ok(session) => break Ok(session),
+                    Ok(mounted) => break Ok(mounted),
                     Err(("unavailable", e)) if std::time::Instant::now() < until => {
                         tries += 1;
                         if tries == 1 || tries.is_multiple_of(60) {
@@ -1895,10 +2037,11 @@ impl Service {
                 .filesystems
                 .borrow()
                 .get(&name)
-                .map(|f| (f.mounted.clone(), f.session.clone()));
+                .map(|f| (f.mounted.clone(), f.session.clone(), f.children.clone()));
             match (r, served) {
-                (Ok(session), Some((m, s))) => {
+                (Ok((session, children)), Some((m, s, c))) => {
                     s.set(session);
+                    *c.borrow_mut() = children;
                     m.set(true);
                     eprintln!("hyperstor-vhost: filesystem mount {name}: mounted again");
                 }
@@ -1963,7 +2106,8 @@ impl Service {
     }
 
     async fn list_filesystems(&self) -> Vec<control::ListedFs> {
-        let served: Vec<(String, u128, PathBuf, bool, bool, usize, bool)> = self
+        #[allow(clippy::type_complexity)]
+        let served: Vec<(String, u128, PathBuf, bool, bool, usize, bool, Vec<FsChild>)> = self
             .filesystems
             .borrow()
             .iter()
@@ -1976,15 +2120,16 @@ impl Service {
                     f.conn.borrow().is_some(),
                     f.home,
                     f.mounted.get(),
+                    f.children.borrow().clone(),
                 )
             })
             .collect();
         let mut out = Vec::new();
-        for (name, filesystem, socket, readonly, connected, home, mounted) in served {
+        for (name, filesystem, socket, readonly, connected, home, mounted, children) in served {
             let opens = if mounted {
                 let n = name.clone();
                 let ask = self.reactors.run_on(home, move || async move {
-                    vfs::local_fs(&n).map(|f| f.ffs.handles())
+                    vfs::local_fs(&n).map(|f| f.tree.mounts().map(|m| m.handles()).sum())
                 });
                 hyperstor_reactor::time::timeout(LIST_WAIT, ask)
                     .await
@@ -2003,6 +2148,10 @@ impl Service {
                 connected,
                 reactor: home,
                 opens,
+                children: children
+                    .into_iter()
+                    .map(|c| (c.filesystem, c.path, mounted && c.session != 0))
+                    .collect(),
             });
         }
         out
@@ -2025,10 +2174,14 @@ impl Service {
             let done = self
                 .reactors
                 .run_on(home, move || async move {
-                    match vfs::local_fs(&n) {
-                        Some(f) => f.ffs.commit_all().await.is_ok(),
-                        None => true,
+                    let Some(f) = vfs::local_fs(&n) else {
+                        return true;
+                    };
+                    let mut ok = true;
+                    for m in f.tree.mounts() {
+                        ok &= m.commit_all().await.is_ok();
                     }
+                    ok
                 })
                 .await;
             if done != Some(true) {
@@ -2146,6 +2299,18 @@ mod tests {
                     },
                     epoch: 7,
                     session: u64::MAX,
+                    children: vec![
+                        FsChild {
+                            filesystem: 5,
+                            path: "a".into(),
+                            session: 9,
+                        },
+                        FsChild {
+                            filesystem: u128::MAX - 2,
+                            path: "a/b c".into(),
+                            session: 0,
+                        },
+                    ],
                 },
                 FsState {
                     name: "vm2.ro".into(),
@@ -2154,6 +2319,7 @@ mod tests {
                     owner: Owner { uid: 0, gid: None },
                     epoch: u16::MAX,
                     session: 0,
+                    children: Vec::new(),
                 },
             ],
         };
