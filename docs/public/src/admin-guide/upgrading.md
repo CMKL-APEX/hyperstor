@@ -143,8 +143,10 @@ leader last. What changed since rc2:
 - **Going back:** rc2 reads what rc3 adds to a device's superblock and
   format marker, so a node can return to rc2 ([Going
   back](#going-back)) unless deduplication, clones or flatten was used.
-- New features that wait for every host (above): deduplication, and
-  filesystem clones and flatten. hsfs also gains child filesystems
+- New features that wait for every host (above): deduplication (with
+  its savings per pool in `hsctl status` and `pools`, counted once every
+  storage node runs rc3, and `hsctl pool dedup undo`), and filesystem
+  clones and flatten. hsfs also gains child filesystems
   (with `snapshot -r`, `destroy -r` and `get -r`), and the web UI a
   Filesystems page.
 
