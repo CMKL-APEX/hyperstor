@@ -8,8 +8,13 @@
 //! maker stopped in between, or a build from before the index deleted
 //! it) is replaced by the next claim of the name, once [`GRACE`] has
 //! passed since it was made.
+//!
+//! A filesystem being destroyed holds one more row, its name and a `/`
+//! ([`mark`]), which no dataset's name ends with: a child claimed below
+//! it and this mark are each written before the other is read, so of a
+//! destroy and a child's making that overlap, one sees the other (D540).
 
-use hyperstor_kv::{Batch, DATASETS_STORE, KvError, Store, Table};
+use hyperstor_kv::{Batch, DATASETS_STORE, KvError, Scan, Store, Table};
 use hyperstor_map::META_POOL;
 use std::rc::Rc;
 
@@ -98,6 +103,11 @@ pub fn row(project: u32, name: &str) -> Vec<u8> {
     let mut r = project.to_be_bytes().to_vec();
     r.extend_from_slice(name.as_bytes());
     r
+}
+
+/// The row that marks filesystem `name` being destroyed (D540).
+pub fn mark(name: &str) -> String {
+    format!("{name}/")
 }
 
 /// What a claim found.
@@ -204,6 +214,93 @@ impl Names {
         let mut b = Batch::new();
         b.put(DONE, &[1]);
         self.kv.apply(&t, COMPLETE, &b).await
+    }
+    /// Marks filesystem `id`, named `name` in `project`, being destroyed
+    /// (D540), before its children are looked for. False if someone
+    /// marked it within [`GRACE`]: being destroyed already.
+    pub async fn mark_destroying(
+        &self,
+        project: u32,
+        name: &str,
+        id: u128,
+        now_ms: u64,
+    ) -> Result<bool, KvError> {
+        let new = Holder {
+            owner: Owner::Filesystem(id),
+            claimed_ms: now_ms.max(1),
+        };
+        let mut replace = None;
+        for _ in 0..8 {
+            match self.claim(project, &mark(name), new, replace).await {
+                Ok(Claim::Claimed) => return Ok(true),
+                // Left by a destroy that stopped: taken over.
+                Ok(Claim::Held(h)) if !h.fresh(now_ms) => replace = Some(h),
+                Ok(Claim::Held(_)) => return Ok(false),
+                Err(KvError::Conflict) => replace = None,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(KvError::Exhausted(
+            8,
+            format!("the mark of {name:?} kept changing"),
+        ))
+    }
+
+    /// Frees [`Names::mark_destroying`]'s mark, once destroyed or refused.
+    pub async fn unmark(&self, project: u32, name: &str, id: u128) -> Result<bool, KvError> {
+        self.release(project, &mark(name), Owner::Filesystem(id))
+            .await
+    }
+
+    /// Whether filesystem `id`, named `name`, is being destroyed: read by
+    /// a child's maker after its own name is claimed (D540).
+    pub async fn destroying(
+        &self,
+        project: u32,
+        name: &str,
+        id: u128,
+        now_ms: u64,
+    ) -> Result<bool, KvError> {
+        Ok(self
+            .holder(project, &mark(name))
+            .await?
+            .is_some_and(|h| h.owner == Owner::Filesystem(id) && h.fresh(now_ms)))
+    }
+
+    /// The names below `name/` in `project` claimed within [`GRACE`],
+    /// marks left out: children that may be being made (D540).
+    pub async fn claimed_below(
+        &self,
+        project: u32,
+        name: &str,
+        now_ms: u64,
+    ) -> Result<Vec<String>, KvError> {
+        let t = self.table().await?;
+        let prefix = row(project, &mark(name));
+        let mut from = prefix.clone();
+        let mut out = Vec::new();
+        loop {
+            let scan = Scan {
+                from: &from,
+                to: None,
+                prefix: &prefix,
+                limit: 100,
+            };
+            let page = self.kv.scan(&t, &scan).await?;
+            for r in &page.rows {
+                let Some((_, v)) = r.columns.iter().find(|(c, _)| c == HELD) else {
+                    continue;
+                };
+                let n = String::from_utf8_lossy(&r.row[4..]).into_owned();
+                if !n.ends_with('/') && Holder::decode(v)?.fresh(now_ms) {
+                    out.push(n);
+                }
+            }
+            match page.more {
+                Some(m) => from = m,
+                None => return Ok(out),
+            }
+        }
     }
 }
 

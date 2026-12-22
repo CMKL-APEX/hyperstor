@@ -1024,6 +1024,28 @@ pub enum NameOp {
     /// Whether every dataset made before the index has its row.
     Complete,
     MarkComplete,
+    /// Filesystem `id`, named `name`, being destroyed (D540): marked,
+    /// unmarked, or asked.
+    MarkDestroying {
+        project: u32,
+        name: String,
+        id: u128,
+    },
+    Unmark {
+        project: u32,
+        name: String,
+        id: u128,
+    },
+    Destroying {
+        project: u32,
+        name: String,
+        id: u128,
+    },
+    /// Names claimed below `name/` lately: children that may be being made.
+    ClaimedBelow {
+        project: u32,
+        name: String,
+    },
 }
 
 #[derive(Debug)]
@@ -1034,6 +1056,8 @@ pub enum NameDone {
     Raced,
     Released(bool),
     Complete(bool),
+    Marked(bool),
+    Below(Vec<String>),
 }
 
 /// Runs a name operation as a client of the cluster (D424).
@@ -1068,6 +1092,27 @@ async fn run_name_op(
             names.mark_complete().await.map_err(fault)?;
             NameDone::Complete(true)
         }
+        NameOp::MarkDestroying { project, name, id } => NameDone::Marked(
+            names
+                .mark_destroying(project, &name, id, hyperstor_s3::now_ms())
+                .await
+                .map_err(fault)?,
+        ),
+        NameOp::Unmark { project, name, id } => {
+            NameDone::Released(names.unmark(project, &name, id).await.map_err(fault)?)
+        }
+        NameOp::Destroying { project, name, id } => NameDone::Marked(
+            names
+                .destroying(project, &name, id, hyperstor_s3::now_ms())
+                .await
+                .map_err(fault)?,
+        ),
+        NameOp::ClaimedBelow { project, name } => NameDone::Below(
+            names
+                .claimed_below(project, &name, hyperstor_s3::now_ms())
+                .await
+                .map_err(fault)?,
+        ),
     })
 }
 
