@@ -101,10 +101,52 @@ can't read. **Turn none of these on until every host runs v0.0.9:**
 - hsfs metadata servers (`hyperstor-install --fsmeta`) and filesystems.
 - Converting devices to the on-device index
   ([below](#converting-devices-to-the-on-device-index)).
+- Deduplication on a pool (`hsctl pool set --dedup on`). **The map
+  service doesn't check this one:** confirm every storage node and
+  client runs v0.0.9 first. The map then carries the pool's setting in a
+  format earlier builds can't read, and devices move to format 7 as they
+  are deduplicated, which no earlier build opens. That is one-way; `hsctl
+  pool dedup undo` gives the blocks back but leaves the format.
+- Filesystem snapshots' rollback and clones (`hsfs rollback`, `hsfs
+  clone`). The map service refuses them, naming the node, while a
+  storage node that is up speaks too old a protocol.
 
 An upgraded cluster keeps the data path's TLS mode `off` and its
 sessions unencrypted; only a new all-in-one cluster starts with them on
 (see [Managing](managing.md)).
+
+### From a release candidate of v0.0.9
+
+Clusters on v0.0.9-rc1 or rc2 upgrade the same way: [the order of
+hosts](#the-order-of-hosts), then [On each host](#on-each-host), the
+leader last. What changed since rc2:
+
+- **The map service's Raft library is openraft 0.10.** Its messages on
+  the wire and its log on disk are as before, so members of both builds
+  form one group. Upgrade one member at a time and wait until `hsctl
+  member list` on the leader shows it `in step` before the next. An
+  election that elects no one now waits twice as long before the next,
+  up to 10 s, rather than calling one every second.
+- **A slowdown of the storage underneath no longer fails devices en
+  masse.** The leader decides which devices are slow, and fails none for
+  slowness while most of them are slow at once (#701).
+- **`hyperstor-ublk` holds requests through outages** for up to 300 s by
+  default (`--hold-outage`), as `hyperstor-vhost` does, rather than
+  answering EIO after about 25 s.
+- **A storage node no longer discards each device's whole free space
+  at every start**, only what its log freed since the last clean stop
+  (#709). The first start of v0.0.9-rc3 on a device still discards it
+  all once.
+- **A node killed during its device's first format starts again**
+  (#700), and the installer no longer restarts a unit it has just
+  started.
+- **Going back:** rc2 reads what rc3 adds to a device's superblock and
+  format marker, so a node can return to rc2 ([Going
+  back](#going-back)) unless deduplication, clones or flatten was used.
+- New features that wait for every host (above): deduplication, and
+  filesystem clones and flatten. hsfs also gains child filesystems
+  (with `snapshot -r`, `destroy -r` and `get -r`), and the web UI a
+  Filesystems page.
 
 ### While members are still on v0.0.8
 
