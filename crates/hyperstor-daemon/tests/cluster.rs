@@ -20021,9 +20021,11 @@ fn hsfs_children_are_snapshotted_together() {
 /// capabilities serves it its tables (D479) without a restart.
 #[test]
 fn connections_kept_from_off_authenticate_under_allow() {
+    use hyperstor_kv::{Batch, Store};
     use hyperstor_pki::Role;
     use hyperstor_reactor::time::sleep;
     use std::time::{Duration, Instant};
+    const STORE: u64 = 31;
     let c = Cluster::start(3, 1);
     let meta = c.meta_addr;
     let member = c.pki.identity(Role::Meta, "1");
@@ -20037,7 +20039,11 @@ fn connections_kept_from_off_authenticate_under_allow() {
             // connection it keeps is bare.
             let cl = Client::connect(meta, 5).await.unwrap();
             cl.set_identity(member);
-            cl.write(POOL, 77, 0, data.clone()).await.unwrap();
+            // A table: no dataset's chunk, served to the cluster's
+            // services by their certificate's role (D479).
+            let s = Store::open(cl.clone(), STORE);
+            let t = s.create_table(b"t", POOL, POOL).await.unwrap();
+            s.apply(&t, b"r", Batch::new().put(b"c", b"1")).await.unwrap();
             let map = cl.map();
             for d in map.devices.keys() {
                 let conn = cl.conn(map.device_addr(*d).unwrap()).await.unwrap();
@@ -20089,8 +20095,8 @@ fn connections_kept_from_off_authenticate_under_allow() {
             }
             // The same client, on the connections it kept: served, by its
             // certificate.
-            cl.write(POOL, 77, 0, pattern(4, 4096)).await.unwrap();
-            assert!(cl.read(POOL, 77, 0, 4096).await.unwrap() == pattern(4, 4096));
+            s.apply(&t, b"r", Batch::new().put(b"c", b"2")).await.unwrap();
+            assert_eq!(s.get(&t, b"r", b"c").await.unwrap(), Some(b"2".to_vec()));
             step_tx.send("done").unwrap();
         })
     });
