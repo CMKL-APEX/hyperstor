@@ -342,7 +342,7 @@ device is formatted with the cluster's id; a superblock without one
   recovery drops only commits never acknowledged, so a freed block is
   never needed again; reused ones are skipped. Right after a start, the
   whole free space is queued once, unless the superblock says it was
-  discarded (D545, I622): once nothing freed before the last checkpoint
+  discarded (D545, I623): once nothing freed before the last checkpoint
   waits, the device writes its superblock again naming that checkpoint,
   then once more marked clean, and a start that finds it clean queues
   only what replaying the log frees. On by default; `hyperstord
