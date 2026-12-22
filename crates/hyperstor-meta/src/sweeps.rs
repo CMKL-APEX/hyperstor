@@ -1,5 +1,6 @@
 //! Dedup's sweeps (34-dedup.md §37.10.6; D494, D504): one per pool with
-//! dedup on, for every domain whose content objects it holds. The leader
+//! dedup on, or with dedup off while it still holds content objects
+//! (D555), for every domain whose content objects it holds. The leader
 //! numbers them; each PG's primary scans its PG's reference runs and marks
 //! the content objects they name with the running sweep, then reports the
 //! PG. A sweep is complete when every PG of the pool has reported it under
@@ -12,6 +13,12 @@
 //! report again. Numbers that go back (a leader that read an older copy)
 //! free less, never more: a content object's mark is only raised, and
 //! freeing asks for one at most two below the last sweep complete.
+//!
+//! Each PG's report also counts its bytes (D555, §37.10.5): those its
+//! reference runs name and those of its own content objects. When every
+//! PG of a sweep counted, their sums are the pool's, kept with its
+//! numbers until the next sweep measures again: `saved by dedup` is the
+//! first less the second.
 
 use crate::ClusterMap;
 use crate::store::{self, Db, Origin, Table};
@@ -26,10 +33,13 @@ pub const EVERY: Duration = Duration::from_secs(24 * 3600);
 
 /// A pool's sweeps: the one running and the last complete; `running` is
 /// `complete` while none runs. Both start at 0, which no sweep is.
+/// `measured`: bytes referenced and bytes in content objects, as the last
+/// complete sweep that every PG counted for found them (D555).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Sweep {
     pub running: u64,
     pub complete: u64,
+    pub measured: Option<(u64, u64)>,
 }
 
 impl Sweep {
@@ -37,6 +47,46 @@ impl Sweep {
     pub fn runs(&self) -> bool {
         self.running > self.complete
     }
+
+    /// Whether the pool is swept with dedup off (D555): it was swept
+    /// before, and its content objects weren't all gone when last
+    /// measured (or it hasn't been measured), or a sweep is running.
+    pub fn swept_off(&self) -> bool {
+        self.runs() || (self.complete > 0 && self.measured.is_none_or(|(_, c)| c > 0))
+    }
+
+    /// Bytes saved by dedup at the last measure: referenced less held in
+    /// content objects (§37.10.5); none if more is held than referenced.
+    pub fn saved(&self) -> Option<u64> {
+        self.measured.map(|(r, c)| r.saturating_sub(c))
+    }
+}
+
+/// PGs' byte counts for a sweep: (pool, PG) → (sweep, bytes referenced,
+/// bytes in content objects), as each PG's report gave them (D555).
+pub type Counts = HashMap<(u32, u32), (u64, u64, u64)>;
+
+/// Notes the counts of `pool`'s PGs `pgs`, in the order of `bytes`.
+pub fn count(counts: &mut Counts, pool: u32, pgs: &[(u32, u64, u32, u64)], bytes: &[(u64, u64)]) {
+    for (&(pg, _, _, sweep), &(r, c)) in pgs.iter().zip(bytes) {
+        counts.insert((pool, pg), (sweep, r, c));
+    }
+}
+
+/// The pool's bytes for `sweep`, summed over its PGs, if every PG of
+/// `pool` in `map` counted for it (a PG reported by a node from before
+/// D555 counted nothing).
+pub fn measured(counts: &Counts, map: &ClusterMap, pool: u32, sweep: u64) -> Option<(u64, u64)> {
+    let p = map.pools.get(&pool)?;
+    let mut sum = (0u64, 0u64);
+    for pg in 0..p.pg_count {
+        let &(s, r, c) = counts.get(&(pool, pg))?;
+        if s != sweep {
+            return None;
+        }
+        sum = (sum.0.saturating_add(r), sum.1.saturating_add(c));
+    }
+    Some(sum)
 }
 
 /// PGs' reports for the running sweep: (pool, PG) → (PG epoch, the pool's
@@ -77,11 +127,13 @@ pub fn step(s: Sweep, all_in: bool, since: Duration, every: Duration) -> Option<
         return all_in.then_some(Sweep {
             running: s.running,
             complete: s.running,
+            measured: s.measured,
         });
     }
     (since >= every).then_some(Sweep {
         running: s.running + 1,
         complete: s.complete,
+        measured: s.measured,
     })
 }
 
@@ -106,24 +158,38 @@ fn parse_key(k: &str) -> Option<u32> {
     u32::from_str_radix(rest, 16).ok()
 }
 
+/// Format 1 until a sweep has been measured, which format 2 adds: a
+/// member from before reads format 1 only, and skips a row of format 2
+/// (it then numbers the pool's sweeps from 0, which frees less, never
+/// more).
 pub fn encode(s: &Sweep) -> Vec<u8> {
     let mut e = Enc::new();
-    e.u8(1).u64(s.running).u64(s.complete);
+    match s.measured {
+        None => e.u8(1).u64(s.running).u64(s.complete),
+        Some((r, c)) => e.u8(2).u64(s.running).u64(s.complete).u64(r).u64(c),
+    };
     e.into_vec()
 }
 
 pub fn decode(b: &[u8]) -> Result<Sweep, DecodeError> {
     let mut d = Dec::new(b);
     let format = d.u8()?;
-    if format != 1 {
+    if format != 1 && format != 2 {
         return Err(DecodeError::Invalid {
             field: "dedup sweep record format",
             value: format as u64,
         });
     }
+    let (running, complete) = (d.u64()?, d.u64()?);
+    let measured = if format == 2 {
+        Some((d.u64()?, d.u64()?))
+    } else {
+        None
+    };
     Ok(Sweep {
-        running: d.u64()?,
-        complete: d.u64()?,
+        running,
+        complete,
+        measured,
     })
 }
 
@@ -172,7 +238,8 @@ mod tests {
             s1,
             Sweep {
                 running: 1,
-                complete: 0
+                complete: 0,
+                measured: None,
             }
         );
         assert!(s1.runs());
@@ -182,7 +249,8 @@ mod tests {
             done,
             Sweep {
                 running: 1,
-                complete: 1
+                complete: 1,
+                measured: None,
             }
         );
         assert!(!done.runs());
@@ -222,5 +290,70 @@ mod tests {
         note(&mut r, 1, &[(3, at(3), 4, 2)]);
         assert!(all_reported(&r, &m, 1, 2));
         assert!(!all_reported(&r, &m, 2, 2), "no such pool");
+    }
+
+    /// A pool's bytes are measured once every PG counted for the sweep;
+    /// the record keeps them in format 2 (format 1 still read); a pool
+    /// with dedup off is swept while content was left or unmeasured.
+    #[test]
+    fn a_sweep_is_measured_when_every_pg_counted_and_swept_off_while_content_is_left() {
+        let mut m = ClusterMap::new(7);
+        for n in 0..4 {
+            let addrs: Vec<std::net::SocketAddr> = (0..2)
+                .map(|i| format!("127.0.0.1:{}", 7100 + n * 10 + i).parse().unwrap())
+                .collect();
+            m.add_node(n, &addrs, 0);
+        }
+        m.add_pool(crate::replicated_pool(1, "rbd", 3, 2));
+        m.recompute();
+        let mut c = Counts::new();
+        count(&mut c, 1, &[(0, 1, 2, 3)], &[(10 << 20, 4 << 20)]);
+        assert_eq!(measured(&c, &m, 1, 3), None, "PG 1 hasn't counted");
+        count(&mut c, 1, &[(1, 1, 2, 2)], &[(1, 1)]);
+        assert_eq!(measured(&c, &m, 1, 3), None, "PG 1 counted another sweep");
+        count(&mut c, 1, &[(1, 1, 2, 3)], &[(6 << 20, 0)]);
+        assert_eq!(measured(&c, &m, 1, 3), Some((16 << 20, 4 << 20)));
+        assert_eq!(measured(&c, &m, 2, 3), None, "no such pool");
+
+        let s = Sweep {
+            running: 3,
+            complete: 3,
+            measured: Some((16 << 20, 4 << 20)),
+        };
+        assert_eq!(s.saved(), Some(12 << 20));
+        assert_eq!(decode(&encode(&s)).unwrap(), s);
+        assert_eq!(encode(&s)[0], 2);
+        let old = Sweep {
+            running: 4,
+            complete: 3,
+            measured: None,
+        };
+        assert_eq!(encode(&old)[0], 1, "format 1 until measured");
+        assert_eq!(decode(&encode(&old)).unwrap(), old);
+        assert!(decode(&[3, 0]).is_err());
+
+        assert!(!Sweep::default().swept_off(), "never swept");
+        assert!(old.swept_off(), "a sweep runs");
+        assert!(
+            Sweep {
+                running: 2,
+                complete: 2,
+                measured: None
+            }
+            .swept_off(),
+            "not measured yet"
+        );
+        assert!(s.swept_off(), "content left");
+        let empty = Sweep {
+            measured: Some((0, 0)),
+            ..s
+        };
+        assert!(!empty.swept_off(), "no content left");
+        assert_eq!(empty.saved(), Some(0));
+        let more_held = Sweep {
+            measured: Some((1, 5)),
+            ..s
+        };
+        assert_eq!(more_held.saved(), Some(0));
     }
 }

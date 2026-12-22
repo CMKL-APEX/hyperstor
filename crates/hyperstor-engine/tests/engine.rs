@@ -2895,6 +2895,7 @@ fn references_split_under_writes_and_move_with_layers_and_absorbs() {
         vec![(0, reference(10, 0, 5)), (7, reference(10, 7, 9))]
     );
     assert!(buf[5 * BLOCK..7 * BLOCK].iter().all(|&b| b == 99));
+    assert_eq!(sh.referenced_blocks(&old), Some(14), "dedup's accounting");
     // The newer layer holds block 0 itself; the rest reads through to the
     // older one's references.
     one(
@@ -2929,7 +2930,22 @@ fn references_split_under_writes_and_move_with_layers_and_absorbs() {
         assert!(buf[..BLOCK].iter().all(|&b| b == 1));
         assert!(buf[5 * BLOCK..7 * BLOCK].iter().all(|&b| b == 99));
         assert_eq!(sh.stat(&new).unwrap().blocks, 16);
+        assert_eq!(sh.referenced_blocks(&new), Some(13));
     }
+    // A write over every referenced block leaves none (dedup's undo).
+    one(
+        &mut sh,
+        new.clone(),
+        vec![Op::Write {
+            off: 0,
+            data: block(7, 16).into(),
+            crcs: None,
+        }],
+    )
+    .unwrap();
+    assert_eq!(sh.referenced_blocks(&new), Some(0));
+    assert_eq!(sh.referenced(&new), Some(vec![]));
+    assert_eq!(sh.referenced_blocks(&key("none")), None);
 }
 
 /// A backfill push of an object with a large key–value table, in one list

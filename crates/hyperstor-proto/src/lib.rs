@@ -53,7 +53,13 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// 24: dedup's sweeps ([`Msg::DedupSweep`]; 34-dedup.md §37.10.6, D494).
 /// 25: a dedup lookup names its chunk version, and a content PG asks that
 /// chunk's PG to convert it ([`Msg::DedupConvert`]; §37.10.3, D546).
-pub const VERSION: u16 = 25;
+/// 26: dedup's accounting and `undo` (D555): [`Msg::DedupSweep`]'s
+/// `bytes`, [`Msg::DedupSweepOk`]'s `pool`, and [`Msg::DedupUndo`].
+pub const VERSION: u16 = 26;
+/// The first version that decodes [`Msg::DedupSweep`]'s `bytes` and
+/// answers its [`Msg::DedupSweepOk`] with `pool`, and the first whose
+/// nodes answer [`Msg::DedupUndo`] (34-dedup.md §37.10.5, §37.10.7; D555).
+pub const ACCOUNTING_VERSION: u16 = 26;
 /// The first version that decodes [`Msg::DedupLookup`]'s `from` and
 /// [`Msg::DedupConvert`] (34-dedup.md §37.10.3, D546).
 pub const CONVERT_VERSION: u16 = 25;
@@ -691,16 +697,43 @@ pub enum Msg {
     /// each under one PG epoch from start to end. Empty `pgs` only asks.
     /// Answered by [`Msg::DedupSweepOk`]; sent only to a member of
     /// [`SWEEP_VERSION`].
+    ///
+    /// `bytes`, sent only to a member of [`ACCOUNTING_VERSION`] (and then
+    /// always, empty for an ask), gives per PG of `pgs`, in order, the
+    /// bytes its reference runs name and the bytes of its own content
+    /// objects, as its scan found them (§37.10.5, D555).
     DedupSweep {
         pool: u32,
         pgs: Vec<(u32, u64, u32, u64)>,
+        bytes: Option<Vec<(u64, u64)>>,
     },
     /// The pool's running sweep and the last one complete: `running` is
     /// `complete` while none runs. Content objects marked neither
     /// `complete` nor the one before are freed (D504).
+    ///
+    /// `pool`, only answering a [`Msg::DedupSweep`] that carried `bytes`:
+    /// what the last complete sweep measured, bytes referenced and bytes
+    /// in content objects (`None` until one did), and whether the pool is
+    /// swept with dedup off, as it is while it holds content (D555).
     DedupSweepOk {
         running: u64,
         complete: u64,
+        pool: Option<SweptPool>,
+    },
+    /// The map service's leader to the primary of PG `to`, for `hsctl
+    /// pool dedup undo` (34-dedup.md §37.10.7, D555): rewrite up to
+    /// `max_bytes` of the PG's referenced blocks back into blocks of their
+    /// own. Answered by [`Msg::DedupUndoOk`]; sent only to a node of
+    /// [`ACCOUNTING_VERSION`].
+    DedupUndo {
+        to: Target,
+        max_bytes: u64,
+    },
+    /// What the batch rewrote, and the bytes the PG's reference runs still
+    /// name after it.
+    DedupUndoOk {
+        rewritten: u64,
+        left: u64,
     },
     /// Primary to a member or backfill target: list what you hold of the
     /// PG, as digests of each object's content (09-replication.md §8.5).
@@ -1334,6 +1367,20 @@ mod kind {
     pub const SLOW_STATE_OK: u16 = 133;
     pub const DEDUP_CONVERT: u16 = 134;
     pub const DEDUP_CONVERT_OK: u16 = 135;
+    pub const DEDUP_UNDO: u16 = 136;
+    pub const DEDUP_UNDO_OK: u16 = 137;
+}
+
+/// A pool's sweeps as [`Msg::DedupSweepOk`] describes them to a node of
+/// [`ACCOUNTING_VERSION`] (D555).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SweptPool {
+    /// Bytes the pool's reference runs name and bytes in its content
+    /// objects, at the last complete sweep that measured them.
+    pub measured: Option<(u64, u64)>,
+    /// Whether the pool is swept although dedup is off: it still holds
+    /// content objects, or hasn't been measured since it had dedup on.
+    pub swept_off: bool,
 }
 
 /// [`Msg::DedupLookupOk`]'s answers.
@@ -1577,6 +1624,8 @@ impl Msg {
             Msg::DedupConvertOk => Sender::Any,
             Msg::DedupSweep { .. } => Sender::Node,
             Msg::DedupSweepOk { .. } => Sender::Any,
+            Msg::DedupUndo { .. } => Sender::Meta,
+            Msg::DedupUndoOk { .. } => Sender::Any,
         }
     }
 
@@ -1635,6 +1684,7 @@ impl Msg {
             Msg::Digests { to, .. }
             | Msg::DedupLookup { to, .. }
             | Msg::DedupConvert { to, .. }
+            | Msg::DedupUndo { to, .. }
             | Msg::Holds { to }
             | Msg::DropVersions { to, .. }
             | Msg::Exec { to, .. }
@@ -1701,6 +1751,8 @@ impl Msg {
             Msg::DedupSweepOk { .. } => DEDUP_SWEEP_OK,
             Msg::DedupConvert { .. } => DEDUP_CONVERT,
             Msg::DedupConvertOk => DEDUP_CONVERT_OK,
+            Msg::DedupUndo { .. } => DEDUP_UNDO,
+            Msg::DedupUndoOk { .. } => DEDUP_UNDO_OK,
             Msg::DigestsOk => DIGESTS_OK,
             Msg::Heartbeat { .. } => HEARTBEAT,
             Msg::HeartbeatOk { .. } => HEARTBEAT_OK,
@@ -1847,6 +1899,7 @@ impl Msg {
                 | Msg::DedupLookupOk { .. }
                 | Msg::DedupSweepOk { .. }
                 | Msg::DedupConvertOk
+                | Msg::DedupUndoOk { .. }
                 | Msg::WatchOk { .. }
                 | Msg::Error { .. }
         )
@@ -1935,6 +1988,13 @@ impl Msg {
                 e.bytes(name).u64(*version);
             }
             Msg::DedupConvertOk => {}
+            Msg::DedupUndo { to, max_bytes } => {
+                to.enc(e);
+                e.u64(*max_bytes);
+            }
+            Msg::DedupUndoOk { rewritten, left } => {
+                e.u64(*rewritten).u64(*left);
+            }
             Msg::DedupLookupOk { answers } => {
                 e.bytes(answers);
             }
@@ -2263,13 +2323,30 @@ impl Msg {
             Msg::SafePointOk { ts, collect } => {
                 e.u64(*ts).u64(*collect);
             }
-            Msg::DedupSweep { pool, pgs } => {
+            Msg::DedupSweep { pool, pgs, bytes } => {
                 e.u32(*pool).seq(pgs, |e, (g, ep, n, s)| {
                     e.u32(*g).u64(*ep).u32(*n).u64(*s);
                 });
+                // Only to a member that reads it: builds before read no more.
+                if let Some(b) = bytes {
+                    e.seq(b, |e, (r, c)| {
+                        e.u64(*r).u64(*c);
+                    });
+                }
             }
-            Msg::DedupSweepOk { running, complete } => {
+            Msg::DedupSweepOk {
+                running,
+                complete,
+                pool,
+            } => {
                 e.u64(*running).u64(*complete);
+                if let Some(p) = pool {
+                    match p.measured {
+                        Some((r, c)) => e.bool(true).u64(r).u64(c),
+                        None => e.bool(false),
+                    };
+                    e.bool(p.swept_off);
+                }
             }
             Msg::KvHold { name, ts } => {
                 e.str(name).u64(*ts);
@@ -2600,6 +2677,14 @@ impl Msg {
                 version: d.u64()?,
             },
             DEDUP_CONVERT_OK => Msg::DedupConvertOk,
+            DEDUP_UNDO => Msg::DedupUndo {
+                to: Target::dec(&mut d)?,
+                max_bytes: d.u64()?,
+            },
+            DEDUP_UNDO_OK => Msg::DedupUndoOk {
+                rewritten: d.u64()?,
+                left: d.u64()?,
+            },
             DEDUP_LOOKUP_OK => Msg::DedupLookupOk {
                 answers: d.bytes()?.to_vec(),
             },
@@ -2848,10 +2933,28 @@ impl Msg {
             DEDUP_SWEEP => Msg::DedupSweep {
                 pool: d.u32()?,
                 pgs: d.seq(24, |d| Ok((d.u32()?, d.u64()?, d.u32()?, d.u64()?)))?,
+                bytes: if d.remaining() > 0 {
+                    Some(d.seq(16, |d| Ok((d.u64()?, d.u64()?)))?)
+                } else {
+                    None
+                },
             },
             DEDUP_SWEEP_OK => Msg::DedupSweepOk {
                 running: d.u64()?,
                 complete: d.u64()?,
+                pool: if d.remaining() > 0 {
+                    let measured = if d.bool()? {
+                        Some((d.u64()?, d.u64()?))
+                    } else {
+                        None
+                    };
+                    Some(SweptPool {
+                        measured,
+                        swept_off: d.bool()?,
+                    })
+                } else {
+                    None
+                },
             },
             KV_HOLD => Msg::KvHold {
                 name: d.str()?.to_string(),
@@ -4195,10 +4298,38 @@ mod tests {
             Msg::DedupSweep {
                 pool: 3,
                 pgs: vec![(1, 9, 128, 4), (2, 1 << 40, 64, 5)],
+                bytes: None,
+            },
+            Msg::DedupSweep {
+                pool: 3,
+                pgs: vec![(1, 9, 128, 4), (2, 1 << 40, 64, 5)],
+                bytes: Some(vec![(1 << 30, 1 << 20), (0, 0)]),
+            },
+            Msg::DedupSweep {
+                pool: 3,
+                pgs: vec![],
+                bytes: Some(vec![]),
             },
             Msg::DedupSweepOk {
                 running: 5,
                 complete: 4,
+                pool: None,
+            },
+            Msg::DedupSweepOk {
+                running: 5,
+                complete: 4,
+                pool: Some(SweptPool {
+                    measured: Some((1 << 33, 1 << 31)),
+                    swept_off: true,
+                }),
+            },
+            Msg::DedupSweepOk {
+                running: 0,
+                complete: 0,
+                pool: Some(SweptPool {
+                    measured: None,
+                    swept_off: false,
+                }),
             },
             Msg::KvHold {
                 name: "fs/7/3".into(),
@@ -4350,6 +4481,14 @@ mod tests {
                 version: 0,
             },
             Msg::DedupConvertOk,
+            Msg::DedupUndo {
+                to,
+                max_bytes: 64 << 20,
+            },
+            Msg::DedupUndoOk {
+                rewritten: 1 << 20,
+                left: 0,
+            },
             Msg::DedupLookupOk {
                 answers: vec![DEDUP_NEW, DEDUP_SEEN, DEDUP_PRESENT],
             },

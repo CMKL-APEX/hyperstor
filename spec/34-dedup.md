@@ -488,8 +488,16 @@ ones.
 - A reference run counts its blocks to the branch that holds it, as if
   it held them (D336, logical). Quotas and usage use logical bytes, so
   one tenant's deletes never move another's usage.
-- The pool and each domain show **saved by dedup**: bytes referenced
-  minus bytes in content objects, from the last sweep.
+- The pool shows **saved by dedup**: bytes referenced minus bytes in
+  content objects, from the last sweep (D555, which narrows D497 to the
+  pool for now). Built in DD3 (I625): each PG's primary counts, in its
+  sweep's scan, the bytes its reference runs name (every version, as
+  logical usage counts them) and the bytes of its own content objects,
+  and reports them with the PG; when the sweep ends with every PG
+  counted, the leader keeps the pool's sums with its sweep numbers.
+  `hsctl status` and `hsctl pools` show them, with the sweep that
+  measured them, also after dedup is turned off. Per domain can follow
+  from the same counts.
 - A pool's physical use is what is on its devices; pool-full alarms and
   placement use it. Deleting a volume frees up to what it counted, and
   may free less; usage says so.
@@ -506,9 +514,11 @@ when every PG reported it under the PG epoch and PG count the map has
 now, rather than under one map epoch; a PG's primary peers it before
 its scan; marks are the content object's attribute `m`, one operation
 list per content id and PG rather than a batched `mark`; and a pool
-whose dedup is turned off isn't swept, so its content stays until dedup
-is on again (DD3's `undo` reads it back). Sweeps run daily
-(`HS_DEDUP_SWEEP_MS` in tests).
+whose dedup is turned off is swept only while it still holds content
+objects (D555): while its last sweep found some, or none has measured it
+since dedup was on; one measured empty isn't, until dedup is on again.
+Its nodes ask the leader at each pass while it is, and hourly while it
+isn't. Sweeps run daily (`HS_DEDUP_SWEEP_MS` in tests).
 
 A content object has no count. A **sweep** per pool (D536), run by the
 map service's leader, frees those nothing refers to.
@@ -543,9 +553,19 @@ map service's leader, frees those nothing refers to.
 - **Per pool, off by default** (§37.5); on needs format 7 on every
   device, and a domain for each tenant whose data the pool holds
   (D492).
-- **Off:** passes stop; references stay and read as before. `hsctl
-  pool dedup undo` rewrites references back to blocks where space
-  allows, as an operation (AD3).
+- **Off:** passes stop; references stay and read as before, and sweeps
+  go on while the pool holds content, freeing what nothing names any
+  more (§37.10.6, D555). `hsctl pool dedup undo --pool P` (`UndoDedup`,
+  D555, built in DD3: I625) rewrites references back to blocks, as an
+  operation (AD3) for a whole pool, refused while dedup is on: in
+  rounds, each PG's primary rewrites what its reference runs name, read
+  from the content objects, into blocks of the chunk version's own, at
+  the pool's dedup rate, until a device has done about 64 MiB in the
+  round; a version written since its read is left for the next round.
+  Done once every PG says none is left, twice in a row. Before each
+  round the pool's fullness is checked: once it is nearfull, the undo
+  stops, failed, saying how much is still deduplicated; started again,
+  it goes on from there. The content objects go at the next sweeps.
 - **Joining or leaving a domain** (D492): content ids are keyed by
   domain, so new data matches only in the new domain; references made
   before stay valid, since they name their domain.
@@ -575,7 +595,7 @@ map service's leader, frees those nothing refers to.
 | DD0 | Reference runs in the index (format 7, built: I604, I605); read replies carrying references, the client library reading content objects and caching references, the primary's path for older clients; an op that converts a unit (test-only caller) | Engine crash test with reference runs; reads through references across PGs, from a new client and an old one; a leased volume's write drops its cached references |
 | DD1 | Content objects, `lookup`/`store`/`convert`, the pass with cold detection, behind a pool setting (built for volume chunks: I609) | Cluster test: two volumes' cold copies become one content object; a write in between aborts a conversion |
 | DD2 | The sweep, candidates' trim (built: I614) | Randomized test against a model: passes, writes, snapshots, deletes, splits, primary changes and sweeps; no reference ever dangles, unreferenced content goes within two sweeps |
-| DD3 | Accounting, `hsctl` and UI, metrics, docs, `undo` (built so far: the pool switch in `hsctl` and its docs, I615; passes paced by rounds and a rate, with `convert`, and their metrics, I621) | End-to-end test; a measurement on the pilot against §37.7 |
+| DD3 | Accounting, `hsctl` and UI, metrics, docs, `undo` (built so far: the pool switch in `hsctl` and its docs, I615; passes paced by rounds and a rate, with `convert`, and their metrics, I621; savings per pool and `undo`, I625) | End-to-end test; a measurement on the pilot against §37.7 |
 
 #### 37.10.10 Answered
 

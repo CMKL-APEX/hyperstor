@@ -403,15 +403,15 @@ snapshots or clones hold alike: units of a chunk left unchanged for a
 while (`--cold-after`, 24 hours by default) are matched by content
 within a tenant, and the copies become references to one content object
 (see [the dedup design](https://github.com/CMKL-APEX/hyperstor/blob/main/spec/34-dedup.md)).
-It is off by default, and in development: there is no accounting of the
-space saved yet. Estimate first with `hsctl dedup-estimate`
-([Managing a cluster](managing.md)).
+It is off by default, and in development. Estimate first with `hsctl
+dedup-estimate` ([Managing a cluster](managing.md)).
 
 ```sh
 hsctl device upgrade --all --index tree    # every device of the pool at format 6 first
 hsctl pool set --pool 1 --dedup on --cold-after 3600
-hsctl status                               # "pool 1: dedup on, cold after 3600 s"
+hsctl status                               # "pool 1: dedup on, cold after 3600 s, saved 1.5 GiB ..."
 hsctl pool set --pool 1 --dedup off
+hsctl pool dedup undo --pool 1 --wait 3600 # give the blocks back (optional)
 ```
 
 - **It needs the on-device index** on every device of the pool (format 6,
@@ -420,9 +420,23 @@ hsctl pool set --pool 1 --dedup off
 - **Devices move to format 7** as the pool's nodes first deduplicate on
   them, and builds before it can't open them. Turn it on only once every
   node and client runs a build that has it.
-- **Off stops the passes and the sweeps.** Data already deduplicated
-  stays so and reads as before; content no volume refers to any more is
-  freed once dedup is on again.
+- **What it saved** shows in `hsctl status` and `hsctl pools` (and
+  `--json`, `dedup_referenced_bytes` and `dedup_content_bytes`): the
+  bytes volumes, snapshots and clones refer to less the bytes their
+  content objects hold, as the pool's last sweep measured them, with
+  that sweep's number. Usage and quotas still count each volume's data
+  whole.
+- **Off stops the passes.** Data already deduplicated stays so and
+  reads as before. Sweeps go on while the pool holds content objects,
+  freeing what no volume refers to any more.
+- **`hsctl pool dedup undo --pool P`** gives a pool's deduplicated data
+  back blocks of its own, as an operation (`hsctl op watch`, `--wait`),
+  refused while dedup is on. It reads at the pool's `--dedup-rate`, and
+  the pool's content objects go at its next two sweeps after it is done.
+  The pool grows by what dedup saved: once it is nearfull the undo
+  stops, failed, saying how much is left. Free space or add devices,
+  then run it again; it goes on from there. It can be cancelled
+  (`hsctl op cancel`).
 - **Sweeps** find content that nothing refers to and free it, two
   sweeps after its last reference goes. The map service starts one a
   day for each pool with dedup on.

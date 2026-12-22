@@ -85,6 +85,35 @@ fn gib(b: Option<u64>) -> String {
     })
 }
 
+/// Bytes in the largest binary unit that leaves at least 1, with a
+/// decimal above bytes: `512 B`, `1.5 MiB`.
+pub fn bytes_text(b: u64) -> String {
+    const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
+    if b < 1024 {
+        return format!("{b} B");
+    }
+    let mut v = b as f64 / 1024.0;
+    let mut u = 0;
+    while v >= 1024.0 && u + 1 < UNITS.len() {
+        v /= 1024.0;
+        u += 1;
+    }
+    format!("{v:.1} {}", UNITS[u])
+}
+
+/// Dedup's savings in a pool (D555, 34-dedup.md §37.10.5), as its last
+/// sweep that measured them found them: `None` until one did.
+fn dedup_saved(p: &pb::Pool) -> Option<String> {
+    let (r, c) = (p.dedup_referenced_bytes?, p.dedup_content_bytes?);
+    Some(format!(
+        "saved {} ({} referenced in {} of content objects) at sweep {}",
+        bytes_text(r.saturating_sub(c)),
+        bytes_text(r),
+        bytes_text(c),
+        p.dedup_sweep.unwrap_or_default()
+    ))
+}
+
 /// A device's space after a removal: used of total, and the share.
 pub fn fill_text(used: u64, total: u64) -> String {
     format!(
@@ -185,7 +214,14 @@ pub fn pools_text(s: &pb::GetStatusResponse) -> String {
             if let Some(r) = p.dedup_rate_mib.filter(|r| *r != 64) {
                 line.push_str(&format!(", at {r} MiB/s a device"));
             }
+            if let Some(saved) = dedup_saved(p) {
+                line.push_str(&format!(", {saved}"));
+            }
             let _ = writeln!(o, "{line}");
+        } else if let Some(saved) = dedup_saved(p).filter(|_| p.dedup_content_bytes > Some(0)) {
+            // Dedup off with content left: references read as before, and
+            // sweeps free what nothing names (D555).
+            let _ = writeln!(o, "pool {}: dedup off, {saved}", p.id);
         }
         // A cache pool's grace other than the default, 60 s (D189).
         if p.kind == "cache" && p.cache_grace != 60 {
@@ -1189,6 +1225,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("ClusterService.ListClaims", "claim list"),
     ("ClusterService.CreatePool", "pool create"),
     ("ClusterService.SetPool", "pool set"),
+    ("ClusterService.UndoDedup", "pool dedup undo"),
     ("ClusterService.SetPoolCopies", "pool copies"),
     ("ClusterService.SetScrubSettings", "scrub set"),
     ("ClusterService.WeakenScrubSettings", "scrub set --reason"),
@@ -2724,6 +2761,48 @@ pub fn networks_said(networks: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Dedup's savings (D555): with dedup on, on its line; with it off,
+    /// only while content objects are left; nothing before a sweep
+    /// measured.
+    #[test]
+    fn pools_show_what_dedup_saved() {
+        use super::{bytes_text, pb, pools_text};
+        assert_eq!(bytes_text(0), "0 B");
+        assert_eq!(bytes_text(1023), "1023 B");
+        assert_eq!(bytes_text(1536 << 10), "1.5 MiB");
+        assert_eq!(bytes_text(3 << 40), "3.0 TiB");
+        let pool = |on: bool, measured: Option<(u64, u64)>| pb::GetStatusResponse {
+            pools: vec![pb::Pool {
+                id: 1,
+                name: "rbd".into(),
+                kind: "replicated".into(),
+                autoscale: true,
+                dedup_cold_after: on.then_some(60),
+                dedup_referenced_bytes: measured.map(|m| m.0),
+                dedup_content_bytes: measured.map(|m| m.1),
+                dedup_sweep: measured.map(|_| 7),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let t = pools_text(&pool(true, None));
+        assert!(t.contains("pool 1: dedup on, cold after 60 s\n"), "{t}");
+        let t = pools_text(&pool(true, Some((3 << 20, 1 << 20))));
+        assert!(
+            t.contains(
+                "pool 1: dedup on, cold after 60 s, saved 2.0 MiB (3.0 MiB referenced in 1.0 MiB of content objects) at sweep 7\n"
+            ),
+            "{t}"
+        );
+        let t = pools_text(&pool(false, Some((0, 1 << 20))));
+        assert!(
+            t.contains("pool 1: dedup off, saved 0 B (0 B referenced in 1.0 MiB of content objects) at sweep 7\n"),
+            "{t}"
+        );
+        let t = pools_text(&pool(false, Some((0, 0))));
+        assert!(!t.contains("dedup"), "{t}");
+    }
+
     #[test]
     fn the_volume_commands_networks_come_from_the_flag_then_the_conf() {
         use super::{data_networks, networks_said, unknown_networks};
