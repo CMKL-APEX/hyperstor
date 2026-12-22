@@ -883,7 +883,7 @@ tests = [
 
 [[milestone.item]]
 what = "Dedup DD3: logical usage with savings apart, hsctl, metrics, undo"
-spec = ["34-dedup.md §37.10.5", "34-dedup.md §37.10.7", "D497", "I615", "D546", "I621", "D555", "I625", "D556", "I628"]
+spec = ["34-dedup.md §37.10.5", "34-dedup.md §37.10.7", "D497", "I615", "D546", "I621", "D555", "I625", "D563", "I628"]
 status = "partial"
 tests = [
     "dedup::dedup_is_turned_on_and_off_with_hsctl",

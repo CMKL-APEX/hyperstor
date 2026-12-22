@@ -419,7 +419,7 @@ own budget.
 
 Candidates cost about 1.2 GiB of table per TiB of unique cold data at
 64 KiB, on devices. Each pass refreshes its candidates; the sweep drops
-those not refreshed in two sweeps nor in two of the pool's rounds (D556),
+those not refreshed in two sweeps nor in two of the pool's rounds (D563),
 since a unit is looked up once a round.
 
 #### 37.10.4 Reads, writes and the engine's other paths
@@ -539,7 +539,7 @@ map service's leader, frees those nothing refers to.
 4. **Free:** content PGs delete content objects marked neither `s` nor
    `s − 1`: two sweeps must miss an object before it goes, against a
    bug in either (D504). Candidates not refreshed in two sweeps nor two
-   rounds go too (D556).
+   rounds go too (D563).
 
 - **Cost:** index reads only, about 16 million reference runs per TiB
   deduplicated, plus one small marking write per content object.
