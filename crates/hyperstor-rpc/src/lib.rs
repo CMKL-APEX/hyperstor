@@ -193,6 +193,13 @@ struct Inner {
     encrypted: Cell<bool>,
     /// What [`Conn::open_data`] was told of moving to RDMA.
     opened_for: Cell<Option<verbs::Class>>,
+    /// When the connection was made.
+    opened_at: std::time::Instant,
+    /// Its caller asked for TLS ([`Conn::open`] with an identity).
+    tls_asked: Cell<bool>,
+    /// Its caller's map said the cluster's mode was `off` when it was
+    /// made ([`Conn::set_opened_off`]).
+    opened_off: Cell<bool>,
 }
 
 /// What a caller with an identity does about TLS on a new connection
@@ -708,6 +715,7 @@ impl Conn {
             };
             let mut peer = None;
             let mut encrypted = false;
+            let mut asked = false;
             if let Some(tls) = tls {
                 let refused = |why: &str| {
                     RpcError::Protocol(format!(
@@ -731,6 +739,7 @@ impl Conn {
                         .await
                         .0
                         .map_err(|e| RpcError::Io(e.to_string()))?;
+                    asked = true;
                     let failed = |e: tls::TlsError| RpcError::Protocol(format!("{addr}: {e}"));
                     match read_frame_counted(&s, counter.as_deref()).await?.1 {
                         Msg::StartTlsOk
@@ -779,9 +788,9 @@ impl Conn {
                     link = Some(Link::Verbs(verbs::connect(pending, &theirs)?));
                 }
             }
-            Ok((version, peer, encrypted, answer, link))
+            Ok((version, peer, encrypted, answer, link, asked))
         };
-        let (version, peer, encrypted, answer, link) =
+        let (version, peer, encrypted, answer, link, asked) =
             match hyperstor_reactor::time::timeout(CALL_TIMEOUT, preamble).await {
                 Ok(r) => r?,
                 Err(_) => return Err(RpcError::Timeout),
@@ -791,6 +800,7 @@ impl Conn {
         *c.inner.peer.borrow_mut() = peer;
         c.inner.encrypted.set(encrypted);
         c.inner.opened_for.set(rdma);
+        c.inner.tls_asked.set(asked);
         Ok((c, answer))
     }
 
@@ -830,6 +840,9 @@ impl Conn {
             peer: RefCell::new(None),
             encrypted: Cell::new(false),
             opened_for: Cell::new(None),
+            opened_at: std::time::Instant::now(),
+            tls_asked: Cell::new(false),
+            opened_off: Cell::new(false),
         });
         let out = link.clone();
         spawn(async move { out.write_from(rx).await });
@@ -856,6 +869,29 @@ impl Conn {
 
     pub fn is_dead(&self) -> bool {
         self.inner.dead.get()
+    }
+
+    /// How long ago the connection was made.
+    pub fn age(&self) -> Duration {
+        self.inner.opened_at.elapsed()
+    }
+
+    /// Whether its caller asked the peer for TLS when it was made: a
+    /// connection that asked and has no [`Conn::peer`] was refused.
+    pub fn tls_asked(&self) -> bool {
+        self.inner.tls_asked.get()
+    }
+
+    /// Notes that the caller's map said the cluster's mode was `off` when
+    /// the connection was made (D562): a peer in `off` refuses TLS, so
+    /// such a connection is bare whatever the peer does now.
+    pub fn set_opened_off(&self, off: bool) {
+        self.inner.opened_off.set(off);
+    }
+
+    /// [`Conn::set_opened_off`].
+    pub fn opened_off(&self) -> bool {
+        self.inner.opened_off.get()
     }
 
     /// What [`Conn::open_data`] was told of moving the session to RDMA:

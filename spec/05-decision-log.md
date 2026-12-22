@@ -2479,3 +2479,25 @@ owner was asked what was left open before code.
 | 491 | What `undo` covers: a whole pool, refused while dedup is on (recommended); a pool or one volume | A whole pool | D555 |
 | 492 | When an undo fills the pool: stop at nearfull, say what is left, start again later (recommended); stop at backfillfull; pause and go on by itself | Stop at nearfull | D555 |
 
+## hsfs usage and quotas (#724) (2026-12-22)
+
+D552 called for usage designed first, with quotas in mind. The owner
+was asked four questions before the spec section (29-hsfs.md §32.12)
+was written. D560 and D561 were drafted after, open for review.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 493 | Where a filesystem's bytes come from: the primaries' 30 s walk extended to file chunks, head and snapshot-only apart (recommended); counters in the metadata's transactions; both | The walk | D556 |
+| 494 | Whether files are counted: exactly per kv range, shown, no limit yet (recommended); counted and limited by `filequota`; not counted | Counted, no limit yet | D557 |
+| 495 | How `quota` and `refquota` are enforced: by the metadata servers from the latest counts, refusing growth with `EDQUOT` (recommended); exactly, by grants of bytes; shown only | From the latest counts | D558 |
+| 496 | Usage and quotas per user and group: later, the counts leaving room (recommended); in this design; not planned | Later, with room left | D559 |
+
+## Connections kept bare from `off` (2026-12-22)
+
+Found while fixing #659: after `off` → `allow`, service connections kept
+bare were refused by pools that require capabilities. The owner was asked
+with options before code.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 497 | Callers make kept bare connections again once the mode isn't `off` (recommended), with or without refusing capabilities while the mode is `off`; or a retry after a refusal; or an operator step | The first, without the refusal | D562 |

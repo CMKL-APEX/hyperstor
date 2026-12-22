@@ -81,6 +81,13 @@ pub struct Options {
     /// that answered it, is opened again from what it carries. 0: none
     /// (a FUSE mount ends with its process).
     pub fh_epoch: u16,
+    /// Its number among the mounts one connection serves (D551): a
+    /// filesystem and its children on a VM's one device, each a
+    /// [`crate::tree::Tree`]'s slot. Its node ids then carry the number
+    /// in their top 16 bits and its inode numbers below; a node id of
+    /// another number is refused (`EXDEV`). None: its node ids are its
+    /// inode numbers, as a mount of its own.
+    pub slot: Option<u16>,
 }
 
 impl Default for Options {
@@ -93,9 +100,16 @@ impl Default for Options {
             commit_after: Duration::from_secs(5),
             notify: true,
             fh_epoch: 0,
+            slot: None,
         }
     }
 }
+
+/// The bits of a slotted mount's node ids below its slot (D551): inode
+/// numbers up to 2^48, which the inode counter's blocks take decades to
+/// reach.
+pub const NODE_BITS: u32 = 48;
+const NODE_MASK: u64 = (1 << NODE_BITS) - 1;
 
 /// What a file handle carries besides its number (D488): the process's
 /// epoch in its top 16 bits, then a byte of the open's mode, then 40 bits
@@ -288,7 +302,11 @@ impl FuseFs {
         if !self.opts.notify || inos.is_empty() {
             return;
         }
-        let notes: Vec<Vec<u8>> = inos.into_iter().map(abi::inval_inode).collect();
+        let notes: Vec<Vec<u8>> = inos
+            .into_iter()
+            .filter_map(|i| self.nodeid(i).ok())
+            .map(abi::inval_inode)
+            .collect();
         match self.dev.get() {
             Some(dev) => {
                 hyperstor_reactor::spawn(async move {
@@ -512,7 +530,9 @@ impl FuseFs {
         if before == Some(now) {
             return abi::FOPEN_KEEP_CACHE;
         }
-        self.notify(abi::inval_attr(ino)).await;
+        if let Ok(n) = self.nodeid(ino) {
+            self.notify(abi::inval_attr(n)).await;
+        }
         0
     }
 
@@ -669,24 +689,27 @@ impl FuseFs {
         }
     }
 
-    fn entry_out(&self, ino: u64, a: &Attr) -> abi::EntryOut {
+    fn entry_out(&self, ino: u64, a: &Attr) -> Result<abi::EntryOut, Errno> {
         let (ev, evn) = split_ttl(self.opts.entry_ttl);
         let (av, avn) = split_ttl(self.opts.attr_ttl);
-        abi::EntryOut {
-            nodeid: ino,
+        Ok(abi::EntryOut {
+            nodeid: self.nodeid(ino)?,
             generation: 0,
             entry_valid: ev,
             attr_valid: av,
             entry_valid_nsec: evn,
             attr_valid_nsec: avn,
             attr: self.fuse_attr(ino, a),
-        }
+        })
     }
 
     fn entry(&self, ino: u64, a: Attr) -> Reply {
         let a = self.seen(ino, a);
         let mut w = abi::Writer::default();
-        self.entry_out(ino, &a).encode(&mut w);
+        match self.entry_out(ino, &a) {
+            Ok(e) => e.encode(&mut w),
+            Err(e) => return e.into(),
+        }
         Reply::Data(w.0)
     }
 
@@ -707,7 +730,16 @@ impl FuseFs {
     /// `payload` what follows (names, a write's data).
     pub async fn handle(&self, h: &abi::InHeader, arg: &[u8], payload: &[u8]) -> Reply {
         self.after_rollback();
-        match self.serve(h, arg, payload).await {
+        // Its inode, for a request naming one (0: none).
+        let mut h = *h;
+        if h.nodeid != 0 {
+            match self.node(h.nodeid) {
+                Ok(ino) => h.nodeid = ino,
+                Err(_) if matches!(h.opcode, op::FORGET) => return Reply::None,
+                Err(e) => return e.into(),
+            }
+        }
+        match self.serve(&h, arg, payload).await {
             Ok(r) => r,
             Err(e) => e.into(),
         }
@@ -715,6 +747,100 @@ impl FuseFs {
 
     async fn call(&self, creds: &Creds, o: Op) -> Result<Answer, Errno> {
         self.mount.call(creds, o).await
+    }
+
+    /// The inode node id `nodeid` names (D551): `EXDEV` for another
+    /// slot's.
+    pub fn node(&self, nodeid: u64) -> Result<u64, Errno> {
+        match self.opts.slot {
+            None => Ok(nodeid),
+            Some(s) if nodeid >> NODE_BITS == u64::from(s) => Ok(nodeid & NODE_MASK),
+            Some(_) => Err(Errno::XDev),
+        }
+    }
+
+    /// Inode `ino`'s node id (D551); `EIO` for one past [`NODE_BITS`] in
+    /// a slotted mount.
+    pub fn nodeid(&self, ino: u64) -> Result<u64, Errno> {
+        match self.opts.slot {
+            None => Ok(ino),
+            Some(s) if ino >> NODE_BITS == 0 => Ok(u64::from(s) << NODE_BITS | ino),
+            Some(_) => Err(Errno::Io),
+        }
+    }
+
+    /// The node id of `name` in directory `dir` (a node id), looked up
+    /// as root: for a [`crate::tree::Tree`]'s checks.
+    pub async fn lookup_node(&self, dir: u64, name: &[u8]) -> Result<u64, Errno> {
+        let o = Op::Lookup {
+            parent: self.node(dir)?,
+            name: name.to_vec(),
+        };
+        let (ino, _) = entry_of(self.call(&Creds::root(), o).await)?;
+        self.nodeid(ino)
+    }
+
+    /// Directory `path` below the root (`a/b`), made as root where
+    /// missing unless `make` is false: its node id. Where a
+    /// [`crate::tree::Tree`] mounts a child over (D538, D551).
+    pub async fn directory(&self, path: &str, make: bool) -> Result<u64, Errno> {
+        let mut ino = hyperstor_fsmeta::ROOT;
+        for part in path.split('/').filter(|p| !p.is_empty()) {
+            let name = part.as_bytes().to_vec();
+            let found = entry_of(
+                self.call(
+                    &Creds::root(),
+                    Op::Lookup {
+                        parent: ino,
+                        name: name.clone(),
+                    },
+                )
+                .await,
+            );
+            let (i, a) = match found {
+                Err(Errno::NoEnt) if make => {
+                    let o = Op::Mkdir {
+                        parent: ino,
+                        name: name.clone(),
+                        perm: 0o755,
+                    };
+                    match entry_of(self.call(&Creds::root(), o).await) {
+                        // Made meanwhile by another.
+                        Err(Errno::Exist) => entry_of(
+                            self.call(&Creds::root(), Op::Lookup { parent: ino, name })
+                                .await,
+                        )?,
+                        r => r?,
+                    }
+                }
+                r => r?,
+            };
+            if a.kind != Kind::Dir {
+                return Err(Errno::NotDir);
+            }
+            ino = i;
+        }
+        self.nodeid(ino)
+    }
+
+    /// The entry of its root marked a submount (`FUSE_ATTR_SUBMOUNT`,
+    /// D551): the answer to a lookup of the directory it is mounted
+    /// over, so the guest's kernel mounts it there.
+    pub async fn submount_entry(&self, h: &abi::InHeader) -> Reply {
+        let root = hyperstor_fsmeta::ROOT;
+        let a = match attr_of(self.call(&self.creds(h), Op::Getattr { ino: root }).await) {
+            Ok(a) => self.seen(root, a),
+            Err(e) => return e.into(),
+        };
+        match self.entry_out(root, &a) {
+            Ok(mut out) => {
+                out.attr.flags |= abi::ATTR_SUBMOUNT;
+                let mut w = abi::Writer::default();
+                out.encode(&mut w);
+                Reply::Data(w.0)
+            }
+            Err(e) => e.into(),
+        }
     }
 
     async fn serve(&self, h: &abi::InHeader, arg: &[u8], payload: &[u8]) -> Result<Reply, Errno> {
@@ -736,9 +862,12 @@ impl FuseFs {
                 let n = abi::first_u32(arg).unwrap_or(0) as usize;
                 let mut opened = self.opened.borrow_mut();
                 for _ in 0..n.min(payload.len() / 16) {
-                    let ino = r.u64();
+                    let nodeid = r.u64();
                     let _nlookup = r.u64();
-                    opened.remove(&ino);
+                    // Another slot's: its own mount forgets it (D551).
+                    if let Ok(ino) = self.node(nodeid) {
+                        opened.remove(&ino);
+                    }
                 }
                 Reply::None
             }
@@ -825,7 +954,7 @@ impl FuseFs {
                 let o = Op::Rename {
                     sparent: ino,
                     sname: sname.to_vec(),
-                    dparent: r.newdir,
+                    dparent: self.node(r.newdir)?,
                     dname: dname.to_vec(),
                     flags: RenameFlags {
                         no_replace: r.flags & abi::RENAME_NOREPLACE != 0,
@@ -836,7 +965,7 @@ impl FuseFs {
                 Reply::Data(Vec::new())
             }
             op::LINK => {
-                let old = abi::fh(arg).ok_or_else(bad)?;
+                let old = self.node(abi::fh(arg).ok_or_else(bad)?)?;
                 let o = Op::Link {
                     ino: old,
                     parent: ino,
@@ -1157,7 +1286,7 @@ impl FuseFs {
         self.opened.borrow_mut().insert(ino, Stamp::of(&a));
         let a = self.seen(ino, a);
         let mut w = abi::Writer::default();
-        self.entry_out(ino, &a).encode(&mut w);
+        self.entry_out(ino, &a)?.encode(&mut w);
         abi::OpenOut { fh, open_flags: 0 }.encode(&mut w);
         Ok(Reply::Data(w.0))
     }

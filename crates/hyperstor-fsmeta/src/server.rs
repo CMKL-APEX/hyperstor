@@ -370,6 +370,7 @@ impl Local {
             | Op::Head
             | Op::Skipped
             | Op::Info
+            | Op::Children
             | Op::Snapshot { .. } => {
                 return Ok(None);
             }
@@ -820,6 +821,10 @@ impl Local {
             Op::HeldLocks => Answer::Locks(fs.held_locks(sid).await?),
             Op::Head => Answer::Epoch(fs.settle_snapshot(self.client()).await?.epoch),
             Op::Info => Answer::Info(fs.info().clone()),
+            Op::Children => Answer::Children(crate::info::children(
+                fs.info(),
+                &Fs::list(self.store).await?,
+            )),
             Op::Skipped => Answer::Head {
                 epoch: fs.settle_snapshot(self.client()).await?.epoch,
                 skipped: fs.skipped().await?,
