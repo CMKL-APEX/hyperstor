@@ -4329,6 +4329,14 @@ impl Meta {
             wanted.cache_grace = g;
         }
         if let Some(c) = capabilities {
+            // With the data path's TLS `off` no connection shows a
+            // certificate, so the cluster's own services would be refused
+            // the pool's tables (D545, D479).
+            if c && !info.capabilities && map.data_tls == DataTls::Off {
+                return Err(format!(
+                    "pool {pool} can't require capabilities while the data path's TLS is off: set it to allow first"
+                ));
+            }
             wanted.capabilities = c;
         }
         if let Some(d) = dedup {
@@ -6417,10 +6425,15 @@ impl Meta {
         // the node has it (D373). A connection from while it was `off`
         // said no `Hello`: it is replaced.
         let mode = self.map.borrow().data_tls;
+        // And one kept bare from before the mode left `off`, or whose
+        // node refused TLS a while ago, where this member can
+        // authenticate (D377, D545).
+        let calling = self.tls.borrow().is_some();
         if let Some(c) = self.conns.borrow().get(&addr)
             && !c.is_dead()
             && (mode == DataTls::Off || c.version() > 0)
             && !hyperstor_client::peer_revoked(&self.published.borrow(), c)
+            && !hyperstor_client::bare_from_before(&self.map.borrow(), c, calling)
         {
             return Ok(c.clone());
         }
@@ -6430,9 +6443,10 @@ impl Meta {
             c.kill();
         }
         // One in plaintext from before its sessions were encrypted is
-        // made again (D405).
+        // made again (D405), and one bare from before (D545).
         if let Some(c) = self.conns.borrow().get(&addr)
-            && hyperstor_client::plaintext_from_before(&self.map.borrow(), addr, c)
+            && (hyperstor_client::plaintext_from_before(&self.map.borrow(), addr, c)
+                || hyperstor_client::bare_from_before(&self.map.borrow(), c, calling))
         {
             c.kill();
         }
@@ -7093,6 +7107,16 @@ impl Meta {
             }
         }
         let mut map = self.map.borrow_mut();
+        // The other way round from `set_pool` (D545).
+        if mode == DataTls::Off
+            && map.data_tls != DataTls::Off
+            && let Some((id, p)) = map.pools.iter().find(|(_, p)| p.capabilities)
+        {
+            return Err(format!(
+                "pool {id} ({}) requires capabilities, which need the data path's TLS: lift that first",
+                p.name
+            ));
+        }
         let was = (map.data_tls, map.data_tls_encrypt);
         let now = (mode, encrypt.unwrap_or(was.1));
         if was != now {

@@ -20015,6 +20015,97 @@ fn hsfs_children_are_snapshotted_together() {
     .unwrap();
 }
 
+/// D545: a connection a cluster service opened bare while the data
+/// path's TLS was `off` (its node refused TLS then) is made again, with its
+/// certificate, once the mode is `allow`, so a pool that then requires
+/// capabilities serves it its tables (D479) without a restart.
+#[test]
+fn connections_kept_from_off_authenticate_under_allow() {
+    use hyperstor_pki::Role;
+    use hyperstor_reactor::time::sleep;
+    use std::time::{Duration, Instant};
+    let c = Cluster::start(3, 1);
+    let meta = c.meta_addr;
+    let member = c.pki.identity(Role::Meta, "1");
+    let asks = c.pki.identity(Role::Meta, "1");
+    let (step_tx, step_rx) = std::sync::mpsc::channel::<&'static str>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let t = std::thread::spawn(move || {
+        block_on(async move {
+            let data = pattern(3, 4096);
+            // Made as the map service makes it, in mode `off`: every
+            // connection it keeps is bare.
+            let cl = Client::connect(meta, 5).await.unwrap();
+            cl.set_identity(member);
+            cl.write(POOL, 77, 0, data.clone()).await.unwrap();
+            let map = cl.map();
+            for d in map.devices.keys() {
+                let conn = cl.conn(map.device_addr(*d).unwrap()).await.unwrap();
+                assert!(conn.peer().is_none(), "device {d} authenticated in `off`");
+            }
+
+            step_tx.send("allow").unwrap();
+            go_rx.recv().unwrap();
+            // Every node, and this client, on the new mode.
+            let hello = hyperstor_proto::Msg::Hello {
+                min_version: hyperstor_proto::OLDEST_VERSION,
+                max_version: hyperstor_proto::VERSION,
+                id: 9,
+                instance: 9,
+            };
+            let until = Instant::now() + Duration::from_secs(20);
+            for d in map.devices.keys() {
+                let addr = map.device_addr(*d).unwrap();
+                loop {
+                    let (conn, _) = hyperstor_rpc::Conn::open(
+                        addr,
+                        Duration::from_secs(5),
+                        &hello,
+                        Some(&asks.calling(false)),
+                    )
+                    .await
+                    .unwrap();
+                    let tls = conn.peer().is_some();
+                    conn.kill();
+                    if tls {
+                        break;
+                    }
+                    assert!(Instant::now() < until, "device {d} never started TLS");
+                    sleep(Duration::from_millis(50)).await;
+                }
+            }
+            while cl.map().data_tls != hyperstor_meta::DataTls::Allow {
+                assert!(Instant::now() < until, "the client never saw `allow`");
+                sleep(Duration::from_millis(50)).await;
+            }
+
+            step_tx.send("require").unwrap();
+            go_rx.recv().unwrap();
+            let probe = Client::connect(meta, 7).await.unwrap();
+            while probe.write(POOL, 78, 0, data.clone()).await.is_ok() {
+                assert!(Instant::now() < until, "capabilities never required");
+                sleep(Duration::from_millis(50)).await;
+            }
+            // The same client, on the connections it kept: served, by its
+            // certificate.
+            cl.write(POOL, 77, 0, pattern(4, 4096)).await.unwrap();
+            assert!(cl.read(POOL, 77, 0, 4096).await.unwrap() == pattern(4, 4096));
+            step_tx.send("done").unwrap();
+        })
+    });
+    loop {
+        match step_rx.recv().unwrap() {
+            "allow" => {
+                c.data_tls(hyperstor_meta::DataTls::Allow).unwrap();
+            }
+            "require" => c.require_capabilities(POOL, true),
+            _ => break,
+        }
+        go_tx.send(()).unwrap();
+    }
+    t.join().unwrap();
+}
+
 /// H2b (D363, D476): a metadata server with sealing keys seals each mount
 /// a capability for its filesystem's data, bound to the client instance
 /// and host, read-write or read-only as the mount, until the session's
