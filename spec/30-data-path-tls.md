@@ -97,6 +97,19 @@ mode would promise a boundary that isn't there.
   who would be cut off (I455).
 - `require` to `allow` is always possible: the way back if a host was
   missed.
+- **Connections kept from before a change** (D377, D562). A caller with
+  an identity makes a kept connection again when it is bare though it
+  could now be authenticated: in `require`, every bare one; in `allow`,
+  an idle one to a peer that speaks version 8, made while the caller's
+  map said `off`, made before the caller had an identity, or whose peer
+  refused TLS at least 5 s ago (`TLS_RETRY`). Clients, storage nodes'
+  connections to each other and their pings, and the map service's
+  connections to nodes all follow it. Why: a pool that requires
+  capabilities serves the cluster's services their tables only by their
+  certificate's role (D479), and a connection opened while its peer was
+  in `off` would otherwise stay bare until something broke it. Only
+  idle ones in `allow`, so no call in flight is cut; a peer that keeps
+  refusing is asked again at most every 5 s.
 - **Why three:** `allow` lets every host get its certificate and prove
   the handshake works before anything is refused.
 

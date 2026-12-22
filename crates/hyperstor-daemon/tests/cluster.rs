@@ -20015,6 +20015,108 @@ fn hsfs_children_are_snapshotted_together() {
     .unwrap();
 }
 
+/// D562: a connection a cluster service opened bare while the data
+/// path's TLS was `off` (its node refused TLS then) is made again, with its
+/// certificate, once the mode is `allow`, so a pool that then requires
+/// capabilities serves it its tables (D479) without a restart.
+#[test]
+fn connections_kept_from_off_authenticate_under_allow() {
+    use hyperstor_kv::{Batch, Store};
+    use hyperstor_pki::Role;
+    use hyperstor_reactor::time::sleep;
+    use std::time::{Duration, Instant};
+    const STORE: u64 = 31;
+    let c = Cluster::start(3, 1);
+    let meta = c.meta_addr;
+    let member = c.pki.identity(Role::Meta, "1");
+    let asks = c.pki.identity(Role::Meta, "1");
+    let (step_tx, step_rx) = std::sync::mpsc::channel::<&'static str>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let t = std::thread::spawn(move || {
+        block_on(async move {
+            let data = pattern(3, 4096);
+            // Made as the map service makes it, in mode `off`: every
+            // connection it keeps is bare.
+            let cl = Client::connect(meta, 5).await.unwrap();
+            cl.set_identity(member);
+            // A table: no dataset's chunk, served to the cluster's
+            // services by their certificate's role (D479).
+            let s = Store::open(cl.clone(), STORE);
+            let t = s.create_table(b"t", POOL, POOL).await.unwrap();
+            s.apply(&t, b"r", Batch::new().put(b"c", b"1"))
+                .await
+                .unwrap();
+            let map = cl.map();
+            for d in map.devices.keys() {
+                let conn = cl.conn(map.device_addr(*d).unwrap()).await.unwrap();
+                assert!(conn.peer().is_none(), "device {d} authenticated in `off`");
+            }
+
+            step_tx.send("allow").unwrap();
+            go_rx.recv().unwrap();
+            // Every node, and this client, on the new mode.
+            let hello = hyperstor_proto::Msg::Hello {
+                min_version: hyperstor_proto::OLDEST_VERSION,
+                max_version: hyperstor_proto::VERSION,
+                id: 9,
+                instance: 9,
+            };
+            let until = Instant::now() + Duration::from_secs(20);
+            for d in map.devices.keys() {
+                let addr = map.device_addr(*d).unwrap();
+                loop {
+                    let (conn, _) = hyperstor_rpc::Conn::open(
+                        addr,
+                        Duration::from_secs(5),
+                        &hello,
+                        Some(&asks.calling(false)),
+                    )
+                    .await
+                    .unwrap();
+                    let tls = conn.peer().is_some();
+                    conn.kill();
+                    if tls {
+                        break;
+                    }
+                    assert!(Instant::now() < until, "device {d} never started TLS");
+                    sleep(Duration::from_millis(50)).await;
+                }
+            }
+            while cl.map().data_tls != hyperstor_meta::DataTls::Allow {
+                let _ = cl.refresh_map().await;
+                assert!(Instant::now() < until, "the client never saw `allow`");
+                sleep(Duration::from_millis(50)).await;
+            }
+
+            step_tx.send("require").unwrap();
+            go_rx.recv().unwrap();
+            let probe = Client::connect(meta, 7).await.unwrap();
+            while probe.write(POOL, 78, 0, data.clone()).await.is_ok() {
+                assert!(Instant::now() < until, "capabilities never required");
+                sleep(Duration::from_millis(50)).await;
+            }
+            // The same client, on the connections it kept: served, by its
+            // certificate.
+            s.apply(&t, b"r", Batch::new().put(b"c", b"2"))
+                .await
+                .unwrap();
+            assert_eq!(s.get(&t, b"r", b"c").await.unwrap(), Some(b"2".to_vec()));
+            step_tx.send("done").unwrap();
+        })
+    });
+    loop {
+        match step_rx.recv().unwrap() {
+            "allow" => {
+                c.data_tls(hyperstor_meta::DataTls::Allow).unwrap();
+            }
+            "require" => c.require_capabilities(POOL, true),
+            _ => break,
+        }
+        go_tx.send(()).unwrap();
+    }
+    t.join().unwrap();
+}
+
 /// H2b (D363, D476): a metadata server with sealing keys seals each mount
 /// a capability for its filesystem's data, bound to the client instance
 /// and host, read-write or read-only as the mount, until the session's
@@ -20049,10 +20151,11 @@ fn hsfs_mounts_carry_sealed_capabilities() {
     let asks = c.pki.identity(Role::Meta, "1");
     std::thread::spawn(move || {
         block_on(async move {
-            // Not until every node starts TLS: a connection a node opened
-            // bare, in mode `off`, stays bare under `allow`, and without
-            // its certificate the member's writes to the table would be
-            // refused where capabilities are required.
+            // Not until every node starts TLS: a node still in `off` by
+            // its map refuses TLS, a connection it refused is asked again
+            // only after 5 s (D562), and without its certificate the
+            // member's writes to the table would be refused where
+            // capabilities are required.
             let hello = hyperstor_proto::Msg::Hello {
                 min_version: hyperstor_proto::OLDEST_VERSION,
                 max_version: hyperstor_proto::VERSION,
