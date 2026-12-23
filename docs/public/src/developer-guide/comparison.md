@@ -5,8 +5,8 @@ with their devices, the replicated map service, failure handling,
 recovery, scrub, volumes with leases and per-volume fencing, snapshots,
 clones and consistency groups, and one-copy cache pools. Volumes are
 used as VM disks over vhost-user-blk (Cloud Hypervisor and QEMU), as ublk
-block devices, or through a Rust client library. VM disks can be
-polled; a reactor per NUMA node for them is in progress. Objects are
+block devices, or through a Rust client library. VM disks get a
+reactor per NUMA node and can be polled. Objects are
 served by an S3 gateway, and files by hsfs, a filesystem whose metadata
 lives in key–value transactions, mounted through FUSE over io_uring or
 served to VMs over virtio-fs, with snapshots and clones; it is new.
@@ -62,8 +62,8 @@ blocklist for exclusive locks.
   without Seastar or SPDK.
 - **VM disks:** Ceph serves VMs through librbd inside the hypervisor or
   the kernel's rbd driver. Hyperstor serves them over vhost-user-blk
-  from `hyperstor-vhost`'s own reactors, on the CPUs glidex reserves,
-  polling busy disks when asked; a reactor per NUMA node is in progress.
+  from `hyperstor-vhost`'s own reactors: one per NUMA node, on the CPUs
+  glidex reserves, polling busy disks when asked.
 - **Snapshots:** Hyperstor deletes a snapshot by handing its blocks to the
   newer version in one log record, without copying data, and resets a
   volume to its newest snapshot in place, which suits VMs reset after
@@ -159,7 +159,7 @@ so the gateway stays off the data path.
 | **Bounded stale primaries** | Map leases fence a cut-off primary in under a second, with no synchronized clocks, and double as read leases |
 | **One writer per volume, enforced** | Volume leases and a cluster-wide blocklist, per volume: a takeover fences one disk's lease, not the host's other VMs |
 | **VM disks that outlive their server** | `hyperstor-vhost` keeps its disks across a restart or upgrade, and replays requests the hypervisor had in flight; 512e disks boot cloud images |
-| **VM disks close to their guest** | `hyperstor-vhost` reactors on the CPUs glidex reserves; polling while busy if asked (+22 % 4 KiB reads at queue depth 1); each disk served from its guest's NUMA node (in progress) |
+| **VM disks close to their guest** | A `hyperstor-vhost` reactor per NUMA node, on the CPUs glidex reserves; each disk served from its guest's node; polling while busy if asked (+22 % 4 KiB reads at queue depth 1) |
 | **Placement that moves little** | Weighted rendezvous hashing over failure domains, by lineage so clones share placement; weights follow capacity, and PGs split in place without copying |
 | **Fullness that keeps the cluster usable** | Per-device thresholds: overwrites and deletes go on when a device is full, backfill stops before survivors fill, and VM writes are held while space is freed |
 | **Built for AI platforms** | Cache pools for recomputable data such as offloaded KV caches; GPU-direct for NVIDIA and AMD behind the standard APIs; separate indexes tuned for block maps and for metadata (planned) |
