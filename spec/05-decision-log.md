@@ -2522,3 +2522,15 @@ open point. The owner was asked:
 |---|---|---|---|
 | 501 | Blocks a cut hides that a snapshot keeps: fences record their cuts and the walk reads them (recommended); counted as `referenced` until the snapshot goes; decided later | Fences record cuts | D565 |
 | 502 | The order of the build: bytes, then files, then limits, a PR each (recommended); files first | Bytes, files, limits | #724 |
+
+## Dedup's measurement findings (2026-12-23)
+
+The DD3 measurement on a glidex-dev test cluster (point 500) found a
+pass going on after `--dedup off`, and rates too high for the cluster's
+write cap. The owner was asked:
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 503 | The pass that goes on after `--dedup off`: file and fix, so a pass stops within a chunk; the rate floor: lower from 8 to 1 MiB/s a device (both recommended) | File and fix; lower the floor | #736, D566 |
+| 504 | `undo`'s rate, fixed at 64 MiB/s a device since undo needs dedup off: `--rate` on `undo`, kept in the operation (recommended); keep the pool's last rate in the map; the floor only | `--rate` on undo | D566 |
+| 505 | The next measurement: after 503 and 504, on disks that don't share apex's (recommended); again on the same disks with a cap measured on the host; stop | Other disks, after the fixes | Plan (no decision) |
