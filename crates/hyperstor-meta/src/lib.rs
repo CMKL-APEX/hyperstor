@@ -1644,6 +1644,9 @@ pub struct Meta {
     /// Nodes that didn't answer a fence: no leases until it resolves.
     fencing: RefCell<std::collections::HashSet<u32>>,
     conns: RefCell<HashMap<SocketAddr, hyperstor_rpc::Conn>>,
+    /// Connections that said `Hello`, kept for [`Meta::versioned_conn`]
+    /// while the cluster's data TLS mode is `off` (the shared ones don't).
+    vconns: RefCell<HashMap<SocketAddr, hyperstor_rpc::Conn>>,
     /// Peer reports (D40): peer -> reporter -> when last reported.
     reports: RefCell<HashMap<u32, HashMap<u32, Instant>>>,
     /// Nodes marked down on peer reports: no leases while reported.
@@ -2102,6 +2105,7 @@ impl Meta {
             granted: RefCell::new(HashMap::new()),
             fencing: RefCell::new(std::collections::HashSet::new()),
             conns: RefCell::new(HashMap::new()),
+            vconns: RefCell::new(HashMap::new()),
             reports: RefCell::new(HashMap::new()),
             suspect: RefCell::new(std::collections::HashSet::new()),
             endpoint_reports: RefCell::new(HashMap::new()),
@@ -6425,7 +6429,22 @@ impl Meta {
         if let Ok(c) = self.conn(addr).await
             && c.version() > 0
         {
+            // The mode left `off`: those kept bare go (D562).
+            for (_, c) in self.vconns.borrow_mut().drain() {
+                c.kill();
+            }
             return Some(c);
+        }
+        // Kept from an earlier round: one connection a node, not one a
+        // round (I628).
+        if let Some(c) = self.vconns.borrow().get(&addr)
+            && !c.is_dead()
+            && !hyperstor_client::peer_revoked(&self.published.borrow(), c)
+        {
+            return Some(c.clone());
+        }
+        if let Some(c) = self.vconns.borrow_mut().remove(&addr) {
+            c.kill();
         }
         let tls = {
             let mode = self.map.borrow().data_tls;
@@ -6441,10 +6460,12 @@ impl Meta {
             id: 0,
             instance: 0,
         };
-        hyperstor_rpc::Conn::open(addr, hyperstor_rpc::CONNECT_TIMEOUT, &hello, tls.as_ref())
-            .await
-            .ok()
-            .map(|(c, _)| c)
+        let (c, _) =
+            hyperstor_rpc::Conn::open(addr, hyperstor_rpc::CONNECT_TIMEOUT, &hello, tls.as_ref())
+                .await
+                .ok()?;
+        self.vconns.borrow_mut().insert(addr, c.clone());
+        Some(c)
     }
 
     async fn conn(&self, addr: SocketAddr) -> Result<hyperstor_rpc::Conn, hyperstor_rpc::RpcError> {
@@ -6453,10 +6474,15 @@ impl Meta {
         // the node has it (D373). A connection from while it was `off`
         // said no `Hello`: it is replaced.
         let mode = self.map.borrow().data_tls;
+        // And one kept bare from before the mode left `off`, or whose
+        // node refused TLS a while ago, where this member can
+        // authenticate (D377, D562).
+        let calling = self.tls.borrow().is_some();
         if let Some(c) = self.conns.borrow().get(&addr)
             && !c.is_dead()
             && (mode == DataTls::Off || c.version() > 0)
             && !hyperstor_client::peer_revoked(&self.published.borrow(), c)
+            && !hyperstor_client::bare_from_before(&self.map.borrow(), c, calling)
         {
             return Ok(c.clone());
         }
@@ -6466,9 +6492,10 @@ impl Meta {
             c.kill();
         }
         // One in plaintext from before its sessions were encrypted is
-        // made again (D405).
+        // made again (D405), and one bare from before (D562).
         if let Some(c) = self.conns.borrow().get(&addr)
-            && hyperstor_client::plaintext_from_before(&self.map.borrow(), addr, c)
+            && (hyperstor_client::plaintext_from_before(&self.map.borrow(), addr, c)
+                || hyperstor_client::bare_from_before(&self.map.borrow(), c, calling))
         {
             c.kill();
         }

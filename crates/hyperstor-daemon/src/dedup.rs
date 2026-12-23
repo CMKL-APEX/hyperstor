@@ -733,9 +733,17 @@ impl ShardState {
             plan.finish(buf).map(|b| (lb0, refs, b))
         }
         .await;
-        let (Ok((lb0, refs, buf)), Some(rev)) = (r, rev) else {
-            return 0;
+        let (lb0, refs, buf) = match r {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!(
+                    "hyperstord: device {}: dedup undo couldn't read {key:?} ({e}); tried again next round",
+                    self.me
+                );
+                return 0;
+            }
         };
+        let Some(rev) = rev else { return 0 };
         // Runs next to each other go in one write.
         let mut runs: Vec<(u64, u64)> = Vec::new();
         for (lb, r) in &refs {
@@ -769,7 +777,15 @@ impl ShardState {
             .await
         {
             Ok(()) => bytes,
-            Err(_) => 0,
+            // A write between the read and this one fails the revision's
+            // assert: the chunk is read again next round.
+            Err(e) => {
+                eprintln!(
+                    "hyperstord: device {}: dedup undo couldn't rewrite {key:?} ({e}); tried again next round",
+                    self.me
+                );
+                0
+            }
         }
     }
 
@@ -835,11 +851,22 @@ impl ShardState {
                 self.dedup.freed.borrow_mut().insert((pool, pg), complete);
             }
         }
-        // Candidates no lookup refreshed in the last two sweeps (§37.10.3).
+        // Candidates no lookup refreshed in the last two sweeps, nor in
+        // two of the pool's rounds (§37.10.3, D563): a unit is looked up
+        // once a round, so a shorter life would drop a unique unit's
+        // candidate before its next lookup refreshes it.
+        let keep = self
+            .map()
+            .pools
+            .get(&pool)
+            .and_then(|p| p.dedup)
+            .map_or(Duration::ZERO, candidate_life);
         self.dedup
             .candidates
             .borrow_mut()
-            .retain(|(p, _), (_, _, sweep, _)| *p != pool || *sweep + 1 >= complete);
+            .retain(|(p, _), (_, at, sweep, _)| {
+                *p != pool || *sweep + 1 >= complete || at.elapsed() < keep
+            });
         true
     }
 
@@ -1079,6 +1106,14 @@ fn round(d: DedupSettings) -> Duration {
         .unwrap_or(Duration::from_secs(u64::from(d.every_hours) * 3600))
 }
 
+/// How long a candidate lives without a refresh, sweeps aside (D563):
+/// two rounds, and two of the passes' waits (at most 10 s, a quarter of
+/// `cold-after`) for the pass that looks it up.
+fn candidate_life(d: DedupSettings) -> Duration {
+    let pass = Duration::from_secs(10).min(Duration::from_secs(u64::from(d.cold_after / 4)));
+    round(d) * 2 + pass * 2
+}
+
 /// Bytes as hex, for logs.
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -1107,5 +1142,25 @@ mod tests {
             ),
             Some((u128::from_be_bytes([7; 16]), 9, 3))
         );
+    }
+
+    /// D563: a candidate outlives two of its pool's rounds and two
+    /// passes' waits, so a unique unit's next lookup (once a round)
+    /// refreshes it before the sweep can drop it.
+    #[test]
+    fn a_candidate_lives_two_rounds_and_two_passes() {
+        if std::env::var_os("HS_DEDUP_ROUND_MS").is_some() {
+            return;
+        }
+        let d = |cold_after, every_hours| DedupSettings {
+            cold_after,
+            every_hours,
+            rate_mib: DedupSettings::RATE_MIB,
+        };
+        assert_eq!(
+            candidate_life(d(86_400, 24)),
+            Duration::from_secs(2 * 24 * 3600 + 20)
+        );
+        assert_eq!(candidate_life(d(8, 1)), Duration::from_secs(2 * 3600 + 4));
     }
 }

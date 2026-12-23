@@ -8,9 +8,10 @@ use hyperstor_test::*;
 fn status_and_tables() {
     let c = Cluster::all_in_one("status", 3);
     // A node whose device opens slowly on a shared runner disk is down
-    // for a moment at the start (I284, I307): health ok first.
-    c.ctl(&["status", "--wait", "60"]).ok();
-    let s = c.ctl(&["status", "--json"]).ok();
+    // for a moment at the start (I284, I307): health ok first, read from
+    // the answer that saw it, since a node first heard just after may
+    // still be marked down and up again, and every PG backfill (#723).
+    let s = c.ctl(&["status", "--wait", "60", "--json"]).ok();
     assert!(s.has("\"health\":\"HEALTH_OK\""), "{}", s.out);
     assert!(
         s.has(&format!("\"cluster_id\":\"{}\"", c.cluster_id)),
@@ -26,8 +27,10 @@ fn status_and_tables() {
     );
     // Every device reports its space within a period (D156): then every
     // device and every pool has it.
+    // Status exits 1 while health warns (#723): these read fields only.
     wait_for("every pool's space", 10, || {
-        let s = c.ctl(&["status", "--json"]).ok();
+        let s = c.ctl(&["status", "--json"]);
+        assert!(s.code == 0 || s.code == 1, "{}", s.out);
         (s.out.matches("\"free_bytes\"").count()
             == s.out.matches("\"pg_count\"").count() + s.out.matches("\"up_in\"").count())
         .then_some(())
@@ -42,7 +45,8 @@ fn status_and_tables() {
     // here are this machine.
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
     wait_for("every node's host name", 10, || {
-        let s = c.ctl(&["status", "--json"]).ok();
+        let s = c.ctl(&["status", "--json"]);
+        assert!(s.code == 0 || s.code == 1, "{}", s.out);
         (s.out
             .matches(&format!("\"host\":\"{}\"", host.trim()))
             .count()
@@ -51,7 +55,7 @@ fn status_and_tables() {
     });
     let n = c.ctl(&["nodes"]).ok();
     assert!(n.has(&format!(" {} ", host.trim())), "{}", n.out);
-    let t = c.ctl(&["status"]).ok();
+    let t = c.ctl(&["status", "--wait", "60"]).ok();
     assert!(
         t.has("health  ok")
             && t.has("nodes   3 up of 3; devices 3 in of 3")

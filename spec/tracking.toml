@@ -882,8 +882,8 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "Dedup DD3: logical usage with savings apart, hsctl, metrics, undo"
-spec = ["34-dedup.md §37.10.5", "34-dedup.md §37.10.7", "D497", "I615", "D546", "I621", "D555", "I625"]
+what = "Dedup DD3: logical usage with savings apart, hsctl, web UI, metrics, undo"
+spec = ["34-dedup.md §37.10.5", "34-dedup.md §37.10.7", "D497", "I615", "D546", "I621", "D555", "I625", "D563", "I628", "D564", "I629"]
 status = "partial"
 tests = [
     "dedup::dedup_is_turned_on_and_off_with_hsctl",
@@ -892,6 +892,15 @@ tests = [
     "hyperstor_meta::sweeps::tests::a_sweep_is_measured_when_every_pg_counted_and_swept_off_while_content_is_left",
     "hyperstor_meta::tests::dedup_undo_stops_at_nearfull_and_is_refused_with_dedup_on",
     "hyperstor_ctl::tests::pools_show_what_dedup_saved",
+    "hyperstor_meta::api::ops::tests::an_undo_that_stops_moving_fails_and_one_that_moves_goes_on",
+    "hyperstor_daemon::dedup::tests::a_candidate_lives_two_rounds_and_two_passes",
+    "browser::dedup_a_pool_s_state_and_savings_its_settings_undo_typed_as_an_operation_and_a_viewer_s",
+    "ui::dedup::bytes_read_as_hsctl_s",
+    "ui::dedup::savings_show_as_hsctl_s_not_0_before_a_sweep_measured_them",
+    "ui::dedup::a_pool_s_settings_show_while_dedup_is_on",
+    "ui::dedup::the_settings_dialog_sends_what_changed_as_hsctl_pool_set",
+    "ui::dedup::a_round_and_a_rate_out_of_range_are_refused_before_they_are_sent",
+    "ui::dedup::an_undo_waits_for_dedup_off",
 ]
 
 [[milestone.item]]
@@ -2268,9 +2277,10 @@ tests = [
 
 [[milestone.item]]
 what = "T2: authorization by certificate role on storage nodes and the map service (protocol version 10): clients', nodes' and the map service's messages, a node's reports only as itself, a host's name from its certificate, callers checking who answered; `require`, set only once every node that is up holds a certificate and refuses by it"
-spec = ["30-data-path-tls.md §33.4", "30-data-path-tls.md §33.5", "D373", "D377", "I451"]
+spec = ["30-data-path-tls.md §33.4", "30-data-path-tls.md §33.5", "D373", "D377", "D562", "I451", "I630"]
 status = "done"
 tests = [
+    "cluster::connections_kept_from_off_authenticate_under_allow",
     "cluster::a_connection_is_served_by_its_certificates_role",
 ]
 
