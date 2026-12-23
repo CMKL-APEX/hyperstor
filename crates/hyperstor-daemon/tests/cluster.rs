@@ -21785,6 +21785,37 @@ fn sweeps_measure_savings_and_undo_gives_blocks_back() {
     let sw = c.sweeps()[&POOL];
     assert_eq!(sw.measured, Some((referenced, content)));
     assert_eq!(sw.saved(), Some(UNITS as u64 * 64 * KIB));
+    // A sweep writes each content object's mark once, however many PGs
+    // name it (D568, #745): with the two volumes in different PGs, the
+    // second PG's marks are found already made. Sweeps go on meanwhile,
+    // so the sweeps started are read after the marks.
+    let sum =
+        |f: fn(&hyperstor_daemon::metrics::ShardMetrics) -> &std::sync::atomic::AtomicU64| -> u64 {
+            c.nodes
+                .iter()
+                .flatten()
+                .flat_map(|n| n.metrics.iter())
+                .map(|(_, m)| f(m).load(std::sync::atomic::Ordering::Relaxed))
+                .sum()
+        };
+    let pgs = c.published().pools[&POOL].pg_count;
+    let apart = pg_of(vols[0].1, 0, pgs) != pg_of(vols[1].1, 0, pgs);
+    let t = Instant::now();
+    loop {
+        let unchanged = sum(|m| &m.dedup_marks_unchanged);
+        let written = sum(|m| &m.dedup_marks_written);
+        let started = c.sweeps()[&POOL].running;
+        assert!(
+            written <= names.len() as u64 * started,
+            "{written} marks written in {started} sweep(s) of {} content objects",
+            names.len()
+        );
+        if !apart || unchanged > 0 {
+            break;
+        }
+        assert!(t.elapsed().as_secs() < 30, "no mark found already made");
+        std::thread::sleep(Duration::from_millis(250));
+    }
 
     let e = c.undo_round(POOL, None).unwrap_err();
     assert!(e.contains("has dedup on"), "{e}");
