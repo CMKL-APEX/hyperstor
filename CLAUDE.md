@@ -20,7 +20,7 @@ design is split by topic, with section numbers kept across files.
   devices (`hyperstor-ublk`, our own ublk on the reactor); snapshots,
   clones, rollback (in place to the newest snapshot), flatten and
   consistency groups, in the client library, the API and `hsctl`,
-  and the host read cache (HS4); paged checkpoints that write only the
+  and, in part, the host read cache (HS4, I134); paged checkpoints that write only the
   pages changed (D105); the first part of AD0 and AD1: the cluster API on the map
   service over mutual TLS with roles and stable error reasons,
   `hsctl` (checked against every RPC of the protos), join tokens
@@ -52,7 +52,7 @@ design is split by topic, with section numbers kept across files.
   file data, mounts over FUSE over io_uring and `mount.fuse.hsfs` (I569–I574); H2e, hsfs for VMs over virtio-fs from `hyperstor-vhost`
   (D487–D490, I579); advisory locks across hosts and VMs
   (F7, D498–D502, I585), and fallocate's punched holes through fences
-  (D507, I588); in H3, crash-consistent filesystem snapshots, listed and mounted read only (D508, D510, I595), and deleted, their data freed by the metadata servers (D519–D522, I603), and live rollback to the newest snapshot (D523–D526, I607), and clones of snapshots, chained, in any project of the tenant (D528–D531, I611), flattened live (D532–D535, I612), and child filesystems (D537–D540, I620). `spec/01-implementation-notes.md` has
+  (D507, I588); in H3, crash-consistent filesystem snapshots, listed and mounted read only (D508, D510, I595), and deleted, their data freed by the metadata servers (D519–D522, I603), and live rollback to the newest snapshot (D523–D526, I607), and clones of snapshots, chained, in any project of the tenant (D528–D531, I611), flattened live (D532–D535, I612), and child filesystems (D537–D540, I620), served to VMs as submounts of one virtio-fs device (D551, D554, I626); the web UI's Filesystems page (D547–D550, I624); dedup: blocks of zeros dropped at the primary (D491, I581), DD0 and DD2 of content-addressed dedup (I604–I606, I614), and DD1 and DD3 partly (I609, I615, I621, I625, I628, I629; 34-dedup.md §37.10.9); HS20, the data path's mutual TLS, stages T0–T3 (I444, I445, I450, I451, I453–I455, I460; fixes I591, I630); HS12, the S3 gateway; most of HS15 (tenants, realms and projects, space per volume and bucket; not fair share); HS19's stages 3 and 4 (the fabric reconciler, orchestrators' claims); AD3; AD5, people from glidex directories; and most of HS6, RDMA over RoCEv2 and InfiniBand. `spec/01-implementation-notes.md` has
   what was built, the decisions taken while building it (I1…), what to
   discuss with the owner, and bugs the tests found;
   `spec/02-benchmarks.md` has the measurements.
@@ -60,24 +60,22 @@ design is split by topic, with section numbers kept across files.
   choices behind D28–D31 and D34–D37; I427, I430, I596 and I603 (I425 retired by
   D355) and host checks G60 and G61.
 - **Open for the owner's review:** D20–D26, D28–D37, D56–D60 and D66's merge
-  rule, D145, D146, D477, D523, D529–D531, D533–D535, D537–D540, D560, D561, F1–F12 in detail, I1–I78, I80–I243, I246, I247, I249, I253, I254, I255, I256, I257, I259, I260, I261, I262, I263, I264, I265, I267, I268, I269, I271, I272, I279, I280, I292, I416, I439, I440, I441, I442, I443, I444, I445, I495, I538, I541, I545, I546, I566, I567, I569, I570, I571, I572, I573, I574, I579, I585, I588, I595, I607, I611, I612, I620, I622, I624, I626, I520 (format 6 as built: the whole index rebuilt on conversion, index scrub; D452, D453), every host check (G1–G46, G62–G69,
+  rule, D145, D146, D477, D523, D529–D531, D533–D535, D537–D540, D560, D561, F1–F12 in detail, I1–I78, I80–I243, I246, I247, I249, I253, I254, I255, I256, I257, I259, I260, I261, I262, I263, I264, I265, I267, I268, I269, I271, I272, I279, I280, I292, I416, I439, I440, I441, I442, I443, I444, I445, I495, I538, I541, I545, I546, I566, I567, I569, I570, I571, I572, I573, I574, I579, I585, I588, I595, I607, I611, I612, I614, I615, I620, I621, I622, I624, I626, I520 (format 6 as built: the whole index rebuilt on conversion, index scrub; D452, D453), every host check (G1–G46, G62–G69,
   FG1–FG2), and points 97–103 (the engine's layout and AI workloads) and
   128–137 (S3 sooner) of `spec/05-decision-log.md`. Pools and devices at
   run time (`spec/24-pools-and-devices.md`, D163–D176, D184, D186–D188)
   are built through PG splits and the autoscaler (stage 5).
-- **Next:** glidex's `hyperstor` driver is merged (glidex #177) and
-  `hyperstor-vhost` installs and restarts without losing disks (D142–D145);
-  then the rest of
-  D165: reads off the reactor's thread first (G43 found reads on a slow
-  device still hold it), then checkpoint slices and deferred writes; the rest of
-  §11.1 (adaptive polling, reactors per NUMA node); zone or FDP placement for write-once pools (D105, G23);
+- **Next:** reading the index off the reactor, R4 of 33-index-io.md
+  (commits' pages prefetched; R0–R3 are built, I535, I539, I542, I543);
+  the rest of §11.1 (reactors per NUMA node, partly built; adaptive
+  polling is done, D293, I359); zone or FDP placement for write-once pools (D105, G23);
   the pilot's devices converted to the on-device index (HS22, D43, D44; built and opt-in, its final
   layout format 6, D452, D453), on the owner's go; cache-pool expiry and eviction and priority classes
   (HS10b, D45, D46).
   Administration (installer, API, CLI, UI, security) is designed in
-  `spec/19-administration.md`, milestones AD0–AD4; AD3 is done (trash,
-  audit, long operations); next there: AD4, storage administration in
-  glidex; operations streamed through mgmt (I166).
+  `spec/19-administration.md`, milestones AD0–AD5; AD3 (trash, audit, long
+  operations) and AD5 are done; next there: the rest of AD4, storage
+  administration in glidex, partly built (I401); operations streamed through mgmt (I166).
   Installing on whole devices waits for a storage test host.
 
 ## Design work
