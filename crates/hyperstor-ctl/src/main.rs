@@ -50,8 +50,9 @@
 //!   --pool P --device D`: let pool P use one more device, beyond its
 //!   classes, or stop using one of them (D180);
 //! - `pool dedup undo --pool P [--rate MIB] [--wait SECS]`: give pool
-//!   P's deduplicated data back blocks of its own, as an operation, at
-//!   most `--rate` MiB/s per device (1 to 1024, default 64; D566),
+//!   P's deduplicated data back blocks of its own, as an operation,
+//!   writing at most `--rate` MiB/s in the whole pool, copies counted (1
+//!   to 1024; D567; default 64 MiB/s per device),
 //!   refused while dedup is on; it stops at nearfull and goes on when
 //!   run again (D555);
 //! - `pool delete --pool P [--dry-run] [--force [--wait SECS]]`: delete

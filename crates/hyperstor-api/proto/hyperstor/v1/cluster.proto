@@ -1075,8 +1075,8 @@ message SetPoolResponse {
 
 message UndoDedupRequest {
   uint32 pool = 1;
-  // The most each device reads per second, in MiB, 1 to 1024 (D566);
-  // unset, the default dedup rate (64).
+  // The most the whole pool writes per second for the undo, in MiB,
+  // copies counted, 1 to 1024 (D566, D567); unset, 64 MiB/s a device.
   optional uint32 rate_mib = 2 [json_name = "rate_mib"];
 }
 

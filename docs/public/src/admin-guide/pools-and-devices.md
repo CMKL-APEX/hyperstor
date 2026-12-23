@@ -431,13 +431,18 @@ hsctl pool dedup undo --pool 1 --wait 3600 # give the blocks back (optional)
   freeing what no volume refers to any more.
 - **`hsctl pool dedup undo --pool P`** gives a pool's deduplicated data
   back blocks of its own, as an operation (`hsctl op watch`, `--wait`),
-  refused while dedup is on. It reads at up to 64 MiB/s per device, or
-  `--rate MIB` (1 to 1024), and
-  the pool's content objects go at its next two sweeps after it is done.
+  refused while dedup is on. It rewrites at up to 64 MiB/s per device;
+  `--rate MIB` (1 to 1024) caps instead what the whole pool writes for
+  it, every copy counted: on a 3-copy pool, `--rate 3` rewrites about
+  1 MiB/s in all, shared by the devices. Use it on shared or capped
+  disks. The pool's content objects go at its next two sweeps after it
+  is done.
   The pool grows by what dedup saved: once it is nearfull the undo
   stops, failed, saying how much is left. Free space or add devices,
   then run it again; it goes on from there. It can be cancelled
-  (`hsctl op cancel`).
+  (`hsctl op cancel`): the devices stop within a few seconds. While
+  the map service has no stable leader, nothing is rewritten, and a
+  new leader waits 30 s before it carries an undo on.
 - **Sweeps** find content that nothing refers to and free it, two
   sweeps after its last reference goes. The map service starts one a
   day for each pool with dedup on.

@@ -4026,13 +4026,13 @@ impl ShardState {
                 Msg::DedupUndo {
                     to,
                     max_bytes,
-                    rate_mib,
+                    pace,
                 } => {
                     // A batch takes a while: answered from a task of its
                     // own, as replication on this connection goes on.
                     let (me, tx, req) = (self.clone(), tx.clone(), h.req);
                     spawn(async move {
-                        let m = me.dedup_undo(to, max_bytes, rate_mib).await;
+                        let m = me.dedup_undo(to, max_bytes, pace).await;
                         let _ = tx.send(Frame::owned(req, &m, Vec::new()));
                     });
                 }

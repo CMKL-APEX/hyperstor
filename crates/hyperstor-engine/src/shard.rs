@@ -5405,6 +5405,14 @@ impl Shard {
         )
     }
 
+    /// The first block of object `key` that is a reference (34-dedup.md
+    /// §37.10.7): where an undo's partial rewrite starts reading (D567).
+    /// None if it has none, or doesn't exist.
+    pub fn first_referenced_block(&self, key: &ObjKey) -> Option<u64> {
+        let o = self.index.objects.get(key)?;
+        o.blocks.references().first().map(|(lb, _)| *lb)
+    }
+
     /// The blocks object `key` holds, as (first block, count) in order,
     /// contiguous ones merged; none if it doesn't exist. What isn't in
     /// them is a hole, which a layered read passes through (issue #158).

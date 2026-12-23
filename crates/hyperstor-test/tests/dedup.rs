@@ -339,7 +339,7 @@ fn dedup_is_turned_on_and_off_with_hsctl() {
         .expect(1);
     assert!(fast.has("outside 1-1024"), "{}", fast.out);
 
-    // Undo, with dedup off, at 8 MiB/s a device (D566): an operation that
+    // Undo, with dedup off, within 8 MiB/s for the pool (D567): an operation that
     // gives the blocks back; both volumes still read as written, and it
     // is audited with its rate.
     let undo = wait_for("undo accepted", 30, || {

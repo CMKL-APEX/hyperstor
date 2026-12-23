@@ -4784,8 +4784,8 @@ export type UndoDedupRequest = Message<"hyperstor.v1.UndoDedupRequest"> & {
   pool: number;
 
   /**
-   * The most each device reads per second, in MiB, 1 to 1024 (D566);
-   * unset, the default dedup rate (64).
+   * The most the whole pool writes per second for the undo, in MiB,
+   * copies counted, 1 to 1024 (D566, D567); unset, 64 MiB/s a device.
    *
    * @generated from field: optional uint32 rate_mib = 2 [json_name = "rate_mib"];
    */
@@ -4802,8 +4802,8 @@ export type UndoDedupRequestJson = {
   pool?: number;
 
   /**
-   * The most each device reads per second, in MiB, 1 to 1024 (D566);
-   * unset, the default dedup rate (64).
+   * The most the whole pool writes per second for the undo, in MiB,
+   * copies counted, 1 to 1024 (D566, D567); unset, 64 MiB/s a device.
    *
    * @generated from field: optional uint32 rate_mib = 2 [json_name = "rate_mib"];
    */
