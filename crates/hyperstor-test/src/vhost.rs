@@ -186,6 +186,8 @@ pub struct Guest {
     /// The in-flight buffer the service gave (D145), kept as a hypervisor
     /// keeps it across the service's restarts.
     pub inflight: Option<File>,
+    /// The guest's memory, which [`Guest::connect_migrated`] shares.
+    memfd: File,
 }
 
 impl Guest {
@@ -212,28 +214,59 @@ impl Guest {
         Self::connect_bound(socket, event_idx, None)
     }
 
+    /// A migration's target hypervisor connecting while `from`'s memory is
+    /// still being copied (#738): the same guest memory (shared here, as
+    /// the copy ends up the same), and queue 0 set up at once from
+    /// `from`'s ring indexes, as the target sets its rings up before the
+    /// switch.
+    pub fn connect_migrated(socket: &Path, from: &Guest) -> Guest {
+        let mut g = Self::connect_with(
+            socket,
+            from.features & (1 << 29) != 0,
+            None,
+            false,
+            Some((&from.memfd, from.avail)),
+        );
+        g.used = from.used;
+        g
+    }
+
     /// [`Guest::connect`], with the guest's memory bound to NUMA `node`
     /// first, as a hypervisor binds a guest placed on a node (`mbind` on
     /// its memfd; G59).
     pub fn connect_bound(socket: &Path, event_idx: bool, node: Option<u32>) -> Guest {
-        Self::connect_with(socket, event_idx, node, false)
+        Self::connect_with(socket, event_idx, node, false, None)
     }
 
     /// [`Guest::connect`], with all the guest's memory written first by
     /// this thread, so its pages are on this thread's node, as an unbound
     /// guest's pages are where its vCPUs first touched them (G59).
     pub fn connect_touched(socket: &Path, event_idx: bool) -> Guest {
-        Self::connect_with(socket, event_idx, None, true)
+        Self::connect_with(socket, event_idx, None, true, None)
     }
 
-    fn connect_with(socket: &Path, event_idx: bool, node: Option<u32>, touch: bool) -> Guest {
-        // SAFETY: memfd_create with a static name; the descriptor is owned
-        // by the File below.
-        let fd = unsafe { libc::memfd_create(c"guest".as_ptr(), libc::MFD_CLOEXEC) };
-        assert!(fd >= 0);
-        // SAFETY: a fresh descriptor nothing else owns.
-        let memfd = unsafe { File::from_raw_fd(fd) };
-        memfd.set_len(MEM as u64).unwrap();
+    /// `share`: another guest's memory, and the ring index to start from.
+    fn connect_with(
+        socket: &Path,
+        event_idx: bool,
+        node: Option<u32>,
+        touch: bool,
+        share: Option<(&File, u16)>,
+    ) -> Guest {
+        let memfd = match share {
+            Some((f, _)) => f.try_clone().unwrap(),
+            None => {
+                // SAFETY: memfd_create with a static name; the descriptor
+                // is owned by the File below.
+                let fd = unsafe { libc::memfd_create(c"guest".as_ptr(), libc::MFD_CLOEXEC) };
+                assert!(fd >= 0);
+                // SAFETY: a fresh descriptor nothing else owns.
+                let memfd = unsafe { File::from_raw_fd(fd) };
+                memfd.set_len(MEM as u64).unwrap();
+                memfd
+            }
+        };
+        let base = share.map_or(0, |(_, b)| b);
         let region =
             MmapRegion::from_file(FileOffset::new(memfd.try_clone().unwrap(), 0), MEM).unwrap();
         let host = region.as_ptr() as u64;
@@ -332,7 +365,7 @@ impl Guest {
                 },
             )
             .unwrap();
-        front.set_vring_base(0, 0).unwrap();
+        front.set_vring_base(0, base).unwrap();
         let kick = EventFd::new(0).unwrap();
         let call = EventFd::new(0).unwrap();
         front.set_vring_call(0, &call).unwrap();
@@ -345,13 +378,14 @@ impl Guest {
             host,
             kick,
             call,
-            avail: 0,
-            used: 0,
+            avail: base,
+            used: base,
             wait: Duration::from_secs(10),
             kick_after: None,
             late_kicks: 0,
             config: config.to_vec(),
             inflight,
+            memfd,
         }
     }
 
