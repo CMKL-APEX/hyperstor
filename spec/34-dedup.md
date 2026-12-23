@@ -3,13 +3,15 @@
 Part of the hyperstor design. Section numbers are global across the
 design documents (see [README.md](README.md)).
 
-**Status: proposed, for the owner's review. A (zeros) is decided and
+**Status: A and most of D built. A (zeros) is decided and
 built (D491, I581). The measuring tool (`hsctl dedup-estimate`, §37.6,
 I580, I582, I584) is built; the pilot's numbers are in (§37.7, two
-runs on 2026-12-15 with the owner's go). D comes next, before E
+runs on 2026-12-15 with the owner's go). D came next, before E
 (D493); its design (§37.10) rests on D494–D497 and D503–D506,
-settled, and is otherwise open for review. Scope is decided (D492): a tenant, or
-wider by an explicit grant.**
+settled, and is otherwise open for review. Of its stages (§37.10.9),
+DD0 is built (I604–I606), DD1 for volume chunks (I609, I621), DD2
+(I614), and most of DD3 (I615, I621, I625, I628, I629). Scope is
+decided (D492): a tenant, or wider by an explicit grant.**
 It looks at where duplicate data comes from on a hyperstor cluster,
 what already avoids storing it twice, four ways to go further, what each
 would cost, and how to measure the gain before building any of them.

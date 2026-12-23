@@ -5,7 +5,7 @@ end, with certificates of the cluster CA. Part of the hyperstor design;
 sections keep their numbers across documents, so `§N` in one document is
 the same section everywhere (see [README.md](README.md)).
 
-Status: **design.** D372–D380, D382–D386 and D405–D407 are settled with the owner, and D414 is open for review
+Status: **built, stages T0–T3, but for refusing `mgmt` certificates on the data path, which waits for glidex to pass `--identity` (D385).** D372–D380, D382–D386 and D405–D407 are settled with the owner, and D414 is open for review
 (05-decision-log.md points 335–347, 349, 350 and 365–367, 2026-11-25 to 27). G67 and G68
 hold on one host (I445, I460); G69 is measured (I462). Stages T0
 and T1 are built (01-implementation-notes.md I444, I445): connections
@@ -14,7 +14,7 @@ connections are served by their certificate's role and `require` can be
 set (D377, I451), pings are keyed (D379, I453), and `data-tls status`
 lists who connects without a certificate (I455). Of T3, sessions stay
 encrypted in kernel TLS where the cluster says (D405–D407, I460), at
-about 0.5 s of CPU per GB on each end (G69, I462). It delivers D25, which stays the rule.
+about 0.5 s of CPU per GB on each end (G69, I462). Since, TLS is turned on only once every node reads the map that asks for it (I591), and connections opened bare while TLS was `off` no longer stay bare under `allow` (D562, I630). It delivers D25, which stays the rule.
 
 ## 33. Data-path mutual TLS
 

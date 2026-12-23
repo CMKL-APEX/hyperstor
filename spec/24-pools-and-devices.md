@@ -6,16 +6,20 @@ Part of the hyperstor design; sections keep their numbers across
 documents, so `§N` in one document is the same section everywhere (see
 [README.md](README.md)).
 
-Status: **settled, not yet built** (2026-10-31): D163, D164 and
+Status: **settled; mostly built, on `main`** (2026-10-31): D163, D164 and
 D167–D176 (points 116–127 of [05-decision-log.md](05-decision-log.md)).
-Built so far, on `feature/elastic-pools`: the identity check of
+Built: the identity check of
 §27.2.2 (I203, also on `main`), adding a device (§27.2.1, I204),
 named device ids (§27.2.3, I205), the format rule (§27.2.2,
 I206) and the installer's `--device` on map service hosts (§27.2.1,
 I207) and on storage-only hosts (D280, I334). A replicated pool's
-copies may change (§27.3.5, D287, I344). The work
-lands on the branch `feature/elastic-pools`, which merges into `main`
-once the required features are in.
+copies may change (§27.3.5, D287, I344). Classes and class sets
+(I209, I210, I212), pools made, changed and deleted (I211, I213–I215),
+devices removed (I224, I226), PG splits and the autoscaler (I218–I221)
+are built too. The branch `feature/elastic-pools` merged into `main`
+in #131. Adding a device to a running node, the installer's
+`--device` and changing a pool's copies are partly built: 14 of the
+17 items of HS18 in tracking.toml are done.
 
 ## 27. Pools and devices at run time
 
