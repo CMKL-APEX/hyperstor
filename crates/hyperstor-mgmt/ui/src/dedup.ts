@@ -14,7 +14,7 @@ export type DedupPool = Pick<
 export const DEFAULTS = { coldAfter: 86400, everyHours: 24, rateMib: 64 } as const;
 /** A round's hours and a pass's rate, as the map service takes them (D546). */
 export const ROUND_HOURS = [1, 720] as const;
-export const RATE_MIB = [8, 1024] as const;
+export const RATE_MIB = [1, 1024] as const;
 
 /** Bytes as hsctl prints them (`bytes_text`): `512 B`, `1.5 MiB`. */
 export function bytesText(n: bigint | number): string {

@@ -244,10 +244,10 @@ fn dedup_is_turned_on_and_off_with_hsctl() {
             "--dedup",
             "on",
             "--dedup-rate",
-            "4",
+            "1025",
         ])
         .expect(1);
-    assert!(slow.has("outside 8-1024"), "{}", slow.out);
+    assert!(slow.has("outside 1-1024"), "{}", slow.out);
 
     // Two volumes with the same 8 MiB: a pass converts their cold units,
     // which moves the devices holding them to format 7.
@@ -318,6 +318,9 @@ fn dedup_is_turned_on_and_off_with_hsctl() {
     let refused = c.ctl(&["pool", "dedup", "undo", "--pool", "1"]).expect(1);
     assert!(refused.has("has dedup on"), "{}", refused.out);
     c.ctl(&["pool", "dedup", "undo"]).expect(2);
+    // `--rate` goes with `undo` and `dedup-estimate` only (D566).
+    c.ctl(&["pool", "set", "--pool", "1", "--rate", "4"])
+        .expect(2);
     c.ctl(&["pool", "dedup", "redo", "--pool", "1"]).expect(2);
     let off = c
         .ctl(&["pool", "set", "--pool", "1", "--dedup", "off"])
@@ -330,10 +333,19 @@ fn dedup_is_turned_on_and_off_with_hsctl() {
         a.has("dedup=off").then_some(())
     });
 
-    // Undo, with dedup off: an operation that gives the blocks back;
-    // both volumes still read as written, and it is audited.
+    // An undo's own rate is 1 to 1024 MiB/s (D566).
+    let fast = c
+        .ctl(&["pool", "dedup", "undo", "--pool", "1", "--rate", "1025"])
+        .expect(1);
+    assert!(fast.has("outside 1-1024"), "{}", fast.out);
+
+    // Undo, with dedup off, at 8 MiB/s a device (D566): an operation that
+    // gives the blocks back; both volumes still read as written, and it
+    // is audited with its rate.
     let undo = wait_for("undo accepted", 30, || {
-        let r = c.ctl(&["pool", "dedup", "undo", "--pool", "1", "--wait", "300"]);
+        let r = c.ctl(&[
+            "pool", "dedup", "undo", "--pool", "1", "--rate", "8", "--wait", "300",
+        ]);
         if r.code != 0 {
             eprintln!("undo: exit {}: {}", r.code, r.out);
         }
@@ -359,7 +371,7 @@ fn dedup_is_turned_on_and_off_with_hsctl() {
     }
     wait_for("undo in the audit log", 20, || {
         let a = c.ctl(&["audit", "list", "--op", "UndoDedup"]).ok();
-        a.has("pool 1 dedup undo").then_some(())
+        a.has("pool 1 dedup undo rate=8MiB/s").then_some(())
     });
     // Swept with dedup off while content is left: freed, and measured
     // empty, the pool shows no savings any more.

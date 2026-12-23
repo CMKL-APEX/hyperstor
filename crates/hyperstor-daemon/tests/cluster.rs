@@ -53,9 +53,10 @@ enum MetaCmd {
     SweepEvery(std::time::Duration),
     /// Each pool's sweeps, with what the last measured (D555).
     Sweeps(std::sync::mpsc::Sender<std::collections::BTreeMap<u32, hyperstor_meta::sweeps::Sweep>>),
-    /// A round of `UndoDedup` on a pool (D555).
+    /// A round of `UndoDedup` on a pool (D555), at a rate (D566).
     UndoRound(
         u32,
+        Option<u16>,
         std::sync::mpsc::Sender<Result<hyperstor_meta::UndoRound, String>>,
     ),
     /// Holds a timestamp by name (D513): the safe point then.
@@ -595,10 +596,10 @@ impl Cluster {
                         MetaCmd::Sweeps(tx) => {
                             let _ = tx.send(meta.dedup_sweeps());
                         }
-                        MetaCmd::UndoRound(pool, tx) => {
+                        MetaCmd::UndoRound(pool, rate, tx) => {
                             let meta = meta.clone();
                             spawn(async move {
-                                let _ = tx.send(meta.dedup_undo_round(pool).await);
+                                let _ = tx.send(meta.dedup_undo_round(pool, rate).await);
                             });
                         }
                         MetaCmd::KvHold(name, ts, tx) => {
@@ -1004,10 +1005,19 @@ impl Cluster {
         rx.recv().unwrap()
     }
 
-    /// One round of `UndoDedup` on `pool` (D555).
-    fn undo_round(&self, pool: u32) -> Result<hyperstor_meta::UndoRound, String> {
+    /// One round of `UndoDedup` on `pool` (D555), at `rate` MiB/s a
+    /// device if given (D566).
+    fn undo_round(
+        &self,
+        pool: u32,
+        rate: Option<u16>,
+    ) -> Result<hyperstor_meta::UndoRound, String> {
         let (tx, rx) = std::sync::mpsc::channel();
-        assert!(self.meta_tx.send(MetaCmd::UndoRound(pool, tx)).is_ok());
+        assert!(
+            self.meta_tx
+                .send(MetaCmd::UndoRound(pool, rate, tx))
+                .is_ok()
+        );
         rx.recv().unwrap()
     }
 
@@ -21719,14 +21729,15 @@ fn sweeps_measure_savings_and_undo_gives_blocks_back() {
     assert_eq!(sw.measured, Some((referenced, content)));
     assert_eq!(sw.saved(), Some(UNITS as u64 * 64 * KIB));
 
-    let e = c.undo_round(POOL).unwrap_err();
+    let e = c.undo_round(POOL, None).unwrap_err();
     assert!(e.contains("has dedup on"), "{e}");
     c.dedup(POOL, None).unwrap();
     let t = Instant::now();
     let mut rewritten = 0;
     loop {
         // Refused until the map with dedup off is published.
-        let r = match c.undo_round(POOL) {
+        // At the floor's rate (D566): 512 KiB takes about half a second.
+        let r = match c.undo_round(POOL, Some(1)) {
             Err(e) if e.contains("has dedup on") && t.elapsed().as_secs() < 30 => {
                 std::thread::sleep(Duration::from_millis(200));
                 continue;
@@ -22088,4 +22099,77 @@ fn sweep_round(seed: u64) {
         left.len()
     );
     assert!(!named.is_empty(), "seed {seed}: nothing was deduplicated");
+}
+
+/// Dedup's pass stops once dedup is off (#736, D566): at 1 MiB/s a
+/// device (the floor, D566), a pass over 24 chunks takes several seconds
+/// a device; once the map with dedup off is published, each device reads
+/// at most the one chunk version it had begun, and none after.
+#[test]
+fn a_pass_stops_within_a_chunk_once_dedup_goes_off() {
+    use std::time::{Duration, Instant};
+    const CHUNKS: u64 = 24;
+    TREE_FORMAT.with(|f| f.set(true));
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    let t = Instant::now();
+    while let Err(e) = c.dedup_change(
+        POOL,
+        hyperstor_meta::DedupChange::On {
+            cold_after: Some(0),
+            every_hours: None,
+            rate_mib: Some(1),
+        },
+    ) {
+        assert!(t.elapsed().as_secs() < 30, "dedup on: {e}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let sum =
+        |f: fn(&hyperstor_daemon::metrics::ShardMetrics) -> &std::sync::atomic::AtomicU64| -> u64 {
+            c.nodes
+                .iter()
+                .flatten()
+                .flat_map(|n| n.metrics.iter())
+                .map(|(_, m)| f(m).load(std::sync::atomic::Ordering::Relaxed))
+                .sum()
+        };
+    let read = || sum(|m| &m.dedup_chunks_read);
+    let devices = c
+        .nodes
+        .iter()
+        .flatten()
+        .map(|n| n.metrics.len() as u64)
+        .sum::<u64>();
+    with_client(meta, 5, move |cl| async move {
+        let len = CHUNKS * u64::from(CHUNK);
+        let v = cl.create_volume(POOL, len, None, "slow").await.unwrap();
+        let a = cl.attach(v.id).await.unwrap();
+        a.write(0, pattern(736, len as usize)).await.unwrap();
+        a.detach().await.unwrap();
+    });
+    let t = Instant::now();
+    while read() == 0 {
+        assert!(t.elapsed().as_secs() < 60, "no pass began");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    c.dedup(POOL, None).unwrap();
+    let t = Instant::now();
+    while c.published().pools[&POOL].dedup.is_some() {
+        assert!(t.elapsed().as_secs() < 30, "dedup off published");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let at_off = read();
+    assert!(
+        at_off < CHUNKS,
+        "the pass was still going when dedup went off: {at_off} read"
+    );
+    // Long enough for 4 more chunks a device at 1 MiB/s.
+    std::thread::sleep(Duration::from_secs(5));
+    let after = read();
+    assert!(
+        after - at_off <= devices,
+        "{} chunk(s) read after dedup went off, on {devices} device(s)",
+        after - at_off
+    );
+    c.stop();
 }
