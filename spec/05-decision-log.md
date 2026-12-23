@@ -2492,3 +2492,12 @@ was written. D560 and D561 were drafted after, open for review.
 | 494 | Whether files are counted: exactly per kv range, shown, no limit yet (recommended); counted and limited by `filequota`; not counted | Counted, no limit yet | D557 |
 | 495 | How `quota` and `refquota` are enforced: by the metadata servers from the latest counts, refusing growth with `EDQUOT` (recommended); exactly, by grants of bytes; shown only | From the latest counts | D558 |
 | 496 | Usage and quotas per user and group: later, the counts leaving room (recommended); in this design; not planned | Later, with room left | D559 |
+
+Building it (2026-12-22), the walk was found unable to see the ranges a
+cut hides (they are the inode's masks, not the fences'), the design's
+open point. The owner was asked:
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 501 | Blocks a cut hides that a snapshot keeps: fences record their cuts and the walk reads them (recommended); counted as `referenced` until the snapshot goes; decided later | Fences record cuts | D565 |
+| 502 | The order of the build: bytes, then files, then limits, a PR each (recommended); files first | Bytes, files, limits | #724 |

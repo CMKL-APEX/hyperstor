@@ -3283,6 +3283,42 @@ impl Meta {
                 }
                 Ok::<_, hyperstor_client::ClientError>((volumes, branches))
             };
+            // Filesystems (D560): a failed read keeps the last.
+            let filesystems = async {
+                let store = hyperstor_kv::Store::open(c.clone(), hyperstor_kv::FS_STORE);
+                let mut out = Vec::new();
+                for info in hyperstor_fsmeta::Fs::list(&store).await? {
+                    let Some(fs) = hyperstor_fsmeta::Fs::open(&store, info.id).await? else {
+                        continue;
+                    };
+                    let skipped = fs.skipped().await?;
+                    let (branch, chain) = info
+                        .clone
+                        .as_ref()
+                        .map_or((0, Vec::new()), |c| (c.branch, c.chain.clone()));
+                    out.push(space::Filesystem {
+                        id: info.id,
+                        lineage: info.lineage,
+                        branch,
+                        chain,
+                        skipped,
+                        pool: info.layout.pool,
+                        tenant: info.tenant,
+                        project: info.project,
+                        name: info.name,
+                    });
+                }
+                Ok::<_, hyperstor_fsmeta::FsError>(out)
+            };
+            match filesystems.await {
+                Ok(f) if self.leads() && self.lead_gen.get() == generation => {
+                    self.volume_space.borrow_mut().set_filesystems(f);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("hyperstor-meta: the filesystems' catalog for space wasn't read: {e}")
+                }
+            }
             match read.await {
                 Ok((volumes, branches)) if self.leads() && self.lead_gen.get() == generation => {
                     self.volume_space

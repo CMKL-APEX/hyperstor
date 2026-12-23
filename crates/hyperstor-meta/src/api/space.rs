@@ -117,6 +117,45 @@ pub(super) fn rows(
         );
         add(tenants.entry((v.pool, tenant)).or_insert(base), v);
     }
+    // Filesystems in their projects' and tenants' sums (D560), each
+    // counting its own bytes.
+    for f in &view.filesystems {
+        if pool != 0 && f.pool != pool {
+            continue;
+        }
+        let tenant = tenancy.tenant_of(f.tenant, f.project);
+        let project = tenancy.project_of(tenant, f.project);
+        if !keep(f.tenant, f.project, tenant) {
+            continue;
+        }
+        let base = pb::SpaceRow {
+            pool: f.pool,
+            copies: copies(f.pool),
+            tenant,
+            tenant_name: if tenant == 0 {
+                String::new()
+            } else {
+                tenancy.tenant_label(tenant)
+            },
+            ..Default::default()
+        };
+        let add_fs = |row: &mut pb::SpaceRow| {
+            row.filesystems += 1;
+            row.head_bytes += f.referenced;
+            row.snapshot_bytes += f.snapshots;
+            row.used_bytes += f.referenced + f.snapshots;
+        };
+        add_fs(
+            projects
+                .entry((f.pool, tenant, project))
+                .or_insert_with(|| pb::SpaceRow {
+                    project,
+                    project_name: tenancy.project_label(project),
+                    ..base.clone()
+                }),
+        );
+        add_fs(tenants.entry((f.pool, tenant)).or_insert(base));
+    }
     out.projects = projects.into_values().collect();
     out.tenants = tenants.into_values().collect();
     if whole {
@@ -181,6 +220,7 @@ mod tests {
             ],
             unattributed: [(1, 4096)].into(),
             complete: true,
+            ..Default::default()
         };
         let mut map = ClusterMap::default();
         map.pools.insert(1, crate::replicated_pool(1, "p", 3, 8));
@@ -212,5 +252,29 @@ mod tests {
         assert_eq!(sums.tenants, r.tenants);
         assert_eq!(sums.unattributed, r.unattributed);
         assert_eq!(used_by_tenant(&view, &t), [(5, 120), (6, 2)].into());
+        // Filesystems count in their tenant's and project's sums (D560).
+        let mut with_fs = view.clone();
+        with_fs.filesystems.push(crate::space::FsSpace {
+            id: 9,
+            pool: 1,
+            tenant: 5,
+            project: 0,
+            name: "f".into(),
+            referenced: 30,
+            snapshots: 5,
+        });
+        let r = rows(&with_fs, &t, &map, 0, |_, _, _| true, true, false);
+        let t5 = &r.tenants[0];
+        assert_eq!(
+            (
+                t5.volumes,
+                t5.filesystems,
+                t5.head_bytes,
+                t5.snapshot_bytes,
+                t5.used_bytes
+            ),
+            (1, 1, 130, 15, 155)
+        );
+        assert_eq!(r.projects[0].filesystems, 1);
     }
 }

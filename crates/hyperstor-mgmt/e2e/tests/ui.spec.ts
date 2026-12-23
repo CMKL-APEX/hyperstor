@@ -956,6 +956,8 @@ test("filesystems: a tree, a child made, snapshots with children, rollback typed
   // A child below its parent, folded until unfolded.
   const home = page.getByTestId("fs-lab/web/home");
   await expect(home).toContainText("(1 below)");
+  // What it uses with its children (D560), or a dash until counted.
+  await expect(page.getByTestId("used-lab/web/home")).toHaveText(/^(–|\d+ B|\d+\.\d (KiB|MiB|GiB))$/);
   await expect(page.getByTestId("fs-lab/web/home/alice")).toHaveCount(0);
   await home.getByRole("button", { name: "unfold lab/web/home" }).click();
   await expect(page.getByTestId("fs-lab/web/home/alice")).toBeVisible();
