@@ -1800,8 +1800,23 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "hsfs usage and quotas: referenced and snapshot-only bytes per filesystem from the primaries' 30 s walk, files counted per kv range, used summed over children when read; refquota and quota enforced by the metadata servers from the latest counts (EDQUOT on growth); df shows the nearest limit"
-spec = ["29-hsfs.md §32.12", "D552", "D556", "D557", "D558", "D559", "D560", "D561"]
+what = "hsfs usage, part 1: each filesystem's referenced and snapshot-only bytes from the primaries' 30 s walk over file chunks, laid over each filesystem's head (its chain, less the epochs its rollbacks skipped); each fence records its cuts, and what a cut hides of versions a snapshot keeps counts as snapshot-only; attributed by the leader, used summed over children when read; in ListDatasets, hsctl dataset list, hsfs list, hsctl space and the Filesystems page"
+spec = ["29-hsfs.md §32.12", "D552", "D556", "D560", "D565", "I632"]
+status = "done"
+# Also shown by hyperstor_daemon::space::tests::the_walk_matches_a_recount_block_by_block,
+# hyperstor_proto::space::tests::overlay_counts_what_each_owner_s_head_reads and
+# hyperstor_meta::api::space::tests::rows_sum_volumes_into_projects_and_tenants,
+# tracked with volumes' space.
+tests = [
+    "cluster::hsfs_space_counts_what_its_head_and_its_snapshots_hold",
+    "hyperstor_proto::space::tests::cuts_merge_round_trip_and_hide_whole_blocks",
+    "hyperstor_meta::space::tests::filesystems_get_heads_and_their_branches_bytes",
+    "hyperstor_meta::api::datasets::tests::used_sums_children_by_name",
+]
+
+[[milestone.item]]
+what = "hsfs usage and quotas, the rest: files counted per kv range; refquota and quota enforced by the metadata servers from the latest counts (EDQUOT on growth); df shows the nearest limit"
+spec = ["29-hsfs.md §32.12", "D557", "D558", "D559", "D561"]
 status = "planned"
 
 [[milestone]]

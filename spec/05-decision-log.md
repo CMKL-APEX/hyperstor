@@ -2512,3 +2512,13 @@ Asked with options and a recommendation after #719:
 | 499 | The web UI: shows and manages dedup, with `undo` behind a typed name (recommended); shows only; none for now | Show and manage | D564 |
 | 500 | DD3's measurement: on a glidex-dev test cluster on `main` first, then apex decided apart (recommended); roll `main` to apex with dedup on one test pool; later | Test cluster first | Plan (no decision) |
 
+## hsfs usage, building part 1 (2026-12-22)
+
+Building it, the walk was found unable to see the ranges a
+cut hides (they are the inode's masks, not the fences'), the design's
+open point. The owner was asked:
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 501 | Blocks a cut hides that a snapshot keeps: fences record their cuts and the walk reads them (recommended); counted as `referenced` until the snapshot goes; decided later | Fences record cuts | D565 |
+| 502 | The order of the build: bytes, then files, then limits, a PR each (recommended); files first | Bytes, files, limits | #724 |

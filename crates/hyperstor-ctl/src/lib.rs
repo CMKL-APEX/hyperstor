@@ -1108,28 +1108,31 @@ pub fn volumes_text(r: &pb::ListVolumesResponse) -> String {
     out
 }
 
-/// The space volumes use (D335): per tenant, then per project, in each
-/// pool, then the volumes; bytes are one copy, with the pool's copies.
+/// The space volumes and filesystems use (D335, D560): per tenant, then
+/// per project, in each pool, then the volumes; bytes are one copy, with
+/// the pool's copies. A filesystem's head and snapshot-only bytes are its
+/// `referenced` and `snapshots`.
 pub fn volume_space_text(r: &pb::GetSpaceResponse) -> String {
     let mut out = String::new();
     if !r.complete {
         out.push_str(
-            "(not every PG has reported to this leader yet, or its catalog of volumes isn't read: counts are short)\n",
+            "(not every PG has reported to this leader yet, or its catalog of volumes and filesystems isn't read: counts are short)\n",
         );
     }
     let header = |what: &str| {
         format!(
-            "{:>5} {:>6}  {:<32} {:>7} {:>14} {:>14} {:>14} {:>14}\n",
-            "POOL", "COPIES", what, "VOLUMES", "HEAD", "SNAPSHOTS", "TRASH", "USED"
+            "{:>5} {:>6}  {:<32} {:>7} {:>11} {:>14} {:>14} {:>14} {:>14}\n",
+            "POOL", "COPIES", what, "VOLUMES", "FILESYSTEMS", "HEAD", "SNAPSHOTS", "TRASH", "USED"
         )
     };
     let row = |name: &str, v: &pb::SpaceRow| {
         format!(
-            "{:>5} {:>6}  {:<32} {:>7} {:>14} {:>14} {:>14} {:>14}\n",
+            "{:>5} {:>6}  {:<32} {:>7} {:>11} {:>14} {:>14} {:>14} {:>14}\n",
             v.pool,
             v.copies,
             dash(name),
             v.volumes,
+            v.filesystems,
             v.head_bytes,
             v.snapshot_bytes,
             v.trash_bytes,
@@ -1165,7 +1168,7 @@ pub fn volume_space_text(r: &pb::GetSpaceResponse) -> String {
     }
     for u in &r.unattributed {
         out.push_str(&format!(
-            "pool {}: {} bytes no volume owns yet (a delete's last steps, or a volume newer than the leader's catalog)\n",
+            "pool {}: {} bytes no volume or filesystem owns yet (a delete's last steps, or one newer than the leader's catalog)\n",
             u.pool, u.used_bytes
         ));
     }
@@ -1976,18 +1979,29 @@ pub fn projects_text(r: &pb::ListTenantsResponse) -> String {
     o
 }
 
-/// `dataset list` (29-hsfs.md §32.2, D360).
+/// `dataset list` (29-hsfs.md §32.2, D360), with each volume's and
+/// filesystem's `used` and `referenced` in bytes (D560): `-` for a
+/// bucket, or when the member that answered doesn't know them.
 pub fn datasets_text(r: &pb::ListDatasetsResponse) -> String {
     let mut o = format!(
-        "{:<40}  {:<10}  {:<12}  {:<12}  {}\n",
-        "NAME", "KIND", "POOL", "REALM", "ID"
+        "{:<40}  {:<10}  {:>14}  {:>14}  {:<12}  {:<12}  {}\n",
+        "NAME", "KIND", "USED", "REFER", "POOL", "REALM", "ID"
     );
+    let bytes = |d: &pb::Dataset, b: u64| {
+        if d.usage_known && d.kind != "bucket" {
+            b.to_string()
+        } else {
+            "-".into()
+        }
+    };
     for d in &r.datasets {
         let _ = writeln!(
             o,
-            "{:<40}  {:<10}  {:<12}  {:<12}  {}",
+            "{:<40}  {:<10}  {:>14}  {:>14}  {:<12}  {:<12}  {}",
             d.name,
             d.kind,
+            bytes(d, d.used),
+            bytes(d, d.referenced),
             dash(&d.pool_name),
             dash(&d.realm),
             d.id

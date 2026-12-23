@@ -1189,6 +1189,18 @@ message Dataset {
   string origin = 11;
   // When it was made (Unix ms).
   uint64 created_ms = 12 [json_name = "created_ms"];
+  // A volume's or filesystem's bytes, one copy, at most 30 s old (D335,
+  // D556, D560); 0 for a bucket. `referenced`: what its head reads of
+  // what it holds itself. `snapshots`: what it holds that its head
+  // doesn't, kept by its snapshots or its clones through them. `used`:
+  // both, and a filesystem's children's `used`.
+  uint64 referenced = 13;
+  uint64 snapshots = 14;
+  uint64 used = 15;
+  // False when the counts aren't known: the member that answered doesn't
+  // lead the map service, or not every PG has reported since the leader
+  // took over. The byte fields are 0 then.
+  bool usage_known = 16 [json_name = "usage_known"];
 }
 
 message ListDatasetsRequest {
