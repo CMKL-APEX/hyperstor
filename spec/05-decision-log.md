@@ -2501,3 +2501,14 @@ with options before code.
 | # | Point | Answer | Result |
 |---|---|---|---|
 | 497 | Callers make kept bare connections again once the mode isn't `off` (recommended), with or without refusing capabilities while the mode is `off`; or a retry after a refusal; or an operator step | The first, without the refusal | D562 |
+
+## Dedup's follow-ups and the rest of DD3 (2026-12-22)
+
+Asked with options and a recommendation after #719:
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 498 | Candidates: kept two rounds of their pool plus a margin (recommended); refreshed without reads from a hash kept with the round; left as is | Two rounds | D563 |
+| 499 | The web UI: shows and manages dedup, with `undo` behind a typed name (recommended); shows only; none for now | Show and manage | D564 |
+| 500 | DD3's measurement: on a glidex-dev test cluster on `main` first, then apex decided apart (recommended); roll `main` to apex with dedup on one test pool; later | Test cluster first | Plan (no decision) |
+
