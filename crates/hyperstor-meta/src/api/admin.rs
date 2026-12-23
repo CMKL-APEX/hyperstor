@@ -1478,6 +1478,71 @@ impl MgmtStoreService for Api {
         }
         .into())
     }
+
+    async fn issue_claim_code(
+        &self,
+        ctx: RequestContext,
+        req: ServiceRequest<'_, pb::IssueClaimCodeRequest>,
+    ) -> ServiceResult<pb::IssueClaimCodeResponse> {
+        const TARGET: &str = "the first security administrator's claim";
+        let who = self.authorize_as(&ctx, "IssueClaimCode", TARGET, Need::Admin)?;
+        let minutes = match req.valid_minutes {
+            0 => 60,
+            m @ 1..=60 => m,
+            _ => {
+                let e = invalid("a claim code is valid 1 to 60 minutes", "invalid_argument");
+                refused(&who, "IssueClaimCode", TARGET, &e);
+                return Err(e);
+            }
+        };
+        let code = claim_code();
+        let hash = hyperstor_pki::sha256_hex(code.as_bytes());
+        let expires = now_unix() + u64::from(minutes) * 60;
+        // The audit says a code was issued, and by whom; never the code.
+        let issued = self
+            .rows(move |s| s.issue_claim(&hash, expires))
+            .await
+            .inspect_err(|e| refused(&who, "IssueClaimCode", TARGET, e))?;
+        if !issued {
+            let e = with_reason(
+                ConnectError::failed_precondition(
+                    "a security administrator exists: ask them for roles",
+                ),
+                "already_claimed",
+            );
+            refused(&who, "IssueClaimCode", TARGET, &e);
+            return Err(e);
+        }
+        audit(
+            &who,
+            "IssueClaimCode",
+            TARGET,
+            &format!("ok, valid {minutes} min"),
+        );
+        Ok(pb::IssueClaimCodeResponse {
+            code,
+            expires_unix: expires,
+            ..Default::default()
+        }
+        .into())
+    }
+}
+
+/// A claim code: 24 characters of letters and digits (about 143 random
+/// bits), as easy to type as mgmt's own.
+fn claim_code() -> String {
+    const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut out = String::with_capacity(24);
+    while out.len() < 24 {
+        // 248 = 4 × 62: bytes above it are dropped, so each character is
+        // equally likely.
+        for b in random_bytes(32) {
+            if b < 248 && out.len() < 24 {
+                out.push(ALPHABET[usize::from(b % 62)] as char);
+            }
+        }
+    }
+    out
 }
 
 #[allow(refining_impl_trait)]

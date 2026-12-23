@@ -44,6 +44,6 @@
 | A login to the web UI fails with `wrong user name or password` | A wrong password, or a user not in the group `hyperstor-users` | `sudo usermod -aG hyperstor-users NAME` |
 | A login fails with `too many failed attempts` | Five failures for one user in 15 minutes (or 30 a minute in all) | Wait, then try again |
 | A login fails as `unavailable` | `hyperstor-authd`, which checks passwords, isn't answering | `systemctl status hyperstor-authd.socket hyperstor-authd` |
-| Logged in, but the web UI shows nothing | The person has no role yet | A security administrator gives one; for the first, log in with the claim code from `journalctl -u hyperstor-mgmt` |
+| Logged in, but the web UI shows nothing | The person has no role yet | A security administrator gives one; for the first, log in with the claim code from `journalctl -u hyperstor-mgmt`, or a new one from `sudo hsctl security claim-code` |
 | `hsctl --mgmt` fails with `(reauth_required)` | The call needs a login of the last 10 minutes, which an API token never is | Do it from the web UI after logging in again, or with the administrator's certificate |
 | `hsctl --mgmt` fails with `(unauthenticated)` | The API token expired or was revoked | Make a new one on the web UI |
