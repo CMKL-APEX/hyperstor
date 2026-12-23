@@ -154,6 +154,34 @@ leader last. What changed since rc2:
   clones and flatten. hsfs also gains child filesystems
   (with `snapshot -r`, `destroy -r` and `get -r`), and the web UI a
   Filesystems page.
+- **Dedup undo can be paced for the whole pool:** `--rate MIB` caps its
+  writes across the pool, copies counted (1 to 1024 MiB/s; without it,
+  64 MiB/s per device). Nodes write in batches of 5 s, so a cancel stops
+  the writes within seconds. A storage node from before rc3 isn't asked to undo
+  with a rate: upgrade every node first. The web UI shows a pool's dedup
+  and turns it on and off.
+- **Each filesystem's space** (USED and REFER in `hsctl dataset list`
+  and `hsfs list`, a FILESYSTEMS column in `hsctl space`, the
+  Filesystems page) is counted by each PG's primary. A PG whose primary
+  still runs an earlier build counts no file data, so the numbers read
+  low until every storage node runs rc3.
+- **hsfs quotas:** a filesystem's `quota` and `refquota` are enforced
+  (`EDQUOT` on growth; `df` shows the nearest limit), and its files are
+  counted. The map carries the filesystems over their limits only once
+  every storage node that is up reads it (map format 33): until every
+  storage node runs rc3, limits are kept and shown but not enforced.
+- **Dedup sweeps write each mark once and are paced**, with their
+  frees, rather than writing every content object again at each sweep
+  (#745).
+- **A new claim code for the first security administrator** without
+  restarting `hyperstor-mgmt`: `hsctl security claim-code`, with the
+  administrator's certificate, while no one is a security administrator
+  yet. It needs the map service's leader on rc3; against an earlier
+  leader the call fails, and restarting `hyperstor-mgmt` still gives a
+  new code.
+- **VM disks after a live migration:** requests a guest queued on the
+  target before the switch are served at once, rather than waiting for
+  its next kick (#738). Upgrade `hyperstor-vhost` on both hosts.
 
 ### While members are still on v0.0.8
 
