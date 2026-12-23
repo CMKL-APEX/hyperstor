@@ -20,6 +20,7 @@ pub mod mgmt_store;
 pub mod operations;
 pub mod oracle;
 pub mod perf;
+pub mod quotas;
 pub mod raft_log;
 pub mod realms;
 pub mod replica;
@@ -711,6 +712,16 @@ pub enum Admin {
     SyncReadonly {
         readonly: std::collections::BTreeSet<(u128, u32)>,
         buckets: std::collections::BTreeSet<(u32, String)>,
+        reply: hyperstor_reactor::chan::OneSender<Result<u64, String>>,
+    },
+    /// Sets the filesystems over a quota (D558), by dataset id, and what
+    /// `df` shows in each filesystem's mounts (D561), for metadata
+    /// servers' heartbeats: the leader's, every 30 s. The set waits for
+    /// every storage node that is up to read the map's format 33. Replies
+    /// with the working map's epoch.
+    SyncQuotas {
+        over: std::collections::BTreeSet<u128>,
+        rooms: Vec<hyperstor_proto::space::FsRoom>,
         reply: hyperstor_reactor::chan::OneSender<Result<u64, String>>,
     },
     /// Mirrors the realm rows' host bindings and tenants' realms into the
@@ -1610,6 +1621,10 @@ pub struct Meta {
     /// hsfs metadata servers' last heartbeats (D475), by id: the leader's,
     /// in memory, as `beats`.
     fs_beats: RefCell<HashMap<String, Instant>>,
+    /// What `df` shows in each filesystem's mounts (D561), as the API last
+    /// worked it out, and its version (0: none yet): sent to metadata
+    /// servers with their heartbeats' answers when theirs is older.
+    fs_rooms: RefCell<(u64, Vec<hyperstor_proto::space::FsRoom>)>,
     /// How long a metadata server may be silent before the map drops it.
     fsmeta_silent: Cell<Duration>,
     /// Devices' protocol versions, as a `Hello` of its own found them when
@@ -2128,6 +2143,7 @@ impl Meta {
             persisted: Cell::new(true),
             beats: RefCell::new(HashMap::new()),
             fs_beats: RefCell::new(HashMap::new()),
+            fs_rooms: RefCell::default(),
             fsmeta_silent: Cell::new(FSMETA_SILENT),
             probed: Rc::default(),
             space: RefCell::new(BTreeMap::new()),
@@ -5591,6 +5607,13 @@ impl Meta {
                         let _ = reply.send(Err(self.not_leader()));
                     }
                 }
+                Admin::SyncQuotas { over, rooms, reply } => {
+                    let _ = reply.send(if self.leads() {
+                        Ok(self.sync_quotas(over, rooms))
+                    } else {
+                        Err(self.not_leader())
+                    });
+                }
                 Admin::SyncRealms {
                     realms,
                     projects,
@@ -6814,6 +6837,46 @@ impl Meta {
         Msg::Noted { map_epoch: epoch }
     }
 
+    /// Puts the filesystems over a quota in the map (D558) and keeps what
+    /// `df` shows (D561), a new version of it if it changed: the map's
+    /// epoch. Filesystems go in the map only once every storage node that
+    /// is up reads format 33; until then their writes aren't refused.
+    pub fn sync_quotas(
+        &self,
+        over: std::collections::BTreeSet<u128>,
+        rooms: Vec<hyperstor_proto::space::FsRoom>,
+    ) -> u64 {
+        {
+            let mut had = self.fs_rooms.borrow_mut();
+            if had.1 != rooms || had.0 == 0 {
+                *had = (had.0 + 1, rooms);
+            }
+        }
+        let first = !over.is_empty() && self.map.borrow().fs_over_quota.is_empty();
+        if first && let Err(why) = self.nodes_read(hyperstor_proto::FS_QUOTA_VERSION) {
+            eprintln!(
+                "hyperstor-meta: {} filesystems over a quota not refused yet: {why}",
+                over.len()
+            );
+            return self.map.borrow().epoch;
+        }
+        let mut map = self.map.borrow_mut();
+        if map.set_over_quota(over.clone()) {
+            eprintln!(
+                "hyperstor-meta: filesystems over a quota: {}",
+                if over.is_empty() {
+                    "none".to_string()
+                } else {
+                    over.iter()
+                        .map(|id| format!("{id:032x}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            );
+        }
+        map.epoch
+    }
+
     /// Drops metadata servers silent for longer than they may be (D475),
     /// counting from when this member began leading for one not heard
     /// since.
@@ -7511,6 +7574,21 @@ impl Meta {
                 }
             }
             Ok(Msg::FsHeartbeat { id, addr }) => self.fs_heartbeat(id, &addr),
+            Ok(Msg::FsBeat { id, addr, rooms }) => match self.fs_heartbeat(id, &addr) {
+                Msg::Noted { map_epoch } => {
+                    let (version, all) = &*self.fs_rooms.borrow();
+                    Msg::FsBeatOk {
+                        map_epoch,
+                        version: *version,
+                        rooms: if *version == rooms {
+                            Vec::new()
+                        } else {
+                            all.clone()
+                        },
+                    }
+                }
+                m => m,
+            },
             Ok(Msg::PerfReport { report }) => {
                 self.perf.borrow_mut().note(report);
                 Msg::Noted {

@@ -833,7 +833,23 @@ hsfs snapshot -r acme/ml/home@monday  # it and its children, at one point in tim
   reads; the bucket itself can still be deleted.
 - **`chunk`, `stripe` and `index_pool`** act on filesystems made after
   they are set.
-- **The others** (`quota`, `refquota`, `reservation`, `compression`, `encryption`, `reads`, `weight`,
+- **`refquota` and `quota`** act on filesystems. `refquota` limits what
+  the filesystem's head reads (`REFER`); `quota` limits its `USED`, its
+  snapshots and every child included, so a `quota` on `home` also holds
+  back `home/alice`. Every 30 seconds the map service compares the
+  counts with the limits; a filesystem at or past one is refused
+  "Disk quota exceeded" (`EDQUOT`) for new files, directories and
+  links to targets, and for writes and `truncate` or `fallocate` that
+  make a file longer. Overwrites within a file's length, deletes,
+  truncates, renames, hard links and deleting snapshots go on, so space
+  can always be freed; once under the limit, files grow again within
+  30 seconds. A limit may be passed by up to 30 seconds of writes.
+  `df` in a mount shows the filesystem's `REFER` as used and, as its
+  size, that plus what its nearest limit or its pool's free space
+  leaves; `df -i` shows its files. A `refquota` set on a parent isn't
+  its children's, and a tenant's or project's `quota` is kept and shown
+  but not enforced yet (it will be the tenant's or project's total).
+- **The others** (`reservation`, `compression`, `encryption`, `reads`, `weight`,
   `class`, `snapdir`, `nfs`, `s3`, `sync`) are kept and shown, marked
   *not enforced yet*: set a tenant's plan now, and each is applied as
   it is built.

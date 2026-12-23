@@ -51,6 +51,9 @@ pub enum Errno {
     NotSup = 95,
     /// The session ended, or the file isn't open in it: mount again.
     Stale = 116,
+    /// The filesystem is at or past a `quota` or `refquota` (D558): what
+    /// would make bytes or inodes is refused.
+    DQuot = 122,
 }
 
 impl Errno {
@@ -88,6 +91,7 @@ impl Errno {
             NoData,
             NotSup,
             Stale,
+            DQuot,
         ]
         .into_iter()
         .find(|e| e.code() == code)

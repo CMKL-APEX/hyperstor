@@ -1042,20 +1042,8 @@ impl FuseFs {
                 Reply::Data(Vec::new())
             }
             op::STATFS => {
-                // The filesystem has no size of its own: the pools' space
-                // is the cluster's (§32.4), so a nominal petabyte.
                 let mut w = abi::Writer::default();
-                abi::StatfsOut {
-                    blocks: 1 << 38,
-                    bfree: 1 << 38,
-                    bavail: 1 << 38,
-                    files: 1 << 40,
-                    ffree: 1 << 40,
-                    bsize: 4096,
-                    namelen: 255,
-                    frsize: 4096,
-                }
-                .encode(&mut w);
+                statfs_out(self.mount.statfs().await?).encode(&mut w);
                 Reply::Data(w.0)
             }
             op::SETXATTR => {
@@ -1419,4 +1407,80 @@ impl FuseFs {
 /// Whether a lock call is `flock`'s.
 fn r_flock(l: &abi::LkIn) -> bool {
     l.lk_flags & abi::LK_FLOCK != 0
+}
+
+/// `statfs`'s block size.
+const STATFS_BLOCK: u64 = 4096;
+/// The blocks a filesystem shows when nothing known limits it, and the
+/// inodes it shows free: a nominal petabyte and 2^40 (§32.4).
+const NOMINAL_BLOCKS: u64 = 1 << 38;
+const NOMINAL_FILES: u64 = 1 << 40;
+
+/// What `df` shows (29-hsfs.md §32.12, D561): `referenced` used, and a
+/// size of that plus what its nearest limit leaves; a nominal petabyte
+/// when nothing known limits it, or from a server from before. Inodes
+/// used are its count, 2^40 more free.
+fn statfs_out(s: Option<hyperstor_fsmeta::client::Statfs>) -> abi::StatfsOut {
+    let used = s.map_or(0, |s| s.referenced.div_ceil(STATFS_BLOCK));
+    let (blocks, free) = match s.and_then(|s| s.avail) {
+        Some(avail) => {
+            let free = avail / STATFS_BLOCK;
+            (used.saturating_add(free), free)
+        }
+        None => (
+            NOMINAL_BLOCKS.max(used),
+            NOMINAL_BLOCKS.saturating_sub(used),
+        ),
+    };
+    let files = s.and_then(|s| s.files).unwrap_or(0);
+    abi::StatfsOut {
+        blocks,
+        bfree: free,
+        bavail: free,
+        files: files.saturating_add(NOMINAL_FILES),
+        ffree: NOMINAL_FILES,
+        bsize: STATFS_BLOCK as u32,
+        namelen: 255,
+        frsize: STATFS_BLOCK as u32,
+    }
+}
+
+#[cfg(test)]
+mod statfs_tests {
+    use super::*;
+    use hyperstor_fsmeta::client::Statfs;
+
+    /// D561: used is `referenced`, the size that plus what the nearest
+    /// limit leaves; a nominal petabyte otherwise; inodes counted, 2^40
+    /// free.
+    #[test]
+    fn df_shows_referenced_and_the_room_left() {
+        let s = statfs_out(Some(Statfs {
+            referenced: 10 * 4096 + 1,
+            avail: Some(5 * 4096 + 7),
+            files: Some(3),
+        }));
+        assert_eq!((s.blocks, s.bfree, s.bavail), (16, 5, 5));
+        assert_eq!((s.files, s.ffree), (3 + (1 << 40), 1 << 40));
+        // At the limit: nothing free.
+        let s = statfs_out(Some(Statfs {
+            referenced: 8192,
+            avail: Some(0),
+            files: None,
+        }));
+        assert_eq!((s.blocks, s.bfree), (2, 0));
+        assert_eq!((s.files, s.ffree), (1 << 40, 1 << 40));
+        // Nothing known limits it, or a server from before.
+        let s = statfs_out(Some(Statfs {
+            referenced: 4096,
+            avail: None,
+            files: Some(1),
+        }));
+        assert_eq!((s.blocks, s.bfree), (1 << 38, (1 << 38) - 1));
+        let s = statfs_out(None);
+        assert_eq!(
+            (s.blocks, s.bfree, s.files, s.ffree),
+            (1 << 38, 1 << 38, 1 << 40, 1 << 40)
+        );
+    }
 }

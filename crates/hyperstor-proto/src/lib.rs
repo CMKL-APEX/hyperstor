@@ -56,8 +56,15 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// 26: dedup's accounting and `undo` (D555): [`Msg::DedupSweep`]'s
 /// `bytes`, [`Msg::DedupSweepOk`]'s `pool`, and [`Msg::DedupUndo`].
 /// 27: [`Msg::DedupUndo`]'s `rate_mib` (D566). 28: its [`UndoPace`], a
-/// rate in KiB/s and a time limit (D567).
-pub const VERSION: u16 = 28;
+/// rate in KiB/s and a time limit (D567). 29: hsfs quotas (29-hsfs.md
+/// §32.12, D558, D561): [`Msg::FsBeat`] and [`Msg::FsBeatOk`], and the
+/// map's format 33 with the filesystems over a quota.
+pub const VERSION: u16 = 29;
+/// The first version that reads a map with filesystems over a quota
+/// (format 33, D558), and whose map service answers [`Msg::FsBeat`]: what
+/// the map service wants of every storage node that is up before it puts
+/// one in the map, and what a metadata server wants of the map service.
+pub const FS_QUOTA_VERSION: u16 = 29;
 /// The first version that decodes [`Msg::DedupUndo`]'s [`UndoPace`]
 /// (34-dedup.md §37.10.7, D567).
 pub const UNDO_PACE_VERSION: u16 = 28;
@@ -608,6 +615,24 @@ pub enum Msg {
     FsHeartbeat {
         id: String,
         addr: String,
+    },
+    /// [`Msg::FsHeartbeat`] from a metadata server that also learns what
+    /// `df` shows in mounts (D561): `rooms` is the version of the rooms it
+    /// holds, 0 for none. Answered [`Msg::FsBeatOk`], or as
+    /// `FsHeartbeat` is; sent only to a map service of
+    /// [`FS_QUOTA_VERSION`] or later.
+    FsBeat {
+        id: String,
+        addr: String,
+        rooms: u64,
+    },
+    /// Its answer: the map's epoch, as `Noted`, and the rooms' version;
+    /// the rooms themselves only when that isn't the version the server
+    /// holds (an empty list then means none).
+    FsBeatOk {
+        map_epoch: u64,
+        version: u64,
+        rooms: Vec<space::FsRoom>,
     },
     /// Client to hsfs metadata server: one call, its request in the
     /// payload as `hyperstor-fsmeta` encodes it (D468). Answered
@@ -1395,6 +1420,8 @@ mod kind {
     pub const DEDUP_CONVERT_OK: u16 = 135;
     pub const DEDUP_UNDO: u16 = 136;
     pub const DEDUP_UNDO_OK: u16 = 137;
+    pub const FS_BEAT: u16 = 138;
+    pub const FS_BEAT_OK: u16 = 139;
 }
 
 /// A pool's sweeps as [`Msg::DedupSweepOk`] describes them to a node of
@@ -1554,6 +1581,7 @@ impl Msg {
             | Msg::LeaseRenewOk { .. }
             | Msg::BlocklistOk { .. }
             | Msg::FsFloorOk { .. }
+            | Msg::FsBeatOk { .. }
             | Msg::ScrubAgesOk { .. }
             | Msg::ScrubNowOk { .. }
             | Msg::StuckStateOk { .. }
@@ -1603,7 +1631,7 @@ impl Msg {
             | Msg::FsCall
             | Msg::FsWrite { .. }
             | Msg::Release { .. } => Sender::Client,
-            Msg::FsHeartbeat { .. } | Msg::FsFence { .. } => Sender::Fsmeta,
+            Msg::FsHeartbeat { .. } | Msg::FsBeat { .. } | Msg::FsFence { .. } => Sender::Fsmeta,
             Msg::FsFloor { .. } => Sender::FsmetaOrMeta,
             Msg::Repl { .. }
             | Msg::ReplExec { .. }
@@ -1802,6 +1830,8 @@ impl Msg {
             Msg::StartRdmaOk { .. } => START_RDMA_OK,
             Msg::NodeHost { .. } => NODE_HOST,
             Msg::FsHeartbeat { .. } => FS_HEARTBEAT,
+            Msg::FsBeat { .. } => FS_BEAT,
+            Msg::FsBeatOk { .. } => FS_BEAT_OK,
             Msg::FsCall => FS_CALL,
             Msg::FsReply => FS_REPLY,
             Msg::FsWrite { .. } => FS_WRITE,
@@ -1904,6 +1934,7 @@ impl Msg {
                 | Msg::LeaseRenewOk { .. }
                 | Msg::BlocklistOk { .. }
                 | Msg::FsFloorOk { .. }
+                | Msg::FsBeatOk { .. }
                 | Msg::Noted { .. }
                 | Msg::StartTlsOk
                 | Msg::StartTlsEncrypted
@@ -2089,6 +2120,17 @@ impl Msg {
             }
             Msg::FsHeartbeat { id, addr } => {
                 e.str(id).str(addr);
+            }
+            Msg::FsBeat { id, addr, rooms } => {
+                e.str(id).str(addr).u64(*rooms);
+            }
+            Msg::FsBeatOk {
+                map_epoch,
+                version,
+                rooms,
+            } => {
+                e.u64(*map_epoch).u64(*version);
+                e.seq(rooms, |e, r| r.encode(e));
             }
             Msg::Unauthenticated { device, peers } => {
                 e.u32(*device).seq(peers, |e, (addr, n)| {
@@ -2795,6 +2837,16 @@ impl Msg {
             FS_HEARTBEAT => Msg::FsHeartbeat {
                 id: d.str()?.to_string(),
                 addr: d.str()?.to_string(),
+            },
+            FS_BEAT => Msg::FsBeat {
+                id: d.str()?.to_string(),
+                addr: d.str()?.to_string(),
+                rooms: d.u64()?,
+            },
+            FS_BEAT_OK => Msg::FsBeatOk {
+                map_epoch: d.u64()?,
+                version: d.u64()?,
+                rooms: d.seq(space::FsRoom::MIN_BYTES, space::FsRoom::decode)?,
             },
             FS_CALL => Msg::FsCall,
             FS_REPLY => Msg::FsReply,
@@ -3946,6 +3998,27 @@ mod tests {
             Msg::FsHeartbeat {
                 id: "fsmeta-1".into(),
                 addr: "127.0.0.1:7450".into(),
+            },
+            Msg::FsBeat {
+                id: "fsmeta-1".into(),
+                addr: "127.0.0.1:7450".into(),
+                rooms: 3,
+            },
+            Msg::FsBeatOk {
+                map_epoch: 9,
+                version: 4,
+                rooms: vec![
+                    space::FsRoom {
+                        fs: u128::MAX - 1,
+                        referenced: 1 << 30,
+                        avail: Some(5 << 30),
+                    },
+                    space::FsRoom {
+                        fs: 7,
+                        referenced: 0,
+                        avail: None,
+                    },
+                ],
             },
             Msg::FsCall,
             Msg::FsReply,

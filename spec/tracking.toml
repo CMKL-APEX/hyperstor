@@ -1835,9 +1835,18 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "hsfs quotas, the rest: refquota and quota enforced by the metadata servers from the latest counts (EDQUOT on growth); df shows the nearest limit"
-spec = ["29-hsfs.md §32.12", "D558", "D559", "D561"]
-status = "planned"
+what = "hsfs usage, part 3: refquota and quota enforced by the metadata servers from the latest counts (EDQUOT on growth, the set in the map); df shows the nearest limit, sent with heartbeats' answers"
+spec = ["29-hsfs.md §32.12", "D558", "D561", "D569", "I640"]
+status = "done"
+# Also shown by hyperstor_fsmeta::wire's round trips (Statfs) and
+# hyperstor_proto's (FsBeat, FsBeatOk), tracked above.
+tests = [
+    "cluster::hsfs_quotas_refuse_growth_and_df_shows_the_room",
+    "hyperstor_meta::quotas::tests::limits_count_as_their_properties_say",
+    "hyperstor_meta::api::datasets::tests::limits_are_enforced_as_set_on_filesystems",
+    "hyperstor_map::port_tests::filesystems_over_a_quota_travel_only_while_any",
+    "hyperstor_fuse::fs::statfs_tests::df_shows_referenced_and_the_room_left",
+]
 
 [[milestone]]
 id = "HS15"

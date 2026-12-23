@@ -19,6 +19,10 @@ use hyperstor_s3::names::{Claim, Holder, Owner};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// How often the leader compares filesystems' counts with their quotas
+/// (D558): as often as the walk counts their bytes (D339).
+const QUOTA_EVERY_S: u64 = 30;
+
 pub(super) fn register(api: Arc<Api>, router: connectrpc::Router) -> connectrpc::Router {
     DatasetServiceExt::register(api, router)
 }
@@ -688,6 +692,64 @@ impl Api {
         }
     }
 
+    /// Puts the filesystems over a `quota` or `refquota` in the map (D558)
+    /// and what `df` shows in each filesystem's mounts (D561), from the
+    /// leader's space view: only once that view is complete, as short
+    /// counts would let a filesystem out early.
+    pub(super) async fn sync_quotas(&self) -> Result<(), ConnectError> {
+        let view = self.space().await?;
+        if !view.complete {
+            return Ok(());
+        }
+        let tenancy = self.tenancy().await?;
+        let (entries, _) = self.datasets_with(&tenancy).await?;
+        let props = self.realm_rows("properties", datasets::load).await?;
+        let limit = |id: u128, name: &str| {
+            props
+                .get(&[Level::Filesystem(id)], name)
+                .and_then(datasets::parse_size)
+        };
+        let (reply, rx) = oneshot();
+        self.tx
+            .send(Admin::LeaderView(reply))
+            .map_err(|_| ConnectError::unavailable("map service stopped"))?;
+        let mut pool_free = HashMap::new();
+        if let Some(v) = rx.recv().await.flatten() {
+            let (map, ..) = self.published().await?;
+            for (&id, info) in &map.pools {
+                if let Some((_, free)) = super::pool_bytes(&map, info, &v.space) {
+                    pool_free.insert(id, free);
+                }
+            }
+        }
+        let (over, rooms) = crate::quotas::limits(&entries, &view, limit, &pool_free);
+        let (reply, rx) = oneshot();
+        self.tx
+            .send(Admin::SyncQuotas { over, rooms, reply })
+            .map_err(|_| ConnectError::unavailable("map service stopped"))?;
+        match rx.recv().await {
+            Some(Ok(_)) => Ok(()),
+            Some(Err(e)) => Err(ConnectError::unavailable(e)),
+            None => Err(ConnectError::unavailable("map service stopped")),
+        }
+    }
+
+    /// Keeps the map's filesystems over a quota (D558) and their rooms
+    /// (D561) current on the leader, every 30 s, as the counts are.
+    pub(super) async fn quota_upkeep(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(QUOTA_EVERY_S)).await;
+            if self.admin.runner.leads().await
+                && let Err(e) = self.sync_quotas().await
+            {
+                eprintln!(
+                    "hyperstor-meta: filesystems' quotas not updated: {}",
+                    e.message.as_deref().unwrap_or("")
+                );
+            }
+        }
+    }
+
     /// Refuses `op` on volume `v` while its `readonly` is on (D420), as its
     /// chunks' primaries refuse its writes: expanding, rolling back or
     /// flattening it would change what it reads.
@@ -834,7 +896,8 @@ impl Api {
                     .map_or_else(|| format!("{id:032x}"), |(_, n)| n.clone()),
                 Source::Inherited(l) => format!("{l:?}"),
             },
-            enforced: v.property.enforced_for(kind),
+            enforced: v.property.enforced_for(kind)
+                && limit_enforced(v.property.name, kind, &v.source),
             set_by: v.set.as_ref().map(|s| s.set_by.clone()).unwrap_or_default(),
             set_unix: v.set.as_ref().map_or(0, |s| s.set_unix),
             ..Default::default()
@@ -1999,6 +2062,24 @@ fn fs_snapshot(s: &hyperstor_fsmeta::snapshot::Snapshot) -> pb::FilesystemSnapsh
     }
 }
 
+/// Whether a limit's value acts where it is shown (D558): `quota` and
+/// `refquota` only on a filesystem, as set on it, and a `quota` also as
+/// set on an ancestor, whose `used` counts this one; a tenant's or
+/// project's is HS15's, not kept yet. Other properties as their kinds say.
+fn limit_enforced(name: &str, kind: Option<Kind>, source: &Source) -> bool {
+    match name {
+        "quota" | "refquota" => {
+            kind == Some(Kind::Filesystem)
+                && match source {
+                    Source::Local | Source::Default => true,
+                    Source::Inherited(Level::Filesystem(_)) => name == "quota",
+                    Source::Inherited(_) => false,
+                }
+        }
+        _ => true,
+    }
+}
+
 /// Each filesystem's files, where known (D557).
 fn files(view: &crate::space::SpaceView) -> HashMap<Id, u64> {
     view.filesystems
@@ -2092,6 +2173,24 @@ fn filesystem_fields(
 mod tests {
     use super::*;
     use crate::space::{FsSpace, SpaceView};
+
+    /// D558: a limit acts on a filesystem as set on it, and a `quota` as
+    /// set on an ancestor; a tenant's or project's isn't enforced yet,
+    /// nor a parent's `refquota`. Other properties as their kinds say.
+    #[test]
+    fn limits_are_enforced_as_set_on_filesystems() {
+        let fs = Some(Kind::Filesystem);
+        let parent = Source::Inherited(Level::Filesystem(7));
+        let project = Source::Inherited(Level::Project(3));
+        assert!(limit_enforced("quota", fs, &Source::Local));
+        assert!(limit_enforced("refquota", fs, &Source::Local));
+        assert!(limit_enforced("quota", fs, &parent));
+        assert!(!limit_enforced("refquota", fs, &parent));
+        assert!(!limit_enforced("quota", fs, &project));
+        assert!(!limit_enforced("quota", None, &Source::Local));
+        assert!(!limit_enforced("quota", Some(Kind::Volume), &Source::Local));
+        assert!(limit_enforced("pool", None, &project));
+    }
 
     /// A filesystem's `used` adds its children's, every depth, by name in
     /// its project (D560); `referenced` and `snapshots` are its own.

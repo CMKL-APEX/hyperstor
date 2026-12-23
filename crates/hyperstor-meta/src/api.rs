@@ -983,39 +983,46 @@ pub fn pool_space(s: &mut pb::GetStatusResponse, map: &ClusterMap, space: &crate
         }
     }
     for p in &mut s.pools {
-        let Some(info) = map.pools.get(&p.id) else {
-            continue;
-        };
-        // As placement chooses them (hyperstor-placement's `Topology`),
-        // grouped by the pool's failure domain.
-        let mut domains: BTreeMap<u32, (u128, u128)> = BTreeMap::new();
-        let mut reported = true;
-        for d in pool_devices(map, info) {
-            let Some(&(total, free)) = space.get(&d.id) else {
-                reported = false;
-                break;
-            };
-            let domain = match info.domain {
-                Domain::Device => d.id,
-                Domain::Host => d.node,
-                Domain::Rack => map.nodes.get(&d.node).map_or(0, |n| n.rack),
-            };
-            let e = domains.entry(domain).or_default();
-            (e.0, e.1) = (e.0 + total as u128, e.1 + free as u128);
+        if let Some((total, free)) = map.pools.get(&p.id).and_then(|i| pool_bytes(map, i, space)) {
+            (p.total_bytes, p.free_bytes) = (Some(total), Some(free));
         }
-        if !reported || domains.is_empty() {
-            continue;
-        }
-        // Each PG puts one of its shards (a copy, or an EC shard of 1/k of
-        // the data) in each of `n` domains.
-        let (n, k) = match info.kind {
-            PoolKind::Ec { k, m } => (k as usize + m as usize, k as u128),
-            PoolKind::Replicated | PoolKind::Cache => ((info.size as usize).max(1), 1),
-        };
-        let (total, free): (Vec<u128>, Vec<u128>) = domains.into_values().unzip();
-        p.total_bytes = Some((per_shard(total, n) * k).min(u64::MAX as u128) as u64);
-        p.free_bytes = Some((per_shard(free, n) * k).min(u64::MAX as u128) as u64);
     }
+}
+
+/// Pool `info`'s usable and free bytes (D159), from its devices' latest
+/// reports: none while one of them hasn't reported.
+pub fn pool_bytes(
+    map: &ClusterMap,
+    info: &hyperstor_map::PoolInfo,
+    space: &crate::DeviceSpace,
+) -> Option<(u64, u64)> {
+    // As placement chooses them (hyperstor-placement's `Topology`),
+    // grouped by the pool's failure domain.
+    let mut domains: BTreeMap<u32, (u128, u128)> = BTreeMap::new();
+    for d in pool_devices(map, info) {
+        let &(total, free) = space.get(&d.id)?;
+        let domain = match info.domain {
+            Domain::Device => d.id,
+            Domain::Host => d.node,
+            Domain::Rack => map.nodes.get(&d.node).map_or(0, |n| n.rack),
+        };
+        let e = domains.entry(domain).or_default();
+        (e.0, e.1) = (e.0 + total as u128, e.1 + free as u128);
+    }
+    if domains.is_empty() {
+        return None;
+    }
+    // Each PG puts one of its shards (a copy, or an EC shard of 1/k of
+    // the data) in each of `n` domains.
+    let (n, k) = match info.kind {
+        PoolKind::Ec { k, m } => (k as usize + m as usize, k as u128),
+        PoolKind::Replicated | PoolKind::Cache => ((info.size as usize).max(1), 1),
+    };
+    let (total, free): (Vec<u128>, Vec<u128>) = domains.into_values().unzip();
+    Some((
+        (per_shard(total, n) * k).min(u64::MAX as u128) as u64,
+        (per_shard(free, n) * k).min(u64::MAX as u128) as u64,
+    ))
 }
 
 /// The devices placement may use for pool `info` (hyperstor-placement's
@@ -5258,6 +5265,7 @@ pub fn spawn(
                 let router = tenants::register(api.clone(), router);
                 let router = datasets::register(api.clone(), router);
                 tokio::spawn(api.clone().readonly_upkeep());
+                tokio::spawn(api.clone().quota_upkeep());
                 tokio::spawn(api.clone().names_upkeep());
                 let router = trust::register(api.clone(), router);
                 let router = admin::register(api.clone(), router);

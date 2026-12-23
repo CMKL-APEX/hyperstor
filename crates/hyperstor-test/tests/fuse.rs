@@ -160,4 +160,56 @@ fn filesystems_mount_by_name() {
     let e = std::fs::write(dir.join("more"), b"x").unwrap_err();
     // EROFS.
     assert_eq!(e.raw_os_error(), Some(30), "{e}");
+    drop(_m);
+    wait_for("the unmount", 15, || (!mounted(&dir)).then_some(()));
+
+    // A refquota (D558, D561): `df` shows it, and once the counts reach
+    // it, files stop growing; deleting frees, and with the limit gone they
+    // grow again.
+    c.hsfs(&["set", "refquota=16M", "acme/ml/home"]).ok();
+    let _m = mount(&dir, "");
+    let df = || {
+        let r = Run::of(
+            Command::new("df")
+                .args(["-B1", "--output=size,used"])
+                .arg(&dir)
+                .output()
+                .unwrap(),
+        );
+        let n: Vec<u64> = r
+            .out
+            .lines()
+            .nth(1)
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|n| n.parse().ok())
+            .collect();
+        (
+            n.first().copied().unwrap_or(0),
+            n.get(1).copied().unwrap_or(0),
+        )
+    };
+    wait_for("df to show the refquota", 90, || {
+        let (size, used) = df();
+        (size <= 16 << 20 && used >= 5_000_000).then_some(())
+    });
+    let mut f = std::fs::File::create(dir.join("data/fill")).unwrap();
+    let mib = vec![7u8; 1 << 20];
+    let t = std::time::Instant::now();
+    let e = loop {
+        use std::io::Write;
+        if let Err(e) = f.write_all(&mib).and_then(|()| f.sync_all()) {
+            break e;
+        }
+        assert!(t.elapsed().as_secs() < 180, "never refused");
+    };
+    // EDQUOT.
+    assert_eq!(e.raw_os_error(), Some(122), "{e}");
+    drop(f);
+    std::fs::remove_file(dir.join("data/fill")).unwrap();
+    std::fs::remove_file(dir.join("data/blob")).unwrap();
+    c.hsfs(&["set", "refquota=none", "acme/ml/home"]).ok();
+    wait_for("files to grow again", 120, || {
+        std::fs::write(dir.join("again"), &mib).ok()
+    });
 }

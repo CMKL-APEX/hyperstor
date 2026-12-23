@@ -64,6 +64,18 @@ fn strongest(held: &[Held], now_ms: u64) -> Option<&Held> {
         .max_by_key(|h| (h.write, h.expires_ms))
 }
 
+/// What `df` shows in a mount (29-hsfs.md §32.12, D561).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Statfs {
+    /// The filesystem's `referenced` bytes, as the leader last counted.
+    pub referenced: u64,
+    /// What is left before its nearest limit: none if nothing known
+    /// limits it.
+    pub avail: Option<u64>,
+    /// Its inodes: none if they aren't counted (made before D557).
+    pub files: Option<u64>,
+}
+
 /// A mounted filesystem.
 pub struct Mount {
     client: Rc<Client>,
@@ -297,6 +309,27 @@ impl Mount {
             Ok(_) => Err(Errno::Io),
             // Refused as an operation it doesn't know.
             Err(Errno::Inval) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// What `df` shows (D561): the filesystem's `referenced` bytes, what is
+    /// left before its nearest limit if anything known limits it, and its
+    /// inodes if counted. None from a server from before, which refuses it
+    /// as an operation it doesn't know.
+    pub async fn statfs(&self) -> Result<Option<Statfs>, Errno> {
+        match self.call(&Creds::root(), Op::Statfs).await {
+            Ok(Answer::Statfs {
+                referenced,
+                avail,
+                files,
+            }) => Ok(Some(Statfs {
+                referenced,
+                avail,
+                files,
+            })),
+            Ok(_) => Err(Errno::Io),
+            Err(Errno::Inval) => Ok(None),
             Err(e) => Err(e),
         }
     }

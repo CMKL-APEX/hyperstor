@@ -162,6 +162,16 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   of what the PG's reference runs name into blocks of their own;
   answered `DedupUndoOk { rewritten, left }` (kind 137), `left` the
   bytes its reference runs still name.
+- **hsfs quotas** (version 29, D558, D561, D569, I640; 29-hsfs.md
+  §32.12). The map's format 33 carries the filesystems over a `quota` or
+  `refquota`, by id, only while there are any. `FsBeat { id, addr,
+  rooms }` (kind 138), sent in place of `FsHeartbeat` to a map service of
+  29, names the version of what `df` shows that the server holds; it is
+  answered `FsBeatOk { map_epoch, version, rooms }` (kind 139), with each
+  filesystem's `FsRoom { fs, referenced, avail }` only when `version`
+  isn't the one named, or as `FsHeartbeat` is. In `hyperstor-fsmeta`'s
+  encoding, `Statfs` (36) is answered `Statfs { referenced, avail, files }`
+  (15), and `EDQUOT` (122) refuses what grows a filesystem over a quota.
 - **Security** per D25.
 
 ### 13.2 Transports (D30)
