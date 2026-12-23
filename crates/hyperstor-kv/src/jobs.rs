@@ -135,7 +135,10 @@ pub async fn check(cl: &Rc<Client>, pool: u32, id: u128, limits: &Limits) -> Res
         && let Some((n, more)) = right_neighbour(cl, pool, &r).await?
         && bytes + more < limits.merge_bytes
         && let Some(n) = prepare(cl, pool, &n).await?
-        && let Some((r, _)) = read(cl, pool, id).await?
+        // As checked above but for its safe mark (#741).
+        && let Some((r, _)) = read(cl, pool, id)
+            .await?
+            .filter(|(now, _)| now.epoch == r.epoch)
         && merge(cl, pool, &r, &n, &Steps::all()).await?
     {
         return Ok(Done::Merged(n.id));
@@ -148,7 +151,13 @@ pub async fn check(cl: &Rc<Client>, pool: u32, id: u128, limits: &Limits) -> Res
 /// at the safe point, so it has no lock below it and takes none, and the
 /// range the rows go to is marked at least there. `r` as it is then;
 /// `None` if it changed meanwhile.
-async fn prepare(cl: &Rc<Client>, pool: u32, r: &Range) -> Result<Option<Range>, KvError> {
+///
+/// Only its safe mark may have changed: a sweep leaves the epoch, so a
+/// range read again under another epoch was taken by another job (a merge
+/// froze it, a split began) and is left to it. A job that went on with
+/// the new copy would pass its epoch assertion and undo that job's state
+/// (#741).
+pub async fn prepare(cl: &Rc<Client>, pool: u32, r: &Range) -> Result<Option<Range>, KvError> {
     let store = crate::Store::open(cl.clone(), r.store);
     let safe = store.safe_now().await?;
     if safe > r.safe {
@@ -158,7 +167,10 @@ async fn prepare(cl: &Rc<Client>, pool: u32, r: &Range) -> Result<Option<Range>,
             Err(e) => return Err(e),
         }
     }
-    Ok(read(cl, pool, r.id).await?.map(|(r, _)| r))
+    Ok(read(cl, pool, r.id)
+        .await?
+        .map(|(now, _)| now)
+        .filter(|now| now.epoch == r.epoch && !unfinished(now)))
 }
 
 /// The root's name of store `store`.

@@ -1321,6 +1321,7 @@ status = "done"
 tests = [
     "cluster::kv_jobs_finish_or_undo_from_every_step",
     "cluster::kv_ranges_split_and_merge_on_their_own",
+    "cluster::kv_a_range_another_job_took_is_not_readied",
 ]
 
 [[milestone.item]]
