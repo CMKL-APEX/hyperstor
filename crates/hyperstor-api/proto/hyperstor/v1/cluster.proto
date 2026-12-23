@@ -1075,6 +1075,9 @@ message SetPoolResponse {
 
 message UndoDedupRequest {
   uint32 pool = 1;
+  // The most each device reads per second, in MiB, 1 to 1024 (D566);
+  // unset, the default dedup rate (64).
+  optional uint32 rate_mib = 2 [json_name = "rate_mib"];
 }
 
 message UndoDedupResponse {
@@ -1519,11 +1522,11 @@ message SpaceRow {
   string project_name = 6 [json_name = "project_name"];
   // Volumes not in the trash: those in volume rows' state.
   uint32 volumes = 7;
-  // Bytes heads read from their own volumes' branches, of volumes not in
-  // the trash.
+  // Bytes heads read from their own branches, of volumes not in the trash
+  // and of filesystems (their `referenced`, D560).
   uint64 head_bytes = 8 [json_name = "head_bytes"];
   // Bytes held only by snapshots (and clones through them), of volumes
-  // not in the trash.
+  // not in the trash and of filesystems.
   uint64 snapshot_bytes = 9 [json_name = "snapshot_bytes"];
   // Every byte of volumes in the trash or being deleted: counted until
   // freed (D337).
@@ -1535,6 +1538,10 @@ message SpaceRow {
   string volume = 12;
   string name = 13;
   string state = 14;
+  // Filesystems counted in project and tenant rows (D560); their bytes
+  // are in head_bytes and snapshot_bytes, each once (not again in its
+  // parent's).
+  uint32 filesystems = 15;
 }
 
 message GetSpaceResponse {

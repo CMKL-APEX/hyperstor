@@ -1465,6 +1465,66 @@ fn a_disk_is_handed_to_a_migrations_target() {
 /// device (the pilot's, after a restart) is stopped, instead of holding
 /// its reactor in `drain` forever: another disk on the same reactor keeps
 /// serving, and `list` answers.
+/// A migration's target takes requests the guest made available before
+/// the switch, though no kick ever reaches it (#738). Its hypervisor
+/// sets the ring up while the guest's memory is copied, so the ring's
+/// first look finds nothing. The guest's last requests arrive with its
+/// last memory, and their notification went to the source; with
+/// `EVENT_IDX` the guest doesn't notify again. The promotion has the
+/// target look at its rings once.
+#[test]
+fn a_migrations_target_takes_requests_made_before_the_switch() {
+    let c = Cluster::all_in_one("vhost-switch", 3);
+    let v = volume(&c, "16M");
+    let src = Service::start(&c, "switch-src", &[]);
+    let dst = Service::start(&c, "switch-dst", &[]);
+    let ctl = |s: &Service, op: &str, args: serde_json::Value| {
+        s.ctl(serde_json::json!({"id": 9, "op": op, "args": args}))
+    };
+    let attached = ctl(
+        &src,
+        "attach",
+        serde_json::json!({"volume": v, "holder": "n1"}),
+    );
+    let ss = PathBuf::from(attached["ok"]["socket"].as_str().unwrap());
+    let mut gs = Guest::connect(&ss, true);
+    let a = pattern(1, 64 << 10);
+    gs.write(0, &a);
+    let d = ctl(&src, "delegate", serde_json::json!({"volume": v}));
+    let id = d["ok"]["delegate"]
+        .as_str()
+        .expect("a delegate")
+        .to_string();
+    let t = ctl(
+        &dst,
+        "attach",
+        serde_json::json!({"volume": v, "delegate": id, "holder": "n2"}),
+    );
+    let ts = PathBuf::from(t["ok"]["socket"].as_str().unwrap_or_else(|| panic!("{t}")));
+    // The copy: the target's ring is set up, and finds nothing to take.
+    let mut gt = Guest::connect_migrated(&ts, &gs);
+    // The switch: the source stops its ring and hangs up.
+    gs.stop_ring();
+    drop(gs);
+    // The guest's write, made available with no kick to the target.
+    gt.kick_after = Some(std::time::Duration::from_secs(10));
+    gt.wait = std::time::Duration::from_secs(30);
+    let b = pattern(2, 64 << 10);
+    let (status, p) = std::thread::scope(|s| {
+        let w = s.spawn(|| gt.request(T_OUT, 0, &b, 0).0);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let p = ctl(&dst, "promote", serde_json::json!({"volume": v}));
+        (w.join().unwrap(), p)
+    });
+    assert!(p.get("ok").is_some(), "{p}");
+    assert_eq!(status, S_OK);
+    assert_eq!(gt.late_kicks, 0, "taken without a kick");
+    gt.kick_after = None;
+    assert!(gt.read(0, b.len() as u32) == b);
+    drop(gt);
+    ctl(&src, "detach", serde_json::json!({"volume": v}));
+}
+
 #[test]
 fn a_ring_out_of_step_stops_without_holding_its_reactor() {
     let c = Cluster::all_in_one("vhost-step", 3);

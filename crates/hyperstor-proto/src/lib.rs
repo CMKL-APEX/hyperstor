@@ -55,7 +55,11 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// chunk's PG to convert it ([`Msg::DedupConvert`]; §37.10.3, D546).
 /// 26: dedup's accounting and `undo` (D555): [`Msg::DedupSweep`]'s
 /// `bytes`, [`Msg::DedupSweepOk`]'s `pool`, and [`Msg::DedupUndo`].
-pub const VERSION: u16 = 26;
+/// 27: [`Msg::DedupUndo`]'s `rate_mib` (D566).
+pub const VERSION: u16 = 27;
+/// The first version that decodes [`Msg::DedupUndo`]'s `rate_mib`
+/// (34-dedup.md §37.10.7, D566).
+pub const UNDO_RATE_VERSION: u16 = 27;
 /// The first version that decodes [`Msg::DedupSweep`]'s `bytes` and
 /// answers its [`Msg::DedupSweepOk`] with `pool`, and the first whose
 /// nodes answer [`Msg::DedupUndo`] (34-dedup.md §37.10.5, §37.10.7; D555).
@@ -724,10 +728,13 @@ pub enum Msg {
     /// pool dedup undo` (34-dedup.md §37.10.7, D555): rewrite up to
     /// `max_bytes` of the PG's referenced blocks back into blocks of their
     /// own. Answered by [`Msg::DedupUndoOk`]; sent only to a node of
-    /// [`ACCOUNTING_VERSION`].
+    /// [`ACCOUNTING_VERSION`]. `rate_mib`, the most the batch reads per
+    /// second (D566), only to a node of [`UNDO_RATE_VERSION`]; without
+    /// it, the pool's dedup rate.
     DedupUndo {
         to: Target,
         max_bytes: u64,
+        rate_mib: Option<u16>,
     },
     /// What the batch rewrote, and the bytes the PG's reference runs still
     /// name after it.
@@ -1988,9 +1995,16 @@ impl Msg {
                 e.bytes(name).u64(*version);
             }
             Msg::DedupConvertOk => {}
-            Msg::DedupUndo { to, max_bytes } => {
+            Msg::DedupUndo {
+                to,
+                max_bytes,
+                rate_mib,
+            } => {
                 to.enc(e);
                 e.u64(*max_bytes);
+                if let Some(r) = rate_mib {
+                    e.u16(*r);
+                }
             }
             Msg::DedupUndoOk { rewritten, left } => {
                 e.u64(*rewritten).u64(*left);
@@ -2680,6 +2694,11 @@ impl Msg {
             DEDUP_UNDO => Msg::DedupUndo {
                 to: Target::dec(&mut d)?,
                 max_bytes: d.u64()?,
+                rate_mib: if d.remaining() > 0 {
+                    Some(d.u16()?)
+                } else {
+                    None
+                },
             },
             DEDUP_UNDO_OK => Msg::DedupUndoOk {
                 rewritten: d.u64()?,
@@ -4484,6 +4503,12 @@ mod tests {
             Msg::DedupUndo {
                 to,
                 max_bytes: 64 << 20,
+                rate_mib: None,
+            },
+            Msg::DedupUndo {
+                to,
+                max_bytes: 64 << 20,
+                rate_mib: Some(1),
             },
             Msg::DedupUndoOk {
                 rewritten: 1 << 20,

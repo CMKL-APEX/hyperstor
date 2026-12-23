@@ -137,6 +137,11 @@ leader last. What changed since rc2:
   at every start**, only what its log freed since the last clean stop
   (#709). The first start of v0.0.9-rc3 on a device still discards it
   all once.
+- **Connections kept from TLS mode `off` authenticate once it is
+  `allow`** (#728). On rc2, connections the services opened while the
+  mode was `off` stayed bare after `hsctl data-tls set --mode allow`,
+  and a pool that then required capabilities refused them until the
+  services restarted. rc3 opens them again, authenticated, once idle.
 - **A node killed during its device's first format starts again**
   (#700), and the installer no longer restarts a unit it has just
   started.

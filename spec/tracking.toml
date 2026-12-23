@@ -883,12 +883,14 @@ tests = [
 
 [[milestone.item]]
 what = "Dedup DD3: logical usage with savings apart, hsctl, web UI, metrics, undo"
-spec = ["34-dedup.md §37.10.5", "34-dedup.md §37.10.7", "D497", "I615", "D546", "I621", "D555", "I625", "D563", "I628", "D564", "I629"]
+spec = ["34-dedup.md §37.10.5", "34-dedup.md §37.10.7", "D497", "I615", "D546", "I621", "D555", "I625", "D563", "I628", "D564", "I629", "D566", "I633"]
 status = "partial"
 tests = [
     "dedup::dedup_is_turned_on_and_off_with_hsctl",
     "cluster::a_pass_reads_a_cold_chunk_once_a_round_and_converts_when_told",
     "cluster::sweeps_measure_savings_and_undo_gives_blocks_back",
+    "cluster::a_pass_stops_within_a_chunk_once_dedup_goes_off",
+    "hyperstor_meta::operations::tests::an_undo_keeps_its_rate_and_rows_from_before_read",
     "hyperstor_meta::sweeps::tests::a_sweep_is_measured_when_every_pg_counted_and_swept_off_while_content_is_left",
     "hyperstor_meta::tests::dedup_undo_stops_at_nearfull_and_is_refused_with_dedup_on",
     "hyperstor_ctl::tests::pools_show_what_dedup_saved",
@@ -1800,8 +1802,23 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "hsfs usage and quotas: referenced and snapshot-only bytes per filesystem from the primaries' 30 s walk, files counted per kv range, used summed over children when read; refquota and quota enforced by the metadata servers from the latest counts (EDQUOT on growth); df shows the nearest limit"
-spec = ["29-hsfs.md §32.12", "D552", "D556", "D557", "D558", "D559", "D560", "D561"]
+what = "hsfs usage, part 1: each filesystem's referenced and snapshot-only bytes from the primaries' 30 s walk over file chunks, laid over each filesystem's head (its chain, less the epochs its rollbacks skipped); each fence records its cuts, and what a cut hides of versions a snapshot keeps counts as snapshot-only; attributed by the leader, used summed over children when read; in ListDatasets, hsctl dataset list, hsfs list, hsctl space and the Filesystems page"
+spec = ["29-hsfs.md §32.12", "D552", "D556", "D560", "D565", "I632"]
+status = "done"
+# Also shown by hyperstor_daemon::space::tests::the_walk_matches_a_recount_block_by_block,
+# hyperstor_proto::space::tests::overlay_counts_what_each_owner_s_head_reads and
+# hyperstor_meta::api::space::tests::rows_sum_volumes_into_projects_and_tenants,
+# tracked with volumes' space.
+tests = [
+    "cluster::hsfs_space_counts_what_its_head_and_its_snapshots_hold",
+    "hyperstor_proto::space::tests::cuts_merge_round_trip_and_hide_whole_blocks",
+    "hyperstor_meta::space::tests::filesystems_get_heads_and_their_branches_bytes",
+    "hyperstor_meta::api::datasets::tests::used_sums_children_by_name",
+]
+
+[[milestone.item]]
+what = "hsfs usage and quotas, the rest: files counted per kv range; refquota and quota enforced by the metadata servers from the latest counts (EDQUOT on growth); df shows the nearest limit"
+spec = ["29-hsfs.md §32.12", "D557", "D558", "D559", "D561"]
 status = "planned"
 
 [[milestone]]

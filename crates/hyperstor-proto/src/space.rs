@@ -10,6 +10,12 @@
 //! is held only by snapshots (blocks newer versions override, or that
 //! only a clone reads through). A clone's shared blocks stay its parent's
 //! (D336).
+//!
+//! File chunks are laid over the same way, for filesystems' heads
+//! (29-hsfs.md §32.12, D556), with one more rule: a cut (a truncate, a
+//! punched hole, a reclaimed file) hides from the head the versions under
+//! its epoch that a snapshot keeps. Each file's fence records its cuts
+//! ([`Cut`], D565), and the walk passes those of each head's own branch.
 
 use hyperstor_codec::{Dec, DecodeError, Enc};
 use std::collections::HashMap;
@@ -113,6 +119,110 @@ pub fn decode_heads(buf: &[u8]) -> Result<Heads, DecodeError> {
     Ok(r.into_iter().collect())
 }
 
+/// A cut a file's fence recorded (D565): the head reads the file's chunk
+/// versions under `epoch` as zeros in `[from, end)`, bytes of the file
+/// (`end` [`crate::FENCE_TO_END`] for a truncate). Versions at `epoch` or
+/// later were dropped there by the fence itself (D483); those under it
+/// are kept for snapshots, and the inode's masks hide them (D508).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cut {
+    pub epoch: u64,
+    pub from: u64,
+    pub end: u64,
+}
+
+/// The fence's attribute that holds its cuts ([`encode_cuts`]).
+pub const CUTS_ATTR: &[u8] = b"cuts";
+
+/// The most cuts a fence keeps: past it the oldest epoch's go, and what
+/// they hid counts as the head's until a snapshot's delete frees it, as
+/// if never cut. An inode keeps at most 1,024 masks for the whole file
+/// (29-hsfs.md §32.4); a fence sees one slot of one segment's.
+pub const CUTS_MAX: usize = 64;
+
+pub fn encode_cuts(cuts: &[Cut]) -> Vec<u8> {
+    let mut e = Enc::new();
+    e.u8(1).seq(cuts, |e, c| {
+        e.u64(c.epoch).u64(c.from).u64(c.end);
+    });
+    e.into_vec()
+}
+
+/// A fence's cuts; none for an attribute of an unknown version, which
+/// counts as uncut.
+pub fn decode_cuts(buf: &[u8]) -> Vec<Cut> {
+    let mut d = Dec::new(buf);
+    let mut read = || -> Result<Vec<Cut>, DecodeError> {
+        if d.u8()? != 1 {
+            return Ok(Vec::new());
+        }
+        let v = d.seq(24, |d| {
+            Ok(Cut {
+                epoch: d.u64()?,
+                from: d.u64()?,
+                end: d.u64()?,
+            })
+        })?;
+        d.finish()?;
+        Ok(v)
+    };
+    read().unwrap_or_default()
+}
+
+/// Adds `c` to `cuts`: one that hides no less (an epoch as new or newer,
+/// over as much) makes it nothing new; it drops those it hides no less
+/// than, and joins one of its epoch it meets. Past [`CUTS_MAX`], the
+/// oldest epoch's go first.
+pub fn add_cut(cuts: &mut Vec<Cut>, mut c: Cut) {
+    let covers = |a: &Cut, b: &Cut| a.epoch >= b.epoch && a.from <= b.from && a.end >= b.end;
+    if c.from >= c.end || cuts.iter().any(|o| covers(o, &c)) {
+        return;
+    }
+    loop {
+        let before = cuts.len();
+        cuts.retain(|o| {
+            if covers(&c, o) {
+                return false;
+            }
+            if o.epoch == c.epoch && o.from <= c.end && c.from <= o.end {
+                c.from = c.from.min(o.from);
+                c.end = c.end.max(o.end);
+                return false;
+            }
+            true
+        });
+        if cuts.len() == before {
+            break;
+        }
+    }
+    cuts.push(c);
+    cuts.sort_by_key(|o| (std::cmp::Reverse(o.epoch), o.from));
+    cuts.truncate(CUTS_MAX);
+    cuts.sort_by_key(|o| (o.from, o.epoch));
+}
+
+/// Blocks of one chunk a head reads as zeros in versions under an epoch:
+/// `(epoch, first block, past the last)`, from its fence's [`Cut`]s.
+pub type Hide = (u64, u64, u64);
+
+/// The blocks of the chunk at `start`, `size` bytes, that `cuts` hide
+/// whole, as [`Hide`]s; a block a cut's edge splits is still read in part.
+pub fn hides(cuts: &[Cut], start: u64, size: u64, block: u64, out: &mut Vec<Hide>) {
+    out.clear();
+    let end = start.saturating_add(size);
+    for c in cuts {
+        let (from, to) = (c.from.max(start), c.end.min(end));
+        if from >= to {
+            continue;
+        }
+        let lo = (from - start).div_ceil(block);
+        let hi = (to - start) / block;
+        if lo < hi {
+            out.push((c.epoch, lo, hi));
+        }
+    }
+}
+
 /// One version of a chunk: its branch, epoch and logical blocks as a bit
 /// set (bit `b % 64` of word `b / 64` for block `b`).
 #[derive(Debug, Clone, Default)]
@@ -141,14 +251,21 @@ pub fn lone_read(heads: &[Head], branch: u32, epoch: u64) -> bool {
 
 /// Lays one chunk's versions (any order, every branch) over each other for
 /// `heads`, and adds each branch's blocks and head blocks to `out`, by
-/// branch. `scratch` is reused between chunks.
+/// branch. `hidden[i]`, if there, is what head `i` reads as zeros
+/// ([`Hide`]): a version's blocks there under its epoch are neither read
+/// nor stop older ones being looked at (they too are under it).
+/// `scratch` is reused between chunks.
 pub fn overlay(
     versions: &[Version],
     heads: &[Head],
+    hidden: &[Vec<Hide>],
     out: &mut HashMap<u32, (u64, u64)>,
     scratch: &mut Overlay,
 ) {
-    if let [v] = versions {
+    let cut = hidden.iter().any(|h| !h.is_empty());
+    if let [v] = versions
+        && !cut
+    {
         let n = count(&v.bits);
         let e = out.entry(v.branch).or_default();
         e.0 += n;
@@ -172,7 +289,8 @@ pub fn overlay(
     scratch.order.sort_unstable_by(|&a, &b| {
         (versions[a].branch, versions[b].epoch).cmp(&(versions[b].branch, versions[a].epoch))
     });
-    for h in heads {
+    for (hi_, h) in heads.iter().enumerate() {
+        let hides = hidden.get(hi_).map_or(&[][..], |h| &h[..]);
         scratch.covered.clear();
         scratch.covered.resize(words, 0);
         for &(br, lo, hi) in &h.layers {
@@ -182,7 +300,14 @@ pub fn overlay(
                 if v.branch != br || v.epoch < lo || v.epoch > hi {
                     continue;
                 }
-                for (w, &b) in v.bits.iter().enumerate() {
+                scratch.shown.clear();
+                scratch.shown.extend_from_slice(&v.bits);
+                for &(epoch, from, to) in hides {
+                    if v.epoch < epoch {
+                        clear(&mut scratch.shown, from, to);
+                    }
+                }
+                for (w, &b) in scratch.shown.iter().enumerate() {
                     if own {
                         scratch.seen[i][w] |= b & !scratch.covered[w];
                     }
@@ -198,12 +323,30 @@ pub fn overlay(
     }
 }
 
+/// Clears blocks `[from, to)` of a bit set.
+fn clear(bits: &mut [u64], from: u64, to: u64) {
+    let to = to.min(bits.len() as u64 * 64);
+    let mut b = from;
+    while b < to {
+        let (w, i) = ((b / 64) as usize, b % 64);
+        let n = (64 - i).min(to - b);
+        let m = if n == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << n) - 1) << i
+        };
+        bits[w] &= !m;
+        b += n;
+    }
+}
+
 /// [`overlay`]'s reusable buffers.
 #[derive(Debug, Default)]
 pub struct Overlay {
     seen: Vec<Vec<u64>>,
     order: Vec<usize>,
     covered: Vec<u64>,
+    shown: Vec<u64>,
 }
 
 #[cfg(test)]
@@ -254,17 +397,33 @@ mod tests {
                     }
                 })
                 .collect();
+            // Some heads read some blocks of older versions as zeros.
+            let hidden: Vec<Vec<Hide>> = heads
+                .iter()
+                .map(|_| {
+                    (0..rng.random_range(0..3))
+                        .map(|_| {
+                            let lo = rng.random_range(0..130);
+                            (rng.random_range(0..16), lo, rng.random_range(lo..=130))
+                        })
+                        .collect()
+                })
+                .collect();
             let mut got = HashMap::new();
-            overlay(&versions, &heads, &mut got, &mut s);
+            overlay(&versions, &heads, &hidden, &mut got, &mut s);
             // Each block: which version each head reads it from.
             let mut seen = vec![vec![false; 130]; n];
             #[allow(clippy::needless_range_loop)]
-            for h in &heads {
+            for (hn, h) in heads.iter().enumerate() {
                 for b in 0..130 {
                     'found: for &(br, lo, hi) in &h.layers {
                         let mut best: Option<usize> = None;
                         for (i, v) in versions.iter().enumerate() {
+                            let gone = hidden[hn]
+                                .iter()
+                                .any(|&(e, f, t)| v.epoch < e && (f..t).contains(&(b as u64)));
                             if v.branch == br
+                                && !gone
                                 && (lo..=hi).contains(&v.epoch)
                                 && v.bits.get(b / 64).is_some_and(|w| w >> (b % 64) & 1 == 1)
                                 && best.is_none_or(|j| versions[j].epoch < v.epoch)
@@ -289,6 +448,49 @@ mod tests {
             }
             assert_eq!(got, want, "{versions:?} {heads:?}");
         }
+    }
+
+    /// Cuts merged as an inode's masks are (29-hsfs.md §32.4): one that
+    /// hides no less wins, those of one epoch that meet join; at most
+    /// [`CUTS_MAX`], newest epochs kept; and the blocks a chunk's cuts
+    /// hide whole.
+    #[test]
+    fn cuts_merge_round_trip_and_hide_whole_blocks() {
+        let c = |epoch, from, end| Cut { epoch, from, end };
+        let mut v = Vec::new();
+        add_cut(&mut v, c(5, 100, 200));
+        add_cut(&mut v, c(4, 120, 150));
+        assert_eq!(v, [c(5, 100, 200)]);
+        add_cut(&mut v, c(5, 200, 300));
+        assert_eq!(v, [c(5, 100, 300)]);
+        add_cut(&mut v, c(7, 0, 1000));
+        assert_eq!(v, [c(7, 0, 1000)]);
+        add_cut(&mut v, c(9, 10, 10));
+        assert_eq!(v, [c(7, 0, 1000)]);
+        let mut many = Vec::new();
+        for i in 0..CUTS_MAX as u64 + 5 {
+            add_cut(&mut many, c(i + 1, i * 10, i * 10 + 5));
+        }
+        assert_eq!(many.len(), CUTS_MAX);
+        assert!(many.iter().all(|x| x.epoch > 5));
+        assert_eq!(decode_cuts(&encode_cuts(&many)), many);
+        assert!(decode_cuts(&[2, 0, 0]).is_empty());
+        assert!(decode_cuts(b"").is_empty());
+        let mut h = Vec::new();
+        // A chunk of 64 KiB at 1 MiB: a cut from 1 MiB + 6 KiB to the end
+        // hides blocks 2 to 15 whole.
+        hides(
+            &[c(3, (1 << 20) + 6144, u64::MAX)],
+            1 << 20,
+            65536,
+            4096,
+            &mut h,
+        );
+        assert_eq!(h, [(3, 2, 16)]);
+        hides(&[c(3, 0, 4095)], 0, 65536, 4096, &mut h);
+        assert!(h.is_empty());
+        hides(&[c(3, 0, 1 << 30)], 1 << 20, 65536, 4096, &mut h);
+        assert_eq!(h, [(3, 0, 16)]);
     }
 
     #[test]

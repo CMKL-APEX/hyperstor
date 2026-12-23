@@ -916,6 +916,9 @@ impl DatasetService for Api {
                 _ => None,
             })
             .collect();
+        // Usage, from the leader's counts (D560); unknown elsewhere.
+        let space = self.space().await.ok().filter(|v| v.complete);
+        let usage = space.as_ref().map(|v| usage(&entries, v));
         let mut out: Vec<pb::Dataset> = entries
             .iter()
             .zip(qualified)
@@ -940,7 +943,7 @@ impl DatasetService for Api {
                 realm: names.realm_name(e.tenant),
                 pool: e.pool,
                 pool_name: pool_name(&map, &e.pool.to_string()),
-                ..filesystem_fields(e, &infos, &fs_names)
+                ..usage_fields(e, usage.as_ref(), filesystem_fields(e, &infos, &fs_names))
             })
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1993,6 +1996,54 @@ fn fs_snapshot(s: &hyperstor_fsmeta::snapshot::Snapshot) -> pb::FilesystemSnapsh
 /// A filesystem's fields of its [`pb::Dataset`] (D547): its layout, when
 /// it was made, and a clone's origin until flattened (D532), from its own
 /// record; none for a volume or a bucket.
+/// Each volume's and filesystem's bytes as (referenced, snapshot-only,
+/// used), by id (D560): a filesystem's `used` adds its children's, by
+/// their names (D537), so a child made, deleted or moved counts at once.
+/// Volumes in the trash or being deleted aren't datasets.
+fn usage(entries: &[Entry], view: &crate::space::SpaceView) -> HashMap<Id, (u64, u64, u64)> {
+    let mut own: HashMap<Id, (u64, u64)> = HashMap::new();
+    for v in &view.volumes {
+        own.insert(Id::Volume(v.id), (v.head_bytes, v.snapshot_bytes));
+    }
+    for f in &view.filesystems {
+        own.insert(Id::Filesystem(f.id), (f.referenced, f.snapshots));
+    }
+    let mut out = HashMap::new();
+    for e in entries {
+        if matches!(e.id, Id::Bucket(_)) {
+            continue;
+        }
+        let (r, s) = own.get(&e.id).copied().unwrap_or_default();
+        let children: u64 = datasets::descendants(entries, e)
+            .iter()
+            .map(|c| own.get(&c.id).map_or(0, |(r, s)| r + s))
+            .sum();
+        out.insert(e.id, (r, s, r + s + children));
+    }
+    out
+}
+
+/// `base` with `e`'s usage, if known.
+fn usage_fields(
+    e: &Entry,
+    usage: Option<&HashMap<Id, (u64, u64, u64)>>,
+    base: pb::Dataset,
+) -> pb::Dataset {
+    match (e.id, usage) {
+        (Id::Bucket(_), _) | (_, None) => base,
+        (id, Some(u)) => {
+            let (referenced, snapshots, used) = u.get(&id).copied().unwrap_or_default();
+            pb::Dataset {
+                referenced,
+                snapshots,
+                used,
+                usage_known: true,
+                ..base
+            }
+        }
+    }
+}
+
 fn filesystem_fields(
     e: &Entry,
     infos: &HashMap<u128, hyperstor_fsmeta::FsInfo>,
@@ -2020,5 +2071,56 @@ fn filesystem_fields(
         origin,
         created_ms: f.created_ms,
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::space::{FsSpace, SpaceView};
+
+    /// A filesystem's `used` adds its children's, every depth, by name in
+    /// its project (D560); `referenced` and `snapshots` are its own.
+    #[test]
+    fn used_sums_children_by_name() {
+        let e = |id, project, name: &str| Entry {
+            id: Id::Filesystem(id),
+            tenant: 1,
+            project,
+            name: name.into(),
+            pool: 1,
+        };
+        let entries = vec![
+            e(1, 2, "home"),
+            e(2, 2, "home/alice"),
+            e(3, 2, "home/alice/x"),
+            e(4, 2, "homes"),
+            e(5, 3, "home/bob"),
+        ];
+        let f = |id, referenced, snapshots| FsSpace {
+            id,
+            pool: 1,
+            tenant: 1,
+            project: 2,
+            name: String::new(),
+            referenced,
+            snapshots,
+        };
+        let view = SpaceView {
+            filesystems: vec![
+                f(1, 10, 1),
+                f(2, 20, 2),
+                f(3, 30, 3),
+                f(4, 40, 4),
+                f(5, 50, 5),
+            ],
+            ..Default::default()
+        };
+        let u = usage(&entries, &view);
+        assert_eq!(u[&Id::Filesystem(1)], (10, 1, 66));
+        assert_eq!(u[&Id::Filesystem(2)], (20, 2, 55));
+        assert_eq!(u[&Id::Filesystem(3)], (30, 3, 33));
+        assert_eq!(u[&Id::Filesystem(4)], (40, 4, 44));
+        assert_eq!(u[&Id::Filesystem(5)], (50, 5, 55));
     }
 }

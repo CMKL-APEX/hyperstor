@@ -21,8 +21,8 @@ acting and up sets), and every storage node with its state, last
 heartbeat, I/O, write and read p99 latency, space, log use and map
 epoch. Both refresh every two seconds.
 
-The web UI's footer names the installed build: its release (`v0.0.8`,
-or `v0.0.8+12` for a build 12 commits after it), its branch and its
+The web UI's footer names the installed build: its release (`v0.0.9-rc3`,
+or `v0.0.9-rc3+12` for a build 12 commits after it), its branch and its
 commit, each linked to the code on GitHub.
 
 **Reaching it.** mgmt listens on every address of the map service's host,
@@ -131,7 +131,8 @@ it out or in, removing it (its plan first) and draining a node; on
 deleting it (what it holds listed first); on **Volumes**, creating,
 expanding, snapshotting, cloning, flattening and deleting volumes; on
 **Filesystems**, a tenant's or project's filesystems as a tree, each
-child below its parent, with each one's snapshots, properties and how to
+child below its parent, with what each uses (with its snapshots and
+children, and what its head reads), its snapshots, properties and how to
 mount it (the `hsfs mount` command and `/etc/fstab` lines to run on a
 host: the page mounts nothing), and creating filesystems (below another
 too), snapshotting them (their children too), rolling back, cloning,
@@ -542,10 +543,13 @@ hsctl space              # every pool: per tenant, per project, per volume
 hsctl space --pool 1
 ```
 
-Each volume's space is counted in bytes of one copy (a pool keeping 3
-copies takes 3 times as much raw space, shown as `COPIES`):
+Each volume's and filesystem's space is counted in bytes of one copy (a
+pool keeping 3 copies takes 3 times as much raw space, shown as
+`COPIES`); the tenant and project rows count their volumes and
+filesystems (`VOLUMES`, `FILESYSTEMS`):
 
-- `HEAD`: the blocks the volume's head reads from its own branches;
+- `HEAD`: the blocks the volume's head reads from its own branches; for
+  a filesystem, its `referenced`;
 - `SNAPSHOTS`: the blocks only its snapshots hold (overwritten since a
   snapshot), or that only its clones read through a snapshot: a clone's
   shared blocks count to the volume it was cloned from, as `rbd du`
@@ -556,8 +560,8 @@ copies takes 3 times as much raw space, shown as `COPIES`):
 The counts are at most 30 s old: each PG's primary counts its chunk
 versions every 30 s and tells the map service's leader, which holds
 them in memory, so a new leader has them again within a minute.
-Reports to a glidex directory send each tenant's `USED` summed over the
-pools as `volume_used_bytes`. A project moved to another tenant takes
+Reports to a glidex directory send each tenant's volumes' `USED` summed
+over the pools as `volume_used_bytes`, filesystems left out. A project moved to another tenant takes
 its counts along.
 
 Reports also list each project linked to glidex that holds a volume or
@@ -717,6 +721,13 @@ hsfs snapshot -r acme/ml/home@monday  # it and its children, at one point in tim
   (`filesystem_not_empty`) nor clones (`has_clones`, naming them). After
   `hsfs snapshot-destroy`, it waits (`in_use`) until a metadata server
   has freed that snapshot's data: with none running, it waits for one.
+  `hsfs list` shows what each uses, in bytes of one copy, at most 30 s
+  old: `REFER`, what its head reads (its files as they are now), and
+  `USED`, that with what only its snapshots keep (files overwritten,
+  truncated or removed since) and its children's `USED`. A clone's
+  shared data counts to the filesystem it was cloned from. Away from
+  the map service's leader, or before every placement group has
+  reported, they show `-`.
   `hsfs mount` mounts one on a host, as root, for all its users:
   [mount.fuse.hsfs](../reference/mount.fuse.hsfs.md) has what it needs
   (FUSE over io_uring, Linux 6.14 and later) and its options.
@@ -852,6 +863,11 @@ sudo hyperstor-vhost ctl detach ID                     # refused while a VM uses
   from a holder still running). Each attached volume has a lease of its
   own, so preempting one fences that disk alone; the old host's other
   VMs keep theirs. The old host's `ctl list` shows the volume `lost`.
+- **Live migration.** glidex moves a running VM with its disks
+  attached: a delegate of the disk's lease attaches on the target and
+  stands by, then is promoted to holder at the switch, and the source's
+  lease is fenced (see [Live
+  migration](../reference/hyperstor-vhost.md#live-migration)).
 - **Restarts.** Restarting the service (an upgrade, say) keeps its
   volumes attached: the hypervisors reconnect, and the guests carry on
   after a pause of a few seconds. A reboot of the host clears them.

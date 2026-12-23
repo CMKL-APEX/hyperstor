@@ -645,9 +645,10 @@ Part of HS14, in stages. N0 (22-nfs.md §26.10) needs H0–H2.
   filesystem's; the docs say to mount each tag once. The test is
   `vm_virtiofs`, with `HS_VM=1`.
 
-### 32.12 Usage and quotas (D552, D556–D561)
+### 32.12 Usage and quotas (D552, D556–D561, D565)
 
-Designed, not built (#724). What a filesystem uses, and the limits on
+Bytes counted and shown (I632); files and limits not built yet (#724).
+What a filesystem uses, and the limits on
 it, with the same meanings as ZFS's and the same counting as volumes'
 (20-tenants.md §24.4).
 
@@ -668,8 +669,11 @@ it, with the same meanings as ZFS's and the same counting as volumes'
     reads every epoch, newest first, up to the head epoch.
   - The head doesn't read what a cut hides, nor epochs a rollback
     skipped (D523). A cut is a truncate, a punched hole, or an unlinked
-    file a snapshot still keeps. The walk learns a cut from the chunk's
-    fences, which record the range and the epoch (D483, D508).
+    file a snapshot still keeps. Each fence records the cuts it made
+    (range and epoch, at most 64, the newest kept), and the walk reads
+    the fence of each head's own branch beside the chunk (D565). A cut
+    made under an epoch the head skips was undone by its rollback, and
+    is passed over.
   - Every other version's blocks count as `snapshots`.
   - The map service sends primaries the skipped epochs and the chains
     of filesystems with clones or rollbacks, as it sends heads for
@@ -745,10 +749,12 @@ it, with the same meanings as ZFS's and the same counting as volumes'
 
 **Open, to check when building.**
 
-- That a chunk's fences sit beside its versions in the index's order,
-  so the walk sees them without a second pass, as D338 found for
-  versions. If not, the leader sends primaries the cuts of filesystems
-  with snapshots.
+- ~~That a chunk's fences sit beside its versions in the index's order.~~
+  Checked when building (I632): a fence records only its data version,
+  the cut's range being the inode's masks', so fences record their cuts
+  too (D565). A fence is named by its slot's first chunk and sorts after
+  that chunk's versions; the walk looks each head's fence up in the
+  index, with no second pass.
 - That a delta in a transaction's write set is folded the same way as
   one in a one-row batch (25-kv-ranges.md §28.9, 32-kv-transactions.md
   §35).

@@ -521,6 +521,44 @@ pub fn hold_disk(disk: Rc<Disk>) {
     DISKS.with(|d| d.borrow_mut().insert(v, disk));
 }
 
+/// Every disk connection, by volume, on any reactor: for
+/// [`wake_rings`]. Dropped connections leave dead entries, pruned as
+/// connections are added.
+static CONNECTIONS: Mutex<Vec<(u128, std::sync::Weak<Mutex<State>>)>> = Mutex::new(Vec::new());
+
+fn note_connection(volume: u128, shared: &Shared) {
+    let mut c = CONNECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    c.retain(|(_, w)| w.strong_count() > 0);
+    c.push((volume, Arc::downgrade(shared)));
+}
+
+/// Wakes every running ring of `volume`'s connections, which then looks
+/// at its available ring once (#738). A migration's target sets its
+/// rings up while the guest's memory is still being copied, so their
+/// first look finds nothing. The requests the guest made available
+/// before the switch arrive with its last memory, and their notification
+/// went to the source; with `EVENT_IDX` the guest doesn't notify again
+/// while it thinks the device has them. Called at the promotion, after
+/// the guest resumed on the target (D381). A look that finds nothing
+/// costs nothing.
+pub fn wake_rings(volume: u128) {
+    let conns: Vec<Shared> = CONNECTIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(v, _)| *v == volume)
+        .filter_map(|(_, w)| w.upgrade())
+        .collect();
+    for shared in conns {
+        let s = lock(&shared);
+        for v in s.vrings.iter().filter(|v| v.running) {
+            if let Some(k) = &v.kick {
+                kick(k);
+            }
+        }
+    }
+}
+
 /// Lets go of this reactor's disk for `volume`, returning it.
 pub fn drop_disk(volume: u128) -> Option<Rc<Disk>> {
     DISKS.with(|d| d.borrow_mut().remove(&volume))
@@ -1709,7 +1747,11 @@ async fn serve_device(
     queues: u16,
     stream: UnixStream,
 ) -> Ended {
+    let disk = fs.is_none();
     let shared: Shared = Arc::new(Mutex::new(State::new(volume, fs, size, queues)));
+    if disk {
+        note_connection(volume, &shared);
+    }
     let handler = Arc::new(Mutex::new(Handler(shared.clone())));
     let req = BackendReqHandler::from_stream(stream, handler);
     run_connection(Moving { req, shared }).await

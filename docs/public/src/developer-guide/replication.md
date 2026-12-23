@@ -165,7 +165,7 @@ leader.
 
 | Timing | Value | Why |
 |---|---|---|
-| Raft heartbeat / election timeout | 50 ms / 200–400 ms | No lease is renewed without a leader, so an election must fit inside about half a lease |
+| Raft heartbeat / election timeout | 100 ms / 200–400 ms; elections that elect no one back off, each waiting twice the one before, up to 10 s, until a leader is heard | No lease is renewed without a leader, so an election must fit inside about half a lease; the back-off lets a vote that a slow disk delays still count |
 | Storage node heartbeat | every 100 ms, once every device is open | A node is up only when it can answer for all its devices |
 | Device space report | every 5 s | Weights, pool space and fullness; apart from the heartbeat so a slow answer never delays one |
 | Map lease | 0.6 s | How long a cut-off node may go on serving |
@@ -206,7 +206,7 @@ only. Replicating them would cost a Raft write per node per heartbeat.
 | A node keeps going down and coming back | The map service's record of its downs | Held down longer each time, and leads none of its PGs another copy can (below); health warns that it is flapping |
 | A node is cut off from the map service | Its lease runs out | It stops serving before the map service gives its PGs away |
 | A device returns an I/O error, or a commit takes over 30 s | Its reactor | The device answers `Unavailable` and is reported failed; the leader marks it out and places its PGs elsewhere at once. The node stays up |
-| A device is slow to read | Its reactor: a read past 2 s | The read is served from another copy; three in a row fail the device ([data path](data-path.md#waiting-for-the-device)) |
+| A device is slow to read | Its reactor: a read past 2 s | The read is served from another copy; after three in a row the node reports the device slow, and the leader fails it if it stays slow alone for 10 s, but none while many devices are slow ([data path](data-path.md#waiting-for-the-device)) |
 | A copy is slow or unreachable from its primary | The primary: no answer within 2 s | The primary reports it; the leader drops it from that one PG if the reporter is the PG's current primary, `min` copies remain, and no peer has reported the primary itself; it is backfilled back later |
 | Data is damaged | CRC32C on every read and on deep scrub | Repaired from another copy (below) |
 

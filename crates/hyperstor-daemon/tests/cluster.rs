@@ -53,9 +53,10 @@ enum MetaCmd {
     SweepEvery(std::time::Duration),
     /// Each pool's sweeps, with what the last measured (D555).
     Sweeps(std::sync::mpsc::Sender<std::collections::BTreeMap<u32, hyperstor_meta::sweeps::Sweep>>),
-    /// A round of `UndoDedup` on a pool (D555).
+    /// A round of `UndoDedup` on a pool (D555), at a rate (D566).
     UndoRound(
         u32,
+        Option<u16>,
         std::sync::mpsc::Sender<Result<hyperstor_meta::UndoRound, String>>,
     ),
     /// Holds a timestamp by name (D513): the safe point then.
@@ -595,10 +596,10 @@ impl Cluster {
                         MetaCmd::Sweeps(tx) => {
                             let _ = tx.send(meta.dedup_sweeps());
                         }
-                        MetaCmd::UndoRound(pool, tx) => {
+                        MetaCmd::UndoRound(pool, rate, tx) => {
                             let meta = meta.clone();
                             spawn(async move {
-                                let _ = tx.send(meta.dedup_undo_round(pool).await);
+                                let _ = tx.send(meta.dedup_undo_round(pool, rate).await);
                             });
                         }
                         MetaCmd::KvHold(name, ts, tx) => {
@@ -1004,10 +1005,19 @@ impl Cluster {
         rx.recv().unwrap()
     }
 
-    /// One round of `UndoDedup` on `pool` (D555).
-    fn undo_round(&self, pool: u32) -> Result<hyperstor_meta::UndoRound, String> {
+    /// One round of `UndoDedup` on `pool` (D555), at `rate` MiB/s a
+    /// device if given (D566).
+    fn undo_round(
+        &self,
+        pool: u32,
+        rate: Option<u16>,
+    ) -> Result<hyperstor_meta::UndoRound, String> {
         let (tx, rx) = std::sync::mpsc::channel();
-        assert!(self.meta_tx.send(MetaCmd::UndoRound(pool, tx)).is_ok());
+        assert!(
+            self.meta_tx
+                .send(MetaCmd::UndoRound(pool, rate, tx))
+                .is_ok()
+        );
         rx.recv().unwrap()
     }
 
@@ -19002,6 +19012,130 @@ fn hsfs_snapshots_are_crash_consistent_and_mounted_read_only() {
 /// dropping those of files gone since or hidden by a truncate after it;
 /// what the other snapshots and the files read stays as it was. Once the
 /// newest is deleted, a truncate removes the data no snapshot keeps.
+/// A filesystem's bytes (29-hsfs.md §32.12, D556, D560, D565): what
+/// its head reads is `referenced`, what only its snapshots keep is
+/// `snapshots`. A file written again whole after a snapshot moves its old
+/// blocks to `snapshots`; one cut to nothing after the next does too, as
+/// its fences recorded the cut for the walk. The leader names each
+/// filesystem's bytes, apart from volumes'.
+#[test]
+fn hsfs_space_counts_what_its_head_and_its_snapshots_hold() {
+    use hyperstor_fsmeta::client::Mount;
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::wire::{Answer, Op};
+    use hyperstor_fsmeta::{Creds, Fs, ROOT};
+    use hyperstor_kv::Store;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+    const FS: u128 = 0xfb;
+    const BIG: usize = 5 << 20;
+    SPACE_EVERY.with(|s| s.set(Duration::from_millis(200)));
+    let c = Cluster::start(3, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    let mut o = Options::new("fs-space", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+    o.store = hyperstor_kv::FS_STORE;
+    o.heartbeat = Duration::from_millis(200);
+    std::thread::spawn(move || {
+        block_on(async move {
+            // In the store the leader's catalog reads.
+            let s = Store::open(
+                Client::connect(meta, 5).await.unwrap(),
+                hyperstor_kv::FS_STORE,
+            );
+            let fs = Fs::make(&s, &hsfs_info(FS, "space"), POOL, &Creds::root(), 0o777)
+                .await
+                .unwrap();
+            let _server = Server::start(o).unwrap();
+            let cl = Client::connect(meta, 6).await.unwrap();
+            cl.set_host("host-1");
+            let until = Instant::now() + Duration::from_secs(20);
+            while cl.map().fsmeta.is_empty() {
+                assert!(Instant::now() < until);
+                hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+                cl.refresh_map().await.unwrap();
+            }
+            let m = Rc::new(Mount::mount(cl.clone(), FS, false).await.unwrap());
+            hyperstor_reactor::spawn(m.clone().keep_alive());
+            let user = Creds::user(1000, 1000);
+            let create = async |name: &[u8]| match m
+                .call(
+                    &user,
+                    Op::Create {
+                        parent: ROOT,
+                        name: name.to_vec(),
+                        perm: 0o644,
+                    },
+                )
+                .await
+            {
+                Ok(Answer::Entry(ino, _)) => ino,
+                a => panic!("{a:?}"),
+            };
+            // Epoch 0: `a`, 5 MiB. Snapshot `one`.
+            let a = create(b"a").await;
+            let fa = m.open(&user, a, true, true).await.unwrap();
+            fa.write(0, &pattern(1, BIG)).await.unwrap();
+            fa.sync().await.unwrap();
+            fs.take_snapshot(&cl, b"one").await.unwrap();
+            // Epoch 1: `a` again whole, and `c`, 100,000 bytes (25
+            // blocks). Snapshot `two`.
+            fa.write(0, &pattern(2, BIG)).await.unwrap();
+            fa.close().await.unwrap();
+            let cc = create(b"c").await;
+            let fc = m.open(&user, cc, true, true).await.unwrap();
+            fc.write(0, &pattern(3, 100_000)).await.unwrap();
+            fc.close().await.unwrap();
+            fs.take_snapshot(&cl, b"two").await.unwrap();
+            // Epoch 2: `c` cut to nothing; `two` keeps it.
+            match m
+                .call(
+                    &user,
+                    Op::Setattr {
+                        ino: cc,
+                        set: hyperstor_fsmeta::SetAttr {
+                            size: Some(0),
+                            ..Default::default()
+                        },
+                    },
+                )
+                .await
+            {
+                Ok(Answer::Attr(_)) => {}
+                a => panic!("{a:?}"),
+            }
+            m.unmount().await.unwrap();
+        })
+    })
+    .join()
+    .unwrap();
+    let big = (BIG / 4096) as u64;
+    let want = (big * 4096, (big + 25) * 4096);
+    let t = Instant::now();
+    loop {
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(c.meta_tx.send(MetaCmd::Space(tx)).is_ok());
+        let view = rx.recv().unwrap().unwrap();
+        let got = view
+            .filesystems
+            .iter()
+            .find(|f| f.id == FS)
+            .map(|f| (f.referenced, f.snapshots));
+        if got == Some(want) && view.complete {
+            assert!(view.unattributed.is_empty(), "{:?}", view.unattributed);
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "filesystem's (referenced, snapshots) {got:?}, want {want:?}; complete {}",
+            view.complete
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 #[test]
 fn hsfs_snapshots_are_deleted_and_their_data_freed() {
     use hyperstor_fsmeta::client::Mount;
@@ -21595,14 +21729,15 @@ fn sweeps_measure_savings_and_undo_gives_blocks_back() {
     assert_eq!(sw.measured, Some((referenced, content)));
     assert_eq!(sw.saved(), Some(UNITS as u64 * 64 * KIB));
 
-    let e = c.undo_round(POOL).unwrap_err();
+    let e = c.undo_round(POOL, None).unwrap_err();
     assert!(e.contains("has dedup on"), "{e}");
     c.dedup(POOL, None).unwrap();
     let t = Instant::now();
     let mut rewritten = 0;
     loop {
         // Refused until the map with dedup off is published.
-        let r = match c.undo_round(POOL) {
+        // At the floor's rate (D566): 512 KiB takes about half a second.
+        let r = match c.undo_round(POOL, Some(1)) {
             Err(e) if e.contains("has dedup on") && t.elapsed().as_secs() < 30 => {
                 std::thread::sleep(Duration::from_millis(200));
                 continue;
@@ -21964,4 +22099,77 @@ fn sweep_round(seed: u64) {
         left.len()
     );
     assert!(!named.is_empty(), "seed {seed}: nothing was deduplicated");
+}
+
+/// Dedup's pass stops once dedup is off (#736, D566): at 1 MiB/s a
+/// device (the floor, D566), a pass over 24 chunks takes several seconds
+/// a device; once the map with dedup off is published, each device reads
+/// at most the one chunk version it had begun, and none after.
+#[test]
+fn a_pass_stops_within_a_chunk_once_dedup_goes_off() {
+    use std::time::{Duration, Instant};
+    const CHUNKS: u64 = 24;
+    TREE_FORMAT.with(|f| f.set(true));
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    let t = Instant::now();
+    while let Err(e) = c.dedup_change(
+        POOL,
+        hyperstor_meta::DedupChange::On {
+            cold_after: Some(0),
+            every_hours: None,
+            rate_mib: Some(1),
+        },
+    ) {
+        assert!(t.elapsed().as_secs() < 30, "dedup on: {e}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let sum =
+        |f: fn(&hyperstor_daemon::metrics::ShardMetrics) -> &std::sync::atomic::AtomicU64| -> u64 {
+            c.nodes
+                .iter()
+                .flatten()
+                .flat_map(|n| n.metrics.iter())
+                .map(|(_, m)| f(m).load(std::sync::atomic::Ordering::Relaxed))
+                .sum()
+        };
+    let read = || sum(|m| &m.dedup_chunks_read);
+    let devices = c
+        .nodes
+        .iter()
+        .flatten()
+        .map(|n| n.metrics.len() as u64)
+        .sum::<u64>();
+    with_client(meta, 5, move |cl| async move {
+        let len = CHUNKS * u64::from(CHUNK);
+        let v = cl.create_volume(POOL, len, None, "slow").await.unwrap();
+        let a = cl.attach(v.id).await.unwrap();
+        a.write(0, pattern(736, len as usize)).await.unwrap();
+        a.detach().await.unwrap();
+    });
+    let t = Instant::now();
+    while read() == 0 {
+        assert!(t.elapsed().as_secs() < 60, "no pass began");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    c.dedup(POOL, None).unwrap();
+    let t = Instant::now();
+    while c.published().pools[&POOL].dedup.is_some() {
+        assert!(t.elapsed().as_secs() < 30, "dedup off published");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let at_off = read();
+    assert!(
+        at_off < CHUNKS,
+        "the pass was still going when dedup went off: {at_off} read"
+    );
+    // Long enough for 4 more chunks a device at 1 MiB/s.
+    std::thread::sleep(Duration::from_secs(5));
+    let after = read();
+    assert!(
+        after - at_off <= devices,
+        "{} chunk(s) read after dedup went off, on {devices} device(s)",
+        after - at_off
+    );
+    c.stop();
 }

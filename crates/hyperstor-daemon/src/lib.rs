@@ -4023,12 +4023,16 @@ impl ShardState {
                     let m = self.dedup_convert(to, name, version).await;
                     reply(&m, &[]);
                 }
-                Msg::DedupUndo { to, max_bytes } => {
+                Msg::DedupUndo {
+                    to,
+                    max_bytes,
+                    rate_mib,
+                } => {
                     // A batch takes a while: answered from a task of its
                     // own, as replication on this connection goes on.
                     let (me, tx, req) = (self.clone(), tx.clone(), h.req);
                     spawn(async move {
-                        let m = me.dedup_undo(to, max_bytes).await;
+                        let m = me.dedup_undo(to, max_bytes, rate_mib).await;
                         let _ = tx.send(Frame::owned(req, &m, Vec::new()));
                     });
                 }
@@ -4635,11 +4639,29 @@ impl ShardState {
                 }
                 // Writes refused from now: those that passed are queued.
                 me.set_fence(okey, to.pg_epoch, version, false);
-                Ok(vec![
+                let mut effects = vec![
                     WireOp::Touch,
                     WireOp::SetAttr(FENCE_VERSION.to_vec(), version.to_be_bytes().to_vec()),
                     WireOp::SetAttr(FENCE_DONE.to_vec(), vec![0]),
-                ])
+                ];
+                // What it hides of versions it keeps for snapshots, for
+                // the space walk (D565); none to hide under epoch 0.
+                if epoch > 0 {
+                    use hyperstor_proto::space::{CUTS_ATTR, Cut, add_cut, decode_cuts};
+                    let mut cuts = me
+                        .shard
+                        .borrow()
+                        .attrs(okey)
+                        .and_then(|a| a.get(CUTS_ATTR))
+                        .map(|b| decode_cuts(b))
+                        .unwrap_or_default();
+                    add_cut(&mut cuts, Cut { epoch, from, end });
+                    effects.push(WireOp::SetAttr(
+                        CUTS_ATTR.to_vec(),
+                        hyperstor_proto::space::encode_cuts(&cuts),
+                    ));
+                }
+                Ok(effects)
             })
             .await
             .await;

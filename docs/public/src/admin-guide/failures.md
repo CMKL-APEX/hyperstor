@@ -135,8 +135,12 @@ to write and flush a commit is failed the same way, and its node's log says why 
 30000 ms to write a commit`); before, a hung device held its node's
 thread, and the whole node went down. A read that waits more than 2 s
 for its device (`--read-timeout-ms`) is served from another copy, and
-counted in `hyperstor_read_timeouts_total`; three in a row fail the
-device the same way (`3 reads in a row took over 2000 ms`).
+counted in `hyperstor_read_timeouts_total`. After three in a row the
+node reports the device slow every second while it lasts. The map
+service's leader fails a device slow for 10 s, unless at least half of
+its node's devices in service, or a third of the cluster's, are slow
+too (two or more in either case): then it fails none while that lasts,
+and status warns, naming them, since the storage underneath is slow.
 
 Any other error that stops a device's commits fails it too, for example
 damaged index pages (`Corrupt`). The node logs the first one with its

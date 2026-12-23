@@ -412,8 +412,8 @@ impl Runner {
                     )
                     .await;
                 }
-                Work::DedupUndo { pool } => {
-                    me.follow_undo(&op, pool).await;
+                Work::DedupUndo { pool, rate_mib } => {
+                    me.follow_undo(&op, pool, rate_mib).await;
                 }
                 Work::DeletePool { pool } => {
                     let r = me.delete_pool(&op, pool).await;
@@ -623,7 +623,7 @@ impl Runner {
     /// Ends failed once the pool is nearfull, or if dedup is turned on;
     /// cancelled, the primaries finish their batch and nothing more is
     /// asked. Resumed by a new leader from its first round.
-    async fn follow_undo(&self, op: &Op, pool: u32) {
+    async fn follow_undo(&self, op: &Op, pool: u32, rate_mib: Option<u16>) {
         let mut rewritten = 0u64;
         let mut left = 0u64;
         let mut progress = UndoProgress::new(std::time::Instant::now());
@@ -642,7 +642,12 @@ impl Runner {
                 _ => return,
             }
             let (reply, rx) = oneshot();
-            if self.tx.send(Admin::DedupUndo { pool, reply }).is_err() {
+            let ask = Admin::DedupUndo {
+                pool,
+                rate_mib,
+                reply,
+            };
+            if self.tx.send(ask).is_err() {
                 return;
             }
             let r = match rx.recv().await {
