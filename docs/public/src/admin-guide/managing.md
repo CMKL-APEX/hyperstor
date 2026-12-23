@@ -852,6 +852,11 @@ sudo hyperstor-vhost ctl detach ID                     # refused while a VM uses
   from a holder still running). Each attached volume has a lease of its
   own, so preempting one fences that disk alone; the old host's other
   VMs keep theirs. The old host's `ctl list` shows the volume `lost`.
+- **Live migration.** glidex moves a running VM with its disks
+  attached: a delegate of the disk's lease attaches on the target and
+  stands by, then is promoted to holder at the switch, and the source's
+  lease is fenced (see [Live
+  migration](../reference/hyperstor-vhost.md#live-migration)).
 - **Restarts.** Restarting the service (an upgrade, say) keeps its
   volumes attached: the hypervisors reconnect, and the guests carry on
   after a pause of a few seconds. A reboot of the host clears them.

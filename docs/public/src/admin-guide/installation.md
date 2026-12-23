@@ -85,6 +85,11 @@ service (8849) and the storage nodes (9100 to 9102) listen on
 HTTPS, on 8852 (`--mgmt-listen loopback` keeps it on `127.0.0.1`). Device
 files go to `/var/lib/hyperstor` (4 GiB each, sparse).
 
+The trial cluster's storage network starts in data TLS mode `allow`,
+with encryption on networks not marked trusted (`hsctl data-tls
+status`; see [Authenticated connections on the storage
+network](managing.md#authenticated-connections-on-the-storage-network)).
+
 The installer is convergent: run it again after rebuilding and it
 updates what changed (binaries, configuration, units) and restarts the
 services affected; with nothing changed it says so and does nothing.
@@ -280,6 +285,14 @@ sudo hyperstor-install install --join 192.0.2.10:8850 --token-file token-2 \
 `--node` is checked before the token is sent, so a run refused for it
 leaves the token usable.
 
+**hsfs metadata servers.** Filesystems need at least one
+[`hyperstor-fsmeta`](../reference/hyperstor-fsmeta.md). On a map
+service host, `--fsmeta` adds one; on a joined storage host,
+`--fsmeta` with an `fsmeta` token (`hsctl token create --role fsmeta`)
+in a run after the host's join; on a host of its own, `--join` with `--role
+fsmeta`, an `fsmeta` token and `--address` (see
+[hyperstor-install](../reference/hyperstor-install.md)).
+
 Tokens are made and used through the leader; the other members refuse
 with the leader's address. Before the members have formed a group, the
 first member makes the `meta` tokens itself.
@@ -310,9 +323,11 @@ sudo target/release/hyperstor-install install --cluster cluster.txt \
 
 A storage node gets one reactor for each address the cluster file lists
 for it. Adding a host means editing every copy of the file. Storage
-hosts installed this way get no certificate; joined ones do, though the
-storage network doesn't use them yet: it has no authentication (see
-[Running a cluster](index.md)).
+hosts installed this way get no certificate; joined ones do. A node
+without one serves its connections unauthenticated, and `hsctl data-tls
+set --mode require` is refused while a storage node that is up holds
+none (see [Authenticated connections on the storage
+network](managing.md#authenticated-connections-on-the-storage-network)).
 
 ## Hosts that run VMs
 
@@ -464,9 +479,11 @@ sudo hyperstor-install install --join 192.0.2.10:8850 --token-file FILE --role s
   Hosts are named by `--host`, their hostname unless set. The command
   returns once every storage node has the new binding, so every attach
   after it follows the binding; with a slow node that takes up to 1.25
-  map leases (`--lease-ms`, under a second by default). Until the data
-  path has mutual TLS, a host could give another name: a binding stops
-  mistakes, not a hostile host.
+  map leases (`--lease-ms`, under a second by default). While the data
+  path's TLS mode isn't `require`, a host without a certificate could
+  give another name: a binding then stops mistakes, not a hostile host.
+  A host with a `host` certificate is named by it (see [Authenticated
+  connections on the storage network](managing.md#authenticated-connections-on-the-storage-network)).
 - Realms share the drives' time: a realm that must not feel another's
   load needs pools on devices of its own.
 - A tenant moves to another realm only if the new realm may use every

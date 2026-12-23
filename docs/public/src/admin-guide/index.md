@@ -24,10 +24,16 @@ devices, pools and networks can be added and removed while it runs.
 
 > **Security.** The cluster API needs a client certificate (mutual
 > TLS), and the management service a login. The map service's and the
-> storage nodes' data ports have no authentication and no encryption
-> yet: anyone who can reach them can read and overwrite every volume.
-> Run clusters only on an isolated network that untrusted hosts cannot
-> reach, and keep test data only.
+> storage nodes' data ports authenticate by the cluster's certificates
+> as far as the cluster's mode says (`hsctl data-tls set --mode
+> off|allow|require`), and with `--encrypt on` encrypt sessions in
+> kernel TLS on networks not marked trusted. A new all-in-one cluster
+> starts in `allow` with encryption; an upgraded cluster, or one whose
+> [cluster file](../reference/cluster-file.md#data-tls) has no
+> `data-tls` line, starts `off`, where anyone who can reach the ports
+> can read and overwrite every volume. Only `require` refuses clients
+> without a certificate. See
+> [Authenticated connections on the storage network](managing.md#authenticated-connections-on-the-storage-network).
 
 | Page | Covers |
 |---|---|

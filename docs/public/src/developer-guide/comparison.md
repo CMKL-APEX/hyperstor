@@ -5,19 +5,22 @@ with their devices, the replicated map service, failure handling,
 recovery, scrub, volumes with leases and per-volume fencing, snapshots,
 clones and consistency groups, and one-copy cache pools. Volumes are
 used as VM disks over vhost-user-blk (Cloud Hypervisor and QEMU), as ublk
-block devices, or through a Rust client library. VM disks run on a
-reactor per NUMA node and can be polled. Objects are served by an S3
-gateway. A cluster's data can travel over several networks. Realms,
+block devices, or through a Rust client library. VM disks can be
+polled; a reactor per NUMA node for them is in progress. Objects are
+served by an S3 gateway, and files by hsfs, a filesystem whose metadata
+lives in key–value transactions, mounted through FUSE over io_uring or
+served to VMs over virtio-fs, with snapshots and clones; it is new.
+A cluster's data can travel over several networks, over RDMA as an
+experiment. Realms,
 tenants and projects divide a cluster between its users. Administration
 has a CLI and a web UI with logins, roles, a trash, an audit log and long
 operations.
-Erasure coding, NVMe-oF for remote hosts, RDMA, GPU-direct, the
-filesystem (with NFS) and replication between sites are designed but not
-built.
+Erasure coding, NVMe-oF for remote hosts, GPU-direct, NFS and
+replication between sites are designed but not built.
 The systems below are mature products; this page compares **designs**,
 and says where Hyperstor is behind.
 
-Hyperstor's facts are as of November 2026. Other products' facts are as
+Hyperstor's facts are as of December 2026. Other products' facts are as
 of October 2026 (Ceph's full ratios, November 2026), from the sources in
 [References](references.md#products). Check the vendors' own pages for
 anything you rely on.
@@ -26,7 +29,7 @@ anything you rely on.
 
 | System | License | Data path | Protection | Metadata | Recovery of a returning copy | Front ends | GPU-direct (NVIDIA GDS list) |
 |---|---|---|---|---|---|---|---|
-| **Hyperstor** | MIT or Apache-2.0 | Own io_uring reactor, thread per core, pure Rust; kernel NVMe driver | 2–3 copies; erasure coding planned; one-copy cache pools | Raft map service (3 or 5 members); volume headers in a replicated pool | Compare content digests, send what differs | vhost-user-blk (VMs), S3, ublk, client library; NVMe-oF and a filesystem with NFS planned | Planned: dma-buf and RDMA behind cuFile and hipFile |
+| **Hyperstor** | MIT or Apache-2.0 | Own io_uring reactor, thread per core, pure Rust; kernel NVMe driver | 2–3 copies; erasure coding planned; one-copy cache pools | Raft map service (3 or 5 members); volume headers in a replicated pool | Compare content digests, send what differs | vhost-user-blk (VMs), S3, ublk, client library, hsfs (FUSE, virtio-fs); NVMe-oF and NFS planned | Planned: dma-buf and RDMA behind cuFile and hipFile |
 | **Ceph** (v20 Tentacle) | LGPL | BlueStore on raw devices; the Seastar-based Crimson OSD is a technology preview | Replication, erasure coding | Monitors (Paxos); CRUSH placement | PG log, then backfill | RBD, NVMe-oF gateway, S3 (RGW), CephFS | Not listed |
 | **Longhorn** (1.9) | Apache-2.0 | One engine per volume; a V2 engine on SPDK (experimental) | Replicas per volume | Kubernetes resources | Replica rebuild | iSCSI, ublk; NVMe/TCP with V2 | Not listed |
 | **OpenEBS Mayastor** | Apache-2.0 | SPDK, in Rust; huge pages and polling cores | Replicas per volume | etcd | Replica rebuild | NVMe/TCP | Not listed |
@@ -59,8 +62,8 @@ blocklist for exclusive locks.
   without Seastar or SPDK.
 - **VM disks:** Ceph serves VMs through librbd inside the hypervisor or
   the kernel's rbd driver. Hyperstor serves them over vhost-user-blk
-  from `hyperstor-vhost`'s own reactors: one per NUMA node, on the CPUs
-  glidex reserves, polling busy disks when asked.
+  from `hyperstor-vhost`'s own reactors, on the CPUs glidex reserves,
+  polling busy disks when asked; a reactor per NUMA node is in progress.
 - **Snapshots:** Hyperstor deletes a snapshot by handing its blocks to the
   newer version in one log record, without copying data, and resets a
   volume to its newest snapshot in place, which suits VMs reset after
@@ -71,9 +74,10 @@ blocklist for exclusive locks.
   grow a full device, so overwrites and deletes go on, and its pool space
   counts each failure domain once, which doesn't jump when one device
   runs ahead ([why](decisions.md#fullness-is-measured-on-each-device)).
-- **Behind:** Ceph has erasure coding, a filesystem, RDMA, multi-site
-  replication and years of production at scale. Hyperstor has none of
-  these yet. Its S3 gateway is new, while Ceph's RGW is mature.
+- **Behind:** Ceph has erasure coding, multi-site replication and years
+  of production at scale. Hyperstor has neither yet. Its S3 gateway and
+  its filesystem are new, and its RDMA experimental, while Ceph's RGW
+  and CephFS are mature.
 
 ### Longhorn and OpenEBS Mayastor
 
@@ -115,7 +119,7 @@ NVMe/TCP block storage: Lightbits with its own userspace target,
 simplyblock on SPDK with erasure coding first. Both ship what Hyperstor
 plans: an NVMe-oF target and erasure-coded pools. Hyperstor's
 difference is one object layer under VM disks (vhost-user-blk, without
-NVMe-oF in between) and S3, with GPU-direct reads and a filesystem
+NVMe-oF in between), S3 and a filesystem, with GPU-direct reads
 planned on it.
 
 ### DAOS
@@ -155,7 +159,7 @@ so the gateway stays off the data path.
 | **Bounded stale primaries** | Map leases fence a cut-off primary in under a second, with no synchronized clocks, and double as read leases |
 | **One writer per volume, enforced** | Volume leases and a cluster-wide blocklist, per volume: a takeover fences one disk's lease, not the host's other VMs |
 | **VM disks that outlive their server** | `hyperstor-vhost` keeps its disks across a restart or upgrade, and replays requests the hypervisor had in flight; 512e disks boot cloud images |
-| **VM disks close to their guest** | A `hyperstor-vhost` reactor per NUMA node, on the CPUs glidex reserves; each disk served from its guest's node; polling while busy if asked (+22 % 4 KiB reads at queue depth 1) |
+| **VM disks close to their guest** | `hyperstor-vhost` reactors on the CPUs glidex reserves; polling while busy if asked (+22 % 4 KiB reads at queue depth 1); each disk served from its guest's NUMA node (in progress) |
 | **Placement that moves little** | Weighted rendezvous hashing over failure domains, by lineage so clones share placement; weights follow capacity, and PGs split in place without copying |
 | **Fullness that keeps the cluster usable** | Per-device thresholds: overwrites and deletes go on when a device is full, backfill stops before survivors fill, and VM writes are held while space is freed |
 | **Built for AI platforms** | Cache pools for recomputable data such as offloaded KV caches; GPU-direct for NVIDIA and AMD behind the standard APIs; separate indexes tuned for block maps and for metadata (planned) |

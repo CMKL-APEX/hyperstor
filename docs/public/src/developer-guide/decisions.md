@@ -28,11 +28,11 @@ gain.
 
 | | |
 |---|---|
-| **Decision** | The engine plans an operation in memory, submits its device I/O on the reactor's own io_uring, returns to the reactor, and finishes when the completions arrive. It comes in stages: commits first (one in flight per device), then reads (up to 128 in flight per device), then checkpoint slices and in-place writes |
+| **Decision** | The engine plans an operation in memory, submits its device I/O on the reactor's own io_uring, returns to the reactor, and finishes when the completions arrive. It came in stages: commits first (one in flight per device), then reads (up to 128 in flight per device), then checkpoint slices and in-place writes, then recovery, backfill, repair and deep scrub reads |
 | **Why** | A reactor waiting on its device answers no pings. On a three-host test cluster, a flush of 100–200 ms or a 1 MiB read held a reactor long enough for peers to report a healthy node silent. The same submission path is what NVMe passthrough needs |
 | **Alternatives** | **An engine thread per device**: a hop per operation, and threads off the reactors' cores. **Pings on a thread of their own**: a stuck reactor would look alive |
-| **Rules that come with it** | A commit's writes and flush get 30 s (`hyperstord --io-timeout-secs`), as Linux gives an NVMe command; past that the device is failed and its PGs placed elsewhere. Without it, a hung device would no longer stop its node's pings and would hang unseen. A read gets 2 s (`--read-timeout-ms`); past that the primary serves it from another copy, and three in a row fail the device. Space a commit frees while reads are in flight is held until those reads end, so a read never sees its blocks reused |
-| **Status** | Commits and reads are on `main` and in testing; checkpoint slices and in-place writes are next |
+| **Rules that come with it** | A commit's writes and flush get 30 s (`hyperstord --io-timeout-secs`), as Linux gives an NVMe command; past that the device is failed and its PGs placed elsewhere. Without it, a hung device would no longer stop its node's pings and would hang unseen. A read gets 2 s (`--read-timeout-ms`); past that the primary serves it from another copy, and three in a row make the node report the device slow. The map service's leader fails a device slow for 10 s unless at least half of its node's devices in service, or a third of the cluster's, are slow too (two or more in either case); then it fails none while that lasts, and status warns (D543). Space a commit frees while reads are in flight is held until those reads end, so a read never sees its blocks reused |
+| **Status** | Built: commits, reads, checkpoint slices and deferred in-place writes, and recovery, backfill, repair and deep scrub reads all wait on the ring |
 
 ### A custom framed protocol between nodes
 
@@ -57,6 +57,14 @@ Software costs 40–90 µs per request today, more than a TCP round trip on
 a fast network. Polling for 200 µs after each request took QD1 writes
 from 109 to 84 µs. Shorter polling (50 µs) gets about half the gain; it
 is the option for power-limited or shared-core hosts.
+
+### RDMA through rdma-core verbs
+
+**Decision:** RDMA in a small FFI module on rdma-core verbs, its
+queue pairs polled by the reactor, set up over the authenticated TCP
+session. **Why:** a small, stable interface. **Alternatives:** UCX, a
+large C runtime that would clash with copies programs bundle; libfabric
+only for newer fabrics. **Status:** built and experimental (HS6).
 
 ### Devices name themselves, and carry feature flags
 
@@ -323,7 +331,7 @@ which runs each queue on its own io_uring and runtime. **Status:** built.
 | **Staging** | A scheduler attaches and detaches disks through a local control socket (one JSON request per line, the caller's uid checked). Creating, expanding and deleting volumes go to the cluster API. Staging is local to the host, so it doesn't depend on reaching the cluster API |
 | **Restarts** | Stopping the service keeps its volumes: a state file names them, and the next start takes each back, only from its own previous lease, so a volume moved meanwhile is never stolen. Requests in flight are tracked in the hypervisor's in-flight buffer and run again after a restart; without it, a guest waited for ever on requests the old process had taken. Both hypervisors reconnect to the restarted service (QEMU when told to) |
 | **512e disks** | 512-byte logical sectors on 4 KiB physical blocks. Cloud images keep their partition table in 512-byte sectors and firmware looks for the GPT at sector 1, so a 4 KiB-sector disk doesn't boot them. A partial block is read, merged and written back under a per-volume block lock; guests align filesystem I/O to the physical block, so this is rare. **Rejected:** a block size per volume, and converting images |
-| **Status** | In progress: VMs boot from volumes under both hypervisors, and restarts keep their disks. Adaptive polling, queues on reactors per NUMA node and zero copy from guest memory are planned |
+| **Status** | In progress: VMs boot from volumes under both hypervisors, restarts keep their disks, busy disks can be polled, and VMs migrate live with their disks attached. Queues on reactors per NUMA node are in progress, and zero copy from guest memory is planned |
 
 ### The host read cache lives in the client library
 
@@ -335,6 +343,20 @@ client, `hyperstor-ublk` and `hyperstor-vhost` both get it. It serves
 the common heavy readers: many VMs booting clones of one image, or
 loading the same model weights. **Status:** in progress; a second tier
 on local NVMe comes later.
+
+### hsfs: filesystem metadata in key–value transactions
+
+A filesystem's inodes and directory entries are rows of one
+transactional key–value table; each namespace operation is one
+transaction, retried when it conflicts. Metadata servers
+(`hyperstor-fsmeta`, a binary of their own) keep no state of their own,
+so a client moves to another when one fails. Hosts mount through FUSE
+over io_uring only, in our own code on the reactor; VMs get the same
+requests over virtio-fs from `hyperstor-vhost`. **Why:** metadata
+scales with key ranges, and the reactor carries metadata and data
+without tokio. **Alternative:** stateful metadata servers with subtree
+partitioning. **Status:** built and new (HS14), with snapshots, clones,
+rollback and flatten.
 
 ### NFS and pNFS: a settled direction, the rest proposed
 
@@ -355,8 +377,7 @@ comes after the filesystem.
 | Its own NVMe-oF target in Rust | Keeps the no-SPDK rule; the kernel's `nvmet` over a ublk device is the stopgap | SPDK's target |
 | GPU-direct through dma-buf and RDMA, behind the cuFile and hipFile APIs | One network hop into GPU memory, for NVIDIA and AMD alike; unmodified programs keep their API | Forwarding through a kernel-initiator gateway |
 | No NCCL or RCCL for storage traffic; ports carry roles and traffic classes | Storage stays off the GPU compute network | Sharing the collective libraries' transport |
-| RDMA through rdma-core verbs | A small, stable interface | UCX, a large C runtime that would clash with copies programs bundle; libfabric only for newer fabrics |
-| A native S3 gateway, with S3 over RDMA, and a filesystem on a transactional key–value layer | The same object layer carries them; filesystem metadata scales with key ranges | Stateful metadata servers with subtree partitioning |
+| S3 over RDMA | The same object layer carries it, with the transfer made by the storage nodes that hold the data | A gateway on the data path |
 
 ## Administration
 
@@ -383,8 +404,9 @@ comes after the filesystem.
 
 - Erasure-coded pools and the NVMe-oF and GPU-direct front ends are
   designed but not built; their details may change as they are. The
-  key–value layer's ranges are built; its transactions across ranges are
-  being built. The on-device index is built and opt-in while it is
+  key–value layer's ranges and transactions are built: snapshot
+  isolation, two-phase commit across ranges, and old versions collected
+  below a safe point, held back by holds. The on-device index is built and opt-in while it is
   finished (memory budget, conversion of the pilot's devices).
 - Encryption at rest, and the NFS and pNFS design beyond the settled
   direction above, are not built.
