@@ -172,6 +172,10 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   isn't the one named, or as `FsHeartbeat` is. In `hyperstor-fsmeta`'s
   encoding, `Statfs` (36) is answered `Statfs { referenced, avail, files }`
   (15), and `EDQUOT` (122) refuses what grows a filesystem over a quota.
+- **Dedup's sweep rate with dedup off** (version 30, D570, I641;
+  34-dedup.md §37.10.6). The map's format 34 carries, per pool with
+  dedup off, the rate its sweeps write at, only while one has a rate
+  other than the default. No new message.
 - **Security** per D25.
 
 ### 13.2 Transports (D30)

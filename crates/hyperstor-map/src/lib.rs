@@ -203,6 +203,12 @@ pub struct PoolInfo {
     /// Dedup (34-dedup.md §37.10.7, D494): on with its settings; None:
     /// off, as by default.
     pub dedup: Option<DedupSettings>,
+    /// While dedup is off: the rate, in MiB/s a device, that the pool's
+    /// sweeps write at while content objects are left (D570), kept from
+    /// when dedup was on or set with it off. None: the default,
+    /// [`DedupSettings::RATE_MIB`]; always None while dedup is on, whose
+    /// settings carry the rate.
+    pub dedup_off_rate: Option<u16>,
 }
 
 /// A pool's dedup settings while dedup is on (34-dedup.md §37.10.3, D503,
@@ -2512,7 +2518,11 @@ impl ClusterMap {
         // default.
         // 33: hsfs filesystems over a quota (D558), only while there are
         // any.
-        let format = if !self.fs_over_quota.is_empty() {
+        // 34: the sweep rates of pools with dedup off (D570), only while
+        // one has a rate other than the default.
+        let format = if self.pools.values().any(|p| p.dedup_off_rate.is_some()) {
+            34
+        } else if !self.fs_over_quota.is_empty() {
             33
         } else if self
             .pools
@@ -2924,13 +2934,24 @@ impl ClusterMap {
                 e.u128(*id);
             }
         }
+        if format >= 34 {
+            let off: Vec<(u32, u16)> = self
+                .pools
+                .values()
+                .filter_map(|p| p.dedup_off_rate.map(|r| (p.id, r)))
+                .collect();
+            e.u32(off.len() as u32);
+            for (pool, rate) in off {
+                e.u32(pool).u16(rate);
+            }
+        }
         e.into_vec()
     }
 
     pub fn decode(b: &[u8]) -> Result<Self, DecodeError> {
         let mut d = Dec::new(b);
         let v = d.u32()?;
-        if !(1..=33).contains(&v) {
+        if !(1..=34).contains(&v) {
             return Err(DecodeError::Invalid {
                 field: "map version",
                 value: v as u64,
@@ -3011,6 +3032,7 @@ impl ClusterMap {
                     scrub: ScrubSettings::default(),
                     capabilities: false,
                     dedup: None,
+                    dedup_off_rate: None,
                 },
             );
         }
@@ -3363,6 +3385,17 @@ impl ClusterMap {
                 m.fs_over_quota.insert(d.u128()?);
             }
         }
+        if v >= 34 {
+            for _ in 0..d.u32()? {
+                let pool = d.u32()?;
+                let rate = d.u16()?;
+                let p = m.pools.get_mut(&pool).ok_or(DecodeError::Invalid {
+                    field: "dedup off rate's pool",
+                    value: u64::from(pool),
+                })?;
+                p.dedup_off_rate = Some(rate);
+            }
+        }
         d.finish()?;
         Ok(m)
     }
@@ -3393,6 +3426,7 @@ pub fn replicated_pool(id: u32, name: &str, size: u8, pg_count: u32) -> PoolInfo
         scrub: ScrubSettings::default(),
         capabilities: false,
         dedup: None,
+        dedup_off_rate: None,
     }
 }
 
@@ -4136,6 +4170,7 @@ mod tests {
             scrub: ScrubSettings::default(),
             capabilities: false,
             dedup: None,
+            dedup_off_rate: None,
         });
         m.recompute();
         m
@@ -5100,6 +5135,7 @@ mod tests {
             scrub: ScrubSettings::default(),
             capabilities: false,
             dedup: None,
+            dedup_off_rate: None,
         });
         m.recompute();
         let before = m.clone();
@@ -5539,6 +5575,27 @@ pool 1 v replicated size 2 min 1 pgs 8
         m.remove_device(1000);
         assert!(m.tree_upgrades.is_empty());
         assert_ne!(u32::from_le_bytes(m.encode()[..4].try_into().unwrap()), 27);
+    }
+
+    /// D570: an off pool's sweep rate travels in format 34, only while a
+    /// pool has one.
+    #[test]
+    fn dedup_off_rates_travel_only_while_a_pool_has_one() {
+        let mut m = parse_cluster(FILE).unwrap();
+        let before = m.encode();
+        let format = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap());
+        assert!(format(&before) < 34);
+        let pools: Vec<u32> = m.pools.keys().copied().collect();
+        assert!(pools.len() >= 2, "the test file has two pools");
+        m.pools.get_mut(&pools[1]).unwrap().dedup_off_rate = Some(1);
+        let b = m.encode();
+        assert_eq!(format(&b), 34);
+        let back = ClusterMap::decode(&b).unwrap();
+        assert_eq!(back, m);
+        assert_eq!(back.pools[&pools[0]].dedup_off_rate, None);
+        assert_eq!(back.pools[&pools[1]].dedup_off_rate, Some(1));
+        m.pools.get_mut(&pools[1]).unwrap().dedup_off_rate = None;
+        assert_eq!(m.encode(), before);
     }
 
     /// D558: filesystems over a quota travel in format 33, only while

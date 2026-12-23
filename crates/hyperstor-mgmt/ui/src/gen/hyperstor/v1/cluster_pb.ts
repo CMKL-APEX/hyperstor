@@ -1373,6 +1373,8 @@ export type Pool = Message<"hyperstor.v1.Pool"> & {
 
   /**
    * While dedup is on: the most a pass reads per device, in MiB/s (D546).
+   * While it is off: the rate its sweeps write at, if it kept one other
+   * than the default, 64 (D570).
    *
    * @generated from field: optional uint32 dedup_rate_mib = 27 [json_name = "dedup_rate_mib"];
    */
@@ -1586,6 +1588,8 @@ export type PoolJson = {
 
   /**
    * While dedup is on: the most a pass reads per device, in MiB/s (D546).
+   * While it is off: the rate its sweeps write at, if it kept one other
+   * than the default, 64 (D570).
    *
    * @generated from field: optional uint32 dedup_rate_mib = 27 [json_name = "dedup_rate_mib"];
    */
@@ -3100,8 +3104,10 @@ export type SetPoolRequest = Message<"hyperstor.v1.SetPoolRequest"> & {
   dedupEveryHours?: number | undefined;
 
   /**
-   * With dedup on: the most a pass reads per device, 8 to 1024 MiB/s
-   * (D546); absent: the pool's own, else 64.
+   * With dedup on: the most a pass reads per device, 1 to 1024 MiB/s
+   * (D546, D566); absent: the pool's own, else the rate it kept while
+   * off, else 64. With dedup off: what its sweeps write at while content
+   * objects are left (D570); absent: the rate it had.
    *
    * @generated from field: optional uint32 dedup_rate_mib = 14 [json_name = "dedup_rate_mib"];
    */
@@ -3209,8 +3215,10 @@ export type SetPoolRequestJson = {
   dedup_every_hours?: number;
 
   /**
-   * With dedup on: the most a pass reads per device, 8 to 1024 MiB/s
-   * (D546); absent: the pool's own, else 64.
+   * With dedup on: the most a pass reads per device, 1 to 1024 MiB/s
+   * (D546, D566); absent: the pool's own, else the rate it kept while
+   * off, else 64. With dedup off: what its sweeps write at while content
+   * objects are left (D570); absent: the rate it had.
    *
    * @generated from field: optional uint32 dedup_rate_mib = 14 [json_name = "dedup_rate_mib"];
    */

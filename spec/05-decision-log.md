@@ -2546,3 +2546,4 @@ open. The owner was asked:
 | # | Point | Answer | Result |
 |---|---|---|---|
 | 509 | What `df` shows in a mount (the filesystem's `referenced`, the room its limits and the pool leave, its inodes): with metadata servers' heartbeats' answers, sent when they change, and mounts ask their server (recommended); mounts ask the leader; in the map every 30 s | Heartbeat replies | D569 |
+| 510 | A pool with dedup off still holding content objects is swept at the default 64 MiB/s a device, its rate dropped with its settings (#754): keep its last `--dedup-rate` in the map, settable with dedup off (recommended); a fixed 1 MiB/s while off; the undo's budget while one runs | Keep the last rate | D570 |

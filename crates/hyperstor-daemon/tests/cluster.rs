@@ -538,6 +538,7 @@ impl Cluster {
             scrub: Default::default(),
             capabilities: false,
             dedup: None,
+            dedup_off_rate: None,
         });
         map.ensure_meta_pool();
         map.recompute();
@@ -1002,7 +1003,7 @@ impl Cluster {
                     every_hours: None,
                     rate_mib: None,
                 },
-                None => hyperstor_meta::DedupChange::Off,
+                None => hyperstor_meta::DedupChange::Off { rate_mib: None },
             },
         )
     }

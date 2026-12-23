@@ -58,8 +58,14 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// 27: [`Msg::DedupUndo`]'s `rate_mib` (D566). 28: its [`UndoPace`], a
 /// rate in KiB/s and a time limit (D567). 29: hsfs quotas (29-hsfs.md
 /// §32.12, D558, D561): [`Msg::FsBeat`] and [`Msg::FsBeatOk`], and the
-/// map's format 33 with the filesystems over a quota.
-pub const VERSION: u16 = 29;
+/// map's format 33 with the filesystems over a quota. 30: the map's
+/// format 34, with the sweep rates of pools with dedup off (D570).
+pub const VERSION: u16 = 30;
+/// The first version that reads a map with a pool's sweep rate while its
+/// dedup is off (format 34, 34-dedup.md §37.10.6, D570): what the map
+/// service wants of every storage node that is up before it puts one in
+/// the map.
+pub const SWEEP_RATE_VERSION: u16 = 30;
 /// The first version that reads a map with filesystems over a quota
 /// (format 33, D558), and whose map service answers [`Msg::FsBeat`]: what
 /// the map service wants of every storage node that is up before it puts
