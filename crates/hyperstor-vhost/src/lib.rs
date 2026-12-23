@@ -1060,6 +1060,9 @@ impl Service {
             .unwrap_or_else(|| Err(("internal", "its reactor stopped".into())))?;
         delegate.set(false);
         self.save_state();
+        // Requests the guest made available before the switch, whose
+        // notification went to the source, are taken now (#738).
+        device::wake_rings(volume);
         Ok(fenced)
     }
 

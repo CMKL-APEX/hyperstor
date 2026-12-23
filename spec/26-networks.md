@@ -8,7 +8,7 @@ hyperstor design; sections keep their numbers across documents, so `§N`
 in one document is the same section everywhere (see
 [README.md](README.md)).
 
-Status: **designed, not yet built** (2026-11-02). D203–D213 are settled
+Status: **stages 3 and 4 built, 1 and 2 partly, 5 not yet** (designed 2026-11-02; see HS19 in tracking.toml). D203–D213 are settled
 with the owner (points 173–176 of [05-decision-log.md](05-decision-log.md)):
 the reconciler runs in the map service's leader, as a module that can
 move out (D203); host topology comes from glidex's reader, as a build
@@ -25,7 +25,7 @@ devices at their endpoints, and in `hyperstor-fabric` the ranking by
 closeness, path choice and the reconciler's decisions, not yet wired;
 health per network (§29.7; I258); the reconciler in the leader, with
 port roles set by the operator (§29.8; I277); claims on ports by the
-`orchestrator` role and lending settings (§29.9; I278); networks set on a running cluster (§29.3; D284, I337) and nodes serving the map's endpoints (§29.5; D285, I338). It builds on 13-protocol.md §13.2 (networks and transports in
+`orchestrator` role and lending settings (§29.9; I278); networks set on a running cluster (§29.3; D284, I337) and nodes serving the map's endpoints (§29.5; D285, I338). Of stage 2, a device's endpoint is chosen per request by outstanding requests (I599), but not the tie-breaks by round-trip time and RDMA credits, nor warm paths, which wait for G53; stage 5, RDMA endpoints and GPU-direct pairing (§29.10), is not built. It builds on 13-protocol.md §13.2 (networks and transports in
 the map) and D31 (port roles), and amends both.
 
 ## 29. Networks (D203–D217)

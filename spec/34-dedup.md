@@ -3,13 +3,15 @@
 Part of the hyperstor design. Section numbers are global across the
 design documents (see [README.md](README.md)).
 
-**Status: proposed, for the owner's review. A (zeros) is decided and
+**Status: A and most of D built. A (zeros) is decided and
 built (D491, I581). The measuring tool (`hsctl dedup-estimate`, §37.6,
 I580, I582, I584) is built; the pilot's numbers are in (§37.7, two
-runs on 2026-12-15 with the owner's go). D comes next, before E
+runs on 2026-12-15 with the owner's go). D came next, before E
 (D493); its design (§37.10) rests on D494–D497 and D503–D506,
-settled, and is otherwise open for review. Scope is decided (D492): a tenant, or
-wider by an explicit grant.**
+settled, and is otherwise open for review. Of its stages (§37.10.9),
+DD0 is built (I604–I606), DD1 for volume chunks (I609, I621), DD2
+(I614), and most of DD3 (I615, I621, I625, I628, I629). Scope is
+decided (D492): a tenant, or wider by an explicit grant.**
 It looks at where duplicate data comes from on a hyperstor cluster,
 what already avoids storing it twice, four ways to go further, what each
 would cost, and how to measure the gain before building any of them.
@@ -383,7 +385,7 @@ seconds apart, so a pool's PGs are walked often (fine for tests and
 small pools). Since I621 (D546), a chunk version dealt with whole is
 read again at the same revision only once a round, per pool
 (`--dedup-every`, default 24 h), passes read at a rate per pool
-(`--dedup-rate`, default 64 MiB/s), and `convert` is sent: the lookup
+(`--dedup-rate`, default 64 MiB/s; 1 to 1024 since D566), and `convert` is sent: the lookup
 names the unit's chunk version, and the content PG's primary, once
 another unit stores the content, asks that chunk's PG to read it again
 at its next pass. S3 objects and `hsfs` files come next.
@@ -555,15 +557,30 @@ map service's leader, frees those nothing refers to.
 - **Per pool, off by default** (§37.5); on needs format 7 on every
   device, and a domain for each tenant whose data the pool holds
   (D492).
-- **Off:** passes stop; references stay and read as before, and sweeps
+- **Off:** passes stop, each within the chunk version it was reading
+  (#736, D566: a pass reads the pool's settings before each one, so a
+  new rate applies from the next too); references stay and read as before, and sweeps
   go on while the pool holds content, freeing what nothing names any
   more (§37.10.6, D555). `hsctl pool dedup undo --pool P` (`UndoDedup`,
   D555, built in DD3: I625) rewrites references back to blocks, as an
   operation (AD3) for a whole pool, refused while dedup is on: in
   rounds, each PG's primary rewrites what its reference runs name, read
   from the content objects, into blocks of the chunk version's own, at
-  the pool's dedup rate, until a device has done about 64 MiB in the
+  the undo's own rate (`--rate MIB`, 1 to 1024, default 64; D566), until a device has done about 64 MiB in the
   round; a version written since its read is left for the next round.
+  **Since D567** (#743, #744), `--rate` is the whole pool's budget of
+  writes, its copies counted (`size` for replicated, (k + m) / k for
+  erasure coding): the leader splits it evenly over the primaries it
+  asks, each at least 16 KiB/s of rewrites, so a small budget asks only
+  some devices each round, in turn; without `--rate`, each device
+  rewrites at 64 MiB/s as before. A node of protocol 28 ends each batch
+  after 5 s (`UNDO_LEASE`) and rewrites a chunk version in part when
+  the batch's share is smaller, so it writes only while a leader keeps
+  asking: a cancel takes effect within a round, and with no stable
+  leader the writes stop within about 5 s. A new leader resumes a
+  running undo only after leading for 30 s. Reads of the content
+  objects and the engine's own commit writes aren't counted in the
+  budget.
   Done once every PG says none is left, twice in a row. Before each
   round the pool's fullness is checked: once it is nearfull, the undo
   stops, failed, saying how much is still deduplicated; started again,
@@ -599,7 +616,7 @@ map service's leader, frees those nothing refers to.
 | DD0 | Reference runs in the index (format 7, built: I604, I605); read replies carrying references, the client library reading content objects and caching references, the primary's path for older clients; an op that converts a unit (test-only caller) | Engine crash test with reference runs; reads through references across PGs, from a new client and an old one; a leased volume's write drops its cached references |
 | DD1 | Content objects, `lookup`/`store`/`convert`, the pass with cold detection, behind a pool setting (built for volume chunks: I609) | Cluster test: two volumes' cold copies become one content object; a write in between aborts a conversion |
 | DD2 | The sweep, candidates' trim (built: I614) | Randomized test against a model: passes, writes, snapshots, deletes, splits, primary changes and sweeps; no reference ever dangles, unreferenced content goes within two sweeps |
-| DD3 | Accounting, `hsctl` and UI, metrics, docs, `undo` (built so far: the pool switch in `hsctl` and its docs, I615; passes paced by rounds and a rate, with `convert`, and their metrics, I621; savings per pool and `undo`, I625; stuck undos end and candidates live two rounds, I628; the web UI's dedup state, savings, settings and `undo`, D564, I629) | End-to-end test; a measurement on the pilot against §37.7 |
+| DD3 | Accounting, `hsctl` and UI, metrics, docs, `undo` (built so far: the pool switch in `hsctl` and its docs, I615; passes paced by rounds and a rate, with `convert`, and their metrics, I621; savings per pool and `undo`, I625; stuck undos end and candidates live two rounds, I628; the web UI's dedup state, savings, settings and `undo`, D564, I629; a pass stops once dedup is off, rates down to 1 MiB/s and `undo --rate`, D566, I633) | End-to-end test; a measurement on the pilot against §37.7 |
 
 #### 37.10.10 Answered
 

@@ -123,8 +123,14 @@ pub enum Work {
     },
     /// A pool's deduplicated blocks given back blocks of their own
     /// (34-dedup.md §37.10.7, D555): done once no PG's reference runs
-    /// name any; stops, failed, once the pool is nearfull.
-    DedupUndo { pool: u32 },
+    /// name any; stops, failed, once the pool is nearfull. `rate_mib`,
+    /// the undo's own budget, MiB/s of writes in the whole pool, copies
+    /// counted (D566, D567); without it, the default per device.
+    DedupUndo {
+        pool: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rate_mib: Option<u16>,
+    },
 }
 
 /// Volume ids as 32 hex digits: serde can't buffer a `u128` in a tagged
@@ -166,6 +172,8 @@ impl Work {
                     ..
                 },
             ) => a == b && p == q && x == y,
+            // One undo a pool, whatever its rate.
+            (Work::DedupUndo { pool: a, .. }, Work::DedupUndo { pool: b, .. }) => a == b,
             (a, b) => a == b,
         }
     }

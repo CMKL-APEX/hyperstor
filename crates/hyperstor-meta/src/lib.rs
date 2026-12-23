@@ -433,6 +433,9 @@ pub enum Admin {
     /// batch, unless the pool is nearfull. Only the leader.
     DedupUndo {
         pool: u32,
+        /// The undo's own budget, MiB/s of writes in the whole pool,
+        /// copies counted (D567).
+        rate_mib: Option<u16>,
         reply: hyperstor_reactor::chan::OneSender<Result<UndoRound, String>>,
     },
     /// `StartScrub`'s progress (D229): asks the primaries of `pool`'s
@@ -1733,6 +1736,9 @@ pub struct Meta {
     /// `UndoDedup`'s last word from each PG (D555): bytes its reference
     /// runs still name.
     undo_left: RefCell<BTreeMap<(u32, u32), u64>>,
+    /// Where `UndoDedup`'s next round starts among the devices, when the
+    /// pool's budget is too small to ask them all at once (D567).
+    undo_turn: Cell<usize>,
 }
 
 /// Whether to ask PG `k`'s primary to scrub it now (`deep` or light),
@@ -1823,6 +1829,35 @@ pub struct UndoRound {
 /// so a pool past nearfull takes little more (about this much per device)
 /// before the next round stops (D555).
 pub const UNDO_BATCH: u64 = 64 << 20;
+
+/// How long a node of [`hyperstor_proto::UNDO_PACE_VERSION`] rewrites for
+/// one round of `UndoDedup` before it answers (D567): a node only writes
+/// while a leader keeps asking, so with no leader (or a cancel) it stops
+/// within about this long.
+pub const UNDO_LEASE: Duration = Duration::from_secs(5);
+
+/// The least share of an undo's budget a device is given, in KiB/s of
+/// rewrites (D567): with a budget too small for every device at this, only
+/// some are asked each round, in turn.
+pub const UNDO_MIN_KIB: u64 = 16;
+
+/// How many of `devices` primaries a round of `UndoDedup` asks, and each
+/// one's rate in KiB/s, for a budget of `rate_mib` MiB/s of writes over
+/// pool `p` (D567): every byte rewritten is written to each copy (`size`
+/// for replicated, (k + m) / k for erasure coding).
+pub fn undo_share(rate_mib: u16, p: &hyperstor_map::PoolInfo, devices: usize) -> (usize, u32) {
+    let (num, den) = match p.kind {
+        hyperstor_map::PoolKind::Ec { k, .. } => (u64::from(p.size), u64::from(k.max(1))),
+        _ => (u64::from(p.size.max(1)), 1),
+    };
+    // KiB/s of rewrites the whole pool may do.
+    let rewrites = (u64::from(rate_mib) << 10) * den / num;
+    let asked = devices
+        .min((rewrites / UNDO_MIN_KIB).max(1) as usize)
+        .max(1);
+    let each = (rewrites / asked as u64).max(1);
+    (asked, each.min(u64::from(u32::MAX)) as u32)
+}
 
 /// The leader's dedup sweeps in one lead term ([`Meta::dedup_sweep`]).
 #[derive(Default)]
@@ -2142,6 +2177,7 @@ impl Meta {
             map_addrs: RefCell::new(None),
             scrub_asked: RefCell::new(HashMap::new()),
             undo_left: RefCell::default(),
+            undo_turn: Cell::new(0),
         })
     }
 
@@ -2530,8 +2566,19 @@ impl Meta {
     /// [`UNDO_BATCH`], the devices at once, each its PGs one by one until
     /// it has rewritten that much (the rest wait for the next round). A
     /// primary that doesn't answer (moved, down, from before) is asked
-    /// again at the next round.
-    pub async fn dedup_undo_round(self: Rc<Self>, pool: u32) -> Result<UndoRound, String> {
+    /// again at the next round. With `rate_mib` (D567), the pool's whole
+    /// budget in MiB/s of writes, its copies counted: split evenly over
+    /// the devices asked, each at least [`UNDO_MIN_KIB`] KiB/s, so with a
+    /// small budget only some devices are asked each round, in turn; a
+    /// node from before [`hyperstor_proto::UNDO_PACE_VERSION`] isn't asked
+    /// then. Without it, each device rewrites at the pool's dedup rate.
+    /// A node of that version stops its batch after [`UNDO_LEASE`], so
+    /// it stops writing within about that once no leader asks again.
+    pub async fn dedup_undo_round(
+        self: Rc<Self>,
+        pool: u32,
+        rate_mib: Option<u16>,
+    ) -> Result<UndoRound, String> {
         use hyperstor_proto::{Msg, Target};
         if !self.leads() {
             return Err(self.not_leader());
@@ -2609,6 +2656,24 @@ impl Meta {
                 by.entry(d).or_default().push((g, info.epoch));
             }
         }
+        let kib_s = match rate_mib {
+            Some(r) => {
+                let (asked, kib_s) = undo_share(r, p, by.len());
+                // Those not asked this round go first in the next one.
+                let turn = self.undo_turn.get() % by.len().max(1);
+                let mut all: Vec<_> = std::mem::take(&mut by).into_iter().collect();
+                all.rotate_left(turn);
+                self.undo_turn.set(turn + asked);
+                by = all.into_iter().take(asked).collect();
+                kib_s
+            }
+            None => {
+                u32::from(
+                    p.dedup
+                        .map_or(hyperstor_map::DedupSettings::RATE_MIB, |d| d.rate_mib),
+                ) << 10
+            }
+        };
         let mut waits = Vec::new();
         for (d, pgs) in by {
             let Some(addr) = map.device_addr(d) else {
@@ -2620,15 +2685,28 @@ impl Meta {
                 let mut out = Vec::new();
                 let mut done = 0u64;
                 let c = me.versioned_conn(addr).await;
+                let paced = c
+                    .as_ref()
+                    .is_some_and(|c| c.version() >= hyperstor_proto::UNDO_PACE_VERSION);
+                // A device's round ends with a batch's worth, or after
+                // UNDO_LEASE: the rest wait for the next round, after the
+                // next fullness check.
+                let most = if paced {
+                    (u64::from(kib_s) << 10) * UNDO_LEASE.as_secs()
+                } else {
+                    UNDO_BATCH
+                };
+                let until = std::time::Instant::now() + UNDO_LEASE;
                 for (pg, pg_epoch) in pgs {
-                    // A device's round ends with a batch's worth: the rest
-                    // wait for the next round, after the next fullness check.
-                    if done >= UNDO_BATCH {
+                    let now = std::time::Instant::now();
+                    if done >= most || paced && now >= until {
                         break;
                     }
                     let asked = async {
                         let c = c.as_ref()?;
-                        if c.version() < hyperstor_proto::ACCOUNTING_VERSION {
+                        if c.version() < hyperstor_proto::ACCOUNTING_VERSION
+                            || rate_mib.is_some() && !paced
+                        {
                             return None;
                         }
                         let to = Target {
@@ -2638,16 +2716,26 @@ impl Meta {
                             pg_epoch,
                             lease: 0,
                         };
+                        let pace = paced.then(|| hyperstor_proto::UndoPace {
+                            kib_s,
+                            ms: (until - now).as_millis().max(1) as u32,
+                        });
                         let ask = Msg::DedupUndo {
                             to,
-                            max_bytes: UNDO_BATCH,
+                            max_bytes: most - done,
+                            pace,
                         };
                         match c.call(&ask, &[]).await.ok()? {
                             (Msg::DedupUndoOk { rewritten, left }, _) => Some((rewritten, left)),
                             _ => None,
                         }
                     };
-                    let r = hyperstor_reactor::time::timeout(Duration::from_secs(300), asked)
+                    let wait = if paced {
+                        UNDO_LEASE + Duration::from_secs(60)
+                    } else {
+                        Duration::from_secs(300)
+                    };
+                    let r = hyperstor_reactor::time::timeout(wait, asked)
                         .await
                         .ok()
                         .flatten();
@@ -5279,10 +5367,14 @@ impl Meta {
                 Admin::DedupSweeps(reply) => {
                     let _ = reply.send(self.dedup_sweeps());
                 }
-                Admin::DedupUndo { pool, reply } => {
+                Admin::DedupUndo {
+                    pool,
+                    rate_mib,
+                    reply,
+                } => {
                     let me = self.clone();
                     hyperstor_reactor::spawn(async move {
-                        let _ = reply.send(me.dedup_undo_round(pool).await);
+                        let _ = reply.send(me.dedup_undo_round(pool, rate_mib).await);
                     });
                 }
                 Admin::ScrubNow {
@@ -9917,6 +10009,23 @@ mod tests {
         ));
     }
 
+    /// D567: an undo's budget is the pool's writes, copies counted, split
+    /// over the devices asked; a budget too small for each to get
+    /// UNDO_MIN_KIB asks fewer, in turn.
+    #[test]
+    fn an_undo_budget_is_split_over_devices_and_copies() {
+        let m = map();
+        let (rep, ec) = (&m.pools[&1], &m.pools[&2]);
+        // 1 MiB/s over 3 copies and 16 devices: 21 KiB/s each, 48 MiB/s
+        // no longer (#743).
+        assert_eq!(undo_share(1, rep, 16), (16, 21));
+        // 1,000 devices: 21 of them at a time, 16 KiB/s each.
+        assert_eq!(undo_share(1, rep, 1000), (21, 16));
+        // EC 2+1 writes 1.5 times what it rewrites.
+        assert_eq!(undo_share(1, ec, 4), (4, 170));
+        assert_eq!(undo_share(1024, rep, 0), (1, 349525));
+    }
+
     /// D555: `UndoDedup`'s round is refused for a pool with dedup on and
     /// a pool that isn't there, and asks nothing once the pool is
     /// nearfull, saying so; pools' sweeps are answered with what the last
@@ -9928,9 +10037,9 @@ mod tests {
         mp.pools.get_mut(&2).unwrap().dedup = Some(DedupSettings::new(60));
         let m = Meta::new(mp);
         hyperstor_reactor::block_on(async move {
-            let e = m.clone().dedup_undo_round(2).await.unwrap_err();
+            let e = m.clone().dedup_undo_round(2, None).await.unwrap_err();
             assert!(e.contains("has dedup on"), "{e}");
-            let e = m.clone().dedup_undo_round(9).await.unwrap_err();
+            let e = m.clone().dedup_undo_round(9, None).await.unwrap_err();
             assert!(e.contains("no pool 9"), "{e}");
             let devices: Vec<u32> = m.published.borrow().devices.keys().copied().collect();
             for &d in &devices {
@@ -9940,7 +10049,7 @@ mod tests {
                     free_bytes: 100,
                 }));
             }
-            let r = m.clone().dedup_undo_round(1).await.unwrap();
+            let r = m.clone().dedup_undo_round(1, None).await.unwrap();
             let why = r.nearfull.as_deref().unwrap_or_default();
             assert!(why.contains("pool 1 is nearfull"), "{r:?}");
             assert!(why.contains("90.0% used, past 85.0%"), "{r:?}");

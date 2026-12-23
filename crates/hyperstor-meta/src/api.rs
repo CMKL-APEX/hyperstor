@@ -88,6 +88,10 @@ enum Need {
     S3,
     /// Map service members (`meta`) only: the cluster key (D162).
     Member,
+    /// The administrator's certificate (`admin`) only: a claim code for
+    /// the first security administrator (§23.7), which no mgmt identity
+    /// or person may make for themselves.
+    Admin,
     /// Storage nodes (`node`), and metadata servers (`fsmeta`, D476),
     /// only: the sealing keys nodes check sealed statements with and
     /// metadata servers seal capabilities with (D133, D363).
@@ -589,6 +593,7 @@ impl Api {
                     Need::Mgmt => who.is_mgmt_service(),
                     Need::S3 => who.role == hyperstor_pki::Role::S3,
                     Need::Member => who.role == hyperstor_pki::Role::Meta,
+                    Need::Admin => who.role == hyperstor_pki::Role::Admin,
                     // A member already holds the cluster key that seals them, and
                     // its storage node has no certificate of its own (D370).
                     // A metadata server seals capabilities with them (D476).
@@ -611,6 +616,7 @@ impl Api {
                                     Need::Write => "change the cluster",
                                     Need::S3 => "read S3's keys",
                                     Need::Member => "read the cluster key",
+                                    Need::Admin => "issue a claim code",
                                     Need::Node => "read the sealing keys",
                                     _ => "read the cluster's status",
                                 }
@@ -1711,7 +1717,10 @@ impl ClusterService for Api {
         ctx: RequestContext,
         req: ServiceRequest<'_, pb::UndoDedupRequest>,
     ) -> ServiceResult<pb::UndoDedupResponse> {
-        let target = format!("pool {} dedup undo", req.pool);
+        let mut target = format!("pool {} dedup undo", req.pool);
+        if let Some(r) = req.rate_mib {
+            target.push_str(&format!(" rate={r}MiB/s"));
+        }
         let who = self.authorize(&ctx, "UndoDedup", &target, true)?;
         let refuse = |e: ConnectError| {
             audit(
@@ -1741,12 +1750,28 @@ impl ClusterService for Api {
                 "dedup_on",
             ));
         }
+        // As a pool's dedup rate (D566).
+        let rate_mib = match req.rate_mib {
+            None => None,
+            Some(r @ 1..=1024) => Some(r as u16),
+            Some(r) => {
+                return refuse(with_reason(
+                    ConnectError::invalid_argument(format!(
+                        "an undo rate of {r} MiB/s is outside 1-1024"
+                    )),
+                    "invalid_argument",
+                ));
+            }
+        };
         let total = map.pgs.range((req.pool, 0)..=(req.pool, u32::MAX)).count() as u32;
         let op = self
             .admin
             .runner
             .create(
-                crate::operations::Work::DedupUndo { pool: req.pool },
+                crate::operations::Work::DedupUndo {
+                    pool: req.pool,
+                    rate_mib,
+                },
                 target.clone(),
                 total,
                 format!("{total} PG(s) to undo"),

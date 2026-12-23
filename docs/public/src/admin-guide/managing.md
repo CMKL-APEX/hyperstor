@@ -21,8 +21,8 @@ acting and up sets), and every storage node with its state, last
 heartbeat, I/O, write and read p99 latency, space, log use and map
 epoch. Both refresh every two seconds.
 
-The web UI's footer names the installed build: its release (`v0.0.8`,
-or `v0.0.8+12` for a build 12 commits after it), its branch and its
+The web UI's footer names the installed build: its release (`v0.0.9-rc3`,
+or `v0.0.9-rc3+12` for a build 12 commits after it), its branch and its
 commit, each linked to the code on GitHub.
 
 **Reaching it.** mgmt listens on every address of the map service's host,
@@ -71,13 +71,21 @@ sudo usermod -aG hyperstor-users ann
 the installer doesn't set that up yet.
 
 The first to log in with the **claim code** becomes the first security
-administrator, who then gives people roles. The code is in the
-service's log, valid for an hour:
+administrator, who then gives people roles. `hyperstor-mgmt` prints one
+to its log when it starts, valid for an hour. Once that has expired,
+get a new one with the administrator's certificate; it is printed only
+to your terminal, and any `hyperstor-mgmt` takes it, none restarted:
 
 ```sh
+sudo hsctl security claim-code            # valid 60 minutes; --minutes N for less
+# or the one from the last start:
 journalctl -u hyperstor-mgmt | grep 'claim code'
-# a new one: sudo systemctl restart hyperstor-mgmt
 ```
+
+A new code replaces any earlier one. Once someone is a security
+administrator, `security claim-code` is refused: ask them for roles.
+Restarting `hyperstor-mgmt` (`sudo systemctl restart hyperstor-mgmt`)
+also prints a new code, if `hsctl` can't reach the cluster.
 
 Someone who logs in without a role sees nothing until given one. Each
 role adds to the one before, except the last:
@@ -865,6 +873,11 @@ sudo hyperstor-vhost ctl detach ID                     # refused while a VM uses
   from a holder still running). Each attached volume has a lease of its
   own, so preempting one fences that disk alone; the old host's other
   VMs keep theirs. The old host's `ctl list` shows the volume `lost`.
+- **Live migration.** glidex moves a running VM with its disks
+  attached: a delegate of the disk's lease attaches on the target and
+  stands by, then is promoted to holder at the switch, and the source's
+  lease is fenced (see [Live
+  migration](../reference/hyperstor-vhost.md#live-migration)).
 - **Restarts.** Restarting the service (an upgrade, say) keeps its
   volumes attached: the hypervisors reconnect, and the guests carry on
   after a pause of a few seconds. A reboot of the host clears them.

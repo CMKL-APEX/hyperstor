@@ -53,9 +53,10 @@ enum MetaCmd {
     SweepEvery(std::time::Duration),
     /// Each pool's sweeps, with what the last measured (D555).
     Sweeps(std::sync::mpsc::Sender<std::collections::BTreeMap<u32, hyperstor_meta::sweeps::Sweep>>),
-    /// A round of `UndoDedup` on a pool (D555).
+    /// A round of `UndoDedup` on a pool (D555), at a rate (D566).
     UndoRound(
         u32,
+        Option<u16>,
         std::sync::mpsc::Sender<Result<hyperstor_meta::UndoRound, String>>,
     ),
     /// Holds a timestamp by name (D513): the safe point then.
@@ -595,10 +596,10 @@ impl Cluster {
                         MetaCmd::Sweeps(tx) => {
                             let _ = tx.send(meta.dedup_sweeps());
                         }
-                        MetaCmd::UndoRound(pool, tx) => {
+                        MetaCmd::UndoRound(pool, rate, tx) => {
                             let meta = meta.clone();
                             spawn(async move {
-                                let _ = tx.send(meta.dedup_undo_round(pool).await);
+                                let _ = tx.send(meta.dedup_undo_round(pool, rate).await);
                             });
                         }
                         MetaCmd::KvHold(name, ts, tx) => {
@@ -1004,10 +1005,19 @@ impl Cluster {
         rx.recv().unwrap()
     }
 
-    /// One round of `UndoDedup` on `pool` (D555).
-    fn undo_round(&self, pool: u32) -> Result<hyperstor_meta::UndoRound, String> {
+    /// One round of `UndoDedup` on `pool` (D555), within `rate` MiB/s of
+    /// writes in the whole pool if given (D567).
+    fn undo_round(
+        &self,
+        pool: u32,
+        rate: Option<u16>,
+    ) -> Result<hyperstor_meta::UndoRound, String> {
         let (tx, rx) = std::sync::mpsc::channel();
-        assert!(self.meta_tx.send(MetaCmd::UndoRound(pool, tx)).is_ok());
+        assert!(
+            self.meta_tx
+                .send(MetaCmd::UndoRound(pool, rate, tx))
+                .is_ok()
+        );
         rx.recv().unwrap()
     }
 
@@ -5326,6 +5336,63 @@ fn kv_store_matches_a_sorted_map() {
 /// on. Deleting a table deletes what its ranges' queues name, a series
 /// of objects among them, before the ranges. The table's counts (§28.9)
 /// stay its rows' through every split and merge, finished or undone.
+/// #741: a range read before another job took it isn't readied for a
+/// split or a merge: `prepare` gives it only under the epoch it was read
+/// at. Here a left neighbour's merge freezes it (`Merging`) between the
+/// read and `prepare`; going on with the fresh copy would turn it
+/// `Absorbing` under the frozen one's epoch, and its rows would go with
+/// a range the first merge deletes.
+#[test]
+fn kv_a_range_another_job_took_is_not_readied() {
+    use hyperstor_kv::jobs::{self, Steps};
+    use hyperstor_kv::{Batch, State, Store};
+    const STORE: u64 = 17;
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    std::thread::spawn(move || {
+        block_on(async move {
+            let a = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            let cl = Client::connect(meta, 7).await.unwrap();
+            let t = a.create_table(b"taken", POOL, POOL).await.unwrap();
+            for i in 0..30u8 {
+                let row = format!("row{i:02}").into_bytes();
+                a.apply(&t, &row, Batch::new().put(b"c", &[i]))
+                    .await
+                    .unwrap();
+            }
+            let first = kv_routes(&cl, STORE, &t).await[0].1;
+            let (r, _) = jobs::read(&cl, POOL, first).await.unwrap().unwrap();
+            let mid = jobs::split_at(&cl, POOL, &r, b"row10", &Steps::all()).await;
+            let mid = mid.unwrap().unwrap();
+            let (m, _) = jobs::read(&cl, POOL, mid).await.unwrap().unwrap();
+            let right = jobs::split_at(&cl, POOL, &m, b"row20", &Steps::all()).await;
+            let right = right.unwrap().unwrap();
+            let ids = [first, mid, right];
+            assert_eq!(kv_settled(&cl, STORE, &t, &ids).await, Ok(3));
+            // Unchanged: readied as it is.
+            let (b, _) = jobs::read(&cl, POOL, mid).await.unwrap().unwrap();
+            let same = jobs::prepare(&cl, POOL, &b).await.unwrap();
+            assert_eq!(same.map(|x| x.epoch), Some(b.epoch));
+            // Taken by its left neighbour's merge after it was read.
+            let (l, _) = jobs::read(&cl, POOL, first).await.unwrap().unwrap();
+            let (b, _) = jobs::read(&cl, POOL, mid).await.unwrap().unwrap();
+            let stopped = jobs::merge(&cl, POOL, &l, &b, &Steps::only(2)).await;
+            assert_eq!(stopped, Ok(false));
+            let (now, _) = jobs::read(&cl, POOL, mid).await.unwrap().unwrap();
+            assert_eq!(now.state, State::Merging { into: first });
+            assert_eq!(jobs::prepare(&cl, POOL, &b).await.unwrap(), None);
+            // The stopped merge is taken up and undone, as before its left
+            // range was extended.
+            kv_take_up(&cl, POOL, &ids).await;
+            assert_eq!(kv_settled(&cl, STORE, &t, &ids).await, Ok(3));
+            assert_eq!(kv_all(&a, &t).await.len(), 30);
+        })
+    })
+    .join()
+    .unwrap();
+    drop(c);
+}
+
 #[test]
 fn kv_jobs_finish_or_undo_from_every_step() {
     use hyperstor_kv::jobs::{self, Steps};
@@ -21845,21 +21912,40 @@ fn sweeps_measure_savings_and_undo_gives_blocks_back() {
     assert_eq!(sw.measured, Some((referenced, content)));
     assert_eq!(sw.saved(), Some(UNITS as u64 * 64 * KIB));
 
-    let e = c.undo_round(POOL).unwrap_err();
+    let e = c.undo_round(POOL, None).unwrap_err();
     assert!(e.contains("has dedup on"), "{e}");
     c.dedup(POOL, None).unwrap();
     let t = Instant::now();
     let mut rewritten = 0;
+    let mut started = None;
+    // At the floor's rate (D567), 1 MiB/s of writes for the whole pool,
+    // its copies counted: 512 KiB × 3 copies take at least 1.5 s.
+    let copies = c.published().pools[&POOL].size as u64;
+    let budget = (1u64 << 20) / copies;
     loop {
         // Refused until the map with dedup off is published.
-        let r = match c.undo_round(POOL) {
+        let before = t.elapsed();
+        let r = match c.undo_round(POOL, Some(1)) {
             Err(e) if e.contains("has dedup on") && t.elapsed().as_secs() < 30 => {
                 std::thread::sleep(Duration::from_millis(200));
                 continue;
             }
             r => r.unwrap(),
         };
+        started.get_or_insert(before);
         assert_eq!(r.nearfull, None);
+        // Each node's batch ends after UNDO_LEASE, so a round does too
+        // (D567): no node writes long once no leader asks.
+        let round = t.elapsed() - before;
+        assert!(
+            round < hyperstor_meta::UNDO_LEASE + Duration::from_secs(5),
+            "a round took {round:?}"
+        );
+        // A round is at most UNDO_LEASE of the pool's budget.
+        assert!(
+            r.rewritten <= budget * hyperstor_meta::UNDO_LEASE.as_secs(),
+            "{r:?}"
+        );
         rewritten += r.rewritten;
         if r.finished {
             assert_eq!((r.done, r.left), (r.total, 0));
@@ -21869,6 +21955,11 @@ fn sweeps_measure_savings_and_undo_gives_blocks_back() {
         std::thread::sleep(Duration::from_millis(200));
     }
     assert_eq!(rewritten, referenced, "every referenced block, once");
+    let took = t.elapsed() - started.unwrap();
+    assert!(
+        took.as_millis() as u64 >= referenced * 1000 / budget * 9 / 10,
+        "the pool's budget held: {took:?}"
+    );
     let d = data.clone();
     let names2 = names.clone();
     with_client(meta, 103, move |cl| async move {
@@ -22214,4 +22305,77 @@ fn sweep_round(seed: u64) {
         left.len()
     );
     assert!(!named.is_empty(), "seed {seed}: nothing was deduplicated");
+}
+
+/// Dedup's pass stops once dedup is off (#736, D566): at 1 MiB/s a
+/// device (the floor, D566), a pass over 24 chunks takes several seconds
+/// a device; once the map with dedup off is published, each device reads
+/// at most the one chunk version it had begun, and none after.
+#[test]
+fn a_pass_stops_within_a_chunk_once_dedup_goes_off() {
+    use std::time::{Duration, Instant};
+    const CHUNKS: u64 = 24;
+    TREE_FORMAT.with(|f| f.set(true));
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    let t = Instant::now();
+    while let Err(e) = c.dedup_change(
+        POOL,
+        hyperstor_meta::DedupChange::On {
+            cold_after: Some(0),
+            every_hours: None,
+            rate_mib: Some(1),
+        },
+    ) {
+        assert!(t.elapsed().as_secs() < 30, "dedup on: {e}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let sum =
+        |f: fn(&hyperstor_daemon::metrics::ShardMetrics) -> &std::sync::atomic::AtomicU64| -> u64 {
+            c.nodes
+                .iter()
+                .flatten()
+                .flat_map(|n| n.metrics.iter())
+                .map(|(_, m)| f(m).load(std::sync::atomic::Ordering::Relaxed))
+                .sum()
+        };
+    let read = || sum(|m| &m.dedup_chunks_read);
+    let devices = c
+        .nodes
+        .iter()
+        .flatten()
+        .map(|n| n.metrics.len() as u64)
+        .sum::<u64>();
+    with_client(meta, 5, move |cl| async move {
+        let len = CHUNKS * u64::from(CHUNK);
+        let v = cl.create_volume(POOL, len, None, "slow").await.unwrap();
+        let a = cl.attach(v.id).await.unwrap();
+        a.write(0, pattern(736, len as usize)).await.unwrap();
+        a.detach().await.unwrap();
+    });
+    let t = Instant::now();
+    while read() == 0 {
+        assert!(t.elapsed().as_secs() < 60, "no pass began");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    c.dedup(POOL, None).unwrap();
+    let t = Instant::now();
+    while c.published().pools[&POOL].dedup.is_some() {
+        assert!(t.elapsed().as_secs() < 30, "dedup off published");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let at_off = read();
+    assert!(
+        at_off < CHUNKS,
+        "the pass was still going when dedup went off: {at_off} read"
+    );
+    // Long enough for 4 more chunks a device at 1 MiB/s.
+    std::thread::sleep(Duration::from_secs(5));
+    let after = read();
+    assert!(
+        after - at_off <= devices,
+        "{} chunk(s) read after dedup went off, on {devices} device(s)",
+        after - at_off
+    );
+    c.stop();
 }

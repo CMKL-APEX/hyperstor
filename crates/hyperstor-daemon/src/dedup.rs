@@ -30,7 +30,7 @@
 use crate::{ReadKind, ShardState, Spans};
 use hyperstor_engine::{EngineError, Namespace, ObjKey};
 use hyperstor_meta::DedupSettings;
-use hyperstor_proto::{DEDUP_NEW, DEDUP_PRESENT, DEDUP_SEEN, Msg, Target, WireOp};
+use hyperstor_proto::{DEDUP_NEW, DEDUP_PRESENT, DEDUP_SEEN, Msg, Target, UndoPace, WireOp};
 use hyperstor_reactor::time::sleep;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -268,14 +268,25 @@ impl ShardState {
             .map(|((_, pg), _)| *pg)
             .collect();
         for pg in pgs {
-            self.dedup_pg(pool, pg, d).await;
+            if !self.dedup_pg(pool, pg, d).await {
+                return;
+            }
         }
+    }
+
+    /// The pool's dedup settings as the current map has them: `None` once
+    /// dedup is off or the pool is gone. Read before each chunk version,
+    /// so a pass stops within one once dedup goes off, and a new rate
+    /// applies from the next (#736, D566).
+    fn dedup_now(&self, pool: u32) -> Option<DedupSettings> {
+        self.map().pools.get(&pool).and_then(|p| p.dedup)
     }
 
     /// The pass over one PG: its volume chunk versions, cold ones hashed,
     /// looked up and converted; those passed at the same revision this
-    /// round skipped (D546).
-    async fn dedup_pg(&self, pool: u32, pg: u32, d: DedupSettings) {
+    /// round skipped (D546). Whether the pass goes on: false once the
+    /// pool's dedup is off (#736).
+    async fn dedup_pg(&self, pool: u32, pg: u32, d: DedupSettings) -> bool {
         let cold = Duration::from_secs(d.cold_after.into());
         let round = round(d);
         let keys: Vec<ObjKey> = self
@@ -315,7 +326,10 @@ impl ShardState {
                 crate::metrics::ShardMetrics::add(&self.metrics.dedup_chunks_skipped, 1);
                 continue;
             }
-            if self.dedup_chunk(k, d.rate_mib).await && !self.dedup.told.borrow().contains(k) {
+            let Some(now_d) = self.dedup_now(pool) else {
+                return false;
+            };
+            if self.dedup_chunk(k, now_d.rate_mib).await && !self.dedup.told.borrow().contains(k) {
                 self.dedup
                     .passed
                     .borrow_mut()
@@ -328,6 +342,7 @@ impl ShardState {
         self.dedup.seen.borrow_mut().retain(|k, _| mine(k));
         self.dedup.passed.borrow_mut().retain(|k, _| mine(k));
         self.dedup.told.borrow_mut().retain(|k| mine(k));
+        true
     }
 
     /// Hashes one cold chunk version's units, looks them up, stores the
@@ -663,21 +678,37 @@ impl ShardState {
     /// The answer to a [`Msg::DedupUndo`] at PG `to`'s primary (D555,
     /// §37.10.7): its object versions' reference runs rewritten into
     /// blocks of their own, chunk version by chunk version, until about
-    /// `max_bytes` are, paced at the pool's dedup rate (the default while
-    /// dedup is off). A version written meanwhile is left for the next
-    /// batch. Answers what was rewritten and what the PG's reference runs
-    /// still name.
-    pub(crate) async fn dedup_undo(&self, to: Target, max_bytes: u64) -> Msg {
+    /// `max_bytes` are or the pace's time is up (D567), paced at the
+    /// pace's rate, else the pool's dedup rate (the default while dedup
+    /// is off). A chunk with more referenced bytes than the batch has
+    /// left is rewritten in part; the rest waits for the next batch. A
+    /// version written meanwhile is left for the next batch. Answers what
+    /// was rewritten and what the PG's reference runs still name.
+    pub(crate) async fn dedup_undo(
+        &self,
+        to: Target,
+        max_bytes: u64,
+        pace: Option<UndoPace>,
+    ) -> Msg {
         if let Err(m) = self.check(&to, true).await {
             return m;
         }
         let (pool, pg) = (to.pool, to.pg);
-        let rate = self
-            .map()
-            .pools
-            .get(&pool)
-            .and_then(|p| p.dedup)
-            .map_or(DedupSettings::RATE_MIB, |d| d.rate_mib);
+        let kib_s = pace.map_or_else(
+            || {
+                u32::from(
+                    self.map()
+                        .pools
+                        .get(&pool)
+                        .and_then(|p| p.dedup)
+                        .map_or(DedupSettings::RATE_MIB, |d| d.rate_mib),
+                ) << 10
+            },
+            |p| p.kib_s.max(1),
+        );
+        let until = pace
+            .filter(|p| p.ms > 0)
+            .map(|p| Instant::now() + Duration::from_millis(u64::from(p.ms)));
         let keys: Vec<ObjKey> = self
             .off_reactor(crate::IndexPath::Background, |sh| {
                 sh.list_pg(pool, pg)
@@ -689,10 +720,10 @@ impl ShardState {
             .await;
         let mut rewritten = 0u64;
         for key in keys {
-            if rewritten >= max_bytes {
+            if rewritten + 4096 > max_bytes || until.is_some_and(|u| Instant::now() >= u) {
                 break;
             }
-            rewritten += self.undo_chunk(&key, rate).await;
+            rewritten += self.undo_chunk(&key, kib_s, max_bytes - rewritten).await;
         }
         let left: u64 = self
             .off_reactor(crate::IndexPath::Background, |sh| {
@@ -708,20 +739,29 @@ impl ShardState {
     }
 
     /// Rewrites volume chunk version `key`'s referenced blocks into blocks
-    /// of its own, read from their content objects, in one operation list
+    /// of their own, read from their content objects, in one operation list
     /// that asserts the revision read (a write since: nothing, left for
-    /// the next batch). The bytes rewritten.
-    async fn undo_chunk(&self, key: &ObjKey, rate_mib: u16) -> u64 {
+    /// the next batch): from its first referenced block, at most `most`
+    /// bytes of them (at least a block), so a small share of the pool's
+    /// budget still gets on (D567); paced at `kib_s` KiB/s. The bytes
+    /// rewritten.
+    async fn undo_chunk(&self, key: &ObjKey, kib_s: u32, most: u64) -> u64 {
         let Some((lineage, chunk, branch)) = chunk_of(&key.name) else {
             return 0;
         };
+        let most = most.max(4096) / 4096;
         let mut rev = None;
         let r = async {
             let (mut plan, mut buf) = self
                 .device_read_planned(ReadKind::Background, &Spans::off(), |sh| {
                     let st = sh.stat(key).ok_or(EngineError::NotFound)?;
                     rev = Some(st.revision);
-                    sh.read_begin(key, 0, st.size.div_ceil(4096) * 4096)
+                    // Only the part this batch may rewrite is read: from
+                    // the first referenced block, at most `most` blocks on.
+                    let end = st.size.div_ceil(4096);
+                    let from = sh.first_referenced_block(key).unwrap_or(0).min(end);
+                    let to = end.min(from + most);
+                    sh.read_begin(key, from * 4096, (to - from) * 4096)
                 })
                 .await?;
             let lb0 = plan.first_block();
@@ -744,10 +784,16 @@ impl ShardState {
             }
         };
         let Some(rev) = rev else { return 0 };
-        // Runs next to each other go in one write.
+        // Runs next to each other go in one write; no more than `most`
+        // blocks in all.
         let mut runs: Vec<(u64, u64)> = Vec::new();
+        let mut left = most;
         for (lb, r) in &refs {
-            let n = r.crcs.len() as u64;
+            let n = (r.crcs.len() as u64).min(left);
+            if n == 0 {
+                break;
+            }
+            left -= n;
             match runs.last_mut() {
                 Some((l, c)) if *l + *c == *lb => *c += n,
                 _ => runs.push((*lb, n)),
@@ -768,7 +814,7 @@ impl ShardState {
             return 0;
         }
         sleep(Duration::from_micros(
-            bytes * 1_000_000 / (u64::from(rate_mib.max(1)) << 20),
+            bytes * 1_000_000 / (u64::from(kib_s.max(1)) << 10),
         ))
         .await;
         match self

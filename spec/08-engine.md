@@ -108,7 +108,7 @@ The storage daemon's threads and devices, and the local engine: objects, writes,
 | Per shard (one per reactor, I1): superblocks | two slots alternating by sequence number, each naming the checkpoint, the log position it covers and the log's salt (in the second format also the checksum the record there chains to); each mirrored in the last two blocks of the shard's log ring (D267; second format) |
 | Per shard: log | circular. Operation records (§7.3), deferred small writes |
 | Per shard: data | 4 KiB blocks, allocated in extents (64 KiB units on hard disks); checkpoint pages and their directory live here too |
-| Index | as built, in memory, saved as paged checkpoints (§7.3; I33, D105); the long-term home is an on-device copy-on-write B+tree (D43, D44), designed in §7.6 (D408–D413, D415–D419), not built |
+| Index | by default, in memory, saved as paged checkpoints (§7.3; I33, D105); an on-device copy-on-write B+tree (D43, D44; §7.6, D408–D413, D415–D419) is built as format 6 (D452, D453), opt-in per device; the pilot's devices aren't converted yet (X4, D433) |
 
 On a hard disk, the log and index regions are on its partition of the
 log device, which has its own superblock naming the data device (§6.2).

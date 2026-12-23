@@ -1288,6 +1288,9 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("MgmtStoreService.PutRow", "hyperstor-mgmt"),
     ("MgmtStoreService.DeleteRow", "hyperstor-mgmt"),
     ("MgmtStoreService.ListRows", "hyperstor-mgmt"),
+    // The administrator's certificate, while no one is a security
+    // administrator (§23.7).
+    ("MgmtStoreService.IssueClaimCode", "security claim-code"),
     (
         "OperationService.GetOperation",
         "op get, op watch through hyperstor-mgmt",

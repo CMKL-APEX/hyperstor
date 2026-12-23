@@ -21,7 +21,7 @@
 | SplitMix64 | G. L. Steele, D. Lea, C. H. Flood, "Fast Splittable Pseudorandom Number Generators", OOPSLA '14 | The integer hash finalizer |
 | Bε-trees | M. A. Bender, M. Farach-Colton et al., "An Introduction to Bε-trees and Write-Optimization", USENIX ;login:, October 2015. <https://www.usenix.org/publications/login/oct15/Bender>; G. S. Brodal and R. Fagerberg, "Lower Bounds for External Memory Dictionaries", SODA '03 | The planned metadata index |
 | Copy-on-write B-trees | O. Rodeh, "B-trees, Shadowing, and Clones", *ACM Transactions on Storage*, 2008 | The planned block map index, snapshots and clones |
-| Percolator | D. Peng and F. Dabek, "Large-scale Incremental Processing Using Distributed Transactions and Notifications", OSDI '10 | The planned transactional key–value layer |
+| Percolator | D. Peng and F. Dabek, "Large-scale Incremental Processing Using Distributed Transactions and Notifications", OSDI '10 | The key–value transactions |
 
 ## Interfaces
 

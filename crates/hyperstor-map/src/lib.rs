@@ -250,9 +250,10 @@ impl DedupSettings {
                 self.every_hours
             ));
         }
-        if !(8..=1024).contains(&self.rate_mib) {
+        // As low as 1 MiB/s, so passes fit a cluster's write cap (D566).
+        if !(1..=1024).contains(&self.rate_mib) {
             return Err(format!(
-                "a dedup rate of {} MiB/s is outside 8-1024",
+                "a dedup rate of {} MiB/s is outside 1-1024",
                 self.rate_mib
             ));
         }
@@ -5278,11 +5279,19 @@ pool 1 v replicated size 2 min 1 pgs 8
         );
         assert!(
             DedupSettings {
-                rate_mib: 4,
+                rate_mib: 0,
                 ..paced
             }
             .check()
             .is_err()
+        );
+        assert!(
+            DedupSettings {
+                rate_mib: 1,
+                ..paced
+            }
+            .check()
+            .is_ok()
         );
         m.pools.get_mut(&pool).unwrap().dedup = None;
         assert_eq!(m.encode(), before);

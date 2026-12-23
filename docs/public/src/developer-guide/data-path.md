@@ -38,15 +38,16 @@ log says which work held it.
 
 A reactor that waits for its device serves nothing else meanwhile, pings
 included: one slow flush got healthy nodes reported and marked down. So
-the engine is being made **completion-driven**: it plans an operation in
+the engine is **completion-driven**: it plans an operation in
 memory, the reactor submits the device I/O on its own ring, and the
-operation finishes when the completions arrive. It comes in stages.
+operation finishes when the completions arrive. It came in stages.
 
 | Stage | Status | What waits off the reactor's thread |
 |---|---|---|
-| Commits | in progress: built for file and block devices | A commit round's data and log writes and its flush. One round is in flight per shard; other requests to the shard wait for it, as before, since the index already shows the round |
-| Client reads | in progress: built for file and block devices | Reads and layered reads: up to 128 per device in flight, first come first served, and many per connection, so a write no longer waits behind a read on its connection |
-| Checkpoint slices, deferred in-place writes, recovery and scrub reads | planned | These still wait in the device's own calls |
+| Commits | built for file and block devices | A commit round's data and log writes and its flush. One round is in flight per shard; other requests to the shard wait for it, as before, since the index already shows the round |
+| Client reads | built for file and block devices | Reads and layered reads: up to 128 per device in flight, first come first served, and many per connection, so a write no longer waits behind a read on its connection |
+| Checkpoint slices and deferred in-place writes | built | They go on the ring with the commit round |
+| Recovery, backfill, repair and deep scrub reads | built | On the ring, with a share of reads of their own; a push whose object is written meanwhile is read again |
 | A commit planned while the last one flushes | maybe later | |
 
 Memory devices and the test rig's devices have no file descriptor and
@@ -66,8 +67,13 @@ and would otherwise hang unseen:
   abandons the read and asks the PG's other acting copies, in turn, to
   answer from their own copies, once the writes queued before the read are
   applied there. If none answers in time, the client gets `Unavailable` and
-  retries. Three timeouts in a row fail the device; a read in time resets
-  the count.
+  retries. Three timeouts in a row make the node report the device slow
+  (`DeviceSlow`) every second while it lasts; a read in time stops the
+  reports. The map service's leader fails a device slow for 10 s, unless
+  at least half of its node's devices in service, or a third of the
+  cluster's, are slow too (two or more in either case): then it fails
+  none while that lasts, and status warns, naming them (D543). Slowness
+  everywhere at once is the storage underneath, not broken devices.
 
 **Reads in flight and freed space.** A read plans which physical blocks to
 read, then waits. If a commit meanwhile frees those blocks (an overwrite
@@ -102,8 +108,8 @@ once.
 
 The engine stores **objects**. An object has sparse data in 4 KiB
 blocks, a table of attributes, and an ordered key–value table. Volumes
-are made of chunk objects; volume headers, and later the key–value store,
-S3 and the filesystem, use the same objects in their own namespaces.
+are made of chunk objects; volume headers, the key–value store, S3 and
+the filesystem use the same objects in their own namespaces.
 
 ### Operation lists
 
@@ -163,8 +169,10 @@ shard:   [super A][super B][log ring ... mirror A][mirror B][data area]
   formatted before keeps the first format, and works as before, until an
   operator converts it once every node runs v0.0.8; until then, rolling
   back is possible. The [on-device index](#the-on-device-index) adds
-  formats 3 to 6, each with its own flag; `hsctl nodes` shows each
-  device's:
+  formats 3 to 7, each with its own flag; `hsctl nodes` shows each
+  device's. Formats 3 to 5 are deprecated for format 6 (D461): no new
+  device gets them, and a device on one still opens, serves and logs
+  the command to convert it.
 
   | Format | What it adds |
   |---|---|
@@ -174,6 +182,7 @@ shard:   [super A][super B][log ring ... mirror A][mirror B][data area]
   | 4 | Object metadata in a second tree; ranges' checksums in a table by physical block |
   | 5 | Every block's checksum in the tree's leaves, beside its mapping; no table |
   | 6 | Every link between index pages carries the checksum of the page it names (a Merkle tree) |
+  | 7 | Format 6 with a flag: dedup's reference runs in the block map (below). Nothing is converted; the flag is set before the first reference is written, and older builds refuse the device from then on |
 - The **data area** holds extents. Every 4 KiB block in an extent has its
   own CRC32C, kept in the index and carried on the wire unchanged from
   the client to the device and back: with a volume's writes, and in
@@ -369,6 +378,25 @@ object with a key–value table of hundreds of MiB) is taken in parts of
 1 MiB with a yield between them, and digest lists and backfill compare in
 batches of 64 objects, so no PG holds the reactor for long; the digest
 is the same as taken at once, so nodes of both versions agree.
+
+### Deduplication
+
+A pool with dedup on keeps one copy of volume data that several
+volumes, snapshots or clones hold alike, within a tenant. A **pass**
+reads each chunk once when it turns cold (unchanged for `--cold-after`,
+24 hours by default), then once a round, at a rate per device; it
+hashes each whole 64 KiB unit with keyed BLAKE3 and stores the unit
+once, as a **content object** in a namespace of its own. The chunk's
+blocks then become a **reference run** in its block map (format 7):
+the content object's id and each block's CRC32C, owning no physical
+blocks. Digests take a reference's blocks by their CRCs, so a converted
+copy and one not yet converted agree. A **sweep**, once a day per pool,
+frees content that nothing refers to, two sweeps after its last
+reference goes, and measures what dedup saved: the bytes referred to
+less the bytes the content objects hold. An **undo** gives a pool's data
+back blocks of its own, as an operation. Dedup is off by default and in
+development. See [the dedup design](https://github.com/CMKL-APEX/hyperstor/blob/main/spec/34-dedup.md)
+and [Deduplication](../admin-guide/pools-and-devices.md#deduplication).
 
 ## Crash testing
 

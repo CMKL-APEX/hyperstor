@@ -189,7 +189,7 @@ service MemberService {
 
 // hyperstor-mgmt's rows in the map service's store: people's accounts,
 // sessions, tokens and roles (04-decisions.md D98). Only the mgmt identity
-// may call these; keys and values are mgmt's own.
+// may call these but IssueClaimCode; keys and values are mgmt's own.
 service MgmtStoreService {
   rpc GetRow(GetRowRequest) returns (GetRowResponse);
   // On the leader.
@@ -197,6 +197,13 @@ service MgmtStoreService {
   // On the leader.
   rpc DeleteRow(DeleteRowRequest) returns (DeleteRowResponse);
   rpc ListRows(ListRowsRequest) returns (ListRowsResponse);
+
+  // A new claim code for the first security administrator (19-administration.md
+  // §23.7), replacing any, while no one is one yet (already_claimed
+  // otherwise): every mgmt redeems it, none restarted. The administrator's
+  // certificate only. The code is in the answer alone; the audit records
+  // that one was issued, never the code. On the leader.
+  rpc IssueClaimCode(IssueClaimCodeRequest) returns (IssueClaimCodeResponse);
 }
 
 // Changes to nodes that run as operations.
@@ -564,6 +571,17 @@ message ListRowsRequest {
 message Row {
   string key = 1;
   bytes value = 2;
+}
+
+message IssueClaimCodeRequest {
+  // How long the code is valid, 1 to 60 minutes; 0: 60.
+  uint32 valid_minutes = 1 [json_name = "valid_minutes"];
+}
+
+message IssueClaimCodeResponse {
+  string code = 1;
+  // Unix seconds.
+  uint64 expires_unix = 2 [json_name = "expires_unix"];
 }
 
 message ListRowsResponse {
