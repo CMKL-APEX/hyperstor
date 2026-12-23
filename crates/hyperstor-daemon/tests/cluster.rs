@@ -1005,8 +1005,8 @@ impl Cluster {
         rx.recv().unwrap()
     }
 
-    /// One round of `UndoDedup` on `pool` (D555), at `rate` MiB/s a
-    /// device if given (D566).
+    /// One round of `UndoDedup` on `pool` (D555), within `rate` MiB/s of
+    /// writes in the whole pool if given (D567).
     fn undo_round(
         &self,
         pool: u32,
@@ -21791,9 +21791,14 @@ fn sweeps_measure_savings_and_undo_gives_blocks_back() {
     c.dedup(POOL, None).unwrap();
     let t = Instant::now();
     let mut rewritten = 0;
+    let mut started = None;
+    // At the floor's rate (D567), 1 MiB/s of writes for the whole pool,
+    // its copies counted: 512 KiB × 3 copies take at least 1.5 s.
+    let copies = c.published().pools[&POOL].size as u64;
+    let budget = (1u64 << 20) / copies;
     loop {
         // Refused until the map with dedup off is published.
-        // At the floor's rate (D566): 512 KiB takes about half a second.
+        let before = t.elapsed();
         let r = match c.undo_round(POOL, Some(1)) {
             Err(e) if e.contains("has dedup on") && t.elapsed().as_secs() < 30 => {
                 std::thread::sleep(Duration::from_millis(200));
@@ -21801,7 +21806,20 @@ fn sweeps_measure_savings_and_undo_gives_blocks_back() {
             }
             r => r.unwrap(),
         };
+        started.get_or_insert(before);
         assert_eq!(r.nearfull, None);
+        // Each node's batch ends after UNDO_LEASE, so a round does too
+        // (D567): no node writes long once no leader asks.
+        let round = t.elapsed() - before;
+        assert!(
+            round < hyperstor_meta::UNDO_LEASE + Duration::from_secs(5),
+            "a round took {round:?}"
+        );
+        // A round is at most UNDO_LEASE of the pool's budget.
+        assert!(
+            r.rewritten <= budget * hyperstor_meta::UNDO_LEASE.as_secs(),
+            "{r:?}"
+        );
         rewritten += r.rewritten;
         if r.finished {
             assert_eq!((r.done, r.left), (r.total, 0));
@@ -21811,6 +21829,11 @@ fn sweeps_measure_savings_and_undo_gives_blocks_back() {
         std::thread::sleep(Duration::from_millis(200));
     }
     assert_eq!(rewritten, referenced, "every referenced block, once");
+    let took = t.elapsed() - started.unwrap();
+    assert!(
+        took.as_millis() as u64 >= referenced * 1000 / budget * 9 / 10,
+        "the pool's budget held: {took:?}"
+    );
     let d = data.clone();
     let names2 = names.clone();
     with_client(meta, 103, move |cl| async move {

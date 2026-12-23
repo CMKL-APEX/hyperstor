@@ -566,9 +566,21 @@ map service's leader, frees those nothing refers to.
   operation (AD3) for a whole pool, refused while dedup is on: in
   rounds, each PG's primary rewrites what its reference runs name, read
   from the content objects, into blocks of the chunk version's own, at
-  the undo's own rate (`--rate MIB`, 1 to 1024 a device, default 64;
-  D566), until a device has done about 64 MiB in the
+  the undo's own rate (`--rate MIB`, 1 to 1024, default 64; D566), until a device has done about 64 MiB in the
   round; a version written since its read is left for the next round.
+  **Since D567** (#743, #744), `--rate` is the whole pool's budget of
+  writes, its copies counted (`size` for replicated, (k + m) / k for
+  erasure coding): the leader splits it evenly over the primaries it
+  asks, each at least 16 KiB/s of rewrites, so a small budget asks only
+  some devices each round, in turn; without `--rate`, each device
+  rewrites at 64 MiB/s as before. A node of protocol 28 ends each batch
+  after 5 s (`UNDO_LEASE`) and rewrites a chunk version in part when
+  the batch's share is smaller, so it writes only while a leader keeps
+  asking: a cancel takes effect within a round, and with no stable
+  leader the writes stop within about 5 s. A new leader resumes a
+  running undo only after leading for 30 s. Reads of the content
+  objects and the engine's own commit writes aren't counted in the
+  budget.
   Done once every PG says none is left, twice in a row. Before each
   round the pool's fullness is checked: once it is nearfull, the undo
   stops, failed, saying how much is still deduplicated; started again,
