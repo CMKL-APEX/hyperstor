@@ -13071,6 +13071,39 @@ fn sessions_stay_encrypted_on_networks_not_marked_trusted() {
                     );
                 }
             };
+            // Not until every node and the map service have the mode
+            // `allow`: each answers `StartTls` by its own map, and one
+            // still on `off` refuses it, leaving the probe bare.
+            let map = plain.map();
+            let mut addrs: Vec<SocketAddr> = map
+                .devices
+                .keys()
+                .map(|d| map.device_addr(*d).unwrap())
+                .collect();
+            addrs.push(meta);
+            let t0 = std::time::Instant::now();
+            for addr in addrs {
+                loop {
+                    let (conn, _) = hyperstor_rpc::Conn::open(
+                        addr,
+                        std::time::Duration::from_secs(5),
+                        &hello,
+                        Some(&host.calling(false)),
+                    )
+                    .await
+                    .unwrap();
+                    let tls = conn.peer().is_some();
+                    conn.kill();
+                    if tls {
+                        break;
+                    }
+                    assert!(
+                        t0.elapsed() < std::time::Duration::from_secs(20),
+                        "{addr} never started TLS"
+                    );
+                    hyperstor_reactor::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
             // Before: authenticated, in plaintext.
             io(&named, 1, 10).await;
             assert!(!probe(node0).await);
