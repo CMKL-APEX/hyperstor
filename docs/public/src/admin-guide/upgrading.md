@@ -165,6 +165,14 @@ leader last. What changed since rc2:
   Filesystems page) is counted by each PG's primary. A PG whose primary
   still runs an earlier build counts no file data, so the numbers read
   low until every storage node runs rc3.
+- **hsfs quotas:** a filesystem's `quota` and `refquota` are enforced
+  (`EDQUOT` on growth; `df` shows the nearest limit), and its files are
+  counted. The map carries the filesystems over their limits only once
+  every storage node that is up reads it (map format 33): until every
+  storage node runs rc3, limits are kept and shown but not enforced.
+- **Dedup sweeps write each mark once and are paced**, with their
+  frees, rather than writing every content object again at each sweep
+  (#745).
 - **A new claim code for the first security administrator** without
   restarting `hyperstor-mgmt`: `hsctl security claim-code`, with the
   administrator's certificate, while no one is a security administrator

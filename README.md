@@ -43,7 +43,7 @@ What v0.0.9 has:
   with its metadata in key-value transactions (HS11b), served by
   stateless metadata servers, mounted through FUSE over io_uring or
   given to VMs over virtio-fs; locks across hosts, snapshots, rollback,
-  clones and child filesystems.
+  clones, child filesystems, usage and quotas.
 - **Datasets:** volumes, buckets and filesystems named
   `tenant/project/name`, with inherited properties.
 - **Space:** deduplication of cold volume data, opt-in per pool; the

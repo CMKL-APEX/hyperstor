@@ -80,8 +80,8 @@ on its own.
   key-value transactions, served by stateless metadata servers, and its
   file data striped over the pools. Hosts mount it through FUSE over
   io_uring, and `hyperstor-vhost` gives it to VMs over virtio-fs. Locks
-  hold across hosts and VMs; snapshots, rollback, clones and child
-  filesystems are built ([hsfs](reference/hsfs.md)).
+  hold across hosts and VMs; snapshots, rollback, clones, child
+  filesystems, usage and quotas are built ([hsfs](reference/hsfs.md)).
 - **Datasets.** Volumes, buckets and filesystems are named
   `tenant/project/name`, with properties inherited from their tenant
   and project.
@@ -101,7 +101,7 @@ on its own.
 NVMe over TCP and RDMA, erasure coding, GPU-direct storage, hard-disk
 pools with flash log devices, expiry and eviction in cache pools,
 quotas and fair share between tenants, S3 over RDMA, and the rest of
-hsfs (quotas, send and receive, NFS), all on the same object layer. The
+hsfs (send and receive, NFS), all on the same object layer. The
 [Status](status.md) page lists the milestones.
 
 ## How this documentation is organized
