@@ -179,6 +179,21 @@ impl Runner {
             .map_err(|e| TokenError::Store(e.to_string()))?
     }
 
+    /// Whether this member still leads after `d`, asked each second: false
+    /// as soon as it doesn't.
+    async fn led_for(&self, d: Duration) -> bool {
+        let until = tokio::time::Instant::now() + d;
+        loop {
+            if !self.leads().await {
+                return false;
+            }
+            if tokio::time::Instant::now() >= until {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
     pub(super) async fn leads(&self) -> bool {
         let (reply, rx) = oneshot();
         self.tx.send(Admin::Leads(reply)).is_ok() && matches!(rx.recv().await, Some(Ok(())))
@@ -413,6 +428,13 @@ impl Runner {
                     .await;
                 }
                 Work::DedupUndo { pool, rate_mib } => {
+                    // A new leader waits until it has led a while (D567):
+                    // while the leaders change, no node is asked, so the
+                    // writes stop within a batch (UNDO_LEASE).
+                    if resumed && !op.cancelling() && !me.led_for(UNDO_RESUME_AFTER).await {
+                        me.forget(&id);
+                        return;
+                    }
                     me.follow_undo(&op, pool, rate_mib).await;
                 }
                 Work::DeletePool { pool } => {
@@ -712,6 +734,11 @@ impl Runner {
         }
     }
 }
+
+/// How long a new leader leads before it resumes a running undo (D567):
+/// leaders that change every few seconds (a map service on slow disks,
+/// as in the DD3 rerun, #744) ask no node to rewrite meanwhile.
+const UNDO_RESUME_AFTER: Duration = Duration::from_secs(30);
 
 /// How long an undo goes on with no byte rewritten and no fewer left
 /// before it fails (I628): a chunk that can't be rewritten, or a PG that

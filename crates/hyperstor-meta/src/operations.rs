@@ -124,7 +124,8 @@ pub enum Work {
     /// A pool's deduplicated blocks given back blocks of their own
     /// (34-dedup.md §37.10.7, D555): done once no PG's reference runs
     /// name any; stops, failed, once the pool is nearfull. `rate_mib`,
-    /// the undo's own rate per device (D566); without it, the default.
+    /// the undo's own budget, MiB/s of writes in the whole pool, copies
+    /// counted (D566, D567); without it, the default per device.
     DedupUndo {
         pool: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]

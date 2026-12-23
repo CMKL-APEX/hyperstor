@@ -55,8 +55,12 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// chunk's PG to convert it ([`Msg::DedupConvert`]; §37.10.3, D546).
 /// 26: dedup's accounting and `undo` (D555): [`Msg::DedupSweep`]'s
 /// `bytes`, [`Msg::DedupSweepOk`]'s `pool`, and [`Msg::DedupUndo`].
-/// 27: [`Msg::DedupUndo`]'s `rate_mib` (D566).
-pub const VERSION: u16 = 27;
+/// 27: [`Msg::DedupUndo`]'s `rate_mib` (D566). 28: its [`UndoPace`], a
+/// rate in KiB/s and a time limit (D567).
+pub const VERSION: u16 = 28;
+/// The first version that decodes [`Msg::DedupUndo`]'s [`UndoPace`]
+/// (34-dedup.md §37.10.7, D567).
+pub const UNDO_PACE_VERSION: u16 = 28;
 /// The first version that decodes [`Msg::DedupUndo`]'s `rate_mib`
 /// (34-dedup.md §37.10.7, D566).
 pub const UNDO_RATE_VERSION: u16 = 27;
@@ -319,6 +323,19 @@ impl WireKey {
             version: d.u64()?,
         })
     }
+}
+
+/// How a node paces one batch of [`Msg::DedupUndo`] (D567): the leader
+/// splits the pool's budget over the devices it asks, so a device's share
+/// can be well under 1 MiB/s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UndoPace {
+    /// The most the batch rewrites per second, in KiB (at least 1).
+    pub kib_s: u32,
+    /// How long the batch may go on, in milliseconds; 0, no limit. A
+    /// batch ends at its first chunk past it, so a node stops writing
+    /// within about this long once the leader stops asking.
+    pub ms: u32,
 }
 
 /// Where a request is addressed, and under which lease.
@@ -728,13 +745,15 @@ pub enum Msg {
     /// pool dedup undo` (34-dedup.md §37.10.7, D555): rewrite up to
     /// `max_bytes` of the PG's referenced blocks back into blocks of their
     /// own. Answered by [`Msg::DedupUndoOk`]; sent only to a node of
-    /// [`ACCOUNTING_VERSION`]. `rate_mib`, the most the batch reads per
-    /// second (D566), only to a node of [`UNDO_RATE_VERSION`]; without
-    /// it, the pool's dedup rate.
+    /// [`ACCOUNTING_VERSION`]. `pace`, how fast and how long the batch
+    /// may write (D567), only to a node of [`UNDO_PACE_VERSION`]; without
+    /// it, the pool's dedup rate and no time limit. From a leader of
+    /// [`UNDO_RATE_VERSION`], a rate in MiB/s, decoded as a pace with no
+    /// time limit.
     DedupUndo {
         to: Target,
         max_bytes: u64,
-        rate_mib: Option<u16>,
+        pace: Option<UndoPace>,
     },
     /// What the batch rewrote, and the bytes the PG's reference runs still
     /// name after it.
@@ -1998,12 +2017,12 @@ impl Msg {
             Msg::DedupUndo {
                 to,
                 max_bytes,
-                rate_mib,
+                pace,
             } => {
                 to.enc(e);
                 e.u64(*max_bytes);
-                if let Some(r) = rate_mib {
-                    e.u16(*r);
+                if let Some(p) = pace {
+                    e.u32(p.kib_s).u32(p.ms);
                 }
             }
             Msg::DedupUndoOk { rewritten, left } => {
@@ -2694,10 +2713,17 @@ impl Msg {
             DEDUP_UNDO => Msg::DedupUndo {
                 to: Target::dec(&mut d)?,
                 max_bytes: d.u64()?,
-                rate_mib: if d.remaining() > 0 {
-                    Some(d.u16()?)
-                } else {
-                    None
+                pace: match d.remaining() {
+                    0 => None,
+                    // A leader of UNDO_RATE_VERSION: MiB/s, no time limit.
+                    2 => Some(UndoPace {
+                        kib_s: u32::from(d.u16()?) << 10,
+                        ms: 0,
+                    }),
+                    _ => Some(UndoPace {
+                        kib_s: d.u32()?,
+                        ms: d.u32()?,
+                    }),
                 },
             },
             DEDUP_UNDO_OK => Msg::DedupUndoOk {
@@ -4503,12 +4529,15 @@ mod tests {
             Msg::DedupUndo {
                 to,
                 max_bytes: 64 << 20,
-                rate_mib: None,
+                pace: None,
             },
             Msg::DedupUndo {
                 to,
                 max_bytes: 64 << 20,
-                rate_mib: Some(1),
+                pace: Some(UndoPace {
+                    kib_s: 21,
+                    ms: 5000,
+                }),
             },
             Msg::DedupUndoOk {
                 rewritten: 1 << 20,
@@ -4616,6 +4645,28 @@ mod tests {
             assert_eq!(Msg::decode(h.kind, body).unwrap(), m);
             assert_eq!(&f[HEADER_LEN + h.body_len as usize..], &payload[..]);
         }
+    }
+
+    /// D567: a leader of protocol 27 sent `DedupUndo`'s rate as MiB/s in
+    /// two bytes; a node of 28 reads it as a pace with no time limit.
+    #[test]
+    fn an_undo_rate_from_protocol_27_reads_as_a_pace_without_a_limit() {
+        let to = Target::default();
+        let mut e = Enc::new();
+        to.enc(&mut e);
+        e.u64(64 << 20).u16(3);
+        let m = Msg::decode(kind::DEDUP_UNDO, &e.into_vec()).unwrap();
+        assert_eq!(
+            m,
+            Msg::DedupUndo {
+                to,
+                max_bytes: 64 << 20,
+                pace: Some(UndoPace {
+                    kib_s: 3 << 10,
+                    ms: 0
+                }),
+            }
+        );
     }
 
     #[test]

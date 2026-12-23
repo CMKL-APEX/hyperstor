@@ -1,9 +1,9 @@
 # Hyperstor filesystem
 
 Status: **outline.** The approach is settled ([04-decisions.md](04-decisions.md)
-D37); F1–F12 below follow from it and are open to review. The sections
-after §3 are to be drafted before the filesystem milestones
-(17-milestones.md §21, HS14+).
+D37); F1–F12 below follow from it and are open to review. The design
+as built, hsfs, is in [29-hsfs.md](29-hsfs.md) §32 (HS14+,
+17-milestones.md §21).
 
 A native distributed filesystem on hyperstor. Several VMs on different
 hosts, bare-metal hosts and Kubernetes nodes mount the same filesystem.

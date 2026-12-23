@@ -3,13 +3,15 @@
 Part of the hyperstor design. Section numbers are global across the
 design documents (see [README.md](README.md)).
 
-**Status: proposed, for the owner's review. A (zeros) is decided and
+**Status: A and most of D built. A (zeros) is decided and
 built (D491, I581). The measuring tool (`hsctl dedup-estimate`, §37.6,
 I580, I582, I584) is built; the pilot's numbers are in (§37.7, two
-runs on 2026-12-15 with the owner's go). D comes next, before E
+runs on 2026-12-15 with the owner's go). D came next, before E
 (D493); its design (§37.10) rests on D494–D497 and D503–D506,
-settled, and is otherwise open for review. Scope is decided (D492): a tenant, or
-wider by an explicit grant.**
+settled, and is otherwise open for review. Of its stages (§37.10.9),
+DD0 is built (I604–I606), DD1 for volume chunks (I609, I621), DD2
+(I614), and most of DD3 (I615, I621, I625, I628, I629). Scope is
+decided (D492): a tenant, or wider by an explicit grant.**
 It looks at where duplicate data comes from on a hyperstor cluster,
 what already avoids storing it twice, four ways to go further, what each
 would cost, and how to measure the gain before building any of them.
@@ -564,9 +566,21 @@ map service's leader, frees those nothing refers to.
   operation (AD3) for a whole pool, refused while dedup is on: in
   rounds, each PG's primary rewrites what its reference runs name, read
   from the content objects, into blocks of the chunk version's own, at
-  the undo's own rate (`--rate MIB`, 1 to 1024 a device, default 64;
-  D566), until a device has done about 64 MiB in the
+  the undo's own rate (`--rate MIB`, 1 to 1024, default 64; D566), until a device has done about 64 MiB in the
   round; a version written since its read is left for the next round.
+  **Since D567** (#743, #744), `--rate` is the whole pool's budget of
+  writes, its copies counted (`size` for replicated, (k + m) / k for
+  erasure coding): the leader splits it evenly over the primaries it
+  asks, each at least 16 KiB/s of rewrites, so a small budget asks only
+  some devices each round, in turn; without `--rate`, each device
+  rewrites at 64 MiB/s as before. A node of protocol 28 ends each batch
+  after 5 s (`UNDO_LEASE`) and rewrites a chunk version in part when
+  the batch's share is smaller, so it writes only while a leader keeps
+  asking: a cancel takes effect within a round, and with no stable
+  leader the writes stop within about 5 s. A new leader resumes a
+  running undo only after leading for 30 s. Reads of the content
+  objects and the engine's own commit writes aren't counted in the
+  budget.
   Done once every PG says none is left, twice in a row. Before each
   round the pool's fullness is checked: once it is nearfull, the undo
   stops, failed, saying how much is still deduplicated; started again,
