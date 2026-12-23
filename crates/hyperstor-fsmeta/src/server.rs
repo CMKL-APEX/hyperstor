@@ -34,7 +34,8 @@ use hyperstor_client::rpc::{self, Frame, TlsIdentity};
 use hyperstor_kv::Store;
 use hyperstor_map::{ClusterMap, DataTls};
 use hyperstor_pki::seal::{Access, Capability};
-use hyperstor_proto::{Code, FS_PUNCH_VERSION, Msg};
+use hyperstor_proto::space::FsRoom;
+use hyperstor_proto::{Code, FS_PUNCH_VERSION, FS_QUOTA_VERSION, Msg};
 use hyperstor_reactor::chan::{Sender, channel};
 use hyperstor_reactor::net::TcpStream;
 use hyperstor_reactor::spawn;
@@ -43,8 +44,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A session's time-to-live (F7): a client renews it every third of it.
@@ -150,6 +151,7 @@ impl Server {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let instance = hyperstor_client::random_u64().max(1);
+        let rooms: Arc<Mutex<Rooms>> = Arc::default();
         let mut to = Vec::new();
         let mut threads = Vec::new();
         for n in 0..o.reactors.max(1) {
@@ -157,6 +159,7 @@ impl Server {
             let (ready, up) = std::sync::mpsc::channel();
             let o = o.clone();
             let stop = stop.clone();
+            let rooms = rooms.clone();
             let thread = std::thread::Builder::new()
                 .name(format!("fsmeta-{n}"))
                 .stack_size(REACTOR_STACK)
@@ -192,6 +195,8 @@ impl Server {
                             rolling: RefCell::default(),
                             flattening: RefCell::default(),
                             sessions: RefCell::default(),
+                            rooms,
+                            files: RefCell::default(),
                             o: o.clone(),
                             addr,
                         });
@@ -300,9 +305,23 @@ struct Local {
     /// Clones this reactor is flattening (D532).
     flattening: RefCell<std::collections::HashSet<u128>>,
     sessions: RefCell<HashMap<(u128, u64), Seen>>,
+    /// What `df` shows in each filesystem's mounts (D561), by id, as the
+    /// map service last sent it with a heartbeat's answer, and its
+    /// version: every reactor's.
+    rooms: Arc<Mutex<Rooms>>,
+    /// Each filesystem's inodes (D557), and when they were read: a
+    /// `statfs` reads them at most every [`FILES_FRESH`].
+    files: RefCell<HashMap<u128, (Option<u64>, Instant)>>,
     o: Options,
     addr: SocketAddr,
 }
+
+/// The rooms' version (0: none yet), and the rooms by filesystem.
+type Rooms = (u64, HashMap<u128, FsRoom>);
+
+/// How long a filesystem's count of inodes answers `statfs` (D557): a
+/// count reads every range of its table.
+const FILES_FRESH: Duration = Duration::from_secs(2);
 
 /// A snapshot's view and when it was last found not deleted.
 type View = (Rc<Fs<'static>>, Instant);
@@ -358,6 +377,36 @@ impl Local {
         Ok(v)
     }
 
+    /// Whether `op` would make bytes or inodes (D558): a new inode, a
+    /// high-water mark raised, or a file grown by `setattr` (as
+    /// `fallocate` grows one). Overwrites, deletes, truncates, links and
+    /// renames don't, so space can always be freed.
+    async fn grows(&self, fs: &Fs<'static>, op: &Op) -> Result<bool> {
+        Ok(match op {
+            Op::Mknod { .. } | Op::Create { .. } | Op::Mkdir { .. } | Op::Symlink { .. } => true,
+            Op::Mark { ino, end } => *end > fs.getattr(*ino).await?.mark,
+            Op::Setattr { ino, set } => match set.size {
+                Some(size) => size > fs.getattr(*ino).await?.size,
+                None => false,
+            },
+            _ => false,
+        })
+    }
+
+    /// Filesystem `fs`'s inodes (D557), read again once older than
+    /// [`FILES_FRESH`].
+    async fn files_of(&self, fs: &Fs<'static>) -> Result<Option<u64>> {
+        let id = fs.info().id;
+        if let Some(&(n, at)) = self.files.borrow().get(&id)
+            && at.elapsed() < FILES_FRESH
+        {
+            return Ok(n);
+        }
+        let n = fs.files().await?;
+        self.files.borrow_mut().insert(id, (n, Instant::now()));
+        Ok(n)
+    }
+
     /// Answers `op` from snapshot view `v` (D510), read only; `None` for
     /// those of the session, answered as for the filesystem as it is.
     /// Locks are taken and given back with nothing kept: nothing in a
@@ -371,6 +420,7 @@ impl Local {
             | Op::Skipped
             | Op::Info
             | Op::Children
+            | Op::Statfs
             | Op::Snapshot { .. } => {
                 return Ok(None);
             }
@@ -660,6 +710,10 @@ impl Local {
                 return Ok(a);
             }
         }
+        // Over a quota (D558): nothing that makes bytes or inodes.
+        if self.map().fs_over_quota.contains(&r.fs) && self.grows(&fs, &r.op).await? {
+            return Err(Errno::DQuot.into());
+        }
         // The session's, never the request's (D490).
         let mut r = r;
         r.creds.checked = seen.checked;
@@ -825,6 +879,14 @@ impl Local {
                 fs.info(),
                 &Fs::list(self.store).await?,
             )),
+            Op::Statfs => {
+                let room = self.rooms.lock().expect("rooms").1.get(&r.fs).copied();
+                Answer::Statfs {
+                    referenced: room.map_or(0, |r| r.referenced),
+                    avail: room.and_then(|r| r.avail),
+                    files: self.files_of(&fs).await?,
+                }
+            }
             Op::Skipped => Answer::Head {
                 epoch: fs.settle_snapshot(self.client()).await?.epoch,
                 skipped: fs.skipped().await?,
@@ -1244,11 +1306,38 @@ async fn heartbeats(l: Rc<Local>, stop: Arc<AtomicBool>) {
     // Logged as the map lists it and stops listing it.
     let mut listed = false;
     while !stop.load(Ordering::Relaxed) {
-        let beat = Msg::FsHeartbeat {
-            id: l.o.id.clone(),
-            addr: l.addr.to_string(),
+        // With what `df` shows (D561), from a map service that sends it.
+        let have = l.rooms.lock().expect("rooms").0;
+        let beat = |v: u16| {
+            let (id, addr) = (l.o.id.clone(), l.addr.to_string());
+            if v >= FS_QUOTA_VERSION {
+                Msg::FsBeat {
+                    id,
+                    addr,
+                    rooms: have,
+                }
+            } else {
+                Msg::FsHeartbeat { id, addr }
+            }
         };
-        match l.client().call_meta(&beat).await {
+        let answer = match l.client().call_meta_as(beat, &[]).await {
+            Ok((
+                Msg::FsBeatOk {
+                    map_epoch,
+                    version,
+                    rooms,
+                },
+                p,
+            )) => {
+                let mut had = l.rooms.lock().expect("rooms");
+                if version != had.0 {
+                    *had = (version, rooms.into_iter().map(|r| (r.fs, r)).collect());
+                }
+                Ok((Msg::Noted { map_epoch }, p))
+            }
+            r => r,
+        };
+        match answer {
             Ok((Msg::Noted { map_epoch }, _)) => {
                 if failing {
                     eprintln!("hyperstor-fsmeta: {}: heartbeats answered again", l.o.id);

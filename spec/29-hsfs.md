@@ -7,13 +7,13 @@ hyperstor design; sections keep their numbers across documents, so `§N`
 in one document is the same section everywhere (see
 [README.md](README.md)).
 
-Status: **H0 and H2 built; H1 and H3 mostly built; usage and quotas (§32.12) designed, not built** (01-implementation-notes.md I439,
+Status: **H0 and H2 built; H1 and H3 mostly built; usage and quotas (§32.12) built** (01-implementation-notes.md I439,
 I440, I442: the sealing keys, the capability's format, storage nodes
 holding the keys, and reactors checking capabilities in pools that
 require them; metadata servers issue capabilities since H2b (I567), and peers aren't told
 from clients until D25. I459: dataset names over volumes and buckets,
 every property kept and inherited, `pool` enforced, and `hsfs`; I461:
-`readonly` for volumes; I468: the name index; D387–D389 and D420–D421 settled 2026-11-27, D424 2026-11-28, points 351–353, 379, 380 and 384). H2's stages and choices, D467–D471, settled 2026-12-08 (points 403–407); H2a, the metadata core, is built (I541, open for review). D472–D475, H2b's, settled 2026-12-09 (points 408–411), D476 (the `fsmeta` role) 2026-12-10 (point 412), and D478–D481 (one token per identity, the `fsmeta` exemption in pools that require capabilities, mounts sharing a capability, index pools chosen at creation) 2026-12-10 (points 413–416); its first parts, filesystems as datasets, sessions with open files in the metadata, the metadata servers with their protocol and place in the map, their sealed capabilities, join tokens and installation, and their metadata in index pools that require capabilities, are built (I545, I546, I566, I567, I568; D477, their port, open for review). H2c's file chunk names and truncate fences, D482 and D483, settled 2026-12-11 (points 417 and 418); its first part, file data in stripe groups and the client's striped reads and writes, is built (I550). The rest of H2 is built: data versions at primaries and punched holes through fences (I570, I588), files through a mount (I569), FUSE over io_uring with `mount.fuse.hsfs` (I571–I574), virtio-fs from `hyperstor-vhost` (H2e, I579), and advisory locks across hosts and VMs (I585). Of H3, snapshots are built but for promote (I595), and deleting them (I603), live rollback (I607), clones (I611), flatten (I612), child filesystems (I620, I622) and children as a VM's submounts (I626); the web UI's Filesystems page is built (I624). Of H1, bucket names and most properties (quotas among them) aren't enforced yet. Usage and quotas (§32.12; D552, D556–D561) are planned. The order agreed with the owner (2026-11-25):
+`readonly` for volumes; I468: the name index; D387–D389 and D420–D421 settled 2026-11-27, D424 2026-11-28, points 351–353, 379, 380 and 384). H2's stages and choices, D467–D471, settled 2026-12-08 (points 403–407); H2a, the metadata core, is built (I541, open for review). D472–D475, H2b's, settled 2026-12-09 (points 408–411), D476 (the `fsmeta` role) 2026-12-10 (point 412), and D478–D481 (one token per identity, the `fsmeta` exemption in pools that require capabilities, mounts sharing a capability, index pools chosen at creation) 2026-12-10 (points 413–416); its first parts, filesystems as datasets, sessions with open files in the metadata, the metadata servers with their protocol and place in the map, their sealed capabilities, join tokens and installation, and their metadata in index pools that require capabilities, are built (I545, I546, I566, I567, I568; D477, their port, open for review). H2c's file chunk names and truncate fences, D482 and D483, settled 2026-12-11 (points 417 and 418); its first part, file data in stripe groups and the client's striped reads and writes, is built (I550). The rest of H2 is built: data versions at primaries and punched holes through fences (I570, I588), files through a mount (I569), FUSE over io_uring with `mount.fuse.hsfs` (I571–I574), virtio-fs from `hyperstor-vhost` (H2e, I579), and advisory locks across hosts and VMs (I585). Of H3, snapshots are built but for promote (I595), and deleting them (I603), live rollback (I607), clones (I611), flatten (I612), child filesystems (I620, I622) and children as a VM's submounts (I626); the web UI's Filesystems page is built (I624). Of H1, bucket names and most properties (quotas among them) aren't enforced yet. Usage and quotas (§32.12; D552, D556–D561, D565, D569) are built (I632, I638, I640). The order agreed with the owner (2026-11-25):
 H0, then the data path's mutual TLS (D25), then H1 and H2. D360–D371 are settled with the owner
 (05-decision-log.md points 323–334, 2026-11-24 and 2026-11-25), D361 (the name `hsfs`)
 and D367 (no striping across clusters) among them. Host checks G62–G66
@@ -645,9 +645,11 @@ Part of HS14, in stages. N0 (22-nfs.md §26.10) needs H0–H2.
   filesystem's; the docs say to mount each tag once. The test is
   `vm_virtiofs`, with `HS_VM=1`.
 
-### 32.12 Usage and quotas (D552, D556–D561, D565)
+### 32.12 Usage and quotas (D552, D556–D561, D565, D569)
 
-Bytes and files counted and shown (I632, I639); limits not built yet (#724).
+Built: bytes and files counted and shown (I632, I639), `quota` and
+`refquota` enforced and `df` showing the nearest limit (I640; D560,
+D561 and D569's form open for review).
 What a filesystem uses, and the limits on
 it, with the same meanings as ZFS's and the same counting as volumes'
 (20-tenants.md §24.4).
@@ -725,9 +727,11 @@ it, with the same meanings as ZFS's and the same counting as volumes'
     `refquota` set on it. It also compares each filesystem's `used`
     with the `quota` set on that filesystem or inherited from an
     ancestor.
-  - Filesystems over a limit go in the map as a set, with which limit
-    each passed, like a pool past `full` (D27). Every metadata server
-    learns the set with the map.
+  - Filesystems over a limit go in the map as a set of their ids (format
+    33), like a pool past `full` (D27). Every metadata server learns the
+    set with the map. The set goes in only once every storage node that
+    is up reads format 33 (version 29); the leader keeps it while its
+    space view is incomplete after taking over (I640).
   - For a filesystem in the set, the metadata server refuses `EDQUOT` to
     anything that would make bytes or inodes: making an inode (create,
     `mkdir`, `mknod`, `symlink`), raising a file's high-water mark (the
@@ -741,6 +745,11 @@ it, with the same meanings as ZFS's and the same counting as volumes'
     as HS15's tenant quotas may.
   - A `quota` on a filesystem also refuses in its children, which its
     `used` sums.
+  - Only a value set on the filesystem counts, and for `quota` one set
+    on an ancestor filesystem: a child doesn't take its parent's
+    `refquota`, which limits the parent's head alone. A `quota` on a
+    tenant or project is HS15's, a sum over its datasets; such values
+    are kept and shown, not enforced, until HS15 (I640).
   - HS15's quotas per pool and project, and per pool and tenant, apply
     to filesystems too, through the same set.
 - **What `df` shows (D561).**
@@ -750,8 +759,12 @@ it, with the same meanings as ZFS's and the same counting as volumes'
     and the pool's free space.
   - Without a limit, the pool's usable and free space (D159).
   - `files` is the inodes used; the inodes free are as before (2^40).
-  - This replaces the nominal petabyte (§32.4). The metadata server
-    answers it from the counts it learns with the map.
+  - This replaces the nominal petabyte (§32.4). The leader works out
+    each filesystem's `referenced` and room with the set, every 30 s;
+    metadata servers learn them with their heartbeats' answers, only
+    when they change (D569), and count the inodes from the table's
+    counts, read at most every 2 s. A mount asks its metadata server
+    (`Statfs`); one from before answers the nominal petabyte.
 
 **Open, to check when building.**
 

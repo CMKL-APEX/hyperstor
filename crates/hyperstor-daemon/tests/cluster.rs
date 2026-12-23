@@ -91,6 +91,12 @@ enum MetaCmd {
     /// How long a metadata server may be silent before the map drops it
     /// (D475).
     FsmetaSilent(std::time::Duration),
+    /// The filesystems over a quota and their rooms, as the API's upkeep
+    /// would sync them (D558, D561).
+    Quotas(
+        std::collections::BTreeSet<u128>,
+        Vec<hyperstor_proto::space::FsRoom>,
+    ),
     /// Splits a pool to the PG count given (D187).
     /// The addresses nodes serve without a certificate (§33.4).
     Unauthenticated(std::sync::mpsc::Sender<Vec<hyperstor_meta::UnauthenticatedPeer>>),
@@ -570,6 +576,9 @@ impl Cluster {
                         }
                         MetaCmd::ForgetSpace => meta.forget_space_reports(),
                         MetaCmd::FsmetaSilent(d) => meta.set_fsmeta_silent(d),
+                        MetaCmd::Quotas(over, rooms) => {
+                            meta.sync_quotas(over, rooms);
+                        }
                         MetaCmd::Perf(tx) => {
                             let _ = tx.send(meta.perf());
                         }
@@ -19310,6 +19319,229 @@ fn hsfs_files_are_counted_through_unlinks_rollbacks_and_clones() {
     .join()
     .unwrap();
     drop(c);
+}
+
+/// Quotas at the metadata server (29-hsfs.md §32.12, D558, D561): a
+/// filesystem the map puts over a quota is refused `EDQUOT` what would
+/// make bytes or inodes (an inode, a mark raised, a file grown), while
+/// overwrites within the mark, truncates, deletes, links and renames go
+/// on; out of the set, it grows again. `df` follows what the map service
+/// sends with heartbeats' answers, and counts the inodes.
+#[test]
+fn hsfs_quotas_refuse_growth_and_df_shows_the_room() {
+    use hyperstor_fsmeta::client::{Mount, Statfs};
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::wire::{Answer, Op};
+    use hyperstor_fsmeta::{Creds, Errno, Fs, Kind, ROOT, SetAttr};
+    use hyperstor_kv::Store;
+    use hyperstor_proto::space::FsRoom;
+    use hyperstor_reactor::time::sleep;
+    use std::collections::BTreeSet;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+    const STORE: u64 = 40;
+    const FS: u128 = 0x3b;
+    let c = Cluster::start(3, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    let tx = c.meta_tx.clone();
+    let quotas = move |over: &[u128], avail: Option<u64>| {
+        let over: BTreeSet<u128> = over.iter().copied().collect();
+        let rooms = vec![FsRoom {
+            fs: FS,
+            referenced: 3 << 20,
+            avail,
+        }];
+        let _ = tx.send(MetaCmd::Quotas(over, rooms));
+    };
+    let mut o = Options::new("fs-q", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+    o.store = STORE;
+    o.heartbeat = Duration::from_millis(200);
+    spawn_big(move || {
+        block_on(async move {
+            let cl = Client::connect(meta, 5).await.unwrap();
+            let s = Store::open(cl.clone(), STORE);
+            Fs::make(&s, &hsfs_info(FS, "quotas"), POOL, &Creds::root(), 0o777)
+                .await
+                .unwrap();
+            let _server = Server::start(o).unwrap();
+            let until = Instant::now() + Duration::from_secs(20);
+            while cl.map().fsmeta.is_empty() {
+                assert!(Instant::now() < until, "no metadata server listed");
+                sleep(Duration::from_millis(100)).await;
+                cl.refresh_map().await.unwrap();
+            }
+            let m = Rc::new(Mount::mount(cl.clone(), FS, false).await.unwrap());
+            hyperstor_reactor::spawn(m.clone().keep_alive());
+            let user = Creds::user(1000, 1000);
+            // Nothing known limits it yet: its root counted, no room.
+            assert_eq!(
+                m.statfs().await.unwrap(),
+                Some(Statfs {
+                    referenced: 0,
+                    avail: None,
+                    files: Some(1),
+                })
+            );
+            let entry = |a: Result<Answer, Errno>| match a {
+                Ok(Answer::Entry(ino, a)) => (ino, a),
+                a => panic!("{a:?}"),
+            };
+            let attr = |a: Result<Answer, Errno>| match a {
+                Ok(Answer::Attr(a)) | Ok(Answer::Entry(_, a)) => a,
+                a => panic!("{a:?}"),
+            };
+            let create = |name: &str| Op::Create {
+                parent: ROOT,
+                name: name.as_bytes().to_vec(),
+                perm: 0o644,
+            };
+            let (f, _) = entry(m.call(&user, create("f")).await);
+            attr(
+                m.call(
+                    &user,
+                    Op::Open {
+                        ino: f,
+                        read: true,
+                        write: true,
+                    },
+                )
+                .await,
+            );
+            let mark = attr(m.call(&user, Op::Mark { ino: f, end: 4096 }).await).mark;
+            let size = |n: u64| Op::Setattr {
+                ino: f,
+                set: SetAttr {
+                    size: Some(n),
+                    ..Default::default()
+                },
+            };
+            attr(m.call(&user, size(8192)).await);
+            // What the map service sends with heartbeats' answers.
+            quotas(&[], Some(1 << 20));
+            let want = Statfs {
+                referenced: 3 << 20,
+                avail: Some(1 << 20),
+                files: Some(2),
+            };
+            let until = Instant::now() + Duration::from_secs(20);
+            loop {
+                let got = m.statfs().await.unwrap();
+                if got == Some(want) {
+                    break;
+                }
+                assert!(Instant::now() < until, "statfs {got:?}, want {want:?}");
+                sleep(Duration::from_millis(100)).await;
+            }
+
+            // Over a quota: once its server holds the map, nothing grows.
+            quotas(&[FS], Some(0));
+            let until = Instant::now() + Duration::from_secs(20);
+            loop {
+                match m.call(&user, create("g")).await {
+                    Err(Errno::DQuot) => break,
+                    r => {
+                        // Made before the server held the map: gone again.
+                        entry(r);
+                        m.call(
+                            &user,
+                            Op::Unlink {
+                                parent: ROOT,
+                                name: b"g".to_vec(),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
+                assert!(Instant::now() < until, "never over its quota");
+                sleep(Duration::from_millis(100)).await;
+            }
+            for op in [
+                Op::Mkdir {
+                    parent: ROOT,
+                    name: b"d".to_vec(),
+                    perm: 0o755,
+                },
+                Op::Symlink {
+                    parent: ROOT,
+                    name: b"l".to_vec(),
+                    target: b"f".to_vec(),
+                },
+                Op::Mknod {
+                    parent: ROOT,
+                    name: b"p".to_vec(),
+                    kind: Kind::Fifo,
+                    perm: 0o644,
+                    rdev: 0,
+                },
+                Op::Mark {
+                    ino: f,
+                    end: mark + 1,
+                },
+                size(1 << 20),
+            ] {
+                assert_eq!(m.call(&user, op.clone()).await, Err(Errno::DQuot), "{op:?}");
+            }
+            // Within the mark, shorter, by another name, renamed: as ever.
+            attr(m.call(&user, Op::Mark { ino: f, end: mark }).await);
+            assert_eq!(attr(m.call(&user, size(4096)).await).size, 4096);
+            attr(
+                m.call(
+                    &user,
+                    Op::Link {
+                        ino: f,
+                        parent: ROOT,
+                        name: b"f2".to_vec(),
+                    },
+                )
+                .await,
+            );
+            m.call(
+                &user,
+                Op::Rename {
+                    sparent: ROOT,
+                    sname: b"f2".to_vec(),
+                    dparent: ROOT,
+                    dname: b"f3".to_vec(),
+                    flags: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+            m.call(
+                &user,
+                Op::Unlink {
+                    parent: ROOT,
+                    name: b"f3".to_vec(),
+                },
+            )
+            .await
+            .unwrap();
+            let s = m.statfs().await.unwrap().unwrap();
+            assert_eq!(s.avail, Some(0));
+
+            // Out of the set: it grows again.
+            quotas(&[], None);
+            let until = Instant::now() + Duration::from_secs(20);
+            loop {
+                match m.call(&user, create("h")).await {
+                    Err(Errno::DQuot) => {}
+                    r => {
+                        entry(r);
+                        break;
+                    }
+                }
+                assert!(Instant::now() < until, "still over its quota");
+                sleep(Duration::from_millis(100)).await;
+            }
+            attr(m.call(&user, size(1 << 20)).await);
+        });
+    })
+    .join()
+    .unwrap();
 }
 
 /// Deleting a filesystem's snapshots (D519–D522): one deleted is gone

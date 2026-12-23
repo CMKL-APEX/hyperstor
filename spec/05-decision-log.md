@@ -2537,3 +2537,12 @@ write cap. The owner was asked:
 | 506 | The rerun on the host's capped disk (GitOps' cap, about 48 MiB/s): `undo --rate 1` still hit the cap (#743). How to throttle: a pool-wide budget of writes, copies counted, now, with latency-based back-off for all background work as its own issue (recommended); budget and back-off now; fewer devices at once | Pool-wide budget now | D567 |
 | 507 | The undo couldn't be cancelled for about 40 s while the map service changed leaders (#744): short batches as leases, so nodes write only while a leader asks, and a new leader resumes only after leading a while (recommended); the same plus a direct stop to the nodes | Short batches as leases | D567 |
 | 508 | The sweep's bursts (#745): pace a sweep's marks and frees at the pool's `--dedup-rate` a device, copies counted, leaving a pool-wide budget to #746's governor (recommended); a pool-wide budget for sweeps now, as undo has (D567) | A device's rate | D568 |
+
+## hsfs usage, building part 3 (2026-12-23)
+
+Building the limits (D558, D561), how `df`'s numbers reach mounts was
+open. The owner was asked:
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 509 | What `df` shows in a mount (the filesystem's `referenced`, the room its limits and the pool leave, its inodes): with metadata servers' heartbeats' answers, sent when they change, and mounts ask their server (recommended); mounts ask the leader; in the map every 30 s | Heartbeat replies | D569 |

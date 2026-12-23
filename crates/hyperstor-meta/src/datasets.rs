@@ -150,20 +150,23 @@ pub struct Property {
 
 /// Every property, in §32.3's order. Two act on volumes so far: `pool`,
 /// the pool new volumes go to when their creation names none (I459), and
-/// `readonly`, whose volumes' primaries refuse writes (D420).
+/// `readonly`, whose volumes' primaries refuse writes (D420); `quota` and
+/// `refquota` act on filesystems (D558).
 pub const PROPERTIES: &[Property] = &[
     Property {
         name: "quota",
         applies: Applies::All,
         default: "none",
-        enforced: &[],
+        // On filesystems, by their metadata servers (D558).
+        enforced: &[Kind::Filesystem],
         check: Check::Size,
     },
     Property {
         name: "refquota",
         applies: Applies::All,
         default: "none",
-        enforced: &[],
+        // On filesystems, by their metadata servers (D558).
+        enforced: &[Kind::Filesystem],
         check: Check::Size,
     },
     Property {

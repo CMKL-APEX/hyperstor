@@ -606,6 +606,12 @@ pub struct ClusterMap {
     /// map. The map service sets one only once every storage node that
     /// is up reads the format.
     pub fs_floors: BTreeMap<(u128, u32), u64>,
+    /// hsfs filesystems at or past a `quota` or `refquota` (D558; 29-hsfs.md
+    /// §32.12), by dataset id: their metadata servers refuse `EDQUOT` what
+    /// would make bytes or inodes. The map service works them out from the
+    /// leader's space view every 30 s, and sets one only once every
+    /// storage node that is up reads the format.
+    pub fs_over_quota: BTreeSet<u128>,
     /// Each node's host name, as it reports it (D348): for people, to find
     /// the machine. Not in the encoding, which clients read: the map
     /// service keeps them as rows of its own beside the map.
@@ -1990,6 +1996,17 @@ impl ClusterMap {
         true
     }
 
+    /// Sets the filesystems over a quota (D558): true, and a new epoch, if
+    /// that changes the map.
+    pub fn set_over_quota(&mut self, over: BTreeSet<u128>) -> bool {
+        if self.fs_over_quota == over {
+            return false;
+        }
+        self.fs_over_quota = over;
+        self.epoch += 1;
+        true
+    }
+
     /// Sets the revoked certificates and identities (D384), as the map
     /// service's list has them: true, and a new epoch, if that changes the
     /// map.
@@ -2493,7 +2510,11 @@ impl ClusterMap {
         // pool has dedup on.
         // 32: their rounds and rates (D546), only while one isn't the
         // default.
-        let format = if self
+        // 33: hsfs filesystems over a quota (D558), only while there are
+        // any.
+        let format = if !self.fs_over_quota.is_empty() {
+            33
+        } else if self
             .pools
             .values()
             .any(|p| p.dedup.is_some_and(|d| !d.paced_by_default()))
@@ -2897,13 +2918,19 @@ impl ClusterMap {
                 e.u16(d.every_hours).u16(d.rate_mib);
             }
         }
+        if format >= 33 {
+            e.u32(self.fs_over_quota.len() as u32);
+            for id in &self.fs_over_quota {
+                e.u128(*id);
+            }
+        }
         e.into_vec()
     }
 
     pub fn decode(b: &[u8]) -> Result<Self, DecodeError> {
         let mut d = Dec::new(b);
         let v = d.u32()?;
-        if !(1..=32).contains(&v) {
+        if !(1..=33).contains(&v) {
             return Err(DecodeError::Invalid {
                 field: "map version",
                 value: v as u64,
@@ -3329,6 +3356,11 @@ impl ClusterMap {
             for s in m.pools.values_mut().filter_map(|p| p.dedup.as_mut()) {
                 s.every_hours = d.u16()?;
                 s.rate_mib = d.u16()?;
+            }
+        }
+        if v >= 33 {
+            for _ in 0..d.u32()? {
+                m.fs_over_quota.insert(d.u128()?);
             }
         }
         d.finish()?;
@@ -5507,6 +5539,28 @@ pool 1 v replicated size 2 min 1 pgs 8
         m.remove_device(1000);
         assert!(m.tree_upgrades.is_empty());
         assert_ne!(u32::from_le_bytes(m.encode()[..4].try_into().unwrap()), 27);
+    }
+
+    /// D558: filesystems over a quota travel in format 33, only while
+    /// there are any; setting the same set again is no new epoch.
+    #[test]
+    fn filesystems_over_a_quota_travel_only_while_any() {
+        let mut m = ClusterMap::new(7);
+        m.add_node(1, &["127.0.0.1:7001".parse().unwrap()], 0);
+        assert_ne!(u32::from_le_bytes(m.encode()[..4].try_into().unwrap()), 33);
+        let over: BTreeSet<u128> = [7, u128::MAX].into();
+        let epoch = m.epoch;
+        assert!(m.set_over_quota(over.clone()));
+        assert_eq!(m.epoch, epoch + 1);
+        assert!(!m.set_over_quota(over.clone()));
+        assert_eq!(m.epoch, epoch + 1);
+        let b = m.encode();
+        assert_eq!(u32::from_le_bytes(b[..4].try_into().unwrap()), 33);
+        let back = ClusterMap::decode(&b).unwrap();
+        assert_eq!(back.fs_over_quota, over);
+        assert_eq!(back, m);
+        assert!(m.set_over_quota(BTreeSet::new()));
+        assert_ne!(u32::from_le_bytes(m.encode()[..4].try_into().unwrap()), 33);
     }
 
     /// D475: metadata servers travel in format 29, only while one is
