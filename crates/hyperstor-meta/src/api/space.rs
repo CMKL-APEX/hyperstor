@@ -262,6 +262,7 @@ mod tests {
             name: "f".into(),
             referenced: 30,
             snapshots: 5,
+            files: Some(3),
         });
         let r = rows(&with_fs, &t, &map, 0, |_, _, _| true, true, false);
         let t5 = &r.tenants[0];

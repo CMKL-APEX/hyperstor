@@ -647,7 +647,7 @@ Part of HS14, in stages. N0 (22-nfs.md §26.10) needs H0–H2.
 
 ### 32.12 Usage and quotas (D552, D556–D561, D565)
 
-Bytes counted and shown (I632); files and limits not built yet (#724).
+Bytes and files counted and shown (I632, I638); limits not built yet (#724).
 What a filesystem uses, and the limits on
 it, with the same meanings as ZFS's and the same counting as volumes'
 (20-tenants.md §24.4).
@@ -681,11 +681,17 @@ it, with the same meanings as ZFS's and the same counting as volumes'
     reading all its epochs.
   - Counts are logical bytes of one copy, at most 30 s old (D339);
     deduplicated blocks count as if not shared (D497).
-- **Files come from kv (D557).** A transaction that makes or frees an
-  inode also puts a delta of ±1 under a random key in that inode row's
-  range, as a bucket's writes count its objects (D257). The range's
-  primary folds the deltas; splits and merges carry them. `files` is the
-  sum over the filesystem's table's ranges. No row is written by every
+- **Files come from kv (D557, I638).** A transaction that makes or
+  frees an inode also puts a delta of ±1 under a random key, as a
+  bucket's writes count its objects (D257). The delta goes in the
+  operation that commits: in the range of the transaction's primary
+  (25-kv-ranges.md §28.9), which no reader commits for it, so it lands
+  once. A rollback counts each inode it brings back or removes, and a
+  clone's copy each inode it copies. The range's primary folds the
+  deltas; splits and merges carry them. `files` is the sum over the
+  filesystem's table's ranges, which the leader reads with its catalog.
+  A filesystem made before files were counted has no `U` row, and its
+  files are unknown. No row is written by every
   create, so creates in one directory don't take turns on a counter
   (D471). No limit on files yet; a `filequota` can come later on these
   counts.
@@ -755,8 +761,10 @@ it, with the same meanings as ZFS's and the same counting as volumes'
   too (D565). A fence is named by its slot's first chunk and sorts after
   that chunk's versions; the walk looks each head's fence up in the
   index, with no second pass.
-- That a delta in a transaction's write set is folded the same way as
-  one in a one-row batch (25-kv-ranges.md §28.9, 32-kv-transactions.md
-  §35).
+- ~~That a delta in a transaction's write set is folded the same way as
+  one in a one-row batch.~~ Checked when building (I638): a delta is a
+  plain key in the range, not a transactional cell, so folds, splits and
+  merges treat it as a batch's; the transaction puts it in its committing
+  operation.
 - The walk's cost with file chunks added: measured as D338's was
   (02-benchmarks.md, 2026-11-15).

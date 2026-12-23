@@ -586,6 +586,11 @@ impl<'s> Fs<'s> {
             } else if now_attr.is_some() {
                 x.delete(t, &row, ATTR)?;
             }
+            // Back, or gone (D557).
+            self.count_files(
+                x,
+                i64::from(then_attr.is_some()) - i64::from(now_attr.is_some()),
+            )?;
             for (k, col, was) in [
                 (keys::cut(ino), CUT, &then_cut),
                 (keys::orphan(ino), ORPHAN, &then_orphan),

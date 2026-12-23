@@ -141,6 +141,9 @@ pub struct Fs<'s> {
 struct Work {
     attrs: BTreeMap<u64, Option<Attr>>,
     dirty: BTreeSet<u64>,
+    /// Whether each inode read was there when first read: one set
+    /// without being read is new.
+    was: BTreeMap<u64, bool>,
 }
 
 impl Work {
@@ -150,6 +153,7 @@ impl Work {
         }
         let a = fs.attr_in(x, ino).await?;
         self.attrs.insert(ino, a.clone());
+        self.was.insert(ino, a.is_some());
         a.ok_or(Errno::NoEnt.into())
     }
 
@@ -185,20 +189,28 @@ impl Work {
         self.dirty.insert(ino);
     }
 
+    /// Writes the inodes changed, and counts those made and removed
+    /// (D557).
     async fn flush(&self, fs: &Fs<'_>, x: &mut Txn<'_>) -> Result<()> {
         let t = &fs.table;
+        let mut files = 0;
         for ino in &self.dirty {
             let row = inode(*ino);
+            let was = self.was.get(ino).copied().unwrap_or(false);
             match &self.attrs[ino] {
-                Some(a) => x.put(t, &row, ATTR, &a.encode())?,
+                Some(a) => {
+                    x.put(t, &row, ATTR, &a.encode())?;
+                    files += i64::from(!was);
+                }
                 None => {
                     for (column, _) in x.row(t, &row).await? {
                         x.delete(t, &row, &column)?;
                     }
+                    files -= i64::from(was);
                 }
             }
         }
-        Ok(())
+        fs.count_files(x, files)
     }
 }
 
@@ -282,10 +294,33 @@ impl<'s> Fs<'s> {
             root.parent = ROOT;
             x.put(t, &inode(ROOT), ATTR, &root.encode())?;
             x.put(t, COUNTER, COUNTER, &(ROOT + 1).to_be_bytes())?;
+            x.put(t, COUNTED, COUNTED, &[])?;
+            fs.count_files(x, 1)?;
             Ok(())
         })
         .await?;
         Ok(fs)
+    }
+
+    /// Adds `n` to its count of inodes (D557), in the transaction that
+    /// makes or frees them.
+    pub(crate) fn count_files(&self, x: &mut Txn<'_>, n: i64) -> Result<()> {
+        if n != 0 {
+            x.count(&self.table, &[n])?;
+        }
+        Ok(())
+    }
+
+    /// Its inodes, directories included, as `df -i` counts them (D557):
+    /// none if it was made before inodes were counted. Inodes made or
+    /// freed while it reads may or may not be in it.
+    pub async fn files(&self) -> Result<Option<u64>> {
+        let x = self.begin().await?;
+        if x.get(&self.table, COUNTED, COUNTED).await?.is_none() {
+            return Ok(None);
+        }
+        let c = self.store.counts(&self.table).await?;
+        Ok(Some(c.first().copied().unwrap_or(0).max(0) as u64))
     }
 
     /// Filesystem `id`, if it exists.

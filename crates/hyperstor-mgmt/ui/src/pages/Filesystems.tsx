@@ -260,7 +260,7 @@ export default function Filesystems() {
     >
       <ErrorText error={list.error} />
       {notice && <p className="text-sm text-emerald-700 mb-2">{notice}</p>}
-      <Table head={["Name", "Used", "Referenced", "Pool", "Chunk", "Stripe", "Origin", "Made", ""]} empty="No filesystems here.">
+      <Table head={["Name", "Used", "Referenced", "Files", "Pool", "Chunk", "Stripe", "Origin", "Made", ""]} empty="No filesystems here.">
         {visible.map(({ fs, depth, below: kids }) => (
           <Fragment key={fs.id}>
             <tr data-testid={`fs-${fs.name}`}>
@@ -296,6 +296,11 @@ export default function Filesystems() {
                 {fs.usageKnown ? fmtBytes(fs.used) : "–"}
               </td>
               <td className={td}>{fs.usageKnown ? fmtBytes(fs.referenced) : "–"}</td>
+              {/* Its inodes (D557): unknown away from the leader, or for one
+                  made before files were counted. */}
+              <td className={td} data-testid={`files-${fs.name}`}>
+                {fs.files !== undefined ? fs.files.toString() : "–"}
+              </td>
               <td className={td}>{fs.poolName || fs.pool}</td>
               <td className={td}>{fs.chunk ? fmtBytes(fs.chunk) : "–"}</td>
               <td className={td}>{fs.stripe || "–"}</td>
@@ -324,7 +329,7 @@ export default function Filesystems() {
             </tr>
             {open === fs.id && (
               <tr>
-                <td colSpan={9}>
+                <td colSpan={10}>
                   <Panel fs={fs} below={kids} open={show} />
                 </td>
               </tr>

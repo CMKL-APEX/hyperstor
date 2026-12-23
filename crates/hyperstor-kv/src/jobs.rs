@@ -112,6 +112,13 @@ pub fn unfinished(r: &Range) -> bool {
     r.state != State::Serving || r.next.is_some() || r.merged.is_some()
 }
 
+/// Whether range `r`'s rows and counts are its own (§28.9): it serves and
+/// is in no merge. A split range whose `next` the root doesn't name yet
+/// already shrank, its rows' counts leaving with them.
+pub fn settled(r: &Range) -> bool {
+    r.state == State::Serving && r.merged.is_none()
+}
+
 /// A primary's look at range `id`: splits it or merges it with its right
 /// neighbour by size (D202). A range in the middle of a job is left to
 /// that job, or to [`resume`].

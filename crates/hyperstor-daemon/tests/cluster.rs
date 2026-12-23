@@ -4685,6 +4685,11 @@ fn kv_transactions_under_faults(tree: bool) {
         fate: Fate,
     }
 
+    /// What a transaction adds to its primary's table's counts.
+    fn count_of(r: &Rec) -> Vec<i64> {
+        vec![1, r.writes.len() as i64 - r.locks.len() as i64]
+    }
+
     let busy = Arc::new(AtomicBool::new(true));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
     let (healed_tx, healed_rx) = std::sync::mpsc::channel::<()>();
@@ -4787,6 +4792,13 @@ fn kv_transactions_under_faults(tree: bool) {
                                 x.lock(&tables[table_of(k)], &row(k), b"v").unwrap();
                                 rec.locks.insert(k);
                                 rec.primary.get_or_insert(k);
+                            }
+                            // Counts on its primary's table, put with the
+                            // commit (25-kv-ranges.md §28.9).
+                            if let Some(p) = rec.primary {
+                                let other = &tables[1 - table_of(p)];
+                                assert_eq!(x.count(other, &[1]), Err(KvError::CountsElsewhere));
+                                x.count(&tables[table_of(p)], &count_of(&rec)).unwrap();
                             }
                             match rng.random_range(0..10) {
                                 0 => x.stop_after(StopAfter::Prewrite),
@@ -4894,6 +4906,16 @@ fn kv_transactions_under_faults(tree: bool) {
                 .map(|r| (key_of(&r.row), r.columns[0].1.clone()))
                 .collect();
             assert_eq!(scanned, in_a(state_at(u64::MAX)));
+            // Each table's counts: those the committed put, once each.
+            let mut counted = [Vec::new(), Vec::new()];
+            for r in &done {
+                if let Some(p) = r.primary {
+                    hyperstor_kv::add_counts(&mut counted[table_of(p)], &count_of(r), 1);
+                }
+            }
+            for (t, want) in tables.iter().zip(&counted) {
+                assert_eq!(&a.counts(t).await.unwrap(), want, "counts of {:?}", t.name);
+            }
             for t in &tables {
                 for (_, id) in kv_routes(&cl, STORE, t).await {
                     let name = range_name(id);
@@ -14089,7 +14111,8 @@ async fn hsfs_split(cl: &Client, store: u64, t: &hyperstor_kv::Table) {
 /// counts its subdirectories, and the root is above it; other inodes'
 /// link counts count their names, and a file without one is an orphan;
 /// each open record is kept by inode and by session, for a session
-/// there is; nothing else is left. Its inodes and entries.
+/// there is; nothing else is left; its count of inodes (D557) is theirs.
+/// Its inodes and entries.
 #[allow(clippy::type_complexity)]
 async fn hsfs_consistent(
     s: &hyperstor_kv::Store,
@@ -14109,6 +14132,7 @@ async fn hsfs_consistent(
     let mut orphans = BTreeSet::new();
     let mut cuts = BTreeSet::new();
     let mut counter = 0;
+    let mut counted = false;
     // Open records by inode and by session, each as (inode, session).
     let (mut sessions, mut opens, mut opened) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let mut from = Vec::new();
@@ -14140,6 +14164,7 @@ async fn hsfs_consistent(
                     cuts.insert(keys::orphan_ino(&r.row).unwrap());
                 }
                 b'n' => counter = be(col(keys::COUNTER).unwrap()),
+                b'U' => counted = true,
                 b's' => {
                     sessions.insert(keys::session_id(&r.row).unwrap());
                 }
@@ -14163,6 +14188,14 @@ async fn hsfs_consistent(
             None => break,
         }
     }
+    // Its inodes, counted by the transactions that made and freed them
+    // (D557), orphans too.
+    assert!(counted, "inodes not counted");
+    assert_eq!(
+        s.counts(t).await.unwrap(),
+        [inodes.len() as i64],
+        "the count of inodes"
+    );
     let mut named: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut subdirs: BTreeMap<u64, u32> = BTreeMap::new();
     for ((parent, name), (ino, kind)) in &names {
@@ -18995,19 +19028,12 @@ fn hsfs_snapshots_are_crash_consistent_and_mounted_read_only() {
     .unwrap();
 }
 
-/// Deleting a filesystem's snapshots (D519–D522): one deleted is gone
-/// from lists at once, its mounts go stale before any of its data goes,
-/// and a metadata server's sweep frees the chunk versions only it kept,
-/// merging them into newer ones the newer snapshots and the files read,
-/// dropping those of files gone since or hidden by a truncate after it;
-/// what the other snapshots and the files read stays as it was. Once the
-/// newest is deleted, a truncate removes the data no snapshot keeps.
 /// A filesystem's bytes (29-hsfs.md §32.12, D556, D560, D565): what
 /// its head reads is `referenced`, what only its snapshots keep is
 /// `snapshots`. A file written again whole after a snapshot moves its old
 /// blocks to `snapshots`; one cut to nothing after the next does too, as
 /// its fences recorded the cut for the walk. The leader names each
-/// filesystem's bytes, apart from volumes'.
+/// filesystem's bytes, apart from volumes', and reads its files (D557).
 #[test]
 fn hsfs_space_counts_what_its_head_and_its_snapshots_hold() {
     use hyperstor_fsmeta::client::Mount;
@@ -19112,20 +19138,120 @@ fn hsfs_space_counts_what_its_head_and_its_snapshots_hold() {
             .filesystems
             .iter()
             .find(|f| f.id == FS)
-            .map(|f| (f.referenced, f.snapshots));
-        if got == Some(want) && view.complete {
+            .map(|f| (f.referenced, f.snapshots, f.files));
+        // Its root, `a` and `c` (D557).
+        if got == Some((want.0, want.1, Some(3))) && view.complete {
             assert!(view.unattributed.is_empty(), "{:?}", view.unattributed);
             break;
         }
         assert!(
             t.elapsed() < Duration::from_secs(60),
-            "filesystem's (referenced, snapshots) {got:?}, want {want:?}; complete {}",
+            "filesystem's (referenced, snapshots, files) {got:?}, want {want:?} and 3 files; complete {}",
             view.complete
         );
         std::thread::sleep(Duration::from_millis(200));
     }
 }
 
+/// A filesystem's files (29-hsfs.md §32.12, D557, I638): its inodes,
+/// counted by the transactions that make and free them. A file made, a
+/// directory, a hard link (no inode); an unlinked file stays counted
+/// until reclaimed; a directory removed; a rollback brings back what its
+/// snapshot had; a clone counts what it copied. One made before files
+/// were counted has no count.
+#[test]
+fn hsfs_files_are_counted_through_unlinks_rollbacks_and_clones() {
+    use hyperstor_fsmeta::clone::NewClone;
+    use hyperstor_fsmeta::rollback::Begun;
+    use hyperstor_fsmeta::{Creds, Fs, ROOT, keys};
+    use hyperstor_kv::Store;
+    use std::time::{Duration, Instant};
+    const STORE: u64 = 39;
+    let c = Cluster::start(3, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    spawn_big(move || {
+        block_on(async move {
+            let cl = Client::connect(meta, 5).await.unwrap();
+            let s = Store::open(cl.clone(), STORE);
+            let fs = Fs::make(&s, &hsfs_info(0x39, "files"), POOL, &Creds::root(), 0o777)
+                .await
+                .unwrap();
+            let files = async |fs: &Fs<'_>| fs.files().await.unwrap();
+            let root = Creds::root();
+            assert_eq!(files(&fs).await, Some(1));
+            let (a, _) = fs.create(&root, ROOT, b"a", 0o644).await.unwrap();
+            let (d, _) = fs.mkdir(&root, ROOT, b"d", 0o755).await.unwrap();
+            let (b, _) = fs.create(&root, d, b"b", 0o644).await.unwrap();
+            fs.link(&root, a, d, b"a2").await.unwrap();
+            assert_eq!(files(&fs).await, Some(4));
+            // Unlinked twice, an orphan: counted until reclaimed.
+            fs.unlink(&root, ROOT, b"a").await.unwrap();
+            fs.unlink(&root, d, b"a2").await.unwrap();
+            assert_eq!(files(&fs).await, Some(4));
+            assert!(fs.reclaim(a).await.unwrap());
+            assert!(!fs.reclaim(a).await.unwrap());
+            assert_eq!(files(&fs).await, Some(3));
+            // Until the map service has heard which protocol the devices
+            // speak.
+            let until = Instant::now() + Duration::from_secs(20);
+            while let Err(e) = fs.take_snapshot(&cl, b"then").await {
+                assert!(Instant::now() < until, "{e:?}");
+                hyperstor_reactor::time::sleep(Duration::from_millis(200)).await;
+            }
+            fs.unlink(&root, d, b"b").await.unwrap();
+            assert!(fs.reclaim(b).await.unwrap());
+            fs.rmdir(&root, ROOT, b"d").await.unwrap();
+            for i in 0..5 {
+                fs.mkdir(&root, ROOT, format!("n{i}").as_bytes(), 0o755)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(files(&fs).await, Some(6));
+            // A clone of `then` counts the three it copied.
+            let new = NewClone {
+                id: 0x3a,
+                name: "files-clone".into(),
+                tenant: 0,
+                project: 0,
+                created_ms: 1,
+            };
+            let clone = fs.make_clone(b"then", &new, POOL).await.unwrap();
+            clone.copy_clone(|_| {}).await.unwrap();
+            assert_eq!(files(&clone).await, Some(3));
+            clone.create(&root, ROOT, b"c", 0o644).await.unwrap();
+            assert_eq!(files(&clone).await, Some(4));
+            assert_eq!(files(&fs).await, Some(6));
+            // Rolled back to `then`: its three again.
+            let Begun::Started(_) = fs.begin_rollback(b"then").await.unwrap() else {
+                panic!("not started");
+            };
+            let r = fs.claim_rollback(1, 0, u64::MAX).await.unwrap().unwrap();
+            assert!(fs.roll_back(&cl, r, 1, 60_000).await.unwrap());
+            assert_eq!(files(&fs).await, Some(3));
+            hsfs_consistent(&s, fs.table()).await;
+            hsfs_consistent(&s, clone.table()).await;
+            // Made before files were counted: unknown.
+            let mut x = s.begin().await.unwrap();
+            x.delete(fs.table(), keys::COUNTED, keys::COUNTED).unwrap();
+            x.commit().await.unwrap();
+            assert_eq!(files(&fs).await, None);
+        })
+    })
+    .join()
+    .unwrap();
+    drop(c);
+}
+
+/// Deleting a filesystem's snapshots (D519–D522): one deleted is gone
+/// from lists at once, its mounts go stale before any of its data goes,
+/// and a metadata server's sweep frees the chunk versions only it kept,
+/// merging them into newer ones the newer snapshots and the files read,
+/// dropping those of files gone since or hidden by a truncate after it;
+/// what the other snapshots and the files read stays as it was. Once the
+/// newest is deleted, a truncate removes the data no snapshot keeps.
 #[test]
 fn hsfs_snapshots_are_deleted_and_their_data_freed() {
     use hyperstor_fsmeta::client::Mount;

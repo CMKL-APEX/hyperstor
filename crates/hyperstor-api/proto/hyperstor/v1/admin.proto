@@ -1201,6 +1201,10 @@ message Dataset {
   // lead the map service, or not every PG has reported since the leader
   // took over. The byte fields are 0 then.
   bool usage_known = 16 [json_name = "usage_known"];
+  // A filesystem's inodes, directories included, as `df -i` counts them
+  // (D557), as the leader last read them; unset when not known, as for a
+  // filesystem made before inodes were counted.
+  optional uint64 files = 17;
 }
 
 message ListDatasetsRequest {

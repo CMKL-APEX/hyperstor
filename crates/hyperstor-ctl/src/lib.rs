@@ -1984,8 +1984,8 @@ pub fn projects_text(r: &pb::ListTenantsResponse) -> String {
 /// bucket, or when the member that answered doesn't know them.
 pub fn datasets_text(r: &pb::ListDatasetsResponse) -> String {
     let mut o = format!(
-        "{:<40}  {:<10}  {:>14}  {:>14}  {:<12}  {:<12}  {}\n",
-        "NAME", "KIND", "USED", "REFER", "POOL", "REALM", "ID"
+        "{:<40}  {:<10}  {:>14}  {:>14}  {:>10}  {:<12}  {:<12}  {}\n",
+        "NAME", "KIND", "USED", "REFER", "FILES", "POOL", "REALM", "ID"
     );
     let bytes = |d: &pb::Dataset, b: u64| {
         if d.usage_known && d.kind != "bucket" {
@@ -1997,11 +1997,12 @@ pub fn datasets_text(r: &pb::ListDatasetsResponse) -> String {
     for d in &r.datasets {
         let _ = writeln!(
             o,
-            "{:<40}  {:<10}  {:>14}  {:>14}  {:<12}  {:<12}  {}",
+            "{:<40}  {:<10}  {:>14}  {:>14}  {:>10}  {:<12}  {:<12}  {}",
             d.name,
             d.kind,
             bytes(d, d.used),
             bytes(d, d.referenced),
+            d.files.map_or("-".into(), |n| n.to_string()),
             dash(&d.pool_name),
             dash(&d.realm),
             d.id

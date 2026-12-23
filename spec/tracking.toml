@@ -1815,8 +1815,22 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "hsfs usage and quotas, the rest: files counted per kv range; refquota and quota enforced by the metadata servers from the latest counts (EDQUOT on growth); df shows the nearest limit"
-spec = ["29-hsfs.md §32.12", "D557", "D558", "D559", "D561"]
+what = "hsfs usage, part 2: each filesystem's files (inodes, directories and orphans included), counted exactly by the transactions that make and free them as deltas in the committing operation (kv transactions count, Txn::count), by rollbacks and by clones' copies; read by the leader with its catalog; in ListDatasets, hsctl dataset list, hsfs list and the Filesystems page"
+spec = ["29-hsfs.md §32.12", "25-kv-ranges.md §28.9", "D557", "I638"]
+status = "done"
+# Also shown by every hsfs test that runs hsfs_consistent (random
+# operations, rollbacks, clones, faults), which checks the count;
+# kv_transactions_across_ranges_are_snapshot_isolated_under_faults checks
+# transactions' counts against its model, and
+# hyperstor_meta::api::datasets::tests::used_sums_children_by_name the
+# files ListDatasets answers; both are tracked above.
+tests = [
+    "cluster::hsfs_files_are_counted_through_unlinks_rollbacks_and_clones",
+]
+
+[[milestone.item]]
+what = "hsfs quotas, the rest: refquota and quota enforced by the metadata servers from the latest counts (EDQUOT on growth); df shows the nearest limit"
+spec = ["29-hsfs.md §32.12", "D558", "D559", "D561"]
 status = "planned"
 
 [[milestone]]
