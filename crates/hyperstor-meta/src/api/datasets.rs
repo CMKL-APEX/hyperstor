@@ -1999,13 +1999,6 @@ fn fs_snapshot(s: &hyperstor_fsmeta::snapshot::Snapshot) -> pb::FilesystemSnapsh
     }
 }
 
-/// A filesystem's fields of its [`pb::Dataset`] (D547): its layout, when
-/// it was made, and a clone's origin until flattened (D532), from its own
-/// record; none for a volume or a bucket.
-/// Each volume's and filesystem's bytes as (referenced, snapshot-only,
-/// used), by id (D560): a filesystem's `used` adds its children's, by
-/// their names (D537), so a child made, deleted or moved counts at once.
-/// Volumes in the trash or being deleted aren't datasets.
 /// Each filesystem's files, where known (D557).
 fn files(view: &crate::space::SpaceView) -> HashMap<Id, u64> {
     view.filesystems
@@ -2014,6 +2007,13 @@ fn files(view: &crate::space::SpaceView) -> HashMap<Id, u64> {
         .collect()
 }
 
+/// A filesystem's fields of its [`pb::Dataset`] (D547): its layout, when
+/// it was made, and a clone's origin until flattened (D532), from its own
+/// record; none for a volume or a bucket.
+/// Each volume's and filesystem's bytes as (referenced, snapshot-only,
+/// used), by id (D560): a filesystem's `used` adds its children's, by
+/// their names (D537), so a child made, deleted or moved counts at once.
+/// Volumes in the trash or being deleted aren't datasets.
 fn usage(entries: &[Entry], view: &crate::space::SpaceView) -> HashMap<Id, (u64, u64, u64)> {
     let mut own: HashMap<Id, (u64, u64)> = HashMap::new();
     for v in &view.volumes {
