@@ -165,6 +165,15 @@ leader last. What changed since rc2:
   Filesystems page) is counted by each PG's primary. A PG whose primary
   still runs an earlier build counts no file data, so the numbers read
   low until every storage node runs rc3.
+- **A new claim code for the first security administrator** without
+  restarting `hyperstor-mgmt`: `hsctl security claim-code`, with the
+  administrator's certificate, while no one is a security administrator
+  yet. It needs the map service's leader on rc3; against an earlier
+  leader the call fails, and restarting `hyperstor-mgmt` still gives a
+  new code.
+- **VM disks after a live migration:** requests a guest queued on the
+  target before the switch are served at once, rather than waiting for
+  its next kick (#738). Upgrade `hyperstor-vhost` on both hosts.
 
 ### While members are still on v0.0.8
 
