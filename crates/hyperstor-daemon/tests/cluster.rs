@@ -5314,6 +5314,63 @@ fn kv_store_matches_a_sorted_map() {
 /// on. Deleting a table deletes what its ranges' queues name, a series
 /// of objects among them, before the ranges. The table's counts (§28.9)
 /// stay its rows' through every split and merge, finished or undone.
+/// #741: a range read before another job took it isn't readied for a
+/// split or a merge: `prepare` gives it only under the epoch it was read
+/// at. Here a left neighbour's merge freezes it (`Merging`) between the
+/// read and `prepare`; going on with the fresh copy would turn it
+/// `Absorbing` under the frozen one's epoch, and its rows would go with
+/// a range the first merge deletes.
+#[test]
+fn kv_a_range_another_job_took_is_not_readied() {
+    use hyperstor_kv::jobs::{self, Steps};
+    use hyperstor_kv::{Batch, State, Store};
+    const STORE: u64 = 17;
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    std::thread::spawn(move || {
+        block_on(async move {
+            let a = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            let cl = Client::connect(meta, 7).await.unwrap();
+            let t = a.create_table(b"taken", POOL, POOL).await.unwrap();
+            for i in 0..30u8 {
+                let row = format!("row{i:02}").into_bytes();
+                a.apply(&t, &row, Batch::new().put(b"c", &[i]))
+                    .await
+                    .unwrap();
+            }
+            let first = kv_routes(&cl, STORE, &t).await[0].1;
+            let (r, _) = jobs::read(&cl, POOL, first).await.unwrap().unwrap();
+            let mid = jobs::split_at(&cl, POOL, &r, b"row10", &Steps::all()).await;
+            let mid = mid.unwrap().unwrap();
+            let (m, _) = jobs::read(&cl, POOL, mid).await.unwrap().unwrap();
+            let right = jobs::split_at(&cl, POOL, &m, b"row20", &Steps::all()).await;
+            let right = right.unwrap().unwrap();
+            let ids = [first, mid, right];
+            assert_eq!(kv_settled(&cl, STORE, &t, &ids).await, Ok(3));
+            // Unchanged: readied as it is.
+            let (b, _) = jobs::read(&cl, POOL, mid).await.unwrap().unwrap();
+            let same = jobs::prepare(&cl, POOL, &b).await.unwrap();
+            assert_eq!(same.map(|x| x.epoch), Some(b.epoch));
+            // Taken by its left neighbour's merge after it was read.
+            let (l, _) = jobs::read(&cl, POOL, first).await.unwrap().unwrap();
+            let (b, _) = jobs::read(&cl, POOL, mid).await.unwrap().unwrap();
+            let stopped = jobs::merge(&cl, POOL, &l, &b, &Steps::only(2)).await;
+            assert_eq!(stopped, Ok(false));
+            let (now, _) = jobs::read(&cl, POOL, mid).await.unwrap().unwrap();
+            assert_eq!(now.state, State::Merging { into: first });
+            assert_eq!(jobs::prepare(&cl, POOL, &b).await.unwrap(), None);
+            // The stopped merge is taken up and undone, as before its left
+            // range was extended.
+            kv_take_up(&cl, POOL, &ids).await;
+            assert_eq!(kv_settled(&cl, STORE, &t, &ids).await, Ok(3));
+            assert_eq!(kv_all(&a, &t).await.len(), 30);
+        })
+    })
+    .join()
+    .unwrap();
+    drop(c);
+}
+
 #[test]
 fn kv_jobs_finish_or_undo_from_every_step() {
     use hyperstor_kv::jobs::{self, Steps};
