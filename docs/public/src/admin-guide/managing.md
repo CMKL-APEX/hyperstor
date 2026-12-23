@@ -71,13 +71,21 @@ sudo usermod -aG hyperstor-users ann
 the installer doesn't set that up yet.
 
 The first to log in with the **claim code** becomes the first security
-administrator, who then gives people roles. The code is in the
-service's log, valid for an hour:
+administrator, who then gives people roles. `hyperstor-mgmt` prints one
+to its log when it starts, valid for an hour. Once that has expired,
+get a new one with the administrator's certificate; it is printed only
+to your terminal, and any `hyperstor-mgmt` takes it, none restarted:
 
 ```sh
+sudo hsctl security claim-code            # valid 60 minutes; --minutes N for less
+# or the one from the last start:
 journalctl -u hyperstor-mgmt | grep 'claim code'
-# a new one: sudo systemctl restart hyperstor-mgmt
 ```
+
+A new code replaces any earlier one. Once someone is a security
+administrator, `security claim-code` is refused: ask them for roles.
+Restarting `hyperstor-mgmt` (`sudo systemctl restart hyperstor-mgmt`)
+also prints a new code, if `hsctl` can't reach the cluster.
 
 Someone who logs in without a role sees nothing until given one. Each
 role adds to the one before, except the last:

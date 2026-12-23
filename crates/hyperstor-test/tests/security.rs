@@ -615,3 +615,57 @@ fn a_new_clusters_connections_authenticate() {
         );
     }
 }
+
+/// A new claim code for the first security administrator from `hsctl`
+/// (§23.7, #747): with the administrator's certificate only; it replaces
+/// mgmt's own, which stops working; mgmt takes it with no restart; it is
+/// refused once someone is a security administrator; and the code is in
+/// no log or audit record.
+#[test]
+fn a_claim_code_from_hsctl_needs_no_restart() {
+    let c = Cluster::all_in_one("claimcode", 1);
+    let first = c.claim_code();
+    // Not a mgmt identity: only the administrator's certificate.
+    let mgmt = c.identity(Role::Mgmt, "mgmt1", false);
+    let r = c
+        .ctl_via(Via::Tls(&mgmt), &["security", "claim-code"])
+        .expect(4);
+    assert!(r.has("may not issue a claim code"), "{}", r.out);
+    c.ctl(&["security", "claim-code", "--minutes", "61"])
+        .expect(2);
+    let r = c.ctl(&["security", "claim-code", "--minutes", "5"]).ok();
+    let code = r.out.lines().next().unwrap().trim().to_string();
+    assert_eq!(code.len(), 24, "{}", r.out);
+    assert!(r.has("valid until"), "{}", r.out);
+    // mgmt's own code is replaced; the new one makes ann the first.
+    let (status, body) = c.login("ann", Some(&first)).unwrap_err();
+    assert_ne!(status, 200, "{body}");
+    let ann = c.login("ann", Some(&code)).unwrap();
+    assert!(
+        ann.roles.iter().any(|r| r == "security-admin"),
+        "{:?}",
+        ann.roles
+    );
+    // Once only, and refused from now on.
+    assert!(c.login("ann", Some(&code)).is_err());
+    let r = c.ctl(&["security", "claim-code"]).expect(1);
+    assert!(
+        r.has("a security administrator exists") && r.has("already_claimed"),
+        "{}",
+        r.out
+    );
+    // Audited (the issue and both refusals), never with the code.
+    let audit = wait_for("IssueClaimCode in the audit log", 20, || {
+        let r = c.ctl(&["audit", "list", "--op", "IssueClaimCode"]).ok();
+        (r.has("ok, valid 5 min")
+            && r.has("a security administrator exists")
+            && r.has("may not issue a claim code"))
+        .then_some(r)
+    });
+    assert!(!audit.out.contains(&code), "{}", audit.out);
+    assert!(!c.mgmt_log().contains(&code), "the code in mgmt's log");
+    assert!(
+        !c.meta_log().contains(&code),
+        "the code in the map service's log"
+    );
+}

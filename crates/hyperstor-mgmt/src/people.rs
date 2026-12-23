@@ -1230,6 +1230,33 @@ mod tests {
         });
     }
 
+    /// A claim the map service opened for `hsctl security claim-code`
+    /// (#747) is the same row as mgmt's own: its JSON, as
+    /// `hyperstor-meta`'s `mgmt_store::issue_claim` writes it, redeems.
+    #[test]
+    fn a_claim_the_map_service_opened_redeems() {
+        rt().block_on(async {
+            let p = People::new(Rows::memory());
+            p.logged_in_user("bob").await.unwrap();
+            let row = |code: &str, expires: u64| {
+                serde_json::json!({ "hash": sha256_hex(code.as_bytes()), "expires": expires })
+                    .to_string()
+                    .into_bytes()
+            };
+            p.rows
+                .put("claim", row("old", now() - 1), false)
+                .await
+                .unwrap();
+            assert!(p.claim("old", "bob").await.is_err(), "expired");
+            p.rows
+                .put("claim", row("abc", now() + 60), false)
+                .await
+                .unwrap();
+            let u = p.claim("abc", "bob").await.unwrap();
+            assert_eq!(u.roles, vec!["security-admin"]);
+        });
+    }
+
     /// Two people redeeming the code at the same moment: one becomes the
     /// security administrator, the other is refused.
     #[test]

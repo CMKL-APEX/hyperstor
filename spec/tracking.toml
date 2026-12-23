@@ -2788,6 +2788,16 @@ tests = [
 ]
 
 [[milestone.item]]
+what = "A new claim code for the first security administrator from `hsctl security claim-code`, with the administrator's certificate: every mgmt takes it with none restarted, it is refused once someone is a security administrator, and the code is in no log or audit record (#747)"
+spec = ["19-administration.md §23.7", "I637"]
+status = "done"
+tests = [
+    "security::a_claim_code_from_hsctl_needs_no_restart",
+    "hyperstor_meta::mgmt_store::tests::a_claim_opens_only_while_no_one_is_a_security_administrator",
+    "hyperstor_mgmt::people::tests::a_claim_the_map_service_opened_redeems",
+]
+
+[[milestone.item]]
 what = "The web UI's footer names the installed build: release, branch and commit, linked to GitHub"
 spec = ["19-administration.md §23.7", "I317"]
 status = "done"

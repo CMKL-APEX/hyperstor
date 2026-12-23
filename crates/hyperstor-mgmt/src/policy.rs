@@ -231,6 +231,9 @@ pub const ACTIONS: &[(&str, Group, bool)] = &[
     ("MgmtStoreService.PutRow", Group::Machine, false),
     ("MgmtStoreService.DeleteRow", Group::Machine, false),
     ("MgmtStoreService.ListRows", Group::Machine, false),
+    // The administrator's certificate alone (§23.7): no person has a
+    // role to ask for one with.
+    ("MgmtStoreService.IssueClaimCode", Group::Machine, false),
     // S3's secrets, for gateways alone (D231).
     ("S3Service.GetS3Gateway", Group::Machine, false),
     // A gateway's question at CreateBucket (D421).

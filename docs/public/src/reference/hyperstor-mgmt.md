@@ -138,8 +138,11 @@ these.
 
 **The first security administrator.** While no one is one, the service
 prints a claim code to its log (`journalctl -u hyperstor-mgmt`), valid
-for an hour: whoever logs in with it becomes the first. Restarting the
-service prints a new one while the cluster is unclaimed.
+for an hour: whoever logs in with it becomes the first. A new one, which
+every `hyperstor-mgmt` takes with none restarted, comes from
+`hsctl security claim-code` with the administrator's certificate,
+printed only to the caller's terminal. Restarting the service also
+prints a new one while the cluster is unclaimed.
 
 Sessions last 12 hours, or 30 minutes idle. They are kept, with
 accounts and tokens, in the map service's store, so they outlive a
