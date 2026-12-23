@@ -988,6 +988,7 @@ hyperstor_requests_total{node="0",device="0",kind="push"} 0
 | `hyperstor_dedup_chunks_total{kind="read\|skipped\|convert"}` | Pools with dedup on: chunk versions a pass read, those it skipped as already read this round at the same revision, and those read again because another unit stored their content. `read` rising steadily on an unchanging pool means chunks change, or the round (`pool set --dedup-every`) is short |
 | `hyperstor_dedup_read_bytes_total` | Bytes dedup passes read from the device, at most the pool's `--dedup-rate` per device |
 | `hyperstor_dedup_units_total{kind="converted\|stored"}` | 64 KiB units dedup converted to references, and content objects it stored |
+| `hyperstor_dedup_sweep_objects_total{kind="marked\|unchanged\|freed"}` | Dedup's sweeps: content objects this device marked (a small write on each copy, paced at the pool's `--dedup-rate`), found already marked by the same sweep (nothing written), and freed |
 | `hyperstor_device_objects` | Objects on the device |
 | `hyperstor_device_free_bytes`, `hyperstor_device_data_bytes` | Free space and data area |
 | `hyperstor_log_used_bytes`, `hyperstor_log_bytes` | Log in use since the last checkpoint, and its size |

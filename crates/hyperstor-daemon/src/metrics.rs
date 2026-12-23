@@ -82,6 +82,12 @@ pub struct ShardMetrics {
     pub dedup_read_bytes: AtomicU64,
     pub dedup_units_converted: AtomicU64,
     pub dedup_contents_stored: AtomicU64,
+    /// Dedup's sweeps (D568): content objects marked (a write to each
+    /// copy), found already marked by this sweep (nothing written), and
+    /// freed.
+    pub dedup_marks_written: AtomicU64,
+    pub dedup_marks_unchanged: AtomicU64,
+    pub dedup_contents_freed: AtomicU64,
     /// Times the reactor's thread was held for [`crate::STALL`] or more,
     /// which delays every ping it answers (I188).
     pub stalls: AtomicU64,
@@ -351,6 +357,18 @@ pub fn render(node: u32, shards: &[(u32, Arc<ShardMetrics>)]) -> String {
         "counter",
         "Dedup's pass: bytes read from the device (D546).",
         &|m| vec![("", g(&m.dedup_read_bytes))],
+    );
+    family(
+        "hyperstor_dedup_sweep_objects_total",
+        "counter",
+        "Dedup's sweeps: content objects marked, found already marked by the same sweep (nothing written), and freed (D568).",
+        &|m| {
+            vec![
+                ("marked", g(&m.dedup_marks_written)),
+                ("unchanged", g(&m.dedup_marks_unchanged)),
+                ("freed", g(&m.dedup_contents_freed)),
+            ]
+        },
     );
     family(
         "hyperstor_dedup_units_total",
@@ -815,7 +833,7 @@ mod tests {
         let region = hyperstor_client::rpc::verbs::region_bytes().is_some();
         assert_eq!(
             t.matches("# TYPE ").count(),
-            44 + timed + 2 * region as usize
+            45 + timed + 2 * region as usize
         );
         // Dedup's pass (D546).
         for kind in ["read", "skipped", "convert"] {
@@ -824,6 +842,12 @@ mod tests {
             )));
         }
         assert!(t.contains("hyperstor_dedup_read_bytes_total{node=\"4\",device=\"4000\"} 0\n"));
+        // Dedup's sweeps (D568).
+        for kind in ["marked", "unchanged", "freed"] {
+            assert!(t.contains(&format!(
+                "hyperstor_dedup_sweep_objects_total{{node=\"4\",device=\"4000\",kind=\"{kind}\"}} 0\n"
+            )));
+        }
         assert!(t.contains(
             "hyperstor_dedup_units_total{node=\"4\",device=\"4000\",kind=\"stored\"} 0\n"
         ));

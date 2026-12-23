@@ -57,6 +57,17 @@ type Candidate = (u64, Instant, u64, Option<(Vec<u8>, u64)>);
 /// big-endian u64; absent counts as 0 (34-dedup.md §37.10.6).
 pub(crate) const MARK: &[u8] = b"m";
 
+/// What a sweep's mark or free is counted as writing on each copy, for
+/// its pace (D568): about a block of the engine's commit.
+const SWEEP_WRITE: u64 = 4096;
+
+/// The pause after a sweep's mark or free (D568): [`SWEEP_WRITE`] on each
+/// of `copies`, at `rate_mib` MiB/s.
+fn sweep_pause(rate_mib: u16, copies: u8) -> Duration {
+    let bytes = SWEEP_WRITE * u64::from(copies.max(1));
+    Duration::from_micros(bytes * 1_000_000 / (u64::from(rate_mib.max(1)) << 20))
+}
+
 /// How marking a content object went.
 #[derive(Debug, PartialEq)]
 enum Marked {
@@ -989,27 +1000,51 @@ impl ShardState {
         self.still_primary(pool, pg, epoch).then_some(bytes)
     }
 
-    /// Marks content object `name` of `pool` with `sweep`, unless a later
-    /// sweep marked it: a mark only rises.
+    /// Marks content object `name` of `pool` with `sweep`, unless this
+    /// sweep or a later one marked it (D568): a mark only rises, and one
+    /// already at `sweep` (another PG naming the same content) isn't
+    /// written again. Each mark written is paced at the pool's rate
+    /// ([`Self::sweep_pace`]).
     async fn mark(&self, pool: u32, name: &[u8], sweep: u64) -> Marked {
         let ns = hyperstor_proto::NS_CAS;
         let ops = [
             WireOp::AssertExists,
             WireOp::AssertAttrAtMost {
                 name: MARK.to_vec(),
-                max: sweep,
+                max: sweep.saturating_sub(1),
             },
             WireOp::SetAttr(MARK.to_vec(), sweep.to_be_bytes().to_vec()),
         ];
         if self.client.exec(pool, ns, name, &ops).await.is_ok() {
             self.dedup.marked.set(self.dedup.marked.get() + 1);
+            crate::metrics::ShardMetrics::add(&self.metrics.dedup_marks_written, 1);
+            sleep(self.sweep_pace(pool)).await;
             return Marked::Yes;
         }
         match self.client.lookup(pool, ns, name, b"", None, 0).await {
             Ok(None) => Marked::Absent,
-            Ok(Some(l)) if mark_of(&l.attrs) > sweep => Marked::Yes,
+            Ok(Some(l)) if mark_of(&l.attrs) >= sweep => {
+                crate::metrics::ShardMetrics::add(&self.metrics.dedup_marks_unchanged, 1);
+                Marked::Yes
+            }
             _ => Marked::Unknown,
         }
+    }
+
+    /// How long a sweep waits after each mark or free it writes (D568,
+    /// #745): about a block on each of the pool's copies, at the pool's
+    /// dedup rate a device (the default once dedup is off). Unpaced, a
+    /// sweep's marks came in bursts of about 500 MB on a 16-device test
+    /// cluster.
+    fn sweep_pace(&self, pool: u32) -> Duration {
+        let map = self.map();
+        let Some(p) = map.pools.get(&pool) else {
+            return Duration::ZERO;
+        };
+        sweep_pause(
+            p.dedup.map_or(DedupSettings::RATE_MIB, |d| d.rate_mib),
+            p.size,
+        )
     }
 
     /// Frees the content objects of PG `pg` whose mark is at most `max`:
@@ -1047,10 +1082,13 @@ impl ShardState {
                 .exec(pool, hyperstor_proto::NS_CAS, &name, &ops)
                 .await
             {
-                Ok(()) => self
-                    .dedup
-                    .freed_objects
-                    .set(self.dedup.freed_objects.get() + 1),
+                Ok(()) => {
+                    self.dedup
+                        .freed_objects
+                        .set(self.dedup.freed_objects.get() + 1);
+                    crate::metrics::ShardMetrics::add(&self.metrics.dedup_contents_freed, 1);
+                    sleep(self.sweep_pace(pool)).await;
+                }
                 // Marked since, or gone: either way not to free.
                 Err(hyperstor_client::ClientError::Server { .. }) => {}
                 Err(_) => all = false,
@@ -1168,6 +1206,18 @@ fn hex(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D568 (#745): a sweep's mark or free waits a block on each copy at
+    /// the pool's rate: 12 ms at 1 MiB/s with 3 copies, so a device marks
+    /// at most about 85 content objects a second.
+    #[test]
+    fn a_sweeps_writes_are_paced_at_the_pools_rate_with_its_copies() {
+        use std::time::Duration;
+        assert_eq!(super::sweep_pause(1, 3), Duration::from_micros(11_718));
+        assert_eq!(super::sweep_pause(64, 3), Duration::from_micros(183));
+        // A size of 0 counts as one copy, a rate of 0 as 1 MiB/s.
+        assert_eq!(super::sweep_pause(0, 0), Duration::from_micros(3_906));
+    }
 
     #[test]
     fn units_are_whole_mapped_and_not_zeros() {
