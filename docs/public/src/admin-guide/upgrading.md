@@ -154,6 +154,17 @@ leader last. What changed since rc2:
   clones and flatten. hsfs also gains child filesystems
   (with `snapshot -r`, `destroy -r` and `get -r`), and the web UI a
   Filesystems page.
+- **Dedup undo can be paced for the whole pool:** `--rate MIB` caps its
+  writes across the pool, copies counted (1 to 1024 MiB/s; without it,
+  64 MiB/s per device). Nodes write in batches of 5 s, so a cancel stops
+  the writes within seconds. A storage node from before rc3 isn't asked to undo
+  with a rate: upgrade every node first. The web UI shows a pool's dedup
+  and turns it on and off.
+- **Each filesystem's space** (USED and REFER in `hsctl dataset list`
+  and `hsfs list`, a FILESYSTEMS column in `hsctl space`, the
+  Filesystems page) is counted by each PG's primary. A PG whose primary
+  still runs an earlier build counts no file data, so the numbers read
+  low until every storage node runs rc3.
 
 ### While members are still on v0.0.8
 
