@@ -32,7 +32,7 @@ devices, pools and networks can be added and removed while it runs.
 | Page | Covers |
 |---|---|
 | [Installation](installation.md) | Requirements, building, a trial cluster, joining hosts with tokens, hosts that run VMs, S3 gateways and realms |
-| [Upgrading](upgrading.md) | Upgrading a running cluster host by host, what v0.0.8 changes, converting devices to its format, going back |
+| [Upgrading](upgrading.md) | Upgrading a running cluster host by host, what v0.0.9 changes, what waits until every host runs it, going back |
 | [Managing a cluster](managing.md) | The web UI and logins, health, volumes and VM disks, object storage, tenancy, the trash, audit, operations, metrics |
 | [Pools and devices](pools-and-devices.md) | Taking devices out and in, adding and removing them, weights, classes, full devices, converting devices, splitting pools, changing their copies, deleting them |
 | [Planning a cluster](planning.md) | Nodes, devices, failure domains, pools, device classes, capacity, networks |

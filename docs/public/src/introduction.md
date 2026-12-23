@@ -9,13 +9,16 @@ on its own.
 > **Early implementation.** Hyperstor is not ready for production data.
 > Today it provides replicated block volumes over TCP, used through a
 > Rust client library, as virtual machines' disks over vhost-user-blk,
-> or, for testing, as Linux block devices through ublk, and objects
-> through an S3 gateway, with failure handling, snapshots and clones,
-> tenants and realms, and tools to install and manage a cluster. There is no front end for remote hosts yet (NVMe over TCP),
-> and the data path between clients and storage nodes has no
-> authentication or encryption (the cluster API, the map service's
-> members and the management service use TLS). See [Status](status.md)
-> for what is built and what comes next.
+> or, for testing, as Linux block devices through ublk; objects through
+> an S3 gateway; and files through hsfs, a distributed POSIX filesystem
+> that is new and not yet for production; with failure handling,
+> snapshots and clones, tenants and realms, and tools to install and
+> manage a cluster. There is no front end for remote hosts yet (NVMe
+> over TCP). The data path between clients and storage nodes can
+> authenticate with the cluster's certificates and encrypt on untrusted
+> networks, but an upgraded cluster starts with that off
+> ([Authenticated connections](admin-guide/managing.md#authenticated-connections-on-the-storage-network)).
+> See [Status](status.md) for what is built and what comes next.
 
 ## What it does today
 
@@ -73,6 +76,17 @@ on its own.
 - **Networks.** A cluster can name its data networks (a subnet each);
   nodes serve each device on them and clients pick theirs, keeping
   storage traffic off the control network.
+- **A distributed filesystem (new).** hsfs keeps its metadata in
+  key-value transactions, served by stateless metadata servers, and its
+  file data striped over the pools. Hosts mount it through FUSE over
+  io_uring, and `hyperstor-vhost` gives it to VMs over virtio-fs. Locks
+  hold across hosts and VMs; snapshots, rollback, clones and child
+  filesystems are built ([hsfs](reference/hsfs.md)).
+- **Datasets.** Volumes, buckets and filesystems are named
+  `tenant/project/name`, with properties inherited from their tenant
+  and project.
+- **Deduplication** of cold volume data, turned on per pool
+  ([Deduplication](admin-guide/pools-and-devices.md#deduplication)).
 - **A client library** for Rust programs to read and write volumes, with
   a read cache that the clones of one image on a host share.
 - **Administration.** `hyperstor-install` installs a trial cluster on one
@@ -86,8 +100,8 @@ on its own.
 
 NVMe over TCP and RDMA, erasure coding, GPU-direct storage, hard-disk
 pools with flash log devices, expiry and eviction in cache pools,
-quotas and fair share between tenants, S3 over RDMA, and a distributed
-filesystem, all on the same object layer. The
+quotas and fair share between tenants, S3 over RDMA, and the rest of
+hsfs (quotas, send and receive, NFS), all on the same object layer. The
 [Status](status.md) page lists the milestones.
 
 ## How this documentation is organized
