@@ -348,11 +348,7 @@ fn an_undo_keeps_its_rate_and_rows_from_before_read() {
             rate_mib: None
         }
     );
-    assert!(
-        !serde_json::to_string(&before)
-            .unwrap()
-            .contains("rate_mib")
-    );
+    assert!(!serde_json::to_string(&before).unwrap().contains("rate_mib"));
     assert!(slow.same(&before), "one undo a pool");
     assert!(!slow.same(&Work::DedupUndo {
         pool: 2,
