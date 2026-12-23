@@ -65,7 +65,7 @@ describe("dedup", () => {
     for (const [k, v] of [
       ["everyHours", "0"],
       ["everyHours", "721"],
-      ["rateMib", "7"],
+      ["rateMib", "0"],
       ["rateMib", "1025"],
       ["coldAfter", "-1"],
       ["coldAfter", "1.5"],

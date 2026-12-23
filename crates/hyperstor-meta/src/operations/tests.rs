@@ -328,3 +328,34 @@ fn members_from_before_read_every_row() {
     assert_eq!(back.meta.created_ms, 1_700_000_000_123);
     assert!(back.spec.cancel.is_none());
 }
+
+/// An undo's rate (D566) is kept in its row, and a row from before it
+/// reads as one without; a pool has one undo, whatever its rate.
+#[test]
+fn an_undo_keeps_its_rate_and_rows_from_before_read() {
+    let slow = Work::DedupUndo {
+        pool: 1,
+        rate_mib: Some(4),
+    };
+    let row = serde_json::to_string(&slow).unwrap();
+    assert!(row.contains("\"rate_mib\":4"), "{row}");
+    assert_eq!(serde_json::from_str::<Work>(&row).unwrap(), slow);
+    let before: Work = serde_json::from_str(r#"{"kind":"dedupundo","pool":1}"#).unwrap();
+    assert_eq!(
+        before,
+        Work::DedupUndo {
+            pool: 1,
+            rate_mib: None
+        }
+    );
+    assert!(
+        !serde_json::to_string(&before)
+            .unwrap()
+            .contains("rate_mib")
+    );
+    assert!(slow.same(&before), "one undo a pool");
+    assert!(!slow.same(&Work::DedupUndo {
+        pool: 2,
+        rate_mib: Some(4)
+    }));
+}

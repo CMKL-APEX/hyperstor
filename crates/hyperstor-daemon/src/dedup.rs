@@ -268,14 +268,25 @@ impl ShardState {
             .map(|((_, pg), _)| *pg)
             .collect();
         for pg in pgs {
-            self.dedup_pg(pool, pg, d).await;
+            if !self.dedup_pg(pool, pg, d).await {
+                return;
+            }
         }
+    }
+
+    /// The pool's dedup settings as the current map has them: `None` once
+    /// dedup is off or the pool is gone. Read before each chunk version,
+    /// so a pass stops within one once dedup goes off, and a new rate
+    /// applies from the next (#736, D566).
+    fn dedup_now(&self, pool: u32) -> Option<DedupSettings> {
+        self.map().pools.get(&pool).and_then(|p| p.dedup)
     }
 
     /// The pass over one PG: its volume chunk versions, cold ones hashed,
     /// looked up and converted; those passed at the same revision this
-    /// round skipped (D546).
-    async fn dedup_pg(&self, pool: u32, pg: u32, d: DedupSettings) {
+    /// round skipped (D546). Whether the pass goes on: false once the
+    /// pool's dedup is off (#736).
+    async fn dedup_pg(&self, pool: u32, pg: u32, d: DedupSettings) -> bool {
         let cold = Duration::from_secs(d.cold_after.into());
         let round = round(d);
         let keys: Vec<ObjKey> = self
@@ -315,7 +326,10 @@ impl ShardState {
                 crate::metrics::ShardMetrics::add(&self.metrics.dedup_chunks_skipped, 1);
                 continue;
             }
-            if self.dedup_chunk(k, d.rate_mib).await && !self.dedup.told.borrow().contains(k) {
+            let Some(now_d) = self.dedup_now(pool) else {
+                return false;
+            };
+            if self.dedup_chunk(k, now_d.rate_mib).await && !self.dedup.told.borrow().contains(k) {
                 self.dedup
                     .passed
                     .borrow_mut()
@@ -328,6 +342,7 @@ impl ShardState {
         self.dedup.seen.borrow_mut().retain(|k, _| mine(k));
         self.dedup.passed.borrow_mut().retain(|k, _| mine(k));
         self.dedup.told.borrow_mut().retain(|k| mine(k));
+        true
     }
 
     /// Hashes one cold chunk version's units, looks them up, stores the
@@ -663,21 +678,28 @@ impl ShardState {
     /// The answer to a [`Msg::DedupUndo`] at PG `to`'s primary (D555,
     /// §37.10.7): its object versions' reference runs rewritten into
     /// blocks of their own, chunk version by chunk version, until about
-    /// `max_bytes` are, paced at the pool's dedup rate (the default while
-    /// dedup is off). A version written meanwhile is left for the next
-    /// batch. Answers what was rewritten and what the PG's reference runs
-    /// still name.
-    pub(crate) async fn dedup_undo(&self, to: Target, max_bytes: u64) -> Msg {
+    /// `max_bytes` are, paced at `rate_mib` MiB/s, the undo's own rate
+    /// (D566), else the pool's dedup rate (the default while dedup is
+    /// off). A version written meanwhile is left for the next batch.
+    /// Answers what was rewritten and what the PG's reference runs still
+    /// name.
+    pub(crate) async fn dedup_undo(
+        &self,
+        to: Target,
+        max_bytes: u64,
+        rate_mib: Option<u16>,
+    ) -> Msg {
         if let Err(m) = self.check(&to, true).await {
             return m;
         }
         let (pool, pg) = (to.pool, to.pg);
-        let rate = self
-            .map()
-            .pools
-            .get(&pool)
-            .and_then(|p| p.dedup)
-            .map_or(DedupSettings::RATE_MIB, |d| d.rate_mib);
+        let rate = rate_mib.unwrap_or_else(|| {
+            self.map()
+                .pools
+                .get(&pool)
+                .and_then(|p| p.dedup)
+                .map_or(DedupSettings::RATE_MIB, |d| d.rate_mib)
+        });
         let keys: Vec<ObjKey> = self
             .off_reactor(crate::IndexPath::Background, |sh| {
                 sh.list_pg(pool, pg)

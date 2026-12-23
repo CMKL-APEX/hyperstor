@@ -1711,7 +1711,10 @@ impl ClusterService for Api {
         ctx: RequestContext,
         req: ServiceRequest<'_, pb::UndoDedupRequest>,
     ) -> ServiceResult<pb::UndoDedupResponse> {
-        let target = format!("pool {} dedup undo", req.pool);
+        let mut target = format!("pool {} dedup undo", req.pool);
+        if let Some(r) = req.rate_mib {
+            target.push_str(&format!(" rate={r}MiB/s"));
+        }
         let who = self.authorize(&ctx, "UndoDedup", &target, true)?;
         let refuse = |e: ConnectError| {
             audit(
@@ -1741,12 +1744,28 @@ impl ClusterService for Api {
                 "dedup_on",
             ));
         }
+        // As a pool's dedup rate (D566).
+        let rate_mib = match req.rate_mib {
+            None => None,
+            Some(r @ 1..=1024) => Some(r as u16),
+            Some(r) => {
+                return refuse(with_reason(
+                    ConnectError::invalid_argument(format!(
+                        "an undo rate of {r} MiB/s is outside 1-1024"
+                    )),
+                    "invalid_argument",
+                ));
+            }
+        };
         let total = map.pgs.range((req.pool, 0)..=(req.pool, u32::MAX)).count() as u32;
         let op = self
             .admin
             .runner
             .create(
-                crate::operations::Work::DedupUndo { pool: req.pool },
+                crate::operations::Work::DedupUndo {
+                    pool: req.pool,
+                    rate_mib,
+                },
                 target.clone(),
                 total,
                 format!("{total} PG(s) to undo"),

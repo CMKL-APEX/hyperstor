@@ -49,10 +49,11 @@
 //! - `pool add-device --pool P --device D [--force]`, `pool remove-device
 //!   --pool P --device D`: let pool P use one more device, beyond its
 //!   classes, or stop using one of them (D180);
-//! - `pool dedup undo --pool P [--wait SECS]`: give pool P's
-//!   deduplicated data back blocks of its own, as an operation, refused
-//!   while dedup is on; it stops at nearfull and goes on when run again
-//!   (D555);
+//! - `pool dedup undo --pool P [--rate MIB] [--wait SECS]`: give pool
+//!   P's deduplicated data back blocks of its own, as an operation, at
+//!   most `--rate` MiB/s per device (1 to 1024, default 64; D566),
+//!   refused while dedup is on; it stops at nearfull and goes on when
+//!   run again (D555);
 //! - `pool delete --pool P [--dry-run] [--force [--wait SECS]]`: delete
 //!   pool P, which must hold no volume, snapshot or trash (D176); it
 //!   leaves the map at once and devices delete its data (D181);
@@ -1575,7 +1576,9 @@ fn main() {
         cmd.as_str(),
         "write-volume" | "read-volume" | "dedup-estimate"
     );
-    if (a.sample.is_some() || a.rate.is_some()) && cmd != "dedup-estimate" {
+    if a.sample.is_some() && cmd != "dedup-estimate"
+        || a.rate.is_some() && !matches!(cmd.as_str(), "dedup-estimate" | "pool dedup undo")
+    {
         usage();
     }
     if ((a.offset != 0) && !data_path && cmd != "pg objects") || (a.sparse && cmd != "write-volume")
@@ -2937,6 +2940,7 @@ where
             let r = client
                 .undo_dedup(pb::UndoDedupRequest {
                     pool,
+                    rate_mib: a.rate,
                     ..Default::default()
                 })
                 .await?

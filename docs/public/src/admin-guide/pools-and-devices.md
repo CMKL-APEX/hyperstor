@@ -426,12 +426,13 @@ hsctl pool dedup undo --pool 1 --wait 3600 # give the blocks back (optional)
   content objects hold, as the pool's last sweep measured them, with
   that sweep's number. Usage and quotas still count each volume's data
   whole.
-- **Off stops the passes.** Data already deduplicated stays so and
+- **Off stops the passes**, each within the chunk it is reading. Data already deduplicated stays so and
   reads as before. Sweeps go on while the pool holds content objects,
   freeing what no volume refers to any more.
 - **`hsctl pool dedup undo --pool P`** gives a pool's deduplicated data
   back blocks of its own, as an operation (`hsctl op watch`, `--wait`),
-  refused while dedup is on. It reads at the pool's `--dedup-rate`, and
+  refused while dedup is on. It reads at up to 64 MiB/s per device, or
+  `--rate MIB` (1 to 1024), and
   the pool's content objects go at its next two sweeps after it is done.
   The pool grows by what dedup saved: once it is nearfull the undo
   stops, failed, saying how much is left. Free space or add devices,
@@ -441,7 +442,7 @@ hsctl pool dedup undo --pool 1 --wait 3600 # give the blocks back (optional)
   sweeps after its last reference goes. The map service starts one a
   day for each pool with dedup on.
 - **Passes read each chunk once when it turns cold**, at up to 64 MiB/s
-  per device (`--dedup-rate MIB`). An unchanged chunk is read again only
+  per device (`--dedup-rate MIB`, 1 to 1024). An unchanged chunk is read again only
   once a day (`--dedup-every HOURS`), to find copies written since. A
   chunk whose content a later copy matches is read again at once, so
   both become references. Change them on a pool with dedup on with
