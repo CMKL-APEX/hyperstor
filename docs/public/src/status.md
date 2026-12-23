@@ -257,7 +257,8 @@ measurement, by a recorded run.
 | hsfs H3, part 7: a filesystem's children served to a VM on its one virtio-fs device: hyperstor-vhost mounts them with it, each over its directory, made if missing; a lookup of it answers the child's root marked a submount, which the guest's kernel mounts there, so renames across fail (EXDEV) and the directory can't be removed (EBUSY); the same children in the same slots after a restart | Done |
 | The web UI's Filesystems page: a tenant's or project's filesystems as a tree, each listed with its layout, a clone's origin and when it was made; a panel with its snapshots, its properties and their sources, and how to mount it (hsfs mount, fstab lines, a snapshot read only); create, create below, snapshot with children, roll back and destroy with children once the name is typed, clone, flatten, delete a snapshot, set and inherit properties, each showing its hsctl command, for storage administrators | Done |
 | hsfs usage, part 1: each filesystem's referenced and snapshot-only bytes from the primaries' 30 s walk over file chunks, laid over each filesystem's head (its chain, less the epochs its rollbacks skipped); each fence records its cuts, and what a cut hides of versions a snapshot keeps counts as snapshot-only; attributed by the leader, used summed over children when read; in ListDatasets, hsctl dataset list, hsfs list, hsctl space and the Filesystems page | Done |
-| hsfs usage and quotas, the rest: files counted per kv range; refquota and quota enforced by the metadata servers from the latest counts (EDQUOT on growth); df shows the nearest limit | Planned |
+| hsfs usage, part 2: each filesystem's files (inodes, directories and orphans included), counted exactly by the transactions that make and free them as deltas in the committing operation (kv transactions count, Txn::count), by rollbacks and by clones' copies; read by the leader with its catalog; in ListDatasets, hsctl dataset list, hsfs list and the Filesystems page | Done |
+| hsfs usage, part 3: refquota and quota enforced by the metadata servers from the latest counts (EDQUOT on growth, the set in the map); df shows the nearest limit, sent with heartbeats' answers | Done |
 
 ## HS15: Tenancy: quotas and fair share between tenants
 
@@ -396,6 +397,7 @@ measurement, by a recorded run.
 | Grafana dashboard and Prometheus scrape configuration for the storage nodes' metrics | Done |
 | The PAM helper, and the management service's rows in the map service's store | Done |
 | People log in to the management service with their password (sessions, API tokens, roles in Cedar, step-up, the first administrator's claim, the cluster API on their behalf) | Done |
+| A new claim code for the first security administrator from `hsctl security claim-code`, with the administrator's certificate: every mgmt takes it with none restarted, it is refused once someone is a security administrator, and the code is in no log or audit record (#747) | Done |
 | The web UI's footer names the installed build: release, branch and commit, linked to GitHub | Done |
 | Logins with an identity provider (OIDC), hsctl through the management service, and the person named in the map service's audit | Done |
 | People reach mgmt on the host's addresses over HTTPS: a certificate from the cluster CA, the operator's own re-read when it changes, the node's Tailscale certificate | Done |

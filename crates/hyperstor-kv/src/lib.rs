@@ -90,6 +90,10 @@ pub enum KvError {
     /// it.
     #[error("the transaction is older than the safe point")]
     TooOld,
+    /// A transaction's counts are of the table of its first write
+    /// (`Txn::count`).
+    #[error("a transaction counts only the table of its first write")]
+    CountsElsewhere,
 }
 
 impl From<DecodeError> for KvError {
@@ -1247,7 +1251,8 @@ impl Store {
     /// are walked by their own bounds, each read with its attributes; one
     /// in the middle of a split or merge, or not where the walk expected
     /// it, starts the walk again, so that no row is counted twice or
-    /// missed. Changes made while it walks may or may not be in the sum.
+    /// missed. A split range the root doesn't name yet is counted: it has
+    /// shrunk, and its counts with it. Changes made while it walks may or may not be in the sum.
     pub async fn counts(&self, t: &Table) -> Result<Vec<i64>, KvError> {
         'walk: for attempt in 0..ATTEMPTS {
             if attempt > 0 {
@@ -1258,7 +1263,7 @@ impl Store {
             loop {
                 let r = self.range_for(t, &row, Use::Read).await?;
                 match jobs::counts_of(&self.client, t.index_pool, &r).await? {
-                    Some((now, c)) if now.start == row && !jobs::unfinished(&now) => {
+                    Some((now, c)) if now.start == row && jobs::settled(&now) => {
                         add_counts(&mut total, &c, 1);
                         match now.end {
                             Some(e) => row = e,

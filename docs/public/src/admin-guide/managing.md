@@ -71,13 +71,21 @@ sudo usermod -aG hyperstor-users ann
 the installer doesn't set that up yet.
 
 The first to log in with the **claim code** becomes the first security
-administrator, who then gives people roles. The code is in the
-service's log, valid for an hour:
+administrator, who then gives people roles. `hyperstor-mgmt` prints one
+to its log when it starts, valid for an hour. Once that has expired,
+get a new one with the administrator's certificate; it is printed only
+to your terminal, and any `hyperstor-mgmt` takes it, none restarted:
 
 ```sh
+sudo hsctl security claim-code            # valid 60 minutes; --minutes N for less
+# or the one from the last start:
 journalctl -u hyperstor-mgmt | grep 'claim code'
-# a new one: sudo systemctl restart hyperstor-mgmt
 ```
+
+A new code replaces any earlier one. Once someone is a security
+administrator, `security claim-code` is refused: ask them for roles.
+Restarting `hyperstor-mgmt` (`sudo systemctl restart hyperstor-mgmt`)
+also prints a new code, if `hsctl` can't reach the cluster.
 
 Someone who logs in without a role sees nothing until given one. Each
 role adds to the one before, except the last:
@@ -727,7 +735,9 @@ hsfs snapshot -r acme/ml/home@monday  # it and its children, at one point in tim
   truncated or removed since) and its children's `USED`. A clone's
   shared data counts to the filesystem it was cloned from. Away from
   the map service's leader, or before every placement group has
-  reported, they show `-`.
+  reported, they show `-`. `FILES` is its inodes, directories included,
+  as `df -i` counts them, read at most 30 s before; `-` away from the
+  leader, or for a filesystem made before files were counted.
   `hsfs mount` mounts one on a host, as root, for all its users:
   [mount.fuse.hsfs](../reference/mount.fuse.hsfs.md) has what it needs
   (FUSE over io_uring, Linux 6.14 and later) and its options.
@@ -823,7 +833,23 @@ hsfs snapshot -r acme/ml/home@monday  # it and its children, at one point in tim
   reads; the bucket itself can still be deleted.
 - **`chunk`, `stripe` and `index_pool`** act on filesystems made after
   they are set.
-- **The others** (`quota`, `refquota`, `reservation`, `compression`, `encryption`, `reads`, `weight`,
+- **`refquota` and `quota`** act on filesystems. `refquota` limits what
+  the filesystem's head reads (`REFER`); `quota` limits its `USED`, its
+  snapshots and every child included, so a `quota` on `home` also holds
+  back `home/alice`. Every 30 seconds the map service compares the
+  counts with the limits; a filesystem at or past one is refused
+  "Disk quota exceeded" (`EDQUOT`) for new files, directories and
+  links to targets, and for writes and `truncate` or `fallocate` that
+  make a file longer. Overwrites within a file's length, deletes,
+  truncates, renames, hard links and deleting snapshots go on, so space
+  can always be freed; once under the limit, files grow again within
+  30 seconds. A limit may be passed by up to 30 seconds of writes.
+  `df` in a mount shows the filesystem's `REFER` as used and, as its
+  size, that plus what its nearest limit or its pool's free space
+  leaves; `df -i` shows its files. A `refquota` set on a parent isn't
+  its children's, and a tenant's or project's `quota` is kept and shown
+  but not enforced yet (it will be the tenant's or project's total).
+- **The others** (`reservation`, `compression`, `encryption`, `reads`, `weight`,
   `class`, `snapdir`, `nfs`, `s3`, `sync`) are kept and shown, marked
   *not enforced yet*: set a tenant's plan now, and each is applied as
   it is built.
@@ -980,6 +1006,7 @@ hyperstor_requests_total{node="0",device="0",kind="push"} 0
 | `hyperstor_dedup_chunks_total{kind="read\|skipped\|convert"}` | Pools with dedup on: chunk versions a pass read, those it skipped as already read this round at the same revision, and those read again because another unit stored their content. `read` rising steadily on an unchanging pool means chunks change, or the round (`pool set --dedup-every`) is short |
 | `hyperstor_dedup_read_bytes_total` | Bytes dedup passes read from the device, at most the pool's `--dedup-rate` per device |
 | `hyperstor_dedup_units_total{kind="converted\|stored"}` | 64 KiB units dedup converted to references, and content objects it stored |
+| `hyperstor_dedup_sweep_objects_total{kind="marked\|unchanged\|freed"}` | Dedup's sweeps: content objects this device marked (a small write on each copy, paced at the pool's `--dedup-rate`), found already marked by the same sweep (nothing written), and freed |
 | `hyperstor_device_objects` | Objects on the device |
 | `hyperstor_device_free_bytes`, `hyperstor_device_data_bytes` | Free space and data area |
 | `hyperstor_log_used_bytes`, `hyperstor_log_bytes` | Log in use since the last checkpoint, and its size |

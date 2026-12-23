@@ -230,6 +230,7 @@ fn head(map: &ClusterMap) -> Vec<u8> {
         tree_upgrades: map.tree_upgrades.clone(),
         fsmeta: map.fsmeta.clone(),
         fs_floors: map.fs_floors.clone(),
+        fs_over_quota: map.fs_over_quota.clone(),
         host_names: Default::default(),
     }
     .encode()

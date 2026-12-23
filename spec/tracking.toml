@@ -883,7 +883,7 @@ tests = [
 
 [[milestone.item]]
 what = "Dedup DD3: logical usage with savings apart, hsctl, web UI, metrics, undo"
-spec = ["34-dedup.md §37.10.5", "34-dedup.md §37.10.7", "D497", "I615", "D546", "I621", "D555", "I625", "D563", "I628", "D564", "I629", "D566", "I633", "D567", "I636"]
+spec = ["34-dedup.md §37.10.5", "34-dedup.md §37.10.7", "D497", "I615", "D546", "I621", "D555", "I625", "D563", "I628", "D564", "I629", "D566", "I633", "D567", "I636", "D568", "I638"]
 status = "partial"
 tests = [
     "dedup::dedup_is_turned_on_and_off_with_hsctl",
@@ -893,6 +893,7 @@ tests = [
     "hyperstor_meta::operations::tests::an_undo_keeps_its_rate_and_rows_from_before_read",
     "hyperstor_meta::tests::an_undo_budget_is_split_over_devices_and_copies",
     "hyperstor_proto::tests::an_undo_rate_from_protocol_27_reads_as_a_pace_without_a_limit",
+    "hyperstor_daemon::dedup::tests::a_sweeps_writes_are_paced_at_the_pools_rate_with_its_copies",
     "hyperstor_meta::sweeps::tests::a_sweep_is_measured_when_every_pg_counted_and_swept_off_while_content_is_left",
     "hyperstor_meta::tests::dedup_undo_stops_at_nearfull_and_is_refused_with_dedup_on",
     "hyperstor_ctl::tests::pools_show_what_dedup_saved",
@@ -1820,9 +1821,32 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "hsfs usage and quotas, the rest: files counted per kv range; refquota and quota enforced by the metadata servers from the latest counts (EDQUOT on growth); df shows the nearest limit"
-spec = ["29-hsfs.md §32.12", "D557", "D558", "D559", "D561"]
-status = "planned"
+what = "hsfs usage, part 2: each filesystem's files (inodes, directories and orphans included), counted exactly by the transactions that make and free them as deltas in the committing operation (kv transactions count, Txn::count), by rollbacks and by clones' copies; read by the leader with its catalog; in ListDatasets, hsctl dataset list, hsfs list and the Filesystems page"
+spec = ["29-hsfs.md §32.12", "25-kv-ranges.md §28.9", "D557", "I639"]
+status = "done"
+# Also shown by every hsfs test that runs hsfs_consistent (random
+# operations, rollbacks, clones, faults), which checks the count;
+# kv_transactions_across_ranges_are_snapshot_isolated_under_faults checks
+# transactions' counts against its model, and
+# hyperstor_meta::api::datasets::tests::used_sums_children_by_name the
+# files ListDatasets answers; both are tracked above.
+tests = [
+    "cluster::hsfs_files_are_counted_through_unlinks_rollbacks_and_clones",
+]
+
+[[milestone.item]]
+what = "hsfs usage, part 3: refquota and quota enforced by the metadata servers from the latest counts (EDQUOT on growth, the set in the map); df shows the nearest limit, sent with heartbeats' answers"
+spec = ["29-hsfs.md §32.12", "D558", "D561", "D569", "I640"]
+status = "done"
+# Also shown by hyperstor_fsmeta::wire's round trips (Statfs) and
+# hyperstor_proto's (FsBeat, FsBeatOk), tracked above.
+tests = [
+    "cluster::hsfs_quotas_refuse_growth_and_df_shows_the_room",
+    "hyperstor_meta::quotas::tests::limits_count_as_their_properties_say",
+    "hyperstor_meta::api::datasets::tests::limits_are_enforced_as_set_on_filesystems",
+    "hyperstor_map::port_tests::filesystems_over_a_quota_travel_only_while_any",
+    "hyperstor_fuse::fs::statfs_tests::df_shows_referenced_and_the_room_left",
+]
 
 [[milestone]]
 id = "HS15"
@@ -2784,6 +2808,16 @@ tests = [
     "hyperstor_mgmt::tests::ui_files_stay_in_their_directory",
     "hyperstor_mgmt::tests::a_users_roles_path_names_one_user",
     "hyperstor_mgmt::tests::the_session_cookie_is_named_for_the_scheme",
+]
+
+[[milestone.item]]
+what = "A new claim code for the first security administrator from `hsctl security claim-code`, with the administrator's certificate: every mgmt takes it with none restarted, it is refused once someone is a security administrator, and the code is in no log or audit record (#747)"
+spec = ["19-administration.md §23.7", "I637"]
+status = "done"
+tests = [
+    "security::a_claim_code_from_hsctl_needs_no_restart",
+    "hyperstor_meta::mgmt_store::tests::a_claim_opens_only_while_no_one_is_a_security_administrator",
+    "hyperstor_mgmt::people::tests::a_claim_the_map_service_opened_redeems",
 ]
 
 [[milestone.item]]

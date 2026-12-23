@@ -517,3 +517,36 @@ mod tests {
         assert_eq!(back.get(&3), Some(&heads[0].1));
     }
 }
+
+/// What `df` shows in a filesystem's mounts (29-hsfs.md §32.12, D561), as
+/// the leader works it out every 30 s: its `referenced` bytes, and what is
+/// left before the nearest of its `refquota`, each `quota` on it or an
+/// ancestor, and its pool's free space; none if nothing limits it that the
+/// leader knows of (no limit, and the pool's space not reported).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FsRoom {
+    pub fs: u128,
+    pub referenced: u64,
+    pub avail: Option<u64>,
+}
+
+impl FsRoom {
+    /// Its smallest encoding: an id, a count and a flag.
+    pub const MIN_BYTES: usize = 25;
+
+    pub fn encode(&self, e: &mut Enc) {
+        e.u128(self.fs).u64(self.referenced);
+        match self.avail {
+            Some(a) => e.bool(true).u64(a),
+            None => e.bool(false),
+        };
+    }
+
+    pub fn decode(d: &mut Dec) -> Result<FsRoom, DecodeError> {
+        Ok(FsRoom {
+            fs: d.u128()?,
+            referenced: d.u64()?,
+            avail: if d.bool()? { Some(d.u64()?) } else { None },
+        })
+    }
+}

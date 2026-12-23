@@ -166,6 +166,11 @@
 //! - `map backup --out FILE`: a backup of the map service's store
 //!   (D86), for `hyperstor-meta --restore`; written mode 0600, never over
 //!   an existing file;
+//! - `security claim-code [--minutes N]`: a new claim code for the first
+//!   security administrator (19-administration.md §23.7), valid `N`
+//!   minutes (60 unless given, at most 60), while no one is one yet;
+//!   printed on standard output only. With the administrator's
+//!   certificate; every mgmt takes it, none restarted;
 //! - `s3 key create --tenant N [--description TEXT]`, `s3 key list`, `s3
 //!   key revoke --id ID`: S3 access keys (14-s3.md §14.2, D231); `create`
 //!   prints the key's id and secret on standard output, the secret this
@@ -256,9 +261,9 @@ use connectrpc::client::{CallOptions, ClientConfig, HttpClient};
 use hyperstor_api::proto::hyperstor::v1 as pb;
 use hyperstor_api::{
     AuditServiceClient, CaServiceClient, ClusterServiceClient, DatasetServiceClient,
-    MapServiceClient, MemberServiceClient, NodeServiceClient, OperationServiceClient,
-    RealmServiceClient, S3ServiceClient, TenantServiceClient, TokenServiceClient,
-    TrashServiceClient, TrustServiceClient,
+    MapServiceClient, MemberServiceClient, MgmtStoreServiceClient, NodeServiceClient,
+    OperationServiceClient, RealmServiceClient, S3ServiceClient, TenantServiceClient,
+    TokenServiceClient, TrashServiceClient, TrustServiceClient,
 };
 use hyperstor_client::Client;
 use hyperstor_ctl::*;
@@ -266,7 +271,7 @@ use hyperstor_ctl::*;
 mod login;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] status|nodes|pools|pgs|pg-grid|pg promote|pg objects|perf|top-volumes|advise|volumes|space|create-volume|delete-volume|io-test|out|in|weight|full-ratios|device add|device remove|device class|device endpoints|device upgrade|port list|port role|port lending|network list|network set|network remove|claim list|claim port|claim renew|claim release|pool create|pool set|pool copies|pool add-device|pool remove-device|pool delete|pool dedup undo|drain|token create|token list|token revoke|op list|op get|op watch|op cancel|cert list|cert revoke|cert show|cert renew|sealing-key list|sealing-key rotate|data-tls status|data-tls set|map backup|member list|member add|member remove|snapshot list|snapshot create|snapshot delete|snapshot group|snapshot group-delete|clone-volume|rollback-volume|flatten-volume|copy-volume|move-volume|expand-volume|write-volume|read-volume|dedup-estimate|enroll|trash list|trash restore|trash purge|trash settings|audit list|audit settings|kv holds|kv hold|kv release|scrub status|scrub pgs|scrub start|scrub set|s3 key create|s3 key list|s3 key revoke|s3 placement set|s3 placement list|s3 placement delete|s3 bucket list|s3 bucket show|s3 bucket delete|realm create|realm list|realm delete|realm tenant|realm pool|realm host|realm client|realm client-tokens|tenant create|tenant list|tenant rename|tenant delete|project create|project list|project rename|project delete|project move|dataset list|dataset get|dataset set|dataset inherit|dataset create|dataset destroy|dataset mount|dataset snapshot|dataset snapshots|dataset snapshot-destroy|dataset rollback|dataset clone|dataset flatten|admission offer|admission list|admission revoke|admission directories|admission end|admission staleness|admission pending|admission approve|admission reject|admission directory|cluster set-operator|auth login [--wait SECS] [--pool P] [--pg N] [--mib N] [--networks NAME[,NAME...]|none] [--device D] [--weight W|auto] [--nearfull PCT] [--backfillfull PCT] [--full PCT] [--node N] [--address A] [--class C] [--endpoints NET=ADDR[,NET=ADDR...]|none] [--classes C,C...|any] [--kind K] [--copies N] [--min N] [--pgs N] [--autoscale on|off] [--cache-grace SECS] [--capabilities on|off] [--dedup on|off] [--cold-after SECS] [--dedup-every HOURS] [--dedup-rate MIB] [--chunk B] [--domain D] [--size S] [--name N] [--id ID] [--force] [--role R] [--ttl SECS] [--holder H] [--host H] [--client C] [--exclusive] [--all] [--lending off|idle|always|default] [--mode off|allow|require] [--encrypt on|off] [--match subnet CIDR|ib PREFIX] [--trusted] [--transports tcp[,ib|,roce]] [--service-level N] [--dscp N] [--pfc-priority N] [--dry-run] [--serial S] [--file F] [--out FILE] [--raft ADDR] [--map ADDR[,ADDR...]] [--epoch E] [--ts T] [--ids ID,ID...] [--group G] [--new-id ID] [--grace SECS] [--on-full keep|purge] [--since AGO] [--principal P] [--op OP] [--limit N] [--retention-days N] [--offset O] [--sparse] [--sample N] [--rate MIB] [--index runs|tree] [--usage] [--overdue] [--differing] [--deep] [--heat read|write] [--hours N] [--deep-every N] [--hole-repair repair|report] [--deep-rate MIB] [--reason TEXT] [--tenant N] [--project N] [--directory-project ID] [--to N] [--realm R[,R...]|any] [--description TEXT] [--data-pool NAME] [--index-pool NAME] [--directory ISSUER] [--url URL] [--pin SHA256] [--ui URL] [--days N] [--minutes N] [--admit open|approval] [--cap POOL=BYTES[,POOL=BYTES...]|none] [--directory-pin SHA256] [--dataset D] [--recursive] [--property P[=V]]... [--under TENANT[/PROJECT]] [--mountpoint DIR] [--mount-option O]... [--target TENANT/PROJECT/NAME]";
+const USAGE: &str = "usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] status|nodes|pools|pgs|pg-grid|pg promote|pg objects|perf|top-volumes|advise|volumes|space|create-volume|delete-volume|io-test|out|in|weight|full-ratios|device add|device remove|device class|device endpoints|device upgrade|port list|port role|port lending|network list|network set|network remove|claim list|claim port|claim renew|claim release|pool create|pool set|pool copies|pool add-device|pool remove-device|pool delete|pool dedup undo|drain|token create|token list|token revoke|op list|op get|op watch|op cancel|cert list|cert revoke|cert show|cert renew|sealing-key list|sealing-key rotate|data-tls status|data-tls set|map backup|security claim-code|member list|member add|member remove|snapshot list|snapshot create|snapshot delete|snapshot group|snapshot group-delete|clone-volume|rollback-volume|flatten-volume|copy-volume|move-volume|expand-volume|write-volume|read-volume|dedup-estimate|enroll|trash list|trash restore|trash purge|trash settings|audit list|audit settings|kv holds|kv hold|kv release|scrub status|scrub pgs|scrub start|scrub set|s3 key create|s3 key list|s3 key revoke|s3 placement set|s3 placement list|s3 placement delete|s3 bucket list|s3 bucket show|s3 bucket delete|realm create|realm list|realm delete|realm tenant|realm pool|realm host|realm client|realm client-tokens|tenant create|tenant list|tenant rename|tenant delete|project create|project list|project rename|project delete|project move|dataset list|dataset get|dataset set|dataset inherit|dataset create|dataset destroy|dataset mount|dataset snapshot|dataset snapshots|dataset snapshot-destroy|dataset rollback|dataset clone|dataset flatten|admission offer|admission list|admission revoke|admission directories|admission end|admission staleness|admission pending|admission approve|admission reject|admission directory|cluster set-operator|auth login [--wait SECS] [--pool P] [--pg N] [--mib N] [--networks NAME[,NAME...]|none] [--device D] [--weight W|auto] [--nearfull PCT] [--backfillfull PCT] [--full PCT] [--node N] [--address A] [--class C] [--endpoints NET=ADDR[,NET=ADDR...]|none] [--classes C,C...|any] [--kind K] [--copies N] [--min N] [--pgs N] [--autoscale on|off] [--cache-grace SECS] [--capabilities on|off] [--dedup on|off] [--cold-after SECS] [--dedup-every HOURS] [--dedup-rate MIB] [--chunk B] [--domain D] [--size S] [--name N] [--id ID] [--force] [--role R] [--ttl SECS] [--holder H] [--host H] [--client C] [--exclusive] [--all] [--lending off|idle|always|default] [--mode off|allow|require] [--encrypt on|off] [--match subnet CIDR|ib PREFIX] [--trusted] [--transports tcp[,ib|,roce]] [--service-level N] [--dscp N] [--pfc-priority N] [--dry-run] [--serial S] [--file F] [--out FILE] [--raft ADDR] [--map ADDR[,ADDR...]] [--epoch E] [--ts T] [--ids ID,ID...] [--group G] [--new-id ID] [--grace SECS] [--on-full keep|purge] [--since AGO] [--principal P] [--op OP] [--limit N] [--retention-days N] [--offset O] [--sparse] [--sample N] [--rate MIB] [--index runs|tree] [--usage] [--overdue] [--differing] [--deep] [--heat read|write] [--hours N] [--deep-every N] [--hole-repair repair|report] [--deep-rate MIB] [--reason TEXT] [--tenant N] [--project N] [--directory-project ID] [--to N] [--realm R[,R...]|any] [--description TEXT] [--data-pool NAME] [--index-pool NAME] [--directory ISSUER] [--url URL] [--pin SHA256] [--ui URL] [--days N] [--minutes N] [--admit open|approval] [--cap POOL=BYTES[,POOL=BYTES...]|none] [--directory-pin SHA256] [--dataset D] [--recursive] [--property P[=V]]... [--under TENANT[/PROJECT]] [--mountpoint DIR] [--mount-option O]... [--target TENANT/PROJECT/NAME]";
 
 /// Prints with `ok` on success; a refusal the caller can act on (not
 /// found, invalid, claimed) as a message and exit 1. Not being allowed
@@ -1052,7 +1057,7 @@ fn main() {
             "token" | "op" | "cert" | "map" | "member" | "snapshot" | "trash" | "audit"
             | "device" | "pool" | "scrub" | "port" | "claim" | "realm" | "network" | "tenant"
             | "project" | "admission" | "cluster" | "auth" | "pg" | "sealing-key" | "data-tls"
-            | "dataset" | "kv"
+            | "dataset" | "kv" | "security"
                 if cmd.is_none() =>
             {
                 let sub = it.next().map(String::as_str);
@@ -1060,6 +1065,7 @@ fn main() {
                     "token" => matches!(sub, Some("create" | "list" | "revoke")),
                     "cert" => matches!(sub, Some("list" | "revoke" | "show" | "renew")),
                     "map" => matches!(sub, Some("backup")),
+                    "security" => matches!(sub, Some("claim-code")),
                     "sealing-key" => matches!(sub, Some("list" | "rotate")),
                     "data-tls" => matches!(sub, Some("status" | "set")),
                     "dataset" => matches!(
@@ -1209,7 +1215,9 @@ fn main() {
         || (cmd != "admission offer" && (a.pin.is_some() || a.days.is_some() || a.ui.is_some()))
         || (!admission && !one_directory && a.directory.is_some())
         || (one_directory && a.directory.is_none())
-        || (cmd == "admission staleness") != a.minutes.is_some()
+        || (cmd == "admission staleness" && a.minutes.is_none())
+        || (a.minutes.is_some()
+            && !matches!(cmd.as_str(), "admission staleness" | "security claim-code"))
         || (cmd != "auth login" && a.directory_pin.is_some())
         || (cmd != "admission offer" && cmd.starts_with("admission") && !a.name.is_empty())
     {
@@ -2040,6 +2048,8 @@ const LEADER_ONLY: &[&str] = &[
     "s3 key revoke",
     // And the sealing keys (D133): a refused rotation made no key.
     "sealing-key rotate",
+    // And a claim code (§23.7): a refused call opened none.
+    "security claim-code",
     "data-tls set",
     "s3 placement set",
     "s3 placement delete",
@@ -2392,6 +2402,7 @@ where
             };
         }
         "map" => return map_backup(MapServiceClient::new(transport, config), a).await,
+        "security" => return claim_code(MgmtStoreServiceClient::new(transport, config), a).await,
         "member" => return members(MemberServiceClient::new(transport, config), cmd, a).await,
         "trash" | "snapshot" | "clone-volume" | "rollback-volume" | "flatten-volume"
         | "copy-volume" | "move-volume" => {
@@ -5518,6 +5529,41 @@ where
         r.epoch,
         r.backup.len()
     );
+    Ok(Next::Exit(0))
+}
+
+/// `security claim-code [--minutes N]` (§23.7): the code on standard
+/// output only, what to do with it on standard error.
+async fn claim_code<T>(
+    client: MgmtStoreServiceClient<T>,
+    a: &Args,
+) -> Result<Next, connectrpc::ConnectError>
+where
+    T: connectrpc::client::ClientTransport,
+    <T::ResponseBody as http_body::Body>::Error:
+        std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let minutes = a.minutes.unwrap_or(60);
+    if !(1..=60).contains(&minutes) {
+        eprintln!("hsctl: a claim code is valid 1 to 60 minutes");
+        return Ok(Next::Exit(2));
+    }
+    let r = client
+        .issue_claim_code(pb::IssueClaimCodeRequest {
+            valid_minutes: minutes,
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    show(a, &r, || format!("{}\n", r.code));
+    if !a.json && !a.yaml {
+        eprintln!(
+            "Claim code for the first security administrator, valid until {} (UTC),\n\
+             replacing any earlier one. Log in to hyperstor-mgmt's web UI (https://HOST:8852/\n\
+             on a host that runs it) with it: you become the first security administrator.",
+            utc(r.expires_unix)
+        );
+    }
     Ok(Next::Exit(0))
 }
 

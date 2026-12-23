@@ -447,6 +447,9 @@ pub struct Txn<'a> {
     stop: Option<StopAfter>,
     /// Begun at a timestamp given ([`Store::begin_at`]): reads only.
     read_only: bool,
+    /// Count deltas to put at commit (§28.9, §35.4): the table's id and
+    /// their sum.
+    counts: Option<(u64, Vec<i64>)>,
 }
 
 fn transactional(t: &Table) -> Result<(), KvError> {
@@ -628,6 +631,7 @@ impl Store {
             first: None,
             stop: None,
             read_only: false,
+            counts: None,
         })
     }
 
@@ -646,6 +650,7 @@ impl Store {
             first: None,
             stop: None,
             read_only: true,
+            counts: None,
         }
     }
 
@@ -1297,6 +1302,44 @@ impl<'a> Txn<'a> {
         self.write(t, row, column, Pending::Lock)
     }
 
+    /// Adds `delta` to table `t`'s counts at commit (25-kv-ranges.md
+    /// §28.9), as a batch's [`crate::Batch::count`] does: a delta under a
+    /// random key, put in the operation that commits, in the range of its
+    /// first write (the primary, if it commits in two phases), which must
+    /// be in `t`. Which range holds a delta doesn't change the table's
+    /// sum. Nothing is put if no key is written.
+    pub fn count(&mut self, t: &Table, delta: &[i64]) -> Result<(), KvError> {
+        transactional(t)?;
+        if self.read_only {
+            return Err(KvError::ReadOnly);
+        }
+        // Known already: its first write's table.
+        if self.first.as_ref().is_some_and(|f| f.0 != t.id) {
+            return Err(KvError::CountsElsewhere);
+        }
+        let (id, sum) = self.counts.get_or_insert_with(|| (t.id, Vec::new()));
+        if *id != t.id {
+            return Err(KvError::CountsElsewhere);
+        }
+        crate::add_counts(sum, delta, 1);
+        Ok(())
+    }
+
+    /// The put of its count delta, if any: under `id`, one key for every
+    /// attempt of one commit.
+    fn count_put(&self, id: u128) -> Result<Option<WireOp>, KvError> {
+        let Some((t, sum)) = &self.counts else {
+            return Ok(None);
+        };
+        if self.first.as_ref().is_some_and(|f| f.0 != *t) {
+            return Err(KvError::CountsElsewhere);
+        }
+        Ok(sum
+            .iter()
+            .any(|&v| v != 0)
+            .then(|| WireOp::KvPut(count_key(id), crate::encode_counts(sum))))
+    }
+
     /// Its writes' keys, grouped by the range that holds them now.
     async fn by_range(&self, keys: Vec<Key>) -> Result<BTreeMap<u128, Vec<Key>>, KvError> {
         let mut groups: BTreeMap<u128, Vec<Key>> = BTreeMap::new();
@@ -1375,6 +1418,7 @@ impl<'a> Txn<'a> {
         let keys: Vec<Key> = self.writes.keys().cloned().collect();
         let mut rows: Vec<&[u8]> = keys.iter().map(|(_, r, _)| r.as_slice()).collect();
         rows.dedup();
+        let counted = self.count_put(crate::random_u128())?;
         for _ in 0..ATTEMPTS {
             let r = store.range_for(t, &first, Use::Write).await?;
             if !rows.iter().all(|row| r.writes(row)) {
@@ -1411,6 +1455,7 @@ impl<'a> Txn<'a> {
                 };
                 ops.push(WireOp::KvPut(version_key(row, column, c), v.encode()));
             }
+            ops.extend(counted.clone());
             match store
                 .client
                 .exec(t.index_pool, NS_KV, &range_name(r.id), &ops)
@@ -1641,10 +1686,13 @@ impl<'a> Txn<'a> {
         // Commit the primary: the transaction commits with it.
         let version = locks[&primary].1.version();
         let lk = slot_key(prow, pcol, LOCK);
+        // Its counts with the primary's commit, which commits it: no
+        // reader commits a primary, so they are put once (§28.9).
+        let counted = self.count_put(crate::random_u128())?;
         let mut done = false;
         for _ in 0..ATTEMPTS {
             let h = held.borrow().clone();
-            let ops = [
+            let mut ops = vec![
                 WireOp::AssertKv {
                     key: lk.clone(),
                     value: Some(h),
@@ -1652,6 +1700,7 @@ impl<'a> Txn<'a> {
                 WireOp::KvDel(lk.clone()),
                 WireOp::KvPut(version_key(prow, pcol, c), version.clone()),
             ];
+            ops.extend(counted.clone());
             let outcome = self.store.exec_on(&pt, &[prow], &ops).await;
             match outcome {
                 Ok(Outcome::Applied) => {}
