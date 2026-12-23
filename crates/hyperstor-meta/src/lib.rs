@@ -3384,6 +3384,8 @@ impl Meta {
                         continue;
                     };
                     let skipped = fs.skipped().await?;
+                    // A filesystem's files (D557): unknown if not read.
+                    let files = fs.files().await.ok().flatten();
                     let (branch, chain) = info
                         .clone
                         .as_ref()
@@ -3398,6 +3400,7 @@ impl Meta {
                         tenant: info.tenant,
                         project: info.project,
                         name: info.name,
+                        files,
                     });
                 }
                 Ok::<_, hyperstor_fsmeta::FsError>(out)

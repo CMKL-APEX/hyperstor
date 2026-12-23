@@ -226,6 +226,8 @@ impl<'s> Fs<'s> {
             }
             x.put(t, COPYING, COPYING, &encode_cursor(s.ts, &[]))?;
             x.put(t, HEAD, HEAD, &head.encode())?;
+            // Its copy counts each inode it copies (D557).
+            x.put(t, crate::keys::COUNTED, crate::keys::COUNTED, &[])?;
             for k in 0..HEAD_COPIES {
                 x.put(t, &head_copy(k), HEAD_COPY, &head.epoch.to_be_bytes())?;
             }
@@ -334,11 +336,15 @@ impl<'s> Fs<'s> {
                     Some(v) if decode_cursor(&v)? == (ts, from.clone()) => {}
                     _ => return Ok(()),
                 }
+                let mut files = 0;
                 for r in &rows {
                     for (col, val) in &r.columns {
                         x.put(t, &r.row, col, val)?;
+                        files +=
+                            i64::from(r.row.first() == Some(&b'i') && col == crate::keys::ATTR);
                     }
                 }
+                self.count_files(x, files)?;
                 match &next {
                     Some(n) => x.put(t, COPYING, COPYING, &encode_cursor(ts, n))?,
                     None => x.delete(t, COPYING, COPYING)?,

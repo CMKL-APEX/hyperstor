@@ -735,7 +735,9 @@ hsfs snapshot -r acme/ml/home@monday  # it and its children, at one point in tim
   truncated or removed since) and its children's `USED`. A clone's
   shared data counts to the filesystem it was cloned from. Away from
   the map service's leader, or before every placement group has
-  reported, they show `-`.
+  reported, they show `-`. `FILES` is its inodes, directories included,
+  as `df -i` counts them, read at most 30 s before; `-` away from the
+  leader, or for a filesystem made before files were counted.
   `hsfs mount` mounts one on a host, as root, for all its users:
   [mount.fuse.hsfs](../reference/mount.fuse.hsfs.md) has what it needs
   (FUSE over io_uring, Linux 6.14 and later) and its options.

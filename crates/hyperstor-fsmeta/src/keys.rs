@@ -7,6 +7,7 @@
 //! | `i` inode | `x` name | an extended attribute |
 //! | `d` parent hash name | `e` | the child's inode and kind |
 //! | `n` | `n` | the next block of inode numbers (F3) |
+//! | `U` | `U` | its inodes are counted in the table's counts (D557) |
 //! | `c` inode | `c` | a truncate whose fences aren't all answered (D483) |
 //! | `o` inode | `o` | a file without links, kept until reclaimed (F11) |
 //! | `s` session | `a` | a client's session (F7) |
@@ -20,6 +21,11 @@ use hyperstor_codec::crc32c;
 pub const ATTR: &[u8] = b"a";
 pub const ENTRY: &[u8] = b"e";
 pub const COUNTER: &[u8] = b"n";
+/// The row (and column) that says the filesystem's inodes are counted in
+/// its table's counts (25-kv-ranges.md §28.9, D557): made by a build that
+/// counts, from its first inode. A filesystem made before has none, and
+/// its files aren't known.
+pub const COUNTED: &[u8] = b"U";
 pub const CUT: &[u8] = b"c";
 pub const ORPHAN: &[u8] = b"o";
 pub const SESSIONS: &[u8] = b"s";

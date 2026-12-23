@@ -917,8 +917,13 @@ impl DatasetService for Api {
             })
             .collect();
         // Usage, from the leader's counts (D560); unknown elsewhere.
-        let space = self.space().await.ok().filter(|v| v.complete);
-        let usage = space.as_ref().map(|v| usage(&entries, v));
+        // Files from the catalog it read (D557), complete or not.
+        let view = self.space().await.ok();
+        let files = view.as_ref().map(files).unwrap_or_default();
+        let usage = view
+            .as_ref()
+            .filter(|v| v.complete)
+            .map(|v| usage(&entries, v));
         let mut out: Vec<pb::Dataset> = entries
             .iter()
             .zip(qualified)
@@ -943,6 +948,7 @@ impl DatasetService for Api {
                 realm: names.realm_name(e.tenant),
                 pool: e.pool,
                 pool_name: pool_name(&map, &e.pool.to_string()),
+                files: files.get(&e.id).copied(),
                 ..usage_fields(e, usage.as_ref(), filesystem_fields(e, &infos, &fs_names))
             })
             .collect();
@@ -1993,6 +1999,14 @@ fn fs_snapshot(s: &hyperstor_fsmeta::snapshot::Snapshot) -> pb::FilesystemSnapsh
     }
 }
 
+/// Each filesystem's files, where known (D557).
+fn files(view: &crate::space::SpaceView) -> HashMap<Id, u64> {
+    view.filesystems
+        .iter()
+        .filter_map(|f| Some((Id::Filesystem(f.id), f.files?)))
+        .collect()
+}
+
 /// A filesystem's fields of its [`pb::Dataset`] (D547): its layout, when
 /// it was made, and a clone's origin until flattened (D532), from its own
 /// record; none for a volume or a bucket.
@@ -2105,6 +2119,7 @@ mod tests {
             name: String::new(),
             referenced,
             snapshots,
+            files: (id != 4).then_some(id as u64 * 7),
         };
         let view = SpaceView {
             filesystems: vec![
@@ -2122,5 +2137,9 @@ mod tests {
         assert_eq!(u[&Id::Filesystem(3)], (30, 3, 33));
         assert_eq!(u[&Id::Filesystem(4)], (40, 4, 44));
         assert_eq!(u[&Id::Filesystem(5)], (50, 5, 55));
+        // Files are each filesystem's own, where known (D557).
+        let n = files(&view);
+        assert_eq!(n.get(&Id::Filesystem(2)), Some(&14));
+        assert_eq!(n.get(&Id::Filesystem(4)), None);
     }
 }

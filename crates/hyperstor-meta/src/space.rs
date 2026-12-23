@@ -54,6 +54,9 @@ pub struct Filesystem {
     pub tenant: u32,
     pub project: u32,
     pub name: String,
+    /// Its inodes, as its table's counts had them when read (D557): none
+    /// if made before inodes were counted, or not read.
+    pub files: Option<u64>,
 }
 
 impl Filesystem {
@@ -84,6 +87,8 @@ pub struct FsSpace {
     /// Bytes its branch holds that its head doesn't read: kept by its
     /// snapshots, or by its clones through them.
     pub snapshots: u64,
+    /// Its inodes, as the catalog last read them (D557).
+    pub files: Option<u64>,
 }
 
 /// The leader's view of the space volumes use.
@@ -330,6 +335,7 @@ impl Space {
                         name: f.name.clone(),
                         referenced: h * BLOCK,
                         snapshots: s * BLOCK,
+                        files: f.files,
                     }
                 })
                 .collect(),
@@ -526,6 +532,7 @@ mod tests {
             tenant: 2,
             project: 3,
             name: format!("f{id}"),
+            files: Some(id as u64),
         }
     }
 
@@ -593,6 +600,9 @@ mod tests {
             .map(|f| (f.id, f.referenced / BLOCK, f.snapshots / BLOCK))
             .collect();
         assert_eq!(got, [(30, 4, 6), (40, 6, 0), (41, 1, 1), (50, 0, 0)]);
+        // Files as the catalog read them (D557).
+        let files: Vec<_> = view.filesystems.iter().map(|f| f.files).collect();
+        assert_eq!(files, [Some(30), Some(40), Some(41), Some(50)]);
         assert_eq!(view.volumes[0].head_bytes, 3 * BLOCK);
         assert_eq!(view.unattributed, [(1, 5 * BLOCK)].into());
     }
