@@ -1,6 +1,8 @@
 //! The walk that counts a PG's bytes (D155) and, in the same pass, what
 //! each branch of each lineage holds in it, head and snapshot-only blocks
-//! apart (20-tenants.md §24.4, D335, D338).
+//! apart (20-tenants.md §24.4, D335, D338): volumes' chunks, and files'
+//! (29-hsfs.md §32.12, D556), whose heads read as zeros what their
+//! fences' cuts hide of the versions kept for snapshots (D565).
 //!
 //! The walk runs on the reactor, a slice of about [`SLICE`] objects at a
 //! time, as D155's did. A slice ends only between chunks: a chunk's
@@ -10,7 +12,10 @@
 
 use hyperstor_engine::index::{Index, Object};
 use hyperstor_engine::{Namespace, ObjKey};
-use hyperstor_proto::space::{BranchBlocks, Head, Heads, Overlay, Version, overlay};
+use hyperstor_placement::FileChunk;
+use hyperstor_proto::space::{
+    BranchBlocks, CUTS_ATTR, Head, Heads, Hide, Overlay, Version, decode_cuts, hides, overlay,
+};
 use std::collections::HashMap;
 
 /// Objects per slice, as D155's walk.
@@ -25,6 +30,7 @@ pub struct Walk {
     scratch: Overlay,
     out: HashMap<u32, (u64, u64)>,
     simple: Vec<Head>,
+    hidden: Vec<Vec<Hide>>,
     /// A slice also ends once it has run this long (I518): on a tree
     /// device each object's blocks are counted from tree pages, read
     /// synchronously on a cache miss, so a slice of [`SLICE`] objects
@@ -41,6 +47,7 @@ impl Default for Walk {
             scratch: Overlay::default(),
             out: HashMap::new(),
             simple: vec![Head::simple()],
+            hidden: Vec::new(),
             budget: None,
         }
     }
@@ -55,6 +62,49 @@ fn chunk_of(name: &[u8]) -> Option<([u8; 24], u32)> {
         _ => return None,
     };
     Some((chunk, branch))
+}
+
+/// A chunk, of a volume or a file, as the walk groups its versions: its
+/// name without the branch (a volume's 24 bytes, a file's 35), padded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChunkId {
+    fs: bool,
+    name: [u8; hyperstor_placement::FS_CHUNK_NAME],
+}
+
+/// What an object is to the walk: a version of a chunk (and its branch),
+/// a file's fence (in its slot's first chunk's group, which it sorts
+/// among, so a slice never ends between them), or anything else.
+enum Kind {
+    Version(ChunkId, u32),
+    Fence(ChunkId),
+    Other,
+}
+
+fn kind(k: &ObjKey) -> Kind {
+    let n = hyperstor_placement::FS_CHUNK_NAME;
+    let mut name = [0; hyperstor_placement::FS_CHUNK_NAME];
+    match k.ns {
+        Namespace::Vol => match chunk_of(&k.name) {
+            Some((c, branch)) => {
+                name[..24].copy_from_slice(&c);
+                Kind::Version(ChunkId { fs: false, name }, branch)
+            }
+            None => Kind::Other,
+        },
+        Namespace::Fs => {
+            if let Some((_, branch)) = FileChunk::parse(&k.name) {
+                name.copy_from_slice(&k.name[..n]);
+                Kind::Version(ChunkId { fs: true, name }, branch)
+            } else if FileChunk::parse_fence(&k.name).is_some() {
+                name.copy_from_slice(&k.name[..n]);
+                Kind::Fence(ChunkId { fs: true, name })
+            } else {
+                Kind::Other
+            }
+        }
+        _ => Kind::Other,
+    }
 }
 
 /// One chunk's versions as gathered: branch, epoch, object.
@@ -80,48 +130,123 @@ impl Walk {
         };
         let started = self.budget.map(|b| (std::time::Instant::now(), b));
         let mut last: Option<&ObjKey> = None;
-        let mut chunk: Option<[u8; 24]> = None;
+        let mut chunk: Option<ChunkId> = None;
         let mut group: Group<'_> = Vec::new();
         for (n, (k, o)) in index.objects.range((lo, Bound::Unbounded)).enumerate() {
             if (k.pool, k.pg) != (pool, pg) {
                 break;
             }
-            let vol = (k.ns == Namespace::Vol)
-                .then(|| chunk_of(&k.name))
-                .flatten();
+            let what = kind(k);
+            let id = match what {
+                Kind::Version(c, _) | Kind::Fence(c) => Some(c),
+                Kind::Other => None,
+            };
             // Past the count, or the time (after at least one object, so
             // each slice moves on); never inside a chunk's versions.
             let over = n >= max || n > 0 && started.is_some_and(|(t, b)| t.elapsed() >= b);
-            if over && (vol.is_none() || vol.map(|v| v.0) != chunk) {
-                self.flush(chunk, &mut group, heads);
+            if over && (id.is_none() || id != chunk) {
+                self.flush(index, pool, pg, chunk, &mut group, heads);
                 return last.cloned();
             }
             last = Some(k);
-            match vol {
-                Some((c, branch)) => {
-                    if chunk != Some(c) {
-                        self.flush(chunk, &mut group, heads);
-                        chunk = Some(c);
-                    }
-                    group.push((branch, k.version, o));
-                }
-                None => self.blocks += o.block_count(),
+            if id.is_some() && id != chunk {
+                self.flush(index, pool, pg, chunk, &mut group, heads);
+                chunk = id;
+            }
+            match what {
+                Kind::Version(_, branch) => group.push((branch, k.version, o)),
+                Kind::Fence(_) | Kind::Other => self.blocks += o.block_count(),
             }
         }
-        self.flush(chunk, &mut group, heads);
+        self.flush(index, pool, pg, chunk, &mut group, heads);
         None
     }
 
+    /// What each of `hs` reads as zeros in file chunk `id` of PG
+    /// `pool.pg`: the cuts its own branch's fence recorded (D565), less
+    /// those made under epochs a rollback skipped, which it undid. Into
+    /// `self.hidden`; false if none hides anything.
+    fn hidden_for(&mut self, index: &Index, pool: u32, pg: u32, id: &ChunkId, hs: &[Head]) -> bool {
+        self.hidden.resize_with(hs.len(), Vec::new);
+        let Some((c, _)) = FileChunk::parse(&id.name) else {
+            self.hidden.iter_mut().for_each(Vec::clear);
+            return false;
+        };
+        let mut any = false;
+        for (h, out) in hs.iter().zip(self.hidden.iter_mut()) {
+            out.clear();
+            let Some(&(own, _, _)) = h.layers.first() else {
+                continue;
+            };
+            let fence = ObjKey::new(pool, pg, Namespace::Fs, c.fence_name(own), 0);
+            let Some(bytes) = index
+                .objects
+                .get(&fence)
+                .and_then(|o| o.attrs.get(CUTS_ATTR))
+            else {
+                continue;
+            };
+            let mut cuts = decode_cuts(bytes);
+            cuts.retain(|x| {
+                h.layers
+                    .iter()
+                    .any(|&(b, lo, hi)| b == own && (lo..=hi).contains(&x.epoch))
+            });
+            let size = 1u64 << c.shift;
+            hides(
+                &cuts,
+                c.chunk.saturating_mul(size),
+                size,
+                hyperstor_engine::BLOCK as u64,
+                out,
+            );
+            any |= !out.is_empty();
+        }
+        any
+    }
+
     /// Lays the gathered chunk's versions over each other. A lone version
-    /// needs no laying: its blocks are counted, and a head reads them all
-    /// or none.
-    fn flush(&mut self, chunk: Option<[u8; 24]>, group: &mut Group<'_>, heads: &Heads) {
+    /// needs no laying unless a cut hides some of it: its blocks are
+    /// counted, and a head reads them all or none.
+    fn flush(
+        &mut self,
+        index: &Index,
+        pool: u32,
+        pg: u32,
+        chunk: Option<ChunkId>,
+        group: &mut Group<'_>,
+        heads: &Heads,
+    ) {
         let Some(chunk) = chunk else {
             return;
         };
-        let lineage = u128::from_be_bytes(chunk[..16].try_into().expect("16 bytes"));
-        let hs = heads.get(&lineage).unwrap_or(&self.simple);
-        if let [(branch, epoch, o)] = group[..] {
+        if group.is_empty() {
+            return;
+        }
+        let lineage = u128::from_be_bytes(chunk.name[..16].try_into().expect("16 bytes"));
+        // Taken while laid, as `hidden_for` needs the walk.
+        let simple = std::mem::take(&mut self.simple);
+        let hs = heads.get(&lineage).unwrap_or(&simple);
+        self.lay(index, pool, pg, &chunk, lineage, group, hs);
+        self.simple = simple;
+        group.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lay(
+        &mut self,
+        index: &Index,
+        pool: u32,
+        pg: u32,
+        chunk: &ChunkId,
+        lineage: u128,
+        group: &Group<'_>,
+        hs: &[Head],
+    ) {
+        let cut = chunk.fs && self.hidden_for(index, pool, pg, chunk, hs);
+        if let [(branch, epoch, o)] = group[..]
+            && !cut
+        {
             let n = o.block_count();
             self.blocks += n;
             let head = if hyperstor_proto::space::lone_read(hs, branch, epoch) {
@@ -132,7 +257,6 @@ impl Walk {
             let e = self.branches.entry((lineage, branch)).or_default();
             e.0 += n;
             e.1 += head;
-            group.clear();
             return;
         }
         if self.versions.len() < group.len() {
@@ -144,9 +268,11 @@ impl Walk {
             o.blocks.bits(&mut v.bits);
             self.blocks += hyperstor_proto::space::count(&v.bits);
         }
+        let none: &[Vec<Hide>] = &[];
         overlay(
             &self.versions[..group.len()],
             hs,
+            if cut { &self.hidden } else { none },
             &mut self.out,
             &mut self.scratch,
         );
@@ -155,7 +281,6 @@ impl Walk {
             e.0 += blocks;
             e.1 += head;
         }
-        group.clear();
     }
 
     /// Adds what another walk of the same PG counted, over objects this
@@ -210,6 +335,20 @@ mod tests {
 
     const SPAN: u64 = 130;
 
+    /// File chunks of 1 MiB, one segment, stripe 1: each chunk's fence
+    /// is chunk 0's.
+    const FILE_CHUNK: u64 = 1 << 20;
+
+    fn file(lineage: u128, chunk: u64) -> FileChunk {
+        FileChunk {
+            lineage,
+            inode: 7,
+            chunk,
+            stripe: 1,
+            shift: 20,
+        }
+    }
+
     fn name(lineage: u128, chunk: u64, branch: u32) -> Vec<u8> {
         let mut n = lineage.to_be_bytes().to_vec();
         n.extend_from_slice(&chunk.to_be_bytes());
@@ -227,21 +366,56 @@ mod tests {
             .index()
             .objects
             .iter()
-            .filter(|(k, _)| (k.pool, k.pg, k.ns) == (pool, pg, Namespace::Vol))
+            .filter(|(k, _)| (k.pool, k.pg) == (pool, pg))
             .collect();
-        let mut chunks: HashMap<[u8; 24], Vec<(u32, u64, &hyperstor_engine::index::Object)>> =
-            HashMap::new();
+        type Vs<'a> = Vec<(u32, u64, &'a hyperstor_engine::index::Object)>;
+        let mut chunks: HashMap<(bool, Vec<u8>), Vs<'_>> = HashMap::new();
         for (k, o) in &objs {
-            let (c, b) = chunk_of(&k.name).unwrap();
-            chunks.entry(c).or_default().push((b, k.version, o));
+            match k.ns {
+                Namespace::Vol => {
+                    let (c, b) = chunk_of(&k.name).unwrap();
+                    chunks
+                        .entry((false, c.to_vec()))
+                        .or_default()
+                        .push((b, k.version, o));
+                }
+                Namespace::Fs => {
+                    if let Some((_, b)) = FileChunk::parse(&k.name) {
+                        chunks
+                            .entry((true, k.name[..35].to_vec()))
+                            .or_default()
+                            .push((b, k.version, o));
+                    }
+                }
+                _ => {}
+            }
         }
-        for (c, vs) in chunks {
+        for ((fs, c), vs) in chunks {
             let lineage = u128::from_be_bytes(c[..16].try_into().unwrap());
             let simple = vec![Head::simple()];
             let hs = heads.get(&lineage).unwrap_or(&simple);
             let mut seen = vec![std::collections::HashSet::new(); vs.len()];
             for h in hs {
+                // A file's head: what its own branch's fence cut, under
+                // epochs it reads, hides whole blocks of older versions.
+                let mut cuts = Vec::new();
+                let mut start = 0;
+                if fs {
+                    let (fc, _) = FileChunk::parse(&c).unwrap();
+                    start = fc.chunk << fc.shift;
+                    let own = h.layers[0].0;
+                    let fence = ObjKey::new(pool, pg, Namespace::Fs, fc.fence_name(own), 0);
+                    if let Some(b) = sh.attrs(&fence).and_then(|a| a.get(CUTS_ATTR)) {
+                        cuts = decode_cuts(b);
+                        cuts.retain(|x| {
+                            h.layers
+                                .iter()
+                                .any(|&(b, lo, hi)| b == own && (lo..=hi).contains(&x.epoch))
+                        });
+                    }
+                }
                 for blk in 0..SPAN {
+                    let (b0, b1) = (start + blk * BLOCK as u64, start + (blk + 1) * BLOCK as u64);
                     'layers: for &(br, lo, hi) in &h.layers {
                         let best = vs
                             .iter()
@@ -250,6 +424,9 @@ mod tests {
                                 *b == br
                                     && (lo..=hi).contains(e)
                                     && o.lookup(blk) != hyperstor_engine::index::Loc::Hole
+                                    && !cuts
+                                        .iter()
+                                        .any(|x| *e < x.epoch && x.from <= b0 && b1 <= x.end)
                             })
                             .max_by_key(|(_, (_, e, _))| *e);
                         if let Some((i, _)) = best {
@@ -306,13 +483,21 @@ mod tests {
             }
             let key = |rng: &mut SmallRng| {
                 let pg = if rng.random_bool(0.9) { 2 } else { 3 };
-                let ns = if rng.random_bool(0.9) {
-                    Namespace::Vol
-                } else {
-                    Namespace::Meta
-                };
                 let lineage = rng.random_range(1..4u128) << 64;
-                let n = name(lineage, rng.random_range(0..3), rng.random_range(0..3));
+                let (ns, n) = match rng.random_range(0..10) {
+                    0..=5 => (
+                        Namespace::Vol,
+                        name(lineage, rng.random_range(0..3), rng.random_range(0..3)),
+                    ),
+                    6..=8 => (
+                        Namespace::Fs,
+                        file(lineage, rng.random_range(0..3)).name(rng.random_range(0..3)),
+                    ),
+                    _ => (
+                        Namespace::Meta,
+                        name(lineage, rng.random_range(0..3), rng.random_range(0..3)),
+                    ),
+                };
                 ObjKey::new(1, pg, ns, n, rng.random_range(0..6))
             };
             for _ in 0..rng.random_range(10..120) {
@@ -352,6 +537,49 @@ mod tests {
                 sh.commit(vec![OpList {
                     key: k,
                     ops: vec![op],
+                }])
+                .unwrap()
+                .pop()
+                .unwrap()
+                .unwrap();
+            }
+            // Cuts on some files' fences (D565), of every branch.
+            for _ in 0..rng.random_range(0..12) {
+                let lineage = rng.random_range(1..4u128) << 64;
+                let f = file(lineage, rng.random_range(0..3));
+                let mut cuts = Vec::new();
+                for _ in 0..rng.random_range(1..4) {
+                    let from = rng.random_range(0..3 * FILE_CHUNK);
+                    let end = if rng.random_bool(0.3) {
+                        u64::MAX
+                    } else {
+                        rng.random_range(from..=3 * FILE_CHUNK)
+                    };
+                    hyperstor_proto::space::add_cut(
+                        &mut cuts,
+                        hyperstor_proto::space::Cut {
+                            epoch: rng.random_range(0..7),
+                            from,
+                            end,
+                        },
+                    );
+                }
+                let fence = ObjKey::new(
+                    1,
+                    if rng.random_bool(0.9) { 2 } else { 3 },
+                    Namespace::Fs,
+                    f.fence_name(rng.random_range(0..3)),
+                    0,
+                );
+                sh.commit(vec![OpList {
+                    key: fence,
+                    ops: vec![
+                        Op::Touch,
+                        Op::SetAttr(
+                            CUTS_ATTR.to_vec(),
+                            hyperstor_proto::space::encode_cuts(&cuts),
+                        ),
+                    ],
                 }])
                 .unwrap()
                 .pop()

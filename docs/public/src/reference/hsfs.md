@@ -14,7 +14,7 @@ usage: hsfs [--api ADDR] [--tls DIR] [--socket PATH] [--mgmt URL [--token-file F
 
 | Command | Does |
 |---|---|
-| `list [-r] [-t KIND] [TENANT[/PROJECT[/FILESYSTEM]]]` | `hsctl dataset list`: every dataset reached, or those below a tenant or project, or a filesystem and its children (`-r` or not), of one kind with `-t` |
+| `list [-r] [-t KIND] [TENANT[/PROJECT[/FILESYSTEM]]]` | `hsctl dataset list`: every dataset reached, or those below a tenant or project, or a filesystem and its children (`-r` or not), of one kind with `-t`; with each one's `USED` (with its snapshots and children) and `REFER` (what its head reads), in bytes |
 | `get [-r] all\|P[,P...] DATASET` | `hsctl dataset get`: the properties of a tenant, a project or a dataset, with where each comes from; `-r` a filesystem's children's too, each after its parent, in one table |
 | `set P=V... DATASET` | `hsctl dataset set`: sets each, in order |
 | `inherit P... DATASET` | `hsctl dataset inherit`: clears each, which is then inherited |

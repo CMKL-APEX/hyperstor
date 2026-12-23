@@ -19012,6 +19012,130 @@ fn hsfs_snapshots_are_crash_consistent_and_mounted_read_only() {
 /// dropping those of files gone since or hidden by a truncate after it;
 /// what the other snapshots and the files read stays as it was. Once the
 /// newest is deleted, a truncate removes the data no snapshot keeps.
+/// A filesystem's bytes (29-hsfs.md §32.12, D556, D560, D565): what
+/// its head reads is `referenced`, what only its snapshots keep is
+/// `snapshots`. A file written again whole after a snapshot moves its old
+/// blocks to `snapshots`; one cut to nothing after the next does too, as
+/// its fences recorded the cut for the walk. The leader names each
+/// filesystem's bytes, apart from volumes'.
+#[test]
+fn hsfs_space_counts_what_its_head_and_its_snapshots_hold() {
+    use hyperstor_fsmeta::client::Mount;
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::wire::{Answer, Op};
+    use hyperstor_fsmeta::{Creds, Fs, ROOT};
+    use hyperstor_kv::Store;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+    const FS: u128 = 0xfb;
+    const BIG: usize = 5 << 20;
+    SPACE_EVERY.with(|s| s.set(Duration::from_millis(200)));
+    let c = Cluster::start(3, 1);
+    let _ = c
+        .meta_tx
+        .send(MetaCmd::FsmetaSilent(Duration::from_secs(2)));
+    let meta = c.meta_addr;
+    let mut o = Options::new("fs-space", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+    o.store = hyperstor_kv::FS_STORE;
+    o.heartbeat = Duration::from_millis(200);
+    std::thread::spawn(move || {
+        block_on(async move {
+            // In the store the leader's catalog reads.
+            let s = Store::open(
+                Client::connect(meta, 5).await.unwrap(),
+                hyperstor_kv::FS_STORE,
+            );
+            let fs = Fs::make(&s, &hsfs_info(FS, "space"), POOL, &Creds::root(), 0o777)
+                .await
+                .unwrap();
+            let _server = Server::start(o).unwrap();
+            let cl = Client::connect(meta, 6).await.unwrap();
+            cl.set_host("host-1");
+            let until = Instant::now() + Duration::from_secs(20);
+            while cl.map().fsmeta.is_empty() {
+                assert!(Instant::now() < until);
+                hyperstor_reactor::time::sleep(Duration::from_millis(100)).await;
+                cl.refresh_map().await.unwrap();
+            }
+            let m = Rc::new(Mount::mount(cl.clone(), FS, false).await.unwrap());
+            hyperstor_reactor::spawn(m.clone().keep_alive());
+            let user = Creds::user(1000, 1000);
+            let create = async |name: &[u8]| match m
+                .call(
+                    &user,
+                    Op::Create {
+                        parent: ROOT,
+                        name: name.to_vec(),
+                        perm: 0o644,
+                    },
+                )
+                .await
+            {
+                Ok(Answer::Entry(ino, _)) => ino,
+                a => panic!("{a:?}"),
+            };
+            // Epoch 0: `a`, 5 MiB. Snapshot `one`.
+            let a = create(b"a").await;
+            let fa = m.open(&user, a, true, true).await.unwrap();
+            fa.write(0, &pattern(1, BIG)).await.unwrap();
+            fa.sync().await.unwrap();
+            fs.take_snapshot(&cl, b"one").await.unwrap();
+            // Epoch 1: `a` again whole, and `c`, 100,000 bytes (25
+            // blocks). Snapshot `two`.
+            fa.write(0, &pattern(2, BIG)).await.unwrap();
+            fa.close().await.unwrap();
+            let cc = create(b"c").await;
+            let fc = m.open(&user, cc, true, true).await.unwrap();
+            fc.write(0, &pattern(3, 100_000)).await.unwrap();
+            fc.close().await.unwrap();
+            fs.take_snapshot(&cl, b"two").await.unwrap();
+            // Epoch 2: `c` cut to nothing; `two` keeps it.
+            match m
+                .call(
+                    &user,
+                    Op::Setattr {
+                        ino: cc,
+                        set: hyperstor_fsmeta::SetAttr {
+                            size: Some(0),
+                            ..Default::default()
+                        },
+                    },
+                )
+                .await
+            {
+                Ok(Answer::Attr(_)) => {}
+                a => panic!("{a:?}"),
+            }
+            m.unmount().await.unwrap();
+        })
+    })
+    .join()
+    .unwrap();
+    let big = (BIG / 4096) as u64;
+    let want = (big * 4096, (big + 25) * 4096);
+    let t = Instant::now();
+    loop {
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(c.meta_tx.send(MetaCmd::Space(tx)).is_ok());
+        let view = rx.recv().unwrap().unwrap();
+        let got = view
+            .filesystems
+            .iter()
+            .find(|f| f.id == FS)
+            .map(|f| (f.referenced, f.snapshots));
+        if got == Some(want) && view.complete {
+            assert!(view.unattributed.is_empty(), "{:?}", view.unattributed);
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "filesystem's (referenced, snapshots) {got:?}, want {want:?}; complete {}",
+            view.complete
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 #[test]
 fn hsfs_snapshots_are_deleted_and_their_data_freed() {
     use hyperstor_fsmeta::client::Mount;

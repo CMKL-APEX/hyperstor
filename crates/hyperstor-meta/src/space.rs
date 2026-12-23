@@ -1,4 +1,5 @@
-//! The space volumes use, on the leader (20-tenants.md §24.4, D335–D339).
+//! The space volumes and filesystems use, on the leader (20-tenants.md
+//! §24.4, D335–D339; 29-hsfs.md §32.12, D556, D560).
 //!
 //! Each primary reports, every 30 s, what each branch of each lineage
 //! holds in the PGs it is primary of ([`hyperstor_proto::Msg::PgSpace`]);
@@ -36,13 +37,64 @@ pub struct VolumeSpace {
     pub snapshot_bytes: u64,
 }
 
+/// A filesystem as the catalog reads it (D560): where its files' chunks
+/// are, and the layers its head reads them through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Filesystem {
+    pub id: u128,
+    pub lineage: u128,
+    /// Its own branch: 0 but for a clone (D529).
+    pub branch: u32,
+    /// The branches it reads through, parent first: each (branch, newest
+    /// epoch read).
+    pub chain: Vec<(u32, u64)>,
+    /// The epochs its rollbacks skipped (D523), ranges both ends included.
+    pub skipped: Vec<(u64, u64)>,
+    pub pool: u32,
+    pub tenant: u32,
+    pub project: u32,
+    pub name: String,
+}
+
+impl Filesystem {
+    /// Its head as the walk lays file chunks for it: its own branch's
+    /// epochs less those skipped, then its chain (as a mount reads).
+    fn head(&self) -> Head {
+        let mut layers =
+            hyperstor_fsmeta::rollback::layers(self.branch, 0, u64::MAX, &self.skipped);
+        layers.extend(self.chain.iter().map(|&(b, e)| (b, 0, e)));
+        Head {
+            layers,
+            owned: vec![self.branch],
+        }
+    }
+}
+
+/// What a filesystem uses itself, as the catalog last read it: its
+/// children's `used` is added when read (D560).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FsSpace {
+    pub id: u128,
+    pub pool: u32,
+    pub tenant: u32,
+    pub project: u32,
+    pub name: String,
+    /// Bytes its head reads from its own branch (D556).
+    pub referenced: u64,
+    /// Bytes its branch holds that its head doesn't read: kept by its
+    /// snapshots, or by its clones through them.
+    pub snapshots: u64,
+}
+
 /// The leader's view of the space volumes use.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpaceView {
     /// Every volume of the catalog, trash and deletes under way included.
     pub volumes: Vec<VolumeSpace>,
-    /// Bytes of branches no volume of the catalog owns (a delete's last
-    /// steps, or a volume newer than the catalog), by pool.
+    /// Every filesystem of the catalog.
+    pub filesystems: Vec<FsSpace>,
+    /// Bytes of branches no volume or filesystem of the catalog owns (a
+    /// delete's last steps, or one newer than the catalog), by pool.
     pub unattributed: BTreeMap<u32, u64>,
     /// Whether every PG of every data pool has reported and the catalog
     /// has been read: until then the counts are short.
@@ -53,6 +105,8 @@ pub struct SpaceView {
 struct Catalog {
     volumes: Vec<Volume>,
     owners: HashMap<(u128, u32), u128>,
+    filesystems: Vec<Filesystem>,
+    fs_owners: HashMap<(u128, u32), u128>,
 }
 
 #[derive(Debug, Default)]
@@ -63,6 +117,8 @@ pub struct Space {
     /// The heads sent to primaries, and their version (0: none yet).
     heads: Vec<u8>,
     heads_version: u64,
+    /// The filesystems as last read, for the next catalog.
+    filesystems: Vec<Filesystem>,
 }
 
 /// Whether a lineage's chunks are laid over as [`Head::simple`] says: one
@@ -115,8 +171,15 @@ impl Space {
         }
     }
 
+    /// Takes the filesystems for the next catalog ([`Self::set_catalog`]):
+    /// kept until read again, so a failed read leaves the last.
+    pub fn set_filesystems(&mut self, filesystems: Vec<Filesystem>) {
+        self.filesystems = filesystems;
+    }
+
     /// Takes a new catalog: every volume of every data pool, and the
-    /// branch records of the lineages [`lineages_to_read`] names.
+    /// branch records of the lineages [`lineages_to_read`] names; with the
+    /// filesystems last set.
     pub fn set_catalog(&mut self, volumes: Vec<Volume>, branches: HashMap<u128, Vec<Branch>>) {
         let mut by: BTreeMap<u128, Vec<&Volume>> = BTreeMap::new();
         for v in &volumes {
@@ -165,12 +228,39 @@ impl Space {
             hs.sort_by_key(|(id, _)| *id);
             heads.push((lineage, hs.into_iter().map(|(_, h)| h).collect()));
         }
+        // Filesystems: a lineage whose one filesystem is on branch 0,
+        // reading through nothing and skipping nothing, is laid as
+        // `Head::simple` says (D556).
+        let filesystems = self.filesystems.clone();
+        let mut fs_owners = HashMap::new();
+        let mut fs_by: BTreeMap<u128, Vec<&Filesystem>> = BTreeMap::new();
+        for f in &filesystems {
+            fs_owners.insert((f.lineage, f.branch), f.id);
+            fs_by.entry(f.lineage).or_default().push(f);
+        }
+        for (lineage, mut fs) in fs_by {
+            if let [f] = &fs[..]
+                && f.branch == 0
+                && f.chain.is_empty()
+                && f.skipped.is_empty()
+            {
+                continue;
+            }
+            fs.sort_by_key(|f| f.id);
+            heads.push((lineage, fs.iter().map(|f| f.head()).collect()));
+        }
+        heads.sort_by_key(|(l, _)| *l);
         let encoded = encode_heads(&heads);
         if self.catalog.is_none() || encoded != self.heads {
             self.heads = encoded;
             self.heads_version = crate::wall_nanos().max(self.heads_version + 1);
         }
-        self.catalog = Some(Catalog { volumes, owners });
+        self.catalog = Some(Catalog {
+            volumes,
+            owners,
+            filesystems,
+            fs_owners,
+        });
     }
 
     /// The counts as of the last reports and catalog. `pools` are the data
@@ -181,6 +271,7 @@ impl Space {
             return SpaceView::default();
         };
         let mut per: HashMap<u128, (u64, u64)> = HashMap::new();
+        let mut per_fs: HashMap<u128, (u64, u64)> = HashMap::new();
         let mut unattributed: BTreeMap<u32, u64> = BTreeMap::new();
         let mut reported = BTreeSet::new();
         for (&(pool, pg), (_, branches)) in &self.pgs {
@@ -195,7 +286,14 @@ impl Space {
                         e.0 += b.head;
                         e.1 += b.blocks.saturating_sub(b.head);
                     }
-                    None => *unattributed.entry(pool).or_default() += b.blocks * BLOCK,
+                    None => match cat.fs_owners.get(&(b.lineage, b.branch)) {
+                        Some(id) => {
+                            let e = per_fs.entry(*id).or_default();
+                            e.0 += b.head;
+                            e.1 += b.blocks.saturating_sub(b.head);
+                        }
+                        None => *unattributed.entry(pool).or_default() += b.blocks * BLOCK,
+                    },
                 }
             }
         }
@@ -216,6 +314,22 @@ impl Space {
                         size: v.size,
                         head_bytes: h * BLOCK,
                         snapshot_bytes: s * BLOCK,
+                    }
+                })
+                .collect(),
+            filesystems: cat
+                .filesystems
+                .iter()
+                .map(|f| {
+                    let (h, s) = per_fs.get(&f.id).copied().unwrap_or_default();
+                    FsSpace {
+                        id: f.id,
+                        pool: f.pool,
+                        tenant: f.tenant,
+                        project: f.project,
+                        name: f.name.clone(),
+                        referenced: h * BLOCK,
+                        snapshots: s * BLOCK,
                     }
                 })
                 .collect(),
@@ -397,6 +511,92 @@ mod tests {
     /// The heads primaries get: none for a lineage of one plain volume;
     /// each volume's layers and own branches otherwise; a new version only
     /// when they change, and a device keeps its own before a catalog.
+    fn fs(id: u128, lineage: u128, branch: u32) -> Filesystem {
+        Filesystem {
+            id,
+            lineage,
+            branch,
+            chain: if branch == 0 {
+                Vec::new()
+            } else {
+                vec![(0, 4)]
+            },
+            skipped: Vec::new(),
+            pool: 1,
+            tenant: 2,
+            project: 3,
+            name: format!("f{id}"),
+        }
+    }
+
+    /// Filesystems' chunks (D556, D560): a lone filesystem on branch 0
+    /// is laid as the simple head; a clone's lineage and a rolled-back
+    /// one get heads, the skipped epochs left out; each filesystem's
+    /// branch counts to it, apart from volumes'.
+    #[test]
+    fn filesystems_get_heads_and_their_branches_bytes() {
+        let mut s = Space::default();
+        let plain = fs(30, 30, 0);
+        let origin = fs(40, 40, 0);
+        let clone = fs(41, 40, 1);
+        let mut rolled = fs(50, 50, 0);
+        rolled.skipped = vec![(5, 8)];
+        s.set_filesystems(vec![plain, origin, clone, rolled]);
+        s.set_catalog(vec![volume(20, 20, 0, VolumeState::Active)], HashMap::new());
+        let heads = hyperstor_proto::space::decode_heads(s.heads_for(0).1).unwrap();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert_eq!(
+            heads[&40],
+            vec![
+                Head {
+                    layers: vec![(0, 0, u64::MAX)],
+                    owned: vec![0],
+                },
+                Head {
+                    layers: vec![(1, 0, u64::MAX), (0, 0, 4)],
+                    owned: vec![1],
+                },
+            ]
+        );
+        assert_eq!(
+            heads[&50],
+            vec![Head {
+                layers: vec![(0, 9, u64::MAX), (0, 0, 4)],
+                owned: vec![0],
+            }]
+        );
+        let b = |lineage, branch, blocks, head| BranchBlocks {
+            lineage,
+            branch,
+            blocks,
+            head,
+        };
+        s.note(
+            7,
+            true,
+            vec![(
+                1,
+                0,
+                vec![
+                    b(20, 0, 3, 3),
+                    b(30, 0, 10, 4),
+                    b(40, 0, 6, 6),
+                    b(40, 1, 2, 1),
+                    b(99, 0, 5, 0),
+                ],
+            )],
+        );
+        let view = s.view(&[(1, 1)].into());
+        let got: Vec<_> = view
+            .filesystems
+            .iter()
+            .map(|f| (f.id, f.referenced / BLOCK, f.snapshots / BLOCK))
+            .collect();
+        assert_eq!(got, [(30, 4, 6), (40, 6, 0), (41, 1, 1), (50, 0, 0)]);
+        assert_eq!(view.volumes[0].head_bytes, 3 * BLOCK);
+        assert_eq!(view.unattributed, [(1, 5 * BLOCK)].into());
+    }
+
     #[test]
     fn heads_name_lineages_with_clones_or_rollbacks() {
         let mut s = Space::default();
