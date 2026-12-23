@@ -275,6 +275,6 @@ read, merged and written with zeros, and left as it is by a discard.
   format (D357).
 - Telling a running guest its disk grew (virtio's config-change event);
   today it sees the new size at its next attach.
-- In `hyperstor-vhost`: queues on several reactors, one per NUMA node,
-  adaptive polling, and zero copy from guest memory.
+- In `hyperstor-vhost`: queues on several reactors, one per NUMA node
+  (in progress), and zero copy from guest memory.
 - A delegate's identity handed to a guest over virtio-vsock.

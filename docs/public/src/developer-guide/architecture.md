@@ -26,8 +26,10 @@
 | `hyperstor-mgmt` | yes | The management service: people log in with their host password or an identity provider (OIDC), get roles (viewer, operator, storage admin, security admin) checked by Cedar policies, and call the cluster API through it, named in its audit log. It serves the React web UI over HTTPS |
 | `hyperstor-authd` | yes | A small root helper that checks people's passwords with PAM for the management service, so it never runs as root |
 | `hyperstor-ublk` | yes | Serves a volume as a Linux block device (`/dev/ublkbN`) through the kernel's ublk driver |
-| `hyperstor-vhost` | yes, partly | Serves volumes to VMs over vhost-user-blk, one service per compute node; glidex attaches and detaches volumes through its control socket. Adaptive polling and zero copy are planned |
+| `hyperstor-vhost` | yes, partly | Serves volumes to VMs over vhost-user-blk, and hsfs filesystems over virtio-fs, one service per compute node; glidex attaches and detaches volumes through its control socket. Adaptive polling and live migration are built; reactors per NUMA node are in progress, and zero copy is planned |
 | `hyperstor-s3` | yes | The S3 gateway: buckets and objects over S3's HTTP API, objects' data in chunks and buckets' indexes in key-value ranges, access keys read from the map service; one or more per realm |
+| `hyperstor-fsmeta` | yes, new | An hsfs metadata server: filesystems' names, attributes and permissions, and mounts' sessions, kept in key–value transactions in the cluster, so it holds no state of its own; one or more, on hosts the operator picks |
+| `mount.fuse.hsfs` (`hyperstor-fuse`) | yes, new | Mounts an hsfs filesystem on a host through FUSE over io_uring, on the reactor; `hsfs mount` runs it |
 | `hyperstor-smart` | yes | A small root helper that reads NVMe drives' health logs for `hyperstord`, which runs unprivileged |
 | NVMe-oF target, GPU-direct library | planned | Further front ends on the same object layer |
 
@@ -35,6 +37,7 @@
 
 | Port | Use |
 |---|---|
+| 8847 | hsfs metadata server (`hyperstor-fsmeta`) |
 | 8848 | S3 gateway (HTTP or HTTPS) |
 | 8849 | Map protocol: storage nodes and clients fetch the map, heartbeats, leases |
 | 8850 | Cluster API (gRPC-compatible, over mutual TLS) |
@@ -49,6 +52,12 @@ UDP:** on TCP, one lost ping stalls the connection for the 200 ms
 retransmission timeout, and the pings behind it with it; a lost UDP ping
 costs only its own 100 ms slot ([failure detection](replication.md#failure-detection)).
 
+**Security on the data path:** the map protocol and the reactors' ports
+take optional mutual TLS after `Hello`, by the cluster's certificates,
+in the mode the cluster sets (`off`, `allow` or `require`), and
+sessions can stay encrypted, in kernel TLS, on networks not marked
+trusted ([authenticated connections](../admin-guide/managing.md#authenticated-connections-on-the-storage-network)).
+
 ## Crates
 
 | Crate | Role | Depends on |
@@ -61,19 +70,26 @@ costs only its own 100 ms slot ([failure detection](replication.md#failure-detec
 | `hyperstor-proto` | Wire frames and messages | codec |
 | `hyperstor-rpc` | Multiplexed request/response connections on the reactor | proto, reactor |
 | `hyperstor-client` | The client library: request splitting, retries, volumes and leases, snapshots and clones, the host read cache | map, proto, rpc, reactor |
+| `hyperstor-fabric` | Networks and ports' roles, endpoints ranked by closeness, path choice per I/O, the fabric reconciler and readiness checks | — |
+| `hyperstor-kv` | Key–value ranges: sorted tables in range objects, found through a root, split and merged by each range's primary; transactions across ranges | client, map, proto, reactor |
+| `hyperstor-s3` | `hyperstor-s3`: the S3 gateway, buckets as key–value tables and objects' data in chunks; its HTTP side on tokio | client, kv, api, pki |
+| `hyperstor-fsmeta` | hsfs metadata in key–value transactions (inodes, entries, POSIX permissions), the client's mount, and the `hyperstor-fsmeta` server | client, kv, map, api, pki |
+| `hyperstor-fuse` | `mount.fuse.hsfs`: FUSE over io_uring on the reactor, and the same requests over virtio-fs for `hyperstor-vhost` | client, fsmeta, reactor |
 | `hyperstor-meta` | The map service: Raft member, failure detection, leases, weights and fullness, cluster API, join tokens, operations, trash, audit | map, client, rpc, api, pki |
 | `hyperstor-daemon` | `hyperstord`: replication, recovery, scrub, stray copies, PG splits, metrics, the fault-injection rig | engine, client, meta, placement |
 | `hyperstor-api` | Types, clients and server generated from the `hyperstor.v1` protobuf API | — |
 | `hyperstor-pki` | Root and intermediate CAs, leaf certificates, TLS configurations | — |
 | `hyperstor-ublk` | `hyperstor-ublk`: the ublk interface, queues as `uring_cmd`s on the reactor | client, reactor |
-| `hyperstor-vhost` | `hyperstor-vhost`: vhost-user-blk on the reactor, the control socket, the state file and in-flight tracking for restarts | client, reactor, rust-vmm crates |
+| `hyperstor-vhost` | `hyperstor-vhost`: vhost-user-blk on the reactor, virtio-fs, the control socket, the state file and in-flight tracking for restarts | client, fuse, reactor, rust-vmm crates |
 | `hyperstor-ctl`, `-install`, `-authd` | The administration binaries | api, pki, … |
 | `hyperstor-mgmt` | The management service, with its Cedar policies, the React web UI (`ui/`, on `@glidex/ui-kit`) and its browser tests (`e2e/`) | api, pki, Cedar, … |
 | `hyperstor-bench` | Benchmarks for every layer | most crates |
 | `hyperstor-test` | End-to-end suite: installs clusters from the built binaries | pki |
 
 The data path crates (codec, reactor, engine, placement, map, proto, rpc,
-client, daemon, ublk, vhost) never use tokio. The map service runs Raft and the
+client, kv, fsmeta, fuse, daemon, ublk, vhost) never run tokio on a
+reactor; storage nodes and metadata servers fetch the sealing keys from
+the cluster API on a thread of their own. The map service runs Raft and the
 cluster API on tokio threads beside its reactor, and passes map changes
 across a channel.
 

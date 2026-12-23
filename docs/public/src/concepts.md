@@ -9,6 +9,7 @@
 | `hyperstor-vhost` | every host that runs VMs on volumes | Serves volumes to the VMs as virtio disks, over vhost-user-blk |
 | `hyperstor-mgmt` | the map service's hosts | The web UI, people's logins, and the cluster API on their behalf |
 | `hyperstor-s3` | hosts that serve S3 clients, one or more per realm | Serves buckets and objects over S3's HTTP API |
+| `hyperstor-fsmeta` | any hosts that reach the cluster, one or more | hsfs metadata servers: serve filesystems' names, attributes and permissions, and mounts' sessions, keeping their state in the cluster |
 | your program, with `hyperstor-client` | anywhere on the network | Reads and writes volumes |
 
 ## The cluster map
@@ -159,7 +160,11 @@ unique within that tenant.
 
 ## Tenants and realms
 
-A **tenant** owns volumes and buckets; clones inherit their parent's.
+A **tenant** owns datasets: volumes, filesystems and buckets, each
+named `tenant/project/name`, with properties (a pool, say) inherited
+from its tenant and project unless set on it (see [Datasets and their
+properties](admin-guide/managing.md#datasets-and-their-properties)).
+Clones inherit their parent's tenant.
 A **realm** groups tenants with the pools they may use, the hosts that
 serve them (VM hosts and S3 gateways, by name) and the people who
 administer them: a role granted on a realm (`storage-admin@acme`, say) reaches
@@ -174,5 +179,8 @@ prefix). A device on a host with a port on a network gets an
 **endpoint** there, and clients reach it on the networks they are given,
 so data can move over a fast or dedicated network while the map service
 and the cluster API stay on the hosts' main addresses. A network is
-*trusted* or not; Hyperstor doesn't encrypt data on either yet. See
-[Several networks](admin-guide/planning.md#several-networks).
+*trusted* or not. Once the cluster encrypts (`hsctl data-tls set
+--encrypt on`), sessions on networks not marked trusted stay encrypted,
+in kernel TLS; those on trusted ones don't. See
+[Several networks](admin-guide/planning.md#several-networks) and
+[Authenticated connections on the storage network](admin-guide/managing.md#authenticated-connections-on-the-storage-network).

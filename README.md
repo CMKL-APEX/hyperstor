@@ -2,16 +2,19 @@
 
 A sharded, distributed storage system in Rust for
 [glidex](https://github.com/CMKL-APEX/glidex) nodes, usable without them:
-block volumes for VMs and programs, an S3 gateway and key-value ranges
-today; NVMe-oF (TCP, RoCEv2, InfiniBand), erasure coding, GPU-direct
-storage behind the cuFile and hipFile APIs, and a distributed filesystem
-later, all on one replicated object layer.
+block volumes for VMs and programs, an S3 gateway, a distributed POSIX
+filesystem (hsfs) and key-value ranges with transactions today;
+NVMe-oF (TCP, RoCEv2, InfiniBand), erasure coding and GPU-direct storage
+behind the cuFile and hipFile APIs later, all on one replicated object
+layer.
 
 **Status: early implementation, not for production data.** The data
-ports between clients and storage nodes have no authentication or
-encryption yet: run clusters on an isolated network.
+ports between clients and storage nodes can authenticate with the
+cluster's certificates (`hsctl data-tls`), but an upgraded cluster
+starts with it off: until it is `require`, run clusters on an isolated
+network.
 
-What v0.0.8 has:
+What v0.0.9 has:
 
 - **Storage:** replicated pools over TCP on Hyperstor's own io_uring
   engine (checksums on every block, crash recovery, a device format
@@ -36,14 +39,28 @@ What v0.0.8 has:
   tenants come later.
 - **Networks** (HS19): named networks per subnet, nodes serving each
   device on them, clients picking theirs.
+- **Files** (HS14, new, not for production): hsfs, a POSIX filesystem
+  with its metadata in key-value transactions (HS11b), served by
+  stateless metadata servers, mounted through FUSE over io_uring or
+  given to VMs over virtio-fs; locks across hosts, snapshots, rollback,
+  clones and child filesystems.
+- **Datasets:** volumes, buckets and filesystems named
+  `tenant/project/name`, with inherited properties.
+- **Space:** deduplication of cold volume data, opt-in per pool; the
+  on-device index (format 6), opt-in, with checksums on every link and
+  scrub of the index.
+- **Security** (HS20): mutual TLS on the data path, kernel TLS for
+  encryption on untrusted networks, post-quantum key exchange, and
+  certificates renewed in place.
+- **RDMA** (HS6, experimental): sessions over InfiniBand or RoCE v2.
 - **Administration** (AD0–AD3): the cluster API over mutual TLS,
   `hsctl`, `hyperstor-install` (a trial cluster, hosts joined with
   tokens, a host made a map service member or storage only), and
   `hyperstor-mgmt` with password and OIDC logins, roles, a React web UI,
   the trash, the audit log and long operations.
 
-Devices formatted before v0.0.8 keep working; `hsctl device
-upgrade` converts them to the new format once every node runs v0.0.8
+Clusters on v0.0.8 upgrade host by host; some new features wait until
+every host runs v0.0.9
 ([upgrading](docs/public/src/admin-guide/upgrading.md)). The public
 [status page](docs/public/src/status.md) lists every item. The design is
 in [`spec/`](spec/README.md); what was built, how it deviates, and what
