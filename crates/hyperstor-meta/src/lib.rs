@@ -433,6 +433,8 @@ pub enum Admin {
     /// batch, unless the pool is nearfull. Only the leader.
     DedupUndo {
         pool: u32,
+        /// The undo's own rate per device, in MiB/s (D566).
+        rate_mib: Option<u16>,
         reply: hyperstor_reactor::chan::OneSender<Result<UndoRound, String>>,
     },
     /// `StartScrub`'s progress (D229): asks the primaries of `pool`'s
@@ -2530,8 +2532,15 @@ impl Meta {
     /// [`UNDO_BATCH`], the devices at once, each its PGs one by one until
     /// it has rewritten that much (the rest wait for the next round). A
     /// primary that doesn't answer (moved, down, from before) is asked
-    /// again at the next round.
-    pub async fn dedup_undo_round(self: Rc<Self>, pool: u32) -> Result<UndoRound, String> {
+    /// again at the next round. With `rate_mib` (D566), each batch reads
+    /// at most that many MiB/s; a node from before
+    /// [`hyperstor_proto::UNDO_RATE_VERSION`] isn't asked then, since it
+    /// would read at the default.
+    pub async fn dedup_undo_round(
+        self: Rc<Self>,
+        pool: u32,
+        rate_mib: Option<u16>,
+    ) -> Result<UndoRound, String> {
         use hyperstor_proto::{Msg, Target};
         if !self.leads() {
             return Err(self.not_leader());
@@ -2628,7 +2637,10 @@ impl Meta {
                     }
                     let asked = async {
                         let c = c.as_ref()?;
-                        if c.version() < hyperstor_proto::ACCOUNTING_VERSION {
+                        if c.version() < hyperstor_proto::ACCOUNTING_VERSION
+                            || rate_mib.is_some()
+                                && c.version() < hyperstor_proto::UNDO_RATE_VERSION
+                        {
                             return None;
                         }
                         let to = Target {
@@ -2641,6 +2653,7 @@ impl Meta {
                         let ask = Msg::DedupUndo {
                             to,
                             max_bytes: UNDO_BATCH,
+                            rate_mib,
                         };
                         match c.call(&ask, &[]).await.ok()? {
                             (Msg::DedupUndoOk { rewritten, left }, _) => Some((rewritten, left)),
@@ -5276,10 +5289,14 @@ impl Meta {
                 Admin::DedupSweeps(reply) => {
                     let _ = reply.send(self.dedup_sweeps());
                 }
-                Admin::DedupUndo { pool, reply } => {
+                Admin::DedupUndo {
+                    pool,
+                    rate_mib,
+                    reply,
+                } => {
                     let me = self.clone();
                     hyperstor_reactor::spawn(async move {
-                        let _ = reply.send(me.dedup_undo_round(pool).await);
+                        let _ = reply.send(me.dedup_undo_round(pool, rate_mib).await);
                     });
                 }
                 Admin::ScrubNow {
@@ -9925,9 +9942,9 @@ mod tests {
         mp.pools.get_mut(&2).unwrap().dedup = Some(DedupSettings::new(60));
         let m = Meta::new(mp);
         hyperstor_reactor::block_on(async move {
-            let e = m.clone().dedup_undo_round(2).await.unwrap_err();
+            let e = m.clone().dedup_undo_round(2, None).await.unwrap_err();
             assert!(e.contains("has dedup on"), "{e}");
-            let e = m.clone().dedup_undo_round(9).await.unwrap_err();
+            let e = m.clone().dedup_undo_round(9, None).await.unwrap_err();
             assert!(e.contains("no pool 9"), "{e}");
             let devices: Vec<u32> = m.published.borrow().devices.keys().copied().collect();
             for &d in &devices {
@@ -9937,7 +9954,7 @@ mod tests {
                     free_bytes: 100,
                 }));
             }
-            let r = m.clone().dedup_undo_round(1).await.unwrap();
+            let r = m.clone().dedup_undo_round(1, None).await.unwrap();
             let why = r.nearfull.as_deref().unwrap_or_default();
             assert!(why.contains("pool 1 is nearfull"), "{r:?}");
             assert!(why.contains("90.0% used, past 85.0%"), "{r:?}");
