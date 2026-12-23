@@ -324,11 +324,11 @@ every write must change.
   one shrinks, and walking by the ranges' own bounds never reaches the
   upper half before then. A split range that has shrunk but whose new
   range the root doesn't name yet (`next` set) is summed and the walk
-  goes on through `next`: the moved rows' counts left with them (I638).
+  goes on through `next`: the moved rows' counts left with them (I639).
   Writes made during a walk may or may not be in its sum; it is not a
   snapshot (HS11b).
 - **Transactions count too** (`Txn::count`, 32-kv-transactions.md
-  §35.4; D557, I638): the delta is put in the operation that commits, in
+  §35.4; D557, I639): the delta is put in the operation that commits, in
   the range of the transaction's first write (its primary if it commits
   in two phases), which must be in the table counted. Which range holds
   a delta doesn't change the table's sum, and only the committer commits

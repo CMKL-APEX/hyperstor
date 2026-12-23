@@ -647,7 +647,7 @@ Part of HS14, in stages. N0 (22-nfs.md §26.10) needs H0–H2.
 
 ### 32.12 Usage and quotas (D552, D556–D561, D565)
 
-Bytes and files counted and shown (I632, I638); limits not built yet (#724).
+Bytes and files counted and shown (I632, I639); limits not built yet (#724).
 What a filesystem uses, and the limits on
 it, with the same meanings as ZFS's and the same counting as volumes'
 (20-tenants.md §24.4).
@@ -681,7 +681,7 @@ it, with the same meanings as ZFS's and the same counting as volumes'
     reading all its epochs.
   - Counts are logical bytes of one copy, at most 30 s old (D339);
     deduplicated blocks count as if not shared (D497).
-- **Files come from kv (D557, I638).** A transaction that makes or
+- **Files come from kv (D557, I639).** A transaction that makes or
   frees an inode also puts a delta of ±1 under a random key, as a
   bucket's writes count its objects (D257). The delta goes in the
   operation that commits: in the range of the transaction's primary
@@ -762,7 +762,7 @@ it, with the same meanings as ZFS's and the same counting as volumes'
   that chunk's versions; the walk looks each head's fence up in the
   index, with no second pass.
 - ~~That a delta in a transaction's write set is folded the same way as
-  one in a one-row batch.~~ Checked when building (I638): a delta is a
+  one in a one-row batch.~~ Checked when building (I639): a delta is a
   plain key in the range, not a transactional cell, so folds, splits and
   merges treat it as a batch's; the transaction puts it in its committing
   operation.

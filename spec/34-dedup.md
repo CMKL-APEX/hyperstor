@@ -516,7 +516,12 @@ and its scans take turns and step 2 waits for nothing; a sweep completes
 when every PG reported it under the PG epoch and PG count the map has
 now, rather than under one map epoch; a PG's primary peers it before
 its scan; marks are the content object's attribute `m`, one operation
-list per content id and PG rather than a batched `mark`; and a pool
+list per content id and PG rather than a batched `mark`, written only
+if lower than the running sweep (a content id another PG named in the
+same sweep costs a read, not a write), and each mark and free written
+paced at the pool's dedup rate a device, a block on each copy (D568,
+#745: unpaced, a sweep's marks came in bursts of about 500 MB on a
+16-device test cluster); and a pool
 whose dedup is turned off is swept only while it still holds content
 objects (D555): while its last sweep found some, or none has measured it
 since dedup was on; one measured empty isn't, until dedup is on again.
