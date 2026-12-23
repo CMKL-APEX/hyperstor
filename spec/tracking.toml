@@ -883,7 +883,7 @@ tests = [
 
 [[milestone.item]]
 what = "Dedup DD3: logical usage with savings apart, hsctl, metrics, undo"
-spec = ["34-dedup.md §37.10.5", "34-dedup.md §37.10.7", "D497", "I615", "D546", "I621", "D555", "I625"]
+spec = ["34-dedup.md §37.10.5", "34-dedup.md §37.10.7", "D497", "I615", "D546", "I621", "D555", "I625", "D563", "I628"]
 status = "partial"
 tests = [
     "dedup::dedup_is_turned_on_and_off_with_hsctl",
@@ -892,6 +892,8 @@ tests = [
     "hyperstor_meta::sweeps::tests::a_sweep_is_measured_when_every_pg_counted_and_swept_off_while_content_is_left",
     "hyperstor_meta::tests::dedup_undo_stops_at_nearfull_and_is_refused_with_dedup_on",
     "hyperstor_ctl::tests::pools_show_what_dedup_saved",
+    "hyperstor_meta::api::ops::tests::an_undo_that_stops_moving_fails_and_one_that_moves_goes_on",
+    "hyperstor_daemon::dedup::tests::a_candidate_lives_two_rounds_and_two_passes",
 ]
 
 [[milestone.item]]

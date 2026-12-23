@@ -626,6 +626,7 @@ impl Runner {
     async fn follow_undo(&self, op: &Op, pool: u32) {
         let mut rewritten = 0u64;
         let mut left = 0u64;
+        let mut progress = UndoProgress::new(std::time::Instant::now());
         loop {
             let id = op.meta.id.clone();
             match self.store(move |s| s.get(&id)).await {
@@ -665,6 +666,17 @@ impl Runner {
                     .await;
                 return;
             }
+            if progress.stalled(r.rewritten, r.left, std::time::Instant::now()) {
+                let e = format!(
+                    "stopped: no progress in {} min; {left} byte(s) still deduplicated, \
+                     {rewritten} rewritten: the nodes' logs say which chunks couldn't be \
+                     rewritten; run it again once they can",
+                    UNDO_STALL.as_secs() / 60
+                );
+                self.finish(op, Some(Err((crate::VolumeFault::InUse, e))), String::new())
+                    .await;
+                return;
+            }
             if r.finished {
                 let done = format!(
                     "pool {pool}: no deduplicated blocks left, {rewritten} byte(s) rewritten; \
@@ -694,7 +706,39 @@ impl Runner {
             }
         }
     }
+}
 
+/// How long an undo goes on with no byte rewritten and no fewer left
+/// before it fails (I628): a chunk that can't be rewritten, or a PG that
+/// never answers, would otherwise keep it running until cancelled.
+const UNDO_STALL: Duration = Duration::from_secs(600);
+
+/// Whether an undo still moves: bytes rewritten, or fewer left.
+struct UndoProgress {
+    since: std::time::Instant,
+    least_left: u64,
+}
+
+impl UndoProgress {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            since: now,
+            least_left: u64::MAX,
+        }
+    }
+
+    /// Takes a round's numbers; whether nothing has moved for
+    /// [`UNDO_STALL`].
+    fn stalled(&mut self, rewritten: u64, left: u64, now: std::time::Instant) -> bool {
+        if rewritten > 0 || left < self.least_left {
+            self.since = now;
+            self.least_left = self.least_left.min(left);
+        }
+        now.duration_since(self.since) >= UNDO_STALL
+    }
+}
+
+impl Runner {
     /// Records how it ended (none: the map service stopped, and a new
     /// leader resumes it), audited under the call that started it. One
     /// that fails once a cancel was asked (I474) ends cancelled: a copy whose
@@ -1446,5 +1490,29 @@ impl crate::transfer::Steps for Moving<'_> {
     async fn running(&self) -> bool {
         // Not cancelled (D303): a move ends moved, or undone.
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// I628: an undo fails once nothing moves for `UNDO_STALL`, and any
+    /// byte rewritten or fewer left starts the wait again.
+    #[test]
+    fn an_undo_that_stops_moving_fails_and_one_that_moves_goes_on() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut p = UndoProgress::new(t0);
+        assert!(!p.stalled(0, 1000, at(0)));
+        // Rewrites keep it going though `left` doesn't fall (new writes
+        // past a snapshot, say).
+        assert!(!p.stalled(10, 1000, at(500)));
+        assert!(!p.stalled(0, 1000, at(1000)));
+        // Fewer left, nothing rewritten by this round: still moving.
+        assert!(!p.stalled(0, 900, at(1099)));
+        // More left again isn't progress.
+        assert!(!p.stalled(0, 950, at(1600)));
+        assert!(p.stalled(0, 950, at(1099 + UNDO_STALL.as_secs())));
     }
 }
