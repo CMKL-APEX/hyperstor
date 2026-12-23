@@ -448,7 +448,8 @@ struct Args {
     /// `pool set --capabilities on|off` (D371).
     capabilities: Option<bool>,
     /// `pool set --dedup on|off`, `--cold-after SECS`, `--dedup-every
-    /// HOURS` and `--dedup-rate MIB` (34-dedup.md §37.10.7, D503, D546).
+    /// HOURS` and `--dedup-rate MIB` (34-dedup.md §37.10.7, D503, D546;
+    /// the rate also with `--dedup off`, D570).
     dedup: Option<bool>,
     cold_after: Option<u32>,
     dedup_every: Option<u32>,
@@ -1352,8 +1353,8 @@ fn main() {
                 || a.autoscale.is_some()
                 || a.cache_grace.is_some()))
         || (!set && (a.capabilities.is_some() || a.dedup.is_some()))
-        || ((a.cold_after.is_some() || a.dedup_every.is_some() || a.dedup_rate.is_some())
-            && a.dedup != Some(true))
+        || ((a.cold_after.is_some() || a.dedup_every.is_some()) && a.dedup != Some(true))
+        || (a.dedup_rate.is_some() && a.dedup.is_none())
         || (cmd == "pool copies" && (a.pool.is_none() || a.copies.is_none() || a.min.is_none()))
         || (!create
             && ((a.kind.is_some()
@@ -2872,7 +2873,10 @@ where
                             }
                             what.push(d);
                         }
-                        Some(false) => what.push("dedup off".to_string()),
+                        Some(false) => what.push(match a.dedup_rate {
+                            Some(r) => format!("dedup off, sweeps at {r} MiB/s a device"),
+                            None => "dedup off".to_string(),
+                        }),
                         None => {}
                     }
                     if let Some(n) = a.pgs {

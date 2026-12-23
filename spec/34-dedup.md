@@ -525,6 +525,11 @@ paced at the pool's dedup rate a device, a block on each copy (D568,
 whose dedup is turned off is swept only while it still holds content
 objects (D555): while its last sweep found some, or none has measured it
 since dedup was on; one measured empty isn't, until dedup is on again.
+Such a pool keeps the rate it had for those sweeps (D570, #754; before,
+they fell back to 64 MiB/s a device), and `pool set --dedup off
+--dedup-rate R` sets another, even while its nodes are down; the map
+carries it in format 34, once every storage node that is up reads it
+(protocol 30).
 Its nodes ask the leader at each pass while it is, and hourly while it
 isn't. Sweeps run daily (`HS_DEDUP_SWEEP_MS` in tests).
 

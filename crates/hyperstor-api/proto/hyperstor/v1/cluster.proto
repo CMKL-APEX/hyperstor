@@ -573,6 +573,8 @@ message Pool {
   // once in this many hours (D546).
   optional uint32 dedup_every_hours = 26 [json_name = "dedup_every_hours"];
   // While dedup is on: the most a pass reads per device, in MiB/s (D546).
+  // While it is off: the rate its sweeps write at, if it kept one other
+  // than the default, 64 (D570).
   optional uint32 dedup_rate_mib = 27 [json_name = "dedup_rate_mib"];
   // Dedup's accounting (§37.10.5, D555), as the pool's last sweep that
   // measured it found it, also after dedup is turned off: bytes its
@@ -838,8 +840,10 @@ message SetPoolRequest {
   // With dedup on: a chunk the pass hashed is read again, unchanged, once
   // in this many hours, 1 to 720 (D546); absent: the pool's own, else 24.
   optional uint32 dedup_every_hours = 13 [json_name = "dedup_every_hours"];
-  // With dedup on: the most a pass reads per device, 8 to 1024 MiB/s
-  // (D546); absent: the pool's own, else 64.
+  // With dedup on: the most a pass reads per device, 1 to 1024 MiB/s
+  // (D546, D566); absent: the pool's own, else the rate it kept while
+  // off, else 64. With dedup off: what its sweeps write at while content
+  // objects are left (D570); absent: the rate it had.
   optional uint32 dedup_rate_mib = 14 [json_name = "dedup_rate_mib"];
 }
 

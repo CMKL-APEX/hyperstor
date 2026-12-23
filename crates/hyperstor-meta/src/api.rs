@@ -1265,7 +1265,11 @@ pub fn status(
                 capabilities: p.capabilities,
                 dedup_cold_after: p.dedup.map(|d| d.cold_after),
                 dedup_every_hours: p.dedup.map(|d| u32::from(d.every_hours)),
-                dedup_rate_mib: p.dedup.map(|d| u32::from(d.rate_mib)),
+                dedup_rate_mib: p
+                    .dedup
+                    .map(|d| d.rate_mib)
+                    .or(p.dedup_off_rate)
+                    .map(u32::from),
                 scrub: scrub_pb(&p.scrub).into(),
                 pgs: pb::PgCounts {
                     clean: s.clean,
@@ -3252,7 +3256,12 @@ impl ClusterService for Api {
                     target.push_str(&format!(" rate={r}MiB/s"));
                 }
             }
-            Some(false) => target.push_str(" dedup=off"),
+            Some(false) => {
+                target.push_str(" dedup=off");
+                if let Some(r) = req.dedup_rate_mib {
+                    target.push_str(&format!(" rate={r}MiB/s"));
+                }
+            }
             None => {}
         }
         if force {
@@ -3271,13 +3280,15 @@ impl ClusterService for Api {
         if let Some(n) = req.name {
             crate::check_pool_name(n).map_err(bad)?;
         }
-        let paced = req.dedup_cold_after.is_some()
-            || req.dedup_every_hours.is_some()
-            || req.dedup_rate_mib.is_some();
+        // A rate goes with dedup off too: its sweeps' (D570).
+        let paced = req.dedup_cold_after.is_some() || req.dedup_every_hours.is_some();
         if paced && req.dedup != Some(true) {
             return Err(bad(
-                "dedup_cold_after, dedup_every_hours and dedup_rate_mib go with dedup on".into(),
+                "dedup_cold_after and dedup_every_hours go with dedup on".into(),
             ));
+        }
+        if req.dedup_rate_mib.is_some() && req.dedup.is_none() {
+            return Err(bad("dedup_rate_mib goes with dedup on or off".into()));
         }
         let narrow = |v: Option<u32>, what: &str| -> Result<Option<u16>, ConnectError> {
             v.map(|v| u16::try_from(v).map_err(|_| bad(format!("{what} {v} is too large"))))
@@ -3285,7 +3296,9 @@ impl ClusterService for Api {
         };
         let dedup = match req.dedup {
             None => None,
-            Some(false) => Some(crate::DedupChange::Off),
+            Some(false) => Some(crate::DedupChange::Off {
+                rate_mib: narrow(req.dedup_rate_mib, "dedup_rate_mib")?,
+            }),
             Some(true) => Some(crate::DedupChange::On {
                 cold_after: req.dedup_cold_after,
                 every_hours: narrow(req.dedup_every_hours, "dedup_every_hours")?,

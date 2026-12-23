@@ -328,9 +328,56 @@ fn dedup_is_turned_on_and_off_with_hsctl() {
     assert!(off.has("dedup off"), "{}", off.out);
     let s = c.ctl(&["status"]);
     assert!(!s.has("dedup on"), "{}", s.out);
+    // Off, the pool keeps its rate for the sweeps that free its content
+    // objects (D570), and takes another with dedup off.
+    assert!(
+        s.has("pool 1: dedup off, sweeps at 32 MiB/s a device, saved "),
+        "{}",
+        s.out
+    );
+    assert!(
+        c.ctl(&["pools", "--json"])
+            .ok()
+            .has("\"dedup_rate_mib\":32")
+    );
+    let slower = c
+        .ctl(&[
+            "pool",
+            "set",
+            "--pool",
+            "1",
+            "--dedup",
+            "off",
+            "--dedup-rate",
+            "8",
+        ])
+        .ok();
+    assert!(
+        slower.has("dedup off, sweeps at 8 MiB/s a device"),
+        "{}",
+        slower.out
+    );
+    assert!(
+        c.ctl(&["status"])
+            .ok()
+            .has("pool 1: dedup off, sweeps at 8 MiB/s a device, saved ")
+    );
+    c.ctl(&["pool", "set", "--pool", "1", "--dedup-rate", "8"])
+        .expect(2);
+    c.ctl(&[
+        "pool",
+        "set",
+        "--pool",
+        "1",
+        "--dedup",
+        "off",
+        "--cold-after",
+        "60",
+    ])
+    .expect(2);
     wait_for("dedup off in the audit log", 20, || {
         let a = c.ctl(&["audit", "list", "--op", "SetPool"]).ok();
-        a.has("dedup=off").then_some(())
+        (a.has("dedup=off") && a.has("dedup=off rate=8MiB/s")).then_some(())
     });
 
     // An undo's own rate is 1 to 1024 MiB/s (D566).

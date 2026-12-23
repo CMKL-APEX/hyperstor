@@ -97,9 +97,12 @@ pub struct PoolChange {
 /// How `SetPool` changes a pool's dedup (34-dedup.md §37.10.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DedupChange {
-    Off,
+    /// Off; with `rate_mib`, the rate its sweeps write at while content
+    /// objects are left (D570), else the pool's own rate kept.
+    Off { rate_mib: Option<u16> },
     /// On, with the settings given; those not given keep the pool's own
-    /// if dedup is on already, else the defaults (D503, D546).
+    /// if dedup is on already, else the defaults (D503, D546), the rate
+    /// kept while it was off (D570) first.
     On {
         cold_after: Option<u32>,
         every_hours: Option<u16>,
@@ -108,29 +111,46 @@ pub enum DedupChange {
 }
 
 impl DedupChange {
-    /// The settings this makes of `now`'s.
+    /// The settings, and the rate kept with dedup off, this makes of a
+    /// pool's `now` and `off_rate` (D570): turned off, the pool keeps the
+    /// rate it had, or the one given; a rate that is the default isn't
+    /// kept, so the map needn't carry it.
     pub fn apply(
         self,
         now: Option<hyperstor_map::DedupSettings>,
-    ) -> Result<Option<hyperstor_map::DedupSettings>, String> {
-        let DedupChange::On {
-            cold_after,
-            every_hours,
-            rate_mib,
-        } = self
-        else {
-            return Ok(None);
-        };
-        let base = now.unwrap_or(hyperstor_map::DedupSettings::new(
-            hyperstor_map::DedupSettings::COLD_AFTER,
-        ));
-        let s = hyperstor_map::DedupSettings {
-            cold_after: cold_after.unwrap_or(base.cold_after),
-            every_hours: every_hours.unwrap_or(base.every_hours),
-            rate_mib: rate_mib.unwrap_or(base.rate_mib),
-        };
-        s.check()?;
-        Ok(Some(s))
+        off_rate: Option<u16>,
+    ) -> Result<(Option<hyperstor_map::DedupSettings>, Option<u16>), String> {
+        use hyperstor_map::DedupSettings;
+        match self {
+            DedupChange::Off { rate_mib } => {
+                let rate = rate_mib.or(now.map(|d| d.rate_mib)).or(off_rate);
+                if let Some(r) = rate_mib {
+                    DedupSettings {
+                        rate_mib: r,
+                        ..DedupSettings::new(DedupSettings::COLD_AFTER)
+                    }
+                    .check()?;
+                }
+                Ok((None, rate.filter(|r| *r != DedupSettings::RATE_MIB)))
+            }
+            DedupChange::On {
+                cold_after,
+                every_hours,
+                rate_mib,
+            } => {
+                let base = now.unwrap_or(DedupSettings {
+                    rate_mib: off_rate.unwrap_or(DedupSettings::RATE_MIB),
+                    ..DedupSettings::new(DedupSettings::COLD_AFTER)
+                });
+                let s = DedupSettings {
+                    cold_after: cold_after.unwrap_or(base.cold_after),
+                    every_hours: every_hours.unwrap_or(base.every_hours),
+                    rate_mib: rate_mib.unwrap_or(base.rate_mib),
+                };
+                s.check()?;
+                Ok((Some(s), None))
+            }
+        }
     }
 }
 
@@ -4478,12 +4498,29 @@ impl Meta {
         if let Some(c) = capabilities {
             wanted.capabilities = c;
         }
-        if let Some(d) = dedup {
-            let d = d.apply(info.dedup)?;
+        if let Some(change) = dedup {
+            let given = matches!(change, DedupChange::Off { rate_mib: Some(_) });
+            let (d, mut off_rate) = change.apply(info.dedup, info.dedup_off_rate)?;
             if d.is_some() && info.dedup.is_none() {
                 self.check_dedup(&map, pool, info.kind)?;
             }
+            // The rate kept with dedup off travels in format 34 (D570),
+            // which only nodes of SWEEP_RATE_VERSION read: given, it waits
+            // for them; kept on turning dedup off, it is dropped until
+            // then, as before.
+            if off_rate.is_some() && off_rate != info.dedup_off_rate {
+                drop(map);
+                let read = self.nodes_read(hyperstor_proto::SWEEP_RATE_VERSION);
+                map = self.map.borrow_mut();
+                if let Err(why) = read {
+                    if given {
+                        return Err(format!("a rate with dedup off: {why}"));
+                    }
+                    off_rate = None;
+                }
+            }
             wanted.dedup = d;
+            wanted.dedup_off_rate = off_rate;
         }
         if let Some(mut classes) = classes {
             classes.sort();
@@ -4738,6 +4775,7 @@ impl Meta {
             scrub: ScrubSettings::default(),
             capabilities: false,
             dedup: None,
+            dedup_off_rate: None,
         };
         let eligible = map
             .devices
@@ -9218,6 +9256,7 @@ mod tests {
             scrub: ScrubSettings::default(),
             capabilities: false,
             dedup: None,
+            dedup_off_rate: None,
         });
         m.recompute();
         m
@@ -10102,6 +10141,75 @@ mod tests {
         // EC 2+1 writes 1.5 times what it rewrites.
         assert_eq!(undo_share(1, ec, 4), (4, 170));
         assert_eq!(undo_share(1024, rep, 0), (1, 349525));
+    }
+
+    /// D570: turned off, a pool keeps the rate it had for its sweeps, or
+    /// the one given; turned on again, it keeps that rate unless given
+    /// another; the default rate isn't kept.
+    #[test]
+    fn a_pool_keeps_its_dedup_rate_while_off() {
+        use hyperstor_map::DedupSettings;
+        let on = |rate_mib| DedupChange::On {
+            cold_after: Some(60),
+            every_hours: None,
+            rate_mib,
+        };
+        let paced = DedupSettings {
+            rate_mib: 1,
+            ..DedupSettings::new(60)
+        };
+        let off = DedupChange::Off { rate_mib: None };
+        assert_eq!(off.apply(Some(paced), None), Ok((None, Some(1))));
+        assert_eq!(
+            off.apply(Some(DedupSettings::new(60)), None),
+            Ok((None, None)),
+            "the default isn't kept"
+        );
+        assert_eq!(off.apply(None, Some(4)), Ok((None, Some(4))));
+        let given = DedupChange::Off { rate_mib: Some(8) };
+        assert_eq!(given.apply(Some(paced), None), Ok((None, Some(8))));
+        assert_eq!(given.apply(None, Some(4)), Ok((None, Some(8))));
+        assert_eq!(
+            DedupChange::Off { rate_mib: Some(64) }.apply(None, Some(4)),
+            Ok((None, None))
+        );
+        assert!(
+            DedupChange::Off { rate_mib: Some(0) }
+                .apply(None, None)
+                .is_err()
+        );
+        assert!(
+            DedupChange::Off {
+                rate_mib: Some(1025)
+            }
+            .apply(None, None)
+            .is_err()
+        );
+        assert_eq!(
+            on(None).apply(None, Some(4)),
+            Ok((
+                Some(DedupSettings {
+                    rate_mib: 4,
+                    ..DedupSettings::new(60)
+                }),
+                None
+            ))
+        );
+        assert_eq!(
+            on(Some(16)).apply(None, Some(4)),
+            Ok((
+                Some(DedupSettings {
+                    rate_mib: 16,
+                    ..DedupSettings::new(60)
+                }),
+                None
+            ))
+        );
+        assert_eq!(
+            on(None).apply(None, None),
+            Ok((Some(DedupSettings::new(60)), None))
+        );
+        assert_eq!(on(None).apply(Some(paced), None), Ok((Some(paced), None)));
     }
 
     /// D555: `UndoDedup`'s round is refused for a pool with dedup on and

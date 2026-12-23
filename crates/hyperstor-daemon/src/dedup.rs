@@ -1042,7 +1042,11 @@ impl ShardState {
             return Duration::ZERO;
         };
         sweep_pause(
-            p.dedup.map_or(DedupSettings::RATE_MIB, |d| d.rate_mib),
+            // Off, the rate it kept (D570).
+            p.dedup
+                .map(|d| d.rate_mib)
+                .or(p.dedup_off_rate)
+                .unwrap_or(DedupSettings::RATE_MIB),
             p.size,
         )
     }

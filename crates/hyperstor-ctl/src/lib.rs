@@ -220,8 +220,13 @@ pub fn pools_text(s: &pb::GetStatusResponse) -> String {
             let _ = writeln!(o, "{line}");
         } else if let Some(saved) = dedup_saved(p).filter(|_| p.dedup_content_bytes > Some(0)) {
             // Dedup off with content left: references read as before, and
-            // sweeps free what nothing names (D555).
-            let _ = writeln!(o, "pool {}: dedup off, {saved}", p.id);
+            // sweeps free what nothing names (D555), at the rate the pool
+            // kept (D570).
+            let mut line = format!("pool {}: dedup off", p.id);
+            if let Some(r) = p.dedup_rate_mib.filter(|r| *r != 64) {
+                line.push_str(&format!(", sweeps at {r} MiB/s a device"));
+            }
+            let _ = writeln!(o, "{line}, {saved}");
         }
         // A cache pool's grace other than the default, 60 s (D189).
         if p.kind == "cache" && p.cache_grace != 60 {
