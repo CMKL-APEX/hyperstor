@@ -18,6 +18,21 @@ pub const MAX_LIST: usize = 1000;
 
 pub struct MgmtStore(Arc<Db>);
 
+/// mgmt's row of the open claim (§23.7).
+const CLAIM: &str = "claim";
+
+/// Whether a `user/` row gives the security administrator's role. A row
+/// that doesn't parse counts as one: refusing a claim is the safe side.
+fn is_security_admin(row: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct User {
+        #[serde(default)]
+        roles: Vec<String>,
+    }
+    serde_json::from_slice::<User>(row)
+        .map_or(true, |u| u.roles.iter().any(|r| r == "security-admin"))
+}
+
 fn check_key(key: &str) -> Result<(), Error> {
     if key.is_empty() || key.len() > MAX_KEY || key.chars().any(char::is_control) {
         return Err(Error::Refused {
@@ -83,6 +98,34 @@ impl MgmtStore {
         })
     }
 
+    /// Opens a new first security administrator's claim (§23.7) with the
+    /// code's SHA-256 and its expiry, replacing any, if no one is a
+    /// security administrator yet; whether it did. The check and the
+    /// write are one transaction on the leader, so a claim redeemed
+    /// meanwhile isn't reopened. The rows are mgmt's (`user/<name>`, JSON
+    /// with `roles`; `claim`, JSON with `hash` and `expires`), as
+    /// `hyperstor-mgmt`'s `people.rs` writes and reads them.
+    pub fn issue_claim(&self, hash: &str, expires: u64) -> Result<bool, Error> {
+        let claim = serde_json::json!({ "hash": hash, "expires": expires }).to_string();
+        self.0.write(Origin::Leader, |tx| -> Result<bool, Error> {
+            let mut t = tx
+                .open_table(definition::<store::MapSchema>(Table::Mgmt))
+                .map_err(StoreError::from)?;
+            for row in t.range("user/"..).map_err(StoreError::from)? {
+                let (k, v) = row.map_err(StoreError::from)?;
+                if !k.value().starts_with("user/") {
+                    break;
+                }
+                if is_security_admin(v.value()) {
+                    return Ok(false);
+                }
+            }
+            t.insert(CLAIM, claim.as_bytes())
+                .map_err(StoreError::from)?;
+            Ok(true)
+        })
+    }
+
     /// Rows whose key starts with `prefix`, in key order, after `after`
     /// (exclusive), at most `limit` (and [`MAX_LIST`]).
     pub fn list(
@@ -121,6 +164,46 @@ impl MgmtStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_claim_opens_only_while_no_one_is_a_security_administrator() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = MgmtStore::new(Arc::new(Db::create(dir.path().join("map.redb")).unwrap()));
+        let claim = |s: &MgmtStore| {
+            serde_json::from_slice::<serde_json::Value>(&s.get(CLAIM).unwrap().unwrap()).unwrap()
+        };
+        // No one yet: opened, then replaced by the next.
+        assert!(s.issue_claim("aa", 10).unwrap());
+        assert_eq!(
+            claim(&s),
+            serde_json::json!({ "hash": "aa", "expires": 10 })
+        );
+        s.put(
+            "user/bob",
+            br#"{"name":"bob","roles":["viewer"],"created":1}"#,
+            false,
+        )
+        .unwrap();
+        assert!(s.issue_claim("bb", 20).unwrap());
+        assert_eq!(claim(&s)["hash"], "bb");
+        // Others' rows after `user/` don't count.
+        s.put("users", br#"{"roles":["security-admin"]}"#, false)
+            .unwrap();
+        assert!(s.issue_claim("cc", 30).unwrap());
+        // A security administrator: refused, the claim as it was.
+        s.put(
+            "user/ann",
+            br#"{"name":"ann","roles":["security-admin"],"created":1}"#,
+            false,
+        )
+        .unwrap();
+        assert!(!s.issue_claim("dd", 40).unwrap());
+        assert_eq!(claim(&s)["hash"], "cc");
+        // A row that doesn't parse refuses too.
+        s.delete("user/ann").unwrap();
+        s.put("user/odd", b"not json", false).unwrap();
+        assert!(!s.issue_claim("ee", 50).unwrap());
+    }
 
     #[test]
     fn rows_put_get_list_and_delete() {

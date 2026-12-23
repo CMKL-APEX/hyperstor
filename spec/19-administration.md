@@ -382,7 +382,10 @@ meta's ReDB through a dedicated table written only by mgmt's identity.
   state is in the map service (D278).
 - **First boot:** no default password. `cluster init` prints a claim
   URL with a one-time code (valid 1 h); opening it creates the first
-  `security-admin` (a PAM user or an OIDC subject).
+  `security-admin` (a PAM user or an OIDC subject). While no one is
+  one, `hsctl security claim-code` with the administrator's
+  certificate issues a new code, replacing any, which every mgmt
+  takes without a restart (01-implementation-notes.md I637).
 
 **Pages:**
 

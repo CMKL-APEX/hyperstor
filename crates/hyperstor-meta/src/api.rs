@@ -88,6 +88,10 @@ enum Need {
     S3,
     /// Map service members (`meta`) only: the cluster key (D162).
     Member,
+    /// The administrator's certificate (`admin`) only: a claim code for
+    /// the first security administrator (§23.7), which no mgmt identity
+    /// or person may make for themselves.
+    Admin,
     /// Storage nodes (`node`), and metadata servers (`fsmeta`, D476),
     /// only: the sealing keys nodes check sealed statements with and
     /// metadata servers seal capabilities with (D133, D363).
@@ -589,6 +593,7 @@ impl Api {
                     Need::Mgmt => who.is_mgmt_service(),
                     Need::S3 => who.role == hyperstor_pki::Role::S3,
                     Need::Member => who.role == hyperstor_pki::Role::Meta,
+                    Need::Admin => who.role == hyperstor_pki::Role::Admin,
                     // A member already holds the cluster key that seals them, and
                     // its storage node has no certificate of its own (D370).
                     // A metadata server seals capabilities with them (D476).
@@ -611,6 +616,7 @@ impl Api {
                                     Need::Write => "change the cluster",
                                     Need::S3 => "read S3's keys",
                                     Need::Member => "read the cluster key",
+                                    Need::Admin => "issue a claim code",
                                     Need::Node => "read the sealing keys",
                                     _ => "read the cluster's status",
                                 }
