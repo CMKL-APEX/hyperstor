@@ -1045,9 +1045,24 @@ test("dedup: a pool's state and savings, its settings, undo typed as an operatio
   await dialog.getByRole("button", { name: "Save" }).click();
   await expect(dialog.getByRole("alert")).toContainText("on-device index");
   await dialog.getByRole("button", { name: "Cancel" }).click();
-  // Undo, with dedup off: the pool's name typed, then an operation.
+  // Off keeps a sweep rate (D570): set with dedup off, shown in the column.
+  await pool.getByRole("button", { name: "Dedup", exact: true }).click();
+  await expect(dialog.getByLabel(/^Sweep rate/)).toHaveValue("64");
+  await dialog.getByLabel(/^Sweep rate/).fill("0");
+  await expect(dialog).toContainText("Rate (MiB/s): a whole number from 1 to 1024");
+  await dialog.getByLabel(/^Sweep rate/).fill("8");
+  await expect(dialog.getByText("hsctl pool set --pool 1 --dedup off --dedup-rate 8", { exact: true })).toBeVisible();
+  await dialog.getByRole("button", { name: "Save" }).click();
+  await expect(page.getByText("Pool 1: dedup off, sweeps at 8 MiB/s a device.")).toBeVisible();
+  await expect(page.getByTestId("pool-1-dedup")).toHaveText(/^offsweeps at 8 MiB\/s a device$/);
+  // Undo, with dedup off: a rate if given (D566, D567), the pool's name
+  // typed, then an operation.
   await pool.getByRole("button", { name: "Undo dedup" }).click();
-  await expect(dialog.getByText("hsctl pool dedup undo --pool 1")).toBeVisible();
+  await expect(dialog.getByText("hsctl pool dedup undo --pool 1", { exact: true })).toBeVisible();
+  await dialog.getByLabel(/^Rate/).fill("1025");
+  await expect(dialog).toContainText("Rate (MiB/s): a whole number from 1 to 1024");
+  await dialog.getByLabel(/^Rate/).fill("16");
+  await expect(dialog.getByText("hsctl pool dedup undo --pool 1 --rate 16", { exact: true })).toBeVisible();
   const label = (await dialog.getByText(/^Type .+ to undo dedup in it$/).textContent())!;
   const name = /^Type (.+) to undo dedup in it$/.exec(label)![1];
   const submit = dialog.getByRole("button", { name: "Undo dedup" });
@@ -1069,7 +1084,7 @@ test("dedup: a pool's state and savings, its settings, undo typed as an operatio
   // A viewer sees the state, and no action.
   await logIn(page, "bob");
   await page.getByRole("link", { name: "Pools" }).click();
-  await expect(page.getByTestId("pool-1-dedup")).toHaveText("off");
+  await expect(page.getByTestId("pool-1-dedup")).toHaveText(/^offsweeps at 8 MiB\/s a device$/);
   for (const b of ["Dedup", "Undo dedup"]) await expect(page.getByRole("button", { name: b, exact: true })).toHaveCount(0);
 });
 

@@ -462,13 +462,16 @@ hsctl pool dedup undo --pool 1 --wait 3600 # give the blocks back (optional)
   `hsctl pool set --pool 1 --dedup on --dedup-rate 32`: the settings not
   given stay.
 - **In the web UI**, the **Pools** page's *Dedup* column shows each
-  pool's dedup (on or off; while on, its cold-after, round and rate) and
-  what it saved at the last sweep, or *not measured yet* before one
-  did. Storage administrators change it with a pool's **Dedup** button:
-  on or off, the cold-after in seconds, the round in hours (1 to 720)
-  and the rate in MiB/s (8 to 1024), each with its `hsctl` command.
-  **Undo dedup** starts the undo once the pool's name is typed; it is
-  greyed out while dedup is on. The undo shows on the **Operations**
+  pool's dedup (on or off; while on, its cold-after, round and rate;
+  while off, the rate its sweeps keep, if not the default) and what it
+  saved at the last sweep, or *not measured yet* before one did.
+  Storage administrators change it with a pool's **Dedup** button: on
+  or off, the cold-after in seconds, the round in hours (1 to 720) and
+  the rate in MiB/s (1 to 1024), each with its `hsctl` command. With
+  dedup off, the dialog sets the sweep rate alone. **Undo dedup** starts
+  the undo once the pool's name is typed, at the rate given (MiB/s for
+  the whole pool, as `--rate`) or, left empty, at 64 MiB/s a device; it
+  is greyed out while dedup is on. The undo shows on the **Operations**
   page, where it can be cancelled.
 
 ## Deleting a pool

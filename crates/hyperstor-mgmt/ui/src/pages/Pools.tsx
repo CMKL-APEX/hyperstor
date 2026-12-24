@@ -6,12 +6,13 @@
 // Scrub card (28-scrub.md §31.8); `?pool=P&view=scrub&pg=G` opens one
 // there, as health's links do. Each pool shows its dedup and what dedup
 // saved at its last sweep; storage administrators turn dedup on and off,
-// set its cold-after, round and rate, and undo it, typing the pool's
-// name (D564).
+// set its cold-after, round and rate (with dedup off, the rate its
+// sweeps keep, D570), and undo it, typing the pool's name, at a rate if
+// they give one (D564, D566, D567).
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { cluster } from "../api";
-import { dedupChange, dedupForm, dedupSettings, savedCell, undoBlocked, type DedupForm } from "../dedup";
+import { dedupChange, dedupForm, dedupOn, dedupSettings, savedCell, undoBlocked, undoRequest, type DedupForm } from "../dedup";
 import type { Device, Pool, Volume } from "../gen/hyperstor/v1/cluster_pb";
 import { PgGrid, type GridView } from "../PgGrid";
 import { PgObjects } from "../PgObjects";
@@ -111,12 +112,14 @@ export default function Pools() {
   const [force, setForce] = useState(false);
   const [dd, setDd] = useState<DedupForm>({ on: false, coldAfter: "", everyHours: "", rateMib: "" });
   const [typed, setTyped] = useState("");
+  const [undoRate, setUndoRate] = useState("");
   const devices = (status.data?.nodes ?? []).flatMap((n) => n.devices);
   const close = (done: boolean) => {
     setDialog(null);
     setForce(false);
     setSplit(false);
     setTyped("");
+    setUndoRate("");
     if (done) status.reload();
   };
   const create = () => {
@@ -274,7 +277,7 @@ export default function Pools() {
                     "–"
                   ) : (
                     <>
-                      {dedupSettings(p) == null ? "off" : "on"}
+                      {dedupOn(p) ? "on" : "off"}
                       {dedupSettings(p) != null && <div className="text-xs text-slate-500 whitespace-normal max-w-64">{dedupSettings(p)}</div>}
                       {saved != null && (
                         <div className="text-xs whitespace-normal max-w-64" data-testid={`pool-${p.id}-saved`} title="Saved by dedup: bytes referenced less bytes held in content objects, at the pool's last sweep (D555)">
@@ -514,7 +517,7 @@ export default function Pools() {
                 if (ch instanceof Error) throw ch;
                 if (ch == null) return;
                 await cluster.setPool({ pool: p.id, ...ch.req });
-                setNotice(`Pool ${p.id}: dedup ${ch.req.dedup ? "on" : "off"}.`);
+                setNotice(`Pool ${p.id}: dedup ${ch.req.dedup ? "on" : "off"}${!ch.req.dedup && ch.req.dedupRateMib != null ? `, sweeps at ${ch.req.dedupRateMib} MiB/s a device` : ""}.`);
               }}
               onClose={close}
             >
@@ -522,7 +525,7 @@ export default function Pools() {
                 <input type="checkbox" checked={dd.on} onChange={(e) => setDd({ ...dd, on: e.target.checked })} />
                 Deduplicate cold data (dedup on)
               </label>
-              {dd.on && (
+              {dd.on ? (
                 <div className="grid grid-cols-3 gap-2">
                   <Field label="Cold after (seconds unchanged)">
                     <input className={input} inputMode="numeric" value={dd.coldAfter} onChange={(e) => setDd({ ...dd, coldAfter: e.target.value })} />
@@ -530,7 +533,13 @@ export default function Pools() {
                   <Field label="Round (hours, 1–720)">
                     <input className={input} inputMode="numeric" value={dd.everyHours} onChange={(e) => setDd({ ...dd, everyHours: e.target.value })} />
                   </Field>
-                  <Field label="Rate (MiB/s a device, 8–1024)">
+                  <Field label="Rate (MiB/s a device, 1–1024)">
+                    <input className={input} inputMode="numeric" value={dd.rateMib} onChange={(e) => setDd({ ...dd, rateMib: e.target.value })} />
+                  </Field>
+                </div>
+              ) : (
+                <div className="grid grid-cols-3 gap-2">
+                  <Field label="Sweep rate (MiB/s a device, 1–1024)">
                     <input className={input} inputMode="numeric" value={dd.rateMib} onChange={(e) => setDd({ ...dd, rateMib: e.target.value })} />
                   </Field>
                 </div>
@@ -539,35 +548,50 @@ export default function Pools() {
               <p className="text-sm">
                 {dd.on
                   ? "Passes look up each chunk unchanged for the cold-after once a round, reading at most the rate on each device, and turn copies into references to one content object. On needs the on-device index on every device of the pool."
-                  : "Off stops the passes; what is deduplicated stays so and reads as before, and sweeps free content objects nothing names. Undo dedup gives it blocks of its own again."}
+                  : "Off stops the passes; what is deduplicated stays so and reads as before, and sweeps free content objects nothing names, writing at most the sweep rate on each device. Undo dedup gives it blocks of its own again."}
               </p>
             </ActionDialog>
           );
         })()}
-      {dialog?.kind === "undo" && (
-        <ActionDialog
-          title={`Undo dedup in pool ${dialog.p.id} ${dialog.p.name}`}
-          submit="Undo dedup"
-          kind="danger"
-          disabled={typed !== (dialog.p.name || String(dialog.p.id))}
-          cli={`pool dedup undo --pool ${dialog.p.id}`}
-          run={async () => {
-            const r = await cluster.undoDedup({ pool: dialog.p.id });
-            setNotice(`Undoing dedup in pool ${dialog.p.id}: operation ${r.operation?.id} (Operations).`);
-          }}
-          onClose={close}
-        >
-          <p className="text-sm">
-            Every PG rewrites what its references name into blocks of their own, in rounds at the pool's dedup rate, so
-            the pool's use only grows. It stops, failed, once the pool is nearfull, saying how much is left; started
-            again, it goes on from there. It runs as an operation, followed and cancelled on the Operations page.
-          </p>
-          {savedCell(dialog.p) != null && <p className="text-sm">At its last sweep: {savedCell(dialog.p)}.</p>}
-          <Field label={`Type ${dialog.p.name || dialog.p.id} to undo dedup in it`}>
-            <input className={input} value={typed} onChange={(e) => setTyped(e.target.value)} autoFocus />
-          </Field>
-        </ActionDialog>
-      )}
+      {dialog?.kind === "undo" &&
+        (() => {
+          const p = dialog.p;
+          let u: ReturnType<typeof undoRequest> | Error;
+          try {
+            u = undoRequest(p, undoRate);
+          } catch (e) {
+            u = e as Error;
+          }
+          return (
+            <ActionDialog
+              title={`Undo dedup in pool ${p.id} ${p.name}`}
+              submit="Undo dedup"
+              kind="danger"
+              disabled={typed !== (p.name || String(p.id)) || u instanceof Error}
+              cli={u instanceof Error ? undefined : u.cli}
+              run={async () => {
+                if (u instanceof Error) throw u;
+                const r = await cluster.undoDedup(u.req);
+                setNotice(`Undoing dedup in pool ${p.id}: operation ${r.operation?.id} (Operations).`);
+              }}
+              onClose={close}
+            >
+              <p className="text-sm">
+                Every PG rewrites what its references name into blocks of their own, in rounds, so the pool's use only
+                grows. It stops, failed, once the pool is nearfull, saying how much is left; started again, it goes on
+                from there. It runs as an operation, followed and cancelled on the Operations page.
+              </p>
+              {savedCell(p) != null && <p className="text-sm">At its last sweep: {savedCell(p)}.</p>}
+              <Field label="Rate (MiB/s for the whole pool, copies counted, 1–1024; empty: 64 a device)">
+                <input className={input} inputMode="numeric" value={undoRate} onChange={(e) => setUndoRate(e.target.value)} />
+              </Field>
+              {u instanceof Error && <p className="text-sm text-red-700 dark:text-red-400">{u.message}</p>}
+              <Field label={`Type ${p.name || p.id} to undo dedup in it`}>
+                <input className={input} value={typed} onChange={(e) => setTyped(e.target.value)} autoFocus />
+              </Field>
+            </ActionDialog>
+          );
+        })()}
       {pool != null && (
         <Card
           title={`Pool ${pool}'s PGs`}
