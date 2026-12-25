@@ -439,15 +439,18 @@ fn dedup_is_turned_on_and_off_with_hsctl() {
         a.has("pool 1 dedup sweep").then_some(())
     });
     // Swept with dedup off while content is left: freed, and measured
-    // empty, the pool shows no savings any more.
-    wait_for("content freed", 120, || {
+    // empty, the pool shows no savings any more. (Its line reads "pool 1:
+    // dedup off, sweeps at 8 MiB/s a device, saved …" while it keeps a
+    // rate, D570.)
+    wait_for("content freed", 180, || {
         let s = c.ctl(&["status"]).ok();
-        (!s.has("pool 1: dedup off, saved")).then_some(())
+        let saving = s
+            .out
+            .lines()
+            .any(|l| l.starts_with("pool 1: dedup off") && l.contains("saved"));
+        (!saving).then_some(())
     });
     // Off and measured empty: nothing to sweep.
-    let none = wait_for("nothing to sweep", 30, || {
-        let r = c.ctl(&["pool", "dedup", "sweep", "--pool", "1"]);
-        (r.code == 1).then_some(r)
-    });
+    let none = c.ctl(&["pool", "dedup", "sweep", "--pool", "1"]).expect(1);
     assert!(none.has("nothing to sweep"), "{}", none.out);
 }
