@@ -87,19 +87,23 @@ fn a_lost_store_comes_back_from_a_backup() {
     let t = std::time::Instant::now();
     c.ctl(&["status", "--wait", "30"]).ok();
     assert!(
-        c.meta_log().contains("restored the backup of map epoch"),
-        "{}",
-        c.meta_log()
-    );
-    assert!(
         t.elapsed() >= std::time::Duration::from_millis(1500),
         "status answered before the backup was written"
     );
+    // The API waited for the backup. Its line and the restore thread's
+    // are printed by two threads once the store holds the map, in either
+    // order (#760), so the restore's is awaited, not ordered.
     let log = c.meta_log();
+    let waited = log.find("the cluster API opens once the backup is written");
     assert!(
-        log.find("restored the backup").unwrap() < log.find("cluster API on").unwrap(),
+        waited.is_some_and(|w| w < log.find("cluster API on").unwrap()),
         "{log}"
     );
+    wait_for("the restore's log line", 10, || {
+        c.meta_log()
+            .contains("restored the backup of map epoch")
+            .then_some(())
+    });
 
     // Everything is back: the map, the token, the revocation; the volume
     // and the data were on the storage nodes all along.
