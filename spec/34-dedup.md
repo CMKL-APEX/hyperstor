@@ -531,7 +531,13 @@ they fell back to 64 MiB/s a device), and `pool set --dedup off
 carries it in format 34, once every storage node that is up reads it
 (protocol 30).
 Its nodes ask the leader at each pass while it is, and hourly while it
-isn't. Sweeps run daily (`HS_DEDUP_SWEEP_MS` in tests).
+isn't. Sweeps run daily (`HS_DEDUP_SWEEP_MS` in tests). `hsctl pool
+dedup sweep --pool P` (`StartDedupSweep`, D571, #759) starts a pool's next
+sweep at once: the leader writes its number before it answers, so a new
+leader goes on with it, and nodes take it at their next ask, within a
+pass; while one runs, it answers that one; refused for a pool with dedup
+off that isn't swept, whose nodes don't ask. The next daily sweep
+counts its day from the end of this one.
 
 A content object has no count. A **sweep** per pool (D536), run by the
 map service's leader, frees those nothing refers to.

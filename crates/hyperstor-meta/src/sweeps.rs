@@ -137,6 +137,29 @@ pub fn step(s: Sweep, all_in: bool, since: Duration, every: Duration) -> Option<
     })
 }
 
+/// Why a sweep can't start now ([`start_now`]): a pool with dedup off
+/// that isn't swept (D555).
+pub const NOTHING_TO_SWEEP: &str = "nothing to sweep";
+
+/// A sweep started at once rather than when its time comes (D571):
+/// `Ok(Some)` with the new numbers; `Ok(None)` while one runs, which goes
+/// on (it is the one asked for); refused for a pool with dedup off that
+/// isn't swept ([`Sweep::swept_off`]), as its nodes don't ask.
+pub fn start_now(s: Sweep, on: bool) -> Result<Option<Sweep>, String> {
+    if s.runs() {
+        return Ok(None);
+    }
+    if !on && !s.swept_off() {
+        return Err(format!(
+            "{NOTHING_TO_SWEEP}: dedup is off and the pool holds no content objects"
+        ));
+    }
+    Ok(Some(Sweep {
+        running: s.running + 1,
+        ..s
+    }))
+}
+
 /// The highest mark a content object may carry and still be freed once
 /// sweep `complete` is: neither it nor the one before marked it (D504).
 /// None before two sweeps have completed.
@@ -355,5 +378,48 @@ mod tests {
             ..s
         };
         assert_eq!(more_held.saved(), Some(0));
+    }
+
+    #[test]
+    fn a_sweep_started_now_waits_for_nothing_but_one_running() {
+        let measured = Some((3 << 20, 1 << 20));
+        // On, idle: the next sweep at once, the measure kept.
+        let idle = Sweep {
+            running: 4,
+            complete: 4,
+            measured,
+        };
+        assert_eq!(
+            start_now(idle, true),
+            Ok(Some(Sweep {
+                running: 5,
+                complete: 4,
+                measured,
+            }))
+        );
+        // Never swept, on: sweep 1.
+        assert_eq!(
+            start_now(Sweep::default(), true)
+                .unwrap()
+                .map(|s| s.running),
+            Some(1)
+        );
+        // One running: that one, nothing new, on or off.
+        let running = Sweep { running: 5, ..idle };
+        assert_eq!(start_now(running, true), Ok(None));
+        assert_eq!(start_now(running, false), Ok(None));
+        // Off with content left: swept, so started.
+        assert_eq!(start_now(idle, false).unwrap().map(|s| s.running), Some(5));
+        // Off and not swept: never swept, or measured empty.
+        for s in [
+            Sweep::default(),
+            Sweep {
+                measured: Some((0, 0)),
+                ..idle
+            },
+        ] {
+            let e = start_now(s, false).unwrap_err();
+            assert!(e.starts_with(NOTHING_TO_SWEEP), "{e}");
+        }
     }
 }

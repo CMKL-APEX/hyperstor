@@ -1055,6 +1055,8 @@ test("dedup: a pool's state and savings, its settings, undo typed as an operatio
   await dialog.getByRole("button", { name: "Save" }).click();
   await expect(page.getByText("Pool 1: dedup off, sweeps at 8 MiB/s a device.")).toBeVisible();
   await expect(page.getByTestId("pool-1-dedup")).toHaveText(/^offsweeps at 8 MiB\/s a device$/);
+  // Off and never deduplicated: no sweep to start (D571).
+  await expect(pool.getByRole("button", { name: "Sweep now" })).toBeDisabled();
   // Undo, with dedup off: a rate if given (D566, D567), the pool's name
   // typed, then an operation.
   await pool.getByRole("button", { name: "Undo dedup" }).click();
@@ -1085,7 +1087,7 @@ test("dedup: a pool's state and savings, its settings, undo typed as an operatio
   await logIn(page, "bob");
   await page.getByRole("link", { name: "Pools" }).click();
   await expect(page.getByTestId("pool-1-dedup")).toHaveText(/^offsweeps at 8 MiB\/s a device$/);
-  for (const b of ["Dedup", "Undo dedup"]) await expect(page.getByRole("button", { name: b, exact: true })).toHaveCount(0);
+  for (const b of ["Dedup", "Sweep now", "Undo dedup"]) await expect(page.getByRole("button", { name: b, exact: true })).toHaveCount(0);
 });
 
 test("tenancy: a security administrator alone reads realms and tenants", async ({ page }) => {

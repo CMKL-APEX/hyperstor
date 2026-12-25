@@ -453,7 +453,10 @@ hsctl pool dedup undo --pool 1 --wait 3600 # give the blocks back (optional)
   sweeps after its last reference goes. The map service starts one a
   day for each pool with dedup on, or with dedup off while it still
   holds content objects. Each device writes their marks and frees at
-  the pool's `--dedup-rate`, every copy counted.
+  the pool's `--dedup-rate`, every copy counted. `hsctl pool dedup
+  sweep --pool 1` starts the next one now, for instance to see the
+  savings after a change or to free space sooner after an undo; space
+  comes back after two.
 - **Passes read each chunk once when it turns cold**, at up to 64 MiB/s
   per device (`--dedup-rate MIB`, 1 to 1024). An unchanged chunk is read again only
   once a day (`--dedup-every HOURS`), to find copies written since. A
@@ -471,7 +474,9 @@ hsctl pool dedup undo --pool 1 --wait 3600 # give the blocks back (optional)
   dedup off, the dialog sets the sweep rate alone. **Undo dedup** starts
   the undo once the pool's name is typed, at the rate given (MiB/s for
   the whole pool, as `--rate`) or, left empty, at 64 MiB/s a device; it
-  is greyed out while dedup is on. The undo shows on the **Operations**
+  is greyed out while dedup is on. **Sweep now** starts the pool's next
+  sweep; it is greyed out for a pool with dedup off that holds no
+  content objects. The undo shows on the **Operations**
   page, where it can be cancelled.
 
 ## Deleting a pool

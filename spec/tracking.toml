@@ -883,7 +883,7 @@ tests = [
 
 [[milestone.item]]
 what = "Dedup DD3: logical usage with savings apart, hsctl, web UI, metrics, undo"
-spec = ["34-dedup.md §37.10.5", "34-dedup.md §37.10.7", "D497", "I615", "D546", "I621", "D555", "I625", "D563", "I628", "D564", "I629", "D566", "I633", "D567", "I636", "D568", "I638", "D570", "I641", "I642"]
+spec = ["34-dedup.md §37.10.5", "34-dedup.md §37.10.7", "D497", "I615", "D546", "I621", "D555", "I625", "D563", "I628", "D564", "I629", "D566", "I633", "D567", "I636", "D568", "I638", "D570", "I641", "I642", "D571", "I644"]
 status = "partial"
 tests = [
     "dedup::dedup_is_turned_on_and_off_with_hsctl",
@@ -910,6 +910,9 @@ tests = [
     "ui::dedup::an_undo_waits_for_dedup_off",
     "ui::dedup::off_keeps_a_rate_the_dialog_shows_it_and_sends_one_only_when_changed_d570",
     "ui::dedup::an_undo_s_rate_is_the_pool_s_budget_or_the_default_when_empty_d566_d567",
+    "ui::dedup::a_sweep_starts_now_with_dedup_on_or_off_while_content_objects_are_left_d571",
+    "hyperstor_meta::sweeps::tests::a_sweep_started_now_waits_for_nothing_but_one_running",
+    "cluster::a_dedup_sweep_started_now_completes_without_waiting_for_its_day",
 ]
 
 [[milestone.item]]
