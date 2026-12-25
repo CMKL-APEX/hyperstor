@@ -70,8 +70,9 @@ storage host whose devices have [endpoints](planning.md#several-networks),
 it also warns about endpoint addresses that share a subnet with another
 port and have no routing rule of their own (`routing`). On a host with
 an RDMA port it reports the port, the traffic class of each network
-whose sessions may move to it, and PFC for a RoCE network (`rdma`,
-`class`, `pfc`; see [Checking the fabric](#checking-the-fabric)). For tools,
+whose sessions may move to it, and PFC and neighbours for a RoCE network
+(`rdma`, `class`, `pfc`, `neighbour`; see
+[Checking the fabric](#checking-the-fabric)). For tools,
 `check --json` gives the same results as JSON (see
 [Host checks for tools](#host-checks-for-tools)).
 `install` runs the checks, copies the binaries to `/usr/local/bin`,
@@ -158,6 +159,18 @@ warn  class     fast on ibp12s0 (converged): service level 0: the port carries o
   it on with `dcb pfc set dev NETDEV prio-pfc N:on`, and on the switches
   too. It is information where the port's settings can't be read, or
   where `dcb` gives no answer in 5 seconds.
+- **`neighbour`** appears where a RoCE network's address is on a netdev
+  that is itself a port of another device: a Linux bridge that is a
+  port of an Open vSwitch bridge, for one. RDMA connections find a
+  peer's link address through that netdev, and ARP replies don't reach
+  it, so a connection fails unless the netdev has a neighbour entry for
+  the peer. The line warns when it has none in the network's subnet, as
+  `ip neigh show dev NETDEV` prints them. Add one for each peer with
+  `ip neigh replace PEER lladdr MAC dev NETDEV nud permanent`, and make
+  them last over a reboot in the host's network configuration. It is
+  information where some entries aren't permanent, or where they can't
+  be read. The check doesn't know the peers: `ok` says the netdev has
+  permanent entries, not that every peer has one.
 
 On a host that runs several nodes, a port has the role each node gives
 it, and the `class` line names them all: the port counts as carrying
@@ -203,6 +216,7 @@ them; `detail` is for people and may change.
 | `rdma` | on a host with an RDMA port, one line a port: its link layer and state; on InfiniBand its subnet manager and partition key |
 | `class` | one line for each port a network that lists `ib` or `roce` is on: the network's traffic class; warn on a `converged` or `compute` port without a class of its own, or a service level that NCCL is set to use |
 | `pfc` | one line for each port a network that lists `roce` is on: whether the network's PFC priority is lossless there |
+| `neighbour` | one line for each network that lists `roce` whose address is on a netdev that is a port of another device (a bridge under Open vSwitch): warn when that netdev has no neighbour entry in the network's subnet |
 | `libblkid` | libblkid knows Hyperstor's devices, and apt is whole; may appear twice |
 
 Checks that don't apply to the host are left out, and later versions may

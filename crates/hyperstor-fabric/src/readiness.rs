@@ -4,9 +4,10 @@
 //! refusal: the switches can't be checked from a host.
 
 use crate::endpoints::fabric;
-use crate::model::{Class, Network, Role, Transport};
+use crate::model::{Class, NetMatch, Network, Role, Transport, in_subnet};
 use glidex_topology::net::{LinkLayer, NetPort};
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
@@ -41,6 +42,25 @@ pub struct Seen {
     /// Priority flow control by netdev ([`pfc`]): whether each priority
     /// is lossless there, or why it couldn't be read.
     pub pfc: BTreeMap<String, Result<[bool; 8], String>>,
+    /// How a RoCE network's address on a port is reached ([`Via`]), by
+    /// netdev and network name. None where the port has no RoCE v2 GID
+    /// for the address.
+    pub via: BTreeMap<(String, String), Via>,
+}
+
+/// The netdev a RoCE address's GID is on, and the neighbours that
+/// netdev knows. The kernel finds a peer's link address through it when
+/// a connection is set up, whatever the route to the peer is (#678).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Via {
+    /// The netdev of the address's RoCE v2 GID: the port, or the bond
+    /// or bridge over it that has the address.
+    pub netdev: String,
+    /// What that netdev is itself a port of (`ovs-system` under Open
+    /// vSwitch), which then takes the frames it receives.
+    pub master: Option<String>,
+    /// Its neighbours ([`neighbours`]), or why they couldn't be read.
+    pub neighbours: Result<Vec<(IpAddr, bool)>, String>,
 }
 
 /// Gives a LAG's other members its RDMA device. With one RDMA device
@@ -112,6 +132,43 @@ pub fn levels(text: &str, from: &str) -> Vec<(String, u8)> {
             let name = name.trim();
             let level: u8 = value.trim().trim_matches(['"', '\'']).parse().ok()?;
             (name == "NCCL_IB_SL" && level <= 15).then(|| (format!("{name} in {from}"), level))
+        })
+        .collect()
+}
+
+/// The address a RoCE network's sessions use on a port: the one the
+/// port, or a bond or bridge over it, has in the network's subnet. None
+/// where the network doesn't list `roce` or the port has no RoCE device.
+pub fn roce_address(port: &NetPort, network: &Network) -> Option<IpAddr> {
+    let NetMatch::Subnet { net, prefix } = &network.matches else {
+        return None;
+    };
+    let roce = port
+        .rdma
+        .as_ref()
+        .is_some_and(|r| r.link_layer == LinkLayer::Ethernet);
+    if !roce || !network.transports.contains(&Transport::Roce) {
+        return None;
+    }
+    port.addresses
+        .iter()
+        .map(|a| a.addr)
+        .find(|a| in_subnet(*a, *net, *prefix))
+}
+
+/// The neighbours a netdev knows the link address of, from what
+/// `ip neigh show dev NETDEV` prints
+/// (`198.51.100.8 lladdr 02:00:00:00:00:08 PERMANENT`): each address,
+/// and whether its entry is permanent. An entry that failed, or is
+/// still being asked for, has no link address and is left out.
+pub fn neighbours(text: &str) -> Vec<(IpAddr, bool)> {
+    text.lines()
+        .filter_map(|l| {
+            let mut words = l.split_whitespace();
+            let addr: IpAddr = words.next()?.parse().ok()?;
+            let rest: Vec<&str> = words.collect();
+            rest.contains(&"lladdr")
+                .then(|| (addr, rest.contains(&"PERMANENT")))
         })
         .collect()
 }
@@ -328,15 +385,99 @@ fn lossless(seen: &Seen, on: &[(&NetPort, &Network)]) -> Vec<Finding> {
     found
 }
 
+/// One line for each RoCE network whose address on this host is on a
+/// netdev that is itself a port of another, as a bridge under Open
+/// vSwitch is (#678). ARP replies to such a netdev go to what it is a
+/// port of, so it learns no neighbour, and a connection fails as its
+/// queue pair is set up unless the netdev has an entry for the peer. A
+/// warning where it has none in the network's subnet; information where
+/// some aren't permanent, or where they can't be read. The check knows
+/// no peers, so it can't say that every one has an entry. Nothing where
+/// the netdev is no port of another.
+fn reached(seen: &Seen, on: &[(&NetPort, &Network)]) -> Vec<Finding> {
+    let mut found = Vec::new();
+    // One line for both members of a LAG: they share the netdev.
+    let mut told = BTreeSet::new();
+    for (p, n) in on {
+        let NetMatch::Subnet { net, prefix } = &n.matches else {
+            continue;
+        };
+        if roce_address(p, n).is_none() {
+            continue;
+        }
+        let Some(via) = seen.via.get(&(p.name.clone(), n.name.clone())) else {
+            continue;
+        };
+        let Some(master) = &via.master else { continue };
+        if !told.insert((n.name.as_str(), via.netdev.as_str())) {
+            continue;
+        }
+        let dev = &via.netdev;
+        let at = format!(
+            "{}: its RoCE address is on {dev}, a port of {master}",
+            n.name
+        );
+        let add =
+            format!("for each peer: ip neigh replace PEER lladdr MAC dev {dev} nud permanent");
+        let (level, detail) = match &via.neighbours {
+            Err(why) => (
+                Level::Info,
+                format!(
+                    "{at}; {dev}'s neighbours can't be read ({why}), and RDMA connections need an entry there for each peer ({add})"
+                ),
+            ),
+            Ok(all) => {
+                let known: Vec<_> = all
+                    .iter()
+                    .filter(|(a, _)| in_subnet(*a, *net, *prefix))
+                    .collect();
+                let learned = known.iter().filter(|(_, permanent)| !permanent).count();
+                if known.is_empty() {
+                    (
+                        Level::Warn,
+                        format!(
+                            "{at}, and {dev} has no neighbour entry in {net}/{prefix}: ARP replies go to {master}, not to {dev}, so RDMA connections to peers fail as they are set up ({add})"
+                        ),
+                    )
+                } else if learned > 0 {
+                    (
+                        Level::Info,
+                        format!(
+                            "{at}; {dev} has neighbour entries for {} addresses in {net}/{prefix}, {learned} not permanent: a peer whose entry ages out can't be reached over RDMA until it has one again ({add})",
+                            known.len()
+                        ),
+                    )
+                } else {
+                    (
+                        Level::Ok,
+                        format!(
+                            "{at}; {dev} has permanent neighbour entries for {} addresses in {net}/{prefix}, and RDMA connections reach those peers only",
+                            known.len()
+                        ),
+                    )
+                }
+            }
+        };
+        found.push(Finding {
+            level,
+            name: "neighbour",
+            detail,
+        });
+    }
+    found
+}
+
 /// Every fabric check for a host with `ports`, in a cluster with
 /// `networks`: its RDMA ports (`rdma`), the class of the networks they
-/// carry (`class`), and PFC for the RoCE ones (`pfc`). Nothing on a host
-/// without an RDMA port.
+/// carry (`class`), PFC for the RoCE ones (`pfc`), and their neighbours
+/// where the address is on a port of another device (`neighbour`).
+/// Nothing on a host without an RDMA port.
 pub fn check(ports: &[NetPort], networks: &[Network], seen: &Seen) -> Vec<Finding> {
     let on = carried(ports, networks);
     let mut found = devices(ports, seen, &on);
     found.extend(classes(seen, &on));
     found.extend(lossless(seen, &on));
+    found.extend(reached(seen, &on));
     found
 }
 
@@ -619,6 +760,128 @@ mod tests {
             let found = check(&ports, &[roce_net(26, 3)], &with(unread));
             assert_eq!(levels_of(&found, "pfc"), [Level::Info]);
         }
+    }
+
+    /// #678: a RoCE address on a netdev that is itself a port of
+    /// another (a bridge under Open vSwitch) needs a neighbour entry
+    /// there for each peer. None in the network's subnet warns and
+    /// names the command; entries that aren't permanent, or that can't
+    /// be read, are information; a netdev that is no port of another
+    /// says nothing.
+    #[test]
+    fn a_roce_address_on_a_port_of_another_device_needs_neighbour_entries() {
+        let ip = |a: &str| a.parse::<IpAddr>().unwrap();
+        let shown = "198.51.100.8 lladdr 02:00:00:00:00:08 PERMANENT\n\
+                     198.51.100.9 dev br0 lladdr 02:00:00:00:00:09 REACHABLE\n\
+                     198.51.100.10  FAILED\n\
+                     198.51.100.11  INCOMPLETE\n\
+                     fe80::1 lladdr 02:00:00:00:00:01 router STALE\n";
+        assert_eq!(
+            neighbours(shown),
+            [
+                (ip("198.51.100.8"), true),
+                (ip("198.51.100.9"), false),
+                (ip("fe80::1"), false)
+            ]
+        );
+        assert!(neighbours("").is_empty());
+        assert!(neighbours("Cannot find device \"br9\"").is_empty());
+
+        // The address a RoCE network's sessions use on a port.
+        let net = roce_net(26, 3);
+        let port = eth_port("ens1", "198.51.100.7", true);
+        assert_eq!(roce_address(&port, &net), Some(ip("198.51.100.7")));
+        assert_eq!(
+            roce_address(&eth_port("ens1", "203.0.113.7", true), &net),
+            None
+        );
+        assert_eq!(
+            roce_address(&eth_port("ens1", "198.51.100.7", false), &net),
+            None
+        );
+        let tcp = Network::from_parts("slow", "data", true, "subnet 198.51.100.0/24").unwrap();
+        assert_eq!(roce_address(&port, &tcp), None);
+        assert_eq!(
+            roce_address(&ib_port("ib0", "ACTIVE", Some(7)), &ib_net(0)),
+            None
+        );
+
+        let ports = [port];
+        let nets = [net];
+        let with = |master: Option<&str>, neighbours: Result<Vec<(IpAddr, bool)>, String>| {
+            let mut s = seen("ens1", Role::Storage);
+            s.via.insert(
+                ("ens1".into(), "eth".into()),
+                Via {
+                    netdev: "br0".into(),
+                    master: master.map(str::to_string),
+                    neighbours,
+                },
+            );
+            s
+        };
+        let ovs = Some("ovs-system");
+        for (master, neighbours, want) in [
+            // No port of another: ARP reaches it.
+            (None, Ok(vec![]), vec![]),
+            (ovs, Ok(vec![]), vec![Level::Warn]),
+            // Entries of other subnets don't reach the network's peers.
+            (
+                ovs,
+                Ok(vec![(ip("203.0.113.8"), true), (ip("fe80::1"), false)]),
+                vec![Level::Warn],
+            ),
+            (ovs, Ok(vec![(ip("198.51.100.8"), true)]), vec![Level::Ok]),
+            (
+                ovs,
+                Ok(vec![
+                    (ip("198.51.100.8"), true),
+                    (ip("198.51.100.9"), false),
+                ]),
+                vec![Level::Info],
+            ),
+            (
+                ovs,
+                Err("ip didn't answer within 5s".into()),
+                vec![Level::Info],
+            ),
+        ] {
+            let found = check(&ports, &nets, &with(master, neighbours.clone()));
+            assert_eq!(levels_of(&found, "neighbour"), want, "{neighbours:?}");
+        }
+        let found = check(&ports, &nets, &with(ovs, Ok(vec![])));
+        let line = &found.iter().find(|f| f.name == "neighbour").unwrap().detail;
+        assert!(
+            line.contains("eth: its RoCE address is on br0, a port of ovs-system")
+                && line.contains("no neighbour entry in 198.51.100.0/24")
+                && line.contains("ip neigh replace PEER lladdr MAC dev br0 nud permanent"),
+            "{line}"
+        );
+        // A host whose GID wasn't read says nothing.
+        let found = check(&ports, &nets, &seen("ens1", Role::Storage));
+        assert!(levels_of(&found, "neighbour").is_empty());
+
+        // Both members of a LAG are under the one bridge: one line.
+        let mut members = [
+            eth_port("ens1f0", "198.51.100.7", true),
+            eth_port("ens1f1", "198.51.100.7", true),
+        ];
+        for m in &mut members {
+            m.master = Some("bond0".into());
+        }
+        let mut s = Seen::default();
+        for m in &members {
+            s.via.insert(
+                (m.name.clone(), "eth".into()),
+                Via {
+                    netdev: "br0".into(),
+                    master: Some("ovs-system".into()),
+                    neighbours: Ok(vec![]),
+                },
+            );
+        }
+        let found = check(&members, &nets, &s);
+        assert_eq!(levels_of(&found, "neighbour"), [Level::Warn]);
     }
 
     /// Ports are matched to the networks whose sessions may move to
