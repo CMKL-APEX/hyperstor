@@ -115,6 +115,7 @@ pub const ACTIONS: &[(&str, Group, bool)] = &[
     ("ClusterService.CreatePool", Group::Store, false),
     ("ClusterService.SetPool", Group::Store, false),
     ("ClusterService.UndoDedup", Group::Store, false),
+    ("ClusterService.StartDedupSweep", Group::Store, false),
     // A pool's copies (D287): fewer weakens what a write survives.
     ("ClusterService.SetPoolCopies", Group::Store, true),
     // Where new buckets go (D232).

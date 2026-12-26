@@ -459,6 +459,13 @@ pub enum Admin {
         rate_mib: Option<u16>,
         reply: hyperstor_reactor::chan::OneSender<Result<UndoRound, String>>,
     },
+    /// `StartDedupSweep` (D571): starts `pool`'s next dedup sweep now;
+    /// answers the sweep running and whether it was started (false: it
+    /// already ran). Only the leader.
+    DedupSweepNow {
+        pool: u32,
+        reply: hyperstor_reactor::chan::OneSender<Result<(u64, bool), String>>,
+    },
     /// `StartScrub`'s progress (D229): asks the primaries of `pool`'s
     /// `pgs` (every PG if empty) not yet scrubbed since `since` (Unix
     /// seconds; deep if `deep`) to scrub them now, and answers how many
@@ -2468,20 +2475,7 @@ impl Meta {
         let term = self.lead_gen.get();
         let (cur, since) = {
             let mut st = self.sweep_state.borrow_mut();
-            if st.term != term {
-                let kept = match &*self.sweep_store.borrow() {
-                    Some(db) => sweeps::load(db).unwrap_or_default(),
-                    // Without Raft: what this member had.
-                    None => st.pools.iter().map(|(p, (s, _))| (*p, *s)).collect(),
-                };
-                let now = Instant::now();
-                *st = SweepState {
-                    term,
-                    pools: kept.into_iter().map(|(p, s)| (p, (s, now))).collect(),
-                    reports: sweeps::Reports::new(),
-                    counts: sweeps::Counts::new(),
-                };
-            }
+            self.sweeps_of_lead(&mut st, term);
             let now = Instant::now();
             let (cur, since) = *st
                 .pools
@@ -2578,6 +2572,70 @@ impl Meta {
         e.0 = s;
         drop(st);
         answer(s)
+    }
+
+    /// The sweeps' state for lead `term`: on a new lead, each pool's
+    /// numbers as the store has them, its reports dropped.
+    fn sweeps_of_lead(&self, st: &mut SweepState, term: u64) {
+        if st.term == term {
+            return;
+        }
+        let kept = match &*self.sweep_store.borrow() {
+            Some(db) => sweeps::load(db).unwrap_or_default(),
+            // Without Raft: what this member had.
+            None => st.pools.iter().map(|(p, (s, _))| (*p, *s)).collect(),
+        };
+        let now = Instant::now();
+        *st = SweepState {
+            term,
+            pools: kept.into_iter().map(|(p, s)| (p, (s, now))).collect(),
+            reports: sweeps::Reports::new(),
+            counts: sweeps::Counts::new(),
+        };
+    }
+
+    /// `StartDedupSweep` (D571, 34-dedup.md §37.10.6): starts `pool`'s
+    /// next sweep now rather than when its day comes, and answers its
+    /// number and `true`; while one runs, that one and `false`. Refused
+    /// ([`sweeps::NOTHING_TO_SWEEP`]) for a pool with dedup off that
+    /// isn't swept. The numbers are written before the answer, so a new
+    /// leader goes on with the sweep; nodes learn of it when they next
+    /// ask, at their next pass. Only the leader.
+    pub async fn dedup_sweep_now(self: Rc<Self>, pool: u32) -> Result<(u64, bool), String> {
+        if !self.leads() {
+            return Err(self.not_leader());
+        }
+        if pool == META_POOL {
+            return Err(".meta has no dedup".into());
+        }
+        let on = match self.published.borrow().pools.get(&pool) {
+            Some(p) => p.dedup.is_some(),
+            None => return Err(format!("no pool {pool}")),
+        };
+        let term = self.lead_gen.get();
+        let cur = {
+            let mut st = self.sweep_state.borrow_mut();
+            self.sweeps_of_lead(&mut st, term);
+            st.pools
+                .get(&pool)
+                .map_or_else(sweeps::Sweep::default, |e| e.0)
+        };
+        let Some(next) = sweeps::start_now(cur, on)? else {
+            return Ok((cur.running, false));
+        };
+        self.write_sweep(pool, next).await?;
+        let mut st = self.sweep_state.borrow_mut();
+        if st.term != term {
+            return Err(self.not_leader());
+        }
+        let e = st.pools.entry(pool).or_insert((next, Instant::now()));
+        // An ask may have started it too, to the same number.
+        e.0.running = e.0.running.max(next.running);
+        eprintln!(
+            "hyperstor-meta: pool {pool}: dedup sweep {} started on request",
+            e.0.running
+        );
+        Ok((e.0.running, true))
     }
 
     /// Each pool's sweeps as this member's copy of the store has them, with
@@ -5429,6 +5487,12 @@ impl Meta {
                     let me = self.clone();
                     hyperstor_reactor::spawn(async move {
                         let _ = reply.send(me.dedup_undo_round(pool, rate_mib).await);
+                    });
+                }
+                Admin::DedupSweepNow { pool, reply } => {
+                    let me = self.clone();
+                    hyperstor_reactor::spawn(async move {
+                        let _ = reply.send(me.dedup_sweep_now(pool).await);
                     });
                 }
                 Admin::ScrubNow {

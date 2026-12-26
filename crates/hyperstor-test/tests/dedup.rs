@@ -135,6 +135,8 @@ fn formats(c: &Cluster) -> Vec<(u64, Option<u64>)> {
 /// and both read back as written. `pool dedup undo` is refused while
 /// dedup is on (D555); off is shown and audited, and then undo gives the
 /// blocks back as an operation, the volumes reading as written.
+/// `pool dedup sweep` (D571) starts the next sweep, audited; once the
+/// pool is off and measured empty, it is refused.
 #[test]
 fn dedup_is_turned_on_and_off_with_hsctl() {
     let mut c = Cluster::all_in_one("dedupset", 3);
@@ -420,10 +422,35 @@ fn dedup_is_turned_on_and_off_with_hsctl() {
         let a = c.ctl(&["audit", "list", "--op", "UndoDedup"]).ok();
         a.has("pool 1 dedup undo rate=8MiB/s").then_some(())
     });
-    // Swept with dedup off while content is left: freed, and measured
-    // empty, the pool shows no savings any more.
-    wait_for("content freed", 120, || {
-        let s = c.ctl(&["status"]).ok();
-        (!s.has("pool 1: dedup off, saved")).then_some(())
+    // A sweep started now (D571): its number, started or running;
+    // usage needs a pool and a known word.
+    c.ctl(&["pool", "dedup", "sweep"]).expect(2);
+    c.ctl(&["pool", "dedup", "sweeps", "--pool", "1"]).expect(2);
+    let s = c.ctl(&["pool", "dedup", "sweep", "--pool", "1"]).ok();
+    assert!(
+        s.out.contains("pool 1: dedup sweep ") && (s.has("started") || s.has("already running")),
+        "{}",
+        s.out
+    );
+    let meta = c.ctl(&["pool", "dedup", "sweep", "--pool", "0"]).expect(1);
+    assert!(meta.has(".meta has no dedup"), "{}", meta.out);
+    wait_for("sweep in the audit log", 20, || {
+        let a = c.ctl(&["audit", "list", "--op", "StartDedupSweep"]).ok();
+        a.has("pool 1 dedup sweep").then_some(())
     });
+    // Swept with dedup off while content is left: freed, and measured
+    // empty, the pool shows no savings any more. (Its line reads "pool 1:
+    // dedup off, sweeps at 8 MiB/s a device, saved …" while it keeps a
+    // rate, D570.)
+    wait_for("content freed", 180, || {
+        let s = c.ctl(&["status"]).ok();
+        let saving = s
+            .out
+            .lines()
+            .any(|l| l.starts_with("pool 1: dedup off") && l.contains("saved"));
+        (!saving).then_some(())
+    });
+    // Off and measured empty: nothing to sweep.
+    let none = c.ctl(&["pool", "dedup", "sweep", "--pool", "1"]).expect(1);
+    assert!(none.has("nothing to sweep"), "{}", none.out);
 }

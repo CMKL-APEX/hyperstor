@@ -1810,6 +1810,69 @@ impl ClusterService for Api {
         }
     }
 
+    async fn start_dedup_sweep(
+        &self,
+        ctx: RequestContext,
+        req: ServiceRequest<'_, pb::StartDedupSweepRequest>,
+    ) -> ServiceResult<pb::StartDedupSweepResponse> {
+        let target = format!("pool {} dedup sweep", req.pool);
+        let who = self.authorize(&ctx, "StartDedupSweep", &target, true)?;
+        let refuse = |e: ConnectError| {
+            audit(
+                &who,
+                "StartDedupSweep",
+                &target,
+                &format!("failed: {}", e.message.as_deref().unwrap_or("")),
+            );
+            Err(e)
+        };
+        let (map, ..) = self.published().await?;
+        if !map.pools.contains_key(&req.pool) {
+            return refuse(ConnectError::not_found(format!("no pool {}", req.pool)));
+        }
+        if req.pool == hyperstor_map::META_POOL {
+            return refuse(with_reason(
+                ConnectError::invalid_argument(".meta has no dedup".to_string()),
+                "invalid_argument",
+            ));
+        }
+        let (reply, rx) = oneshot();
+        // Unsent, the reply is dropped and nothing comes.
+        let _ = self.tx.send(Admin::DedupSweepNow {
+            pool: req.pool,
+            reply,
+        });
+        let r = rx
+            .recv()
+            .await
+            .unwrap_or_else(|| Err("map service stopped".into()));
+        match r {
+            Ok((sweep, started)) => {
+                audit(
+                    &who,
+                    "StartDedupSweep",
+                    &target,
+                    &if started {
+                        format!("ok, sweep {sweep} started")
+                    } else {
+                        format!("ok, sweep {sweep} already running")
+                    },
+                );
+                Ok(pb::StartDedupSweepResponse {
+                    sweep,
+                    started,
+                    ..Default::default()
+                }
+                .into())
+            }
+            Err(e) if e.starts_with(crate::sweeps::NOTHING_TO_SWEEP) => refuse(with_reason(
+                ConnectError::failed_precondition(format!("pool {}: {e}", req.pool)),
+                "nothing_to_sweep",
+            )),
+            Err(e) => refuse(meta_error(e, ConnectError::unavailable, "unavailable")),
+        }
+    }
+
     async fn get_scrub_status(
         &self,
         ctx: RequestContext,

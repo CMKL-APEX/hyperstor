@@ -53,6 +53,8 @@ enum MetaCmd {
     SweepEvery(std::time::Duration),
     /// Each pool's sweeps, with what the last measured (D555).
     Sweeps(std::sync::mpsc::Sender<std::collections::BTreeMap<u32, hyperstor_meta::sweeps::Sweep>>),
+    /// `StartDedupSweep` on a pool (D571).
+    SweepNow(u32, std::sync::mpsc::Sender<Result<(u64, bool), String>>),
     /// A round of `UndoDedup` on a pool (D555), at a rate (D566).
     UndoRound(
         u32,
@@ -606,6 +608,12 @@ impl Cluster {
                         MetaCmd::Sweeps(tx) => {
                             let _ = tx.send(meta.dedup_sweeps());
                         }
+                        MetaCmd::SweepNow(pool, tx) => {
+                            let meta = meta.clone();
+                            spawn(async move {
+                                let _ = tx.send(meta.dedup_sweep_now(pool).await);
+                            });
+                        }
                         MetaCmd::UndoRound(pool, rate, tx) => {
                             let meta = meta.clone();
                             spawn(async move {
@@ -1012,6 +1020,14 @@ impl Cluster {
     fn sweeps(&self) -> std::collections::BTreeMap<u32, hyperstor_meta::sweeps::Sweep> {
         let (tx, rx) = std::sync::mpsc::channel();
         assert!(self.meta_tx.send(MetaCmd::Sweeps(tx)).is_ok());
+        rx.recv().unwrap()
+    }
+
+    /// Starts `pool`'s next dedup sweep now (D571): the sweep running and
+    /// whether it was started.
+    fn sweep_now(&self, pool: u32) -> Result<(u64, bool), String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(self.meta_tx.send(MetaCmd::SweepNow(pool, tx)).is_ok());
         rx.recv().unwrap()
     }
 
@@ -22291,6 +22307,61 @@ fn sweeps_measure_savings_and_undo_gives_blocks_back() {
 /// second; every volume and snapshot reads as its model after each step;
 /// at the end, every content object a reference names is on every copy of
 /// its PG, and none other is left.
+/// D571: a sweep started now runs at once, though the pool's sweeps are
+/// daily; asked again while it runs, the same sweep; refused for .meta,
+/// a pool that doesn't exist, and a pool with dedup off whose last sweep
+/// found no content objects.
+#[test]
+fn a_dedup_sweep_started_now_completes_without_waiting_for_its_day() {
+    use std::time::{Duration, Instant};
+    TREE_FORMAT.with(|f| f.set(true));
+    let c = Cluster::start(4, 1);
+    let t = Instant::now();
+    while let Err(e) = c.dedup(POOL, Some(0)) {
+        assert!(t.elapsed().as_secs() < 30, "dedup on: {e}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let sweep = |c: &Cluster| c.sweeps().get(&POOL).copied().unwrap_or_default();
+    // Daily, as by default: none starts by itself.
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(sweep(&c).running, 0, "no sweep before its day");
+    assert_eq!(c.sweep_now(POOL), Ok((1, true)));
+    let again = c.sweep_now(POOL).unwrap();
+    assert!(
+        again == (1, false) || again == (2, true),
+        "while sweep 1 runs, that one; once complete, the next: {again:?}"
+    );
+    // Complete and measured (no data: nothing referenced, nothing held),
+    // in seconds, not a day.
+    let t = Instant::now();
+    loop {
+        let s = sweep(&c);
+        if !s.runs() && s.complete >= 1 && s.measured == Some((0, 0)) {
+            break;
+        }
+        assert!(t.elapsed().as_secs() < 90, "not complete: {s:?}");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    assert!(
+        c.sweep_now(hyperstor_meta::META_POOL)
+            .unwrap_err()
+            .contains(".meta")
+    );
+    assert!(c.sweep_now(99).unwrap_err().contains("no pool 99"));
+    // Off, measured empty: not swept, so nothing to start (once the
+    // leader publishes it off; a sweep started before then completes).
+    c.dedup(POOL, None).unwrap();
+    let t = Instant::now();
+    loop {
+        match c.sweep_now(POOL) {
+            Err(e) if e.starts_with(hyperstor_meta::sweeps::NOTHING_TO_SWEEP) => break,
+            Err(e) => panic!("{e}"),
+            Ok(r) => assert!(t.elapsed().as_secs() < 90, "still swept: {r:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 #[test]
 fn sweeps_free_unreferenced_content_and_never_referenced_content() {
     let seeds: u64 = std::env::var("HS_SWEEP_SEEDS")

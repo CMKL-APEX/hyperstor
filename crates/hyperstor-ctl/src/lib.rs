@@ -1234,6 +1234,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("ClusterService.CreatePool", "pool create"),
     ("ClusterService.SetPool", "pool set"),
     ("ClusterService.UndoDedup", "pool dedup undo"),
+    ("ClusterService.StartDedupSweep", "pool dedup sweep"),
     ("ClusterService.SetPoolCopies", "pool copies"),
     ("ClusterService.SetScrubSettings", "scrub set"),
     ("ClusterService.WeakenScrubSettings", "scrub set --reason"),

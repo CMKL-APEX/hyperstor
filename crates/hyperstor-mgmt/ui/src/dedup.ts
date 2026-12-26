@@ -1,6 +1,7 @@
 // Dedup on the Pools page (D564, 34-dedup.md §37.10.5–§37.10.7): what a
 // pool's state and savings read as, what its settings dialog sends, and
-// when an undo may start and at what rate (D566, D567, D570). Plain functions, as hsctl's, tested with
+// when an undo may start and at what rate (D566, D567, D570), and when a
+// sweep may be started now (D571). Plain functions, as hsctl's, tested with
 // `bun test` (dedup.test.ts).
 import type { Pool } from "./gen/hyperstor/v1/cluster_pb";
 
@@ -63,6 +64,15 @@ export function savedCell(p: DedupPool): string | null {
 export function undoBlocked(p: DedupPool): string | null {
   if (p.id === 0) return ".meta has no dedup";
   if (dedupOn(p)) return "Dedup is on: turn it off first, as the cluster refuses an undo while it is on";
+  return null;
+}
+
+/** Why a sweep can't be started now, or null if it can (D571): .meta has
+ * none; a pool with dedup off is swept only while its last sweep found
+ * content objects. */
+export function sweepBlocked(p: DedupPool): string | null {
+  if (p.id === 0) return ".meta has no dedup";
+  if (!dedupOn(p) && (p.dedupContentBytes ?? 0n) === 0n) return "Dedup is off and the pool holds no content objects: nothing to sweep";
   return null;
 }
 

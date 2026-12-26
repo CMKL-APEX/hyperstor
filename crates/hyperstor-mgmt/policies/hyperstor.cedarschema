@@ -166,6 +166,10 @@ namespace Hyperstor {
   action "ClusterService.UndoDedup" in [Action::"store"] appliesTo {
     principal: [User], resource: [Cluster], context: { "auth": Auth }
   };
+  // A pool's next dedup sweep, now (D571).
+  action "ClusterService.StartDedupSweep" in [Action::"store"] appliesTo {
+    principal: [User], resource: [Cluster], context: { "auth": Auth }
+  };
   // A pool's copies (D287): fewer weakens what a write survives.
   action "ClusterService.SetPoolCopies" in [Action::"store", Action::"step-up"] appliesTo {
     principal: [User], resource: [Cluster], context: { "auth": Auth }
