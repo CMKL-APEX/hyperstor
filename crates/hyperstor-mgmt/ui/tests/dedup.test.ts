@@ -1,8 +1,8 @@
 // The Pools page's dedup (D564): what a pool's state and savings read
 // as, what its settings dialog sends, and when an undo may start and at
-// what rate.
+// what rate, and when a sweep may be started now.
 import { describe, expect, test } from "bun:test";
-import { bytesText, dedupChange, dedupForm, dedupSettings, savedCell, undoBlocked, undoRequest, type DedupPool } from "../src/dedup";
+import { bytesText, dedupChange, dedupForm, dedupSettings, savedCell, sweepBlocked, undoBlocked, undoRequest, type DedupPool } from "../src/dedup";
 
 const pool = (on: boolean, measured?: [bigint, bigint], more: Partial<DedupPool> = {}): DedupPool => ({
   id: 1,
@@ -109,6 +109,14 @@ describe("dedup", () => {
     expect(undoBlocked(pool(true))).toMatch(/turn it off first/);
     expect(undoBlocked(pool(false, [1n, 1n]))).toBeNull();
     expect(undoBlocked(pool(false, undefined, { id: 0 }))).toMatch(/\.meta/);
+  });
+
+  test("a sweep starts now with dedup on, or off while content objects are left (D571)", () => {
+    expect(sweepBlocked(pool(true))).toBeNull();
+    expect(sweepBlocked(pool(false, [0n, 1n << 20n]))).toBeNull();
+    expect(sweepBlocked(pool(false, [0n, 0n]))).toMatch(/nothing to sweep/);
+    expect(sweepBlocked(pool(false))).toMatch(/nothing to sweep/);
+    expect(sweepBlocked(pool(true, undefined, { id: 0 }))).toMatch(/\.meta/);
   });
 
   test("an undo's rate is the pool's budget, or the default when empty (D566, D567)", () => {

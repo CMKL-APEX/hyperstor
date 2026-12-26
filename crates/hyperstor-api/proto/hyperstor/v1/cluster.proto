@@ -166,6 +166,14 @@ service ClusterService {
   // Write.
   rpc UndoDedup(UndoDedupRequest) returns (UndoDedupResponse);
 
+  // Starts a pool's next dedup sweep now, rather than when its day comes
+  // (34-dedup.md §37.10.6, 04-decisions.md D571): content objects nothing
+  // marked in two complete sweeps are freed, and a sweep every PG counted
+  // for measures what dedup saved. While one runs, answers that one.
+  // Refused for .meta and for a pool with dedup off that holds no content
+  // objects. Only the leader. Write.
+  rpc StartDedupSweep(StartDedupSweepRequest) returns (StartDedupSweepResponse);
+
   // Sets a replicated pool's copies (`size`) and the copies a write needs
   // (`min`) (24-pools-and-devices.md §27.3.5, D287). More copies add a
   // member to each PG, which backfills; fewer drop each PG's last-ranked
@@ -1086,6 +1094,17 @@ message UndoDedupRequest {
 
 message UndoDedupResponse {
   Operation operation = 1;
+}
+
+message StartDedupSweepRequest {
+  uint32 pool = 1;
+}
+
+message StartDedupSweepResponse {
+  // The sweep running, by its number.
+  uint64 sweep = 1;
+  // Whether it was started now: false if it was already running.
+  bool started = 2;
 }
 
 message SetPoolCopiesRequest {

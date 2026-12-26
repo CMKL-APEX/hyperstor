@@ -8,11 +8,11 @@
 // saved at its last sweep; storage administrators turn dedup on and off,
 // set its cold-after, round and rate (with dedup off, the rate its
 // sweeps keep, D570), and undo it, typing the pool's name, at a rate if
-// they give one (D564, D566, D567).
+// they give one (D564, D566, D567), or start its next sweep now (D571).
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { cluster } from "../api";
-import { dedupChange, dedupForm, dedupOn, dedupSettings, savedCell, undoBlocked, undoRequest, type DedupForm } from "../dedup";
+import { dedupChange, dedupForm, dedupOn, dedupSettings, savedCell, sweepBlocked, undoBlocked, undoRequest, type DedupForm } from "../dedup";
 import type { Device, Pool, Volume } from "../gen/hyperstor/v1/cluster_pb";
 import { PgGrid, type GridView } from "../PgGrid";
 import { PgObjects } from "../PgObjects";
@@ -26,7 +26,8 @@ type Dialog =
   | { kind: "devices"; p: Pool }
   | { kind: "delete"; p: Pool; volumes: Volume[] }
   | { kind: "dedup"; p: Pool }
-  | { kind: "undo"; p: Pool };
+  | { kind: "undo"; p: Pool }
+  | { kind: "sweep"; p: Pool };
 
 /** Whether pool `p` uses device `d` (D180): of its classes (none: every
  * device), less those removed from it, plus those added. */
@@ -247,6 +248,7 @@ export default function Pools() {
             const total = p.pgCount || 1;
             const saved = savedCell(p);
             const blocked = undoBlocked(p);
+            const noSweep = sweepBlocked(p);
             return (
               <tr key={p.id} data-testid={`pool-${p.id}`}>
                 <td className={td}>
@@ -308,6 +310,9 @@ export default function Pools() {
                       <Button onClick={() => edit(p)}>Edit</Button>
                       <Button onClick={() => setDialog({ kind: "devices", p })}>Devices</Button>
                       <Button onClick={() => editDedup(p)}>Dedup</Button>
+                      <Button disabled={noSweep != null} title={noSweep ?? "Start the pool's next dedup sweep now, not when its day comes"} onClick={() => setDialog({ kind: "sweep", p })}>
+                        Sweep now
+                      </Button>
                       <Button kind="danger" disabled={blocked != null} title={blocked ?? "Give the pool's deduplicated data blocks of its own again"} onClick={() => setDialog({ kind: "undo", p })}>
                         Undo dedup
                       </Button>
@@ -553,6 +558,25 @@ export default function Pools() {
             </ActionDialog>
           );
         })()}
+      {dialog?.kind === "sweep" && (
+        <ActionDialog
+          title={`Dedup sweep in pool ${dialog.p.id} ${dialog.p.name}`}
+          submit="Sweep now"
+          cli={`pool dedup sweep --pool ${dialog.p.id}`}
+          run={async () => {
+            const r = await cluster.startDedupSweep({ pool: dialog.p.id });
+            setNotice(`Pool ${dialog.p.id}: dedup sweep ${r.sweep} ${r.started ? "started" : "already running"}.`);
+          }}
+          onClose={close}
+        >
+          <p className="text-sm">
+            Starts the pool's next sweep now rather than when its day comes; while one runs, that one goes on. Each PG
+            marks the content objects its references name, writing at most the pool's dedup rate on each device. Content
+            objects marked in neither of the last two complete sweeps are freed, so space comes back after two sweeps, and
+            what dedup saved is measured again.
+          </p>
+        </ActionDialog>
+      )}
       {dialog?.kind === "undo" &&
         (() => {
           const p = dialog.p;
