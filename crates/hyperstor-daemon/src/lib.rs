@@ -354,10 +354,12 @@ pub(crate) enum IndexPath {
     /// The sweep of copies no longer served (D177): the PGs held, and a
     /// stray copy's objects to delete.
     Strays,
+    /// Dedup's passes, sweeps and frees, and its answers to lookups (#763).
+    Dedup,
 }
 
 impl IndexPath {
-    pub(crate) const ALL: [IndexPath; 8] = [
+    pub(crate) const ALL: [IndexPath; 9] = [
         IndexPath::Client,
         IndexPath::Background,
         IndexPath::Commit,
@@ -366,6 +368,7 @@ impl IndexPath {
         IndexPath::Usage,
         IndexPath::Open,
         IndexPath::Strays,
+        IndexPath::Dedup,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -378,6 +381,7 @@ impl IndexPath {
             IndexPath::Usage => "usage",
             IndexPath::Open => "open",
             IndexPath::Strays => "strays",
+            IndexPath::Dedup => "dedup",
         }
     }
 }

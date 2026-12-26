@@ -460,6 +460,10 @@ hsctl pool dedup undo --pool 1 --wait 3600 # give the blocks back (optional)
 - **Passes read each chunk once when it turns cold**, at up to 64 MiB/s
   per device (`--dedup-rate MIB`, 1 to 1024). An unchanged chunk is read again only
   once a day (`--dedup-every HOURS`), to find copies written since. A
+  pass checks whether a chunk changed only when it would be cold, so a
+  chunk written after a pass first saw it turns cold up to twice
+  `--cold-after` after that write, and one written after a pass read it
+  waits for the next round. A
   chunk whose content a later copy matches is read again at once, so
   both become references. Change them on a pool with dedup on with
   `hsctl pool set --pool 1 --dedup on --dedup-rate 32`: the settings not

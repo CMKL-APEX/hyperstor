@@ -883,13 +883,15 @@ tests = [
 
 [[milestone.item]]
 what = "Dedup DD3: logical usage with savings apart, hsctl, web UI, metrics, undo"
-spec = ["34-dedup.md §37.10.5", "34-dedup.md §37.10.7", "D497", "I615", "D546", "I621", "D555", "I625", "D563", "I628", "D564", "I629", "D566", "I633", "D567", "I636", "D568", "I638", "D570", "I641", "I642", "D571", "I644"]
+spec = ["34-dedup.md §37.10.5", "34-dedup.md §37.10.7", "D497", "I615", "D546", "I621", "D555", "I625", "D563", "I628", "D564", "I629", "D566", "I633", "D567", "I636", "D568", "I638", "D570", "I641", "I642", "D571", "I644", "D572", "I646"]
 status = "partial"
 tests = [
     "dedup::dedup_is_turned_on_and_off_with_hsctl",
     "cluster::a_pass_reads_a_cold_chunk_once_a_round_and_converts_when_told",
     "cluster::sweeps_measure_savings_and_undo_gives_blocks_back",
     "cluster::a_pass_stops_within_a_chunk_once_dedup_goes_off",
+    "cluster::dedup_passes_read_the_index_through_the_ring",
+    "hyperstor_daemon::dedup::tests::a_pass_reads_a_revision_only_when_it_decides",
     "hyperstor_meta::operations::tests::an_undo_keeps_its_rate_and_rows_from_before_read",
     "hyperstor_meta::tests::an_undo_budget_is_split_over_devices_and_copies",
     "hyperstor_proto::tests::an_undo_rate_from_protocol_27_reads_as_a_pace_without_a_limit",

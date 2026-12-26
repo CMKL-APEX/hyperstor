@@ -2492,7 +2492,7 @@ fn index_reads_at_start_and_a_peers_restart_are_labelled() {
     let m = c.nodes[0].as_ref().unwrap().metrics[0].1.clone();
     use std::sync::atomic::Ordering::Relaxed;
     // `IndexPath::ALL`'s order: client, background, commit, walk, leaves,
-    // usage, open, strays.
+    // usage, open, strays, dedup.
     // Counted once the device is open, before it serves.
     let began = std::time::Instant::now();
     while m.index_sync_reads[6].load(Relaxed) == 0 {
@@ -22062,6 +22062,98 @@ fn a_pass_reads_a_cold_chunk_once_a_round_and_converts_when_told() {
         });
         assert!(back == d, "volume {lineage:x} reads back");
     }
+    c.stop();
+}
+
+/// #763 (D462, D572): with an index cache far smaller than the index, a
+/// dedup pass lists its PGs and reads its chunk versions' revisions with
+/// the pages it misses read through the ring, counted as `dedup`, never in
+/// the reactor's calls unlabelled (`other`), as every pass did on apex,
+/// holding a reactor for up to 39 s. Every chunk is read once and then
+/// skipped for the round.
+#[test]
+fn dedup_passes_read_the_index_through_the_ring() {
+    use std::sync::atomic::Ordering::Relaxed;
+    const CHUNKS: u64 = 20_000;
+    TREE_FORMAT.with(|f| f.set(true));
+    INDEX_CACHE.with(|c| c.set(1));
+    let mut c = Cluster::start_with(
+        3,
+        1,
+        LEASE,
+        DOWN_AFTER,
+        std::time::Duration::ZERO,
+        std::time::Duration::from_millis(200),
+    );
+    let meta = c.meta_addr;
+    with_client(meta, 5, move |cl| async move {
+        let v = cl
+            .create_volume(POOL, CHUNKS * CHUNK as u64, None, "many")
+            .await
+            .unwrap();
+        let a = cl.attach(v.id).await.unwrap();
+        for ch in 0..CHUNKS {
+            a.write(ch * CHUNK as u64, vec![(ch % 251) as u8 + 1; 4096])
+                .await
+                .unwrap();
+        }
+        a.detach().await.unwrap();
+        wait_backfilled(&cl).await;
+    });
+    // A node started again holds none of its index in the cache.
+    c.kill(0);
+    c.restart(0);
+    with_client(meta, 6, move |cl| async move {
+        wait_all_up(&cl).await;
+        wait_backfilled(&cl).await;
+    });
+    let t = std::time::Instant::now();
+    while let Err(e) = c.dedup(POOL, Some(0)) {
+        assert!(t.elapsed().as_secs() < 30, "dedup on: {e}");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let metrics: Vec<_> = c
+        .nodes
+        .iter()
+        .flatten()
+        .flat_map(|n| n.metrics.iter().map(|(_, m)| m.clone()))
+        .collect();
+    let sum = |f: &dyn Fn(&hyperstor_daemon::metrics::ShardMetrics) -> u64| -> u64 {
+        metrics.iter().map(|m| f(m)).sum()
+    };
+    let t = std::time::Instant::now();
+    while sum(&|m| m.dedup_chunks_read.load(Relaxed)) < CHUNKS
+        || sum(&|m| m.dedup_chunks_skipped.load(Relaxed)) < CHUNKS
+    {
+        assert!(
+            t.elapsed().as_secs() < 120,
+            "passes: {} read, {} skipped",
+            sum(&|m| m.dedup_chunks_read.load(Relaxed)),
+            sum(&|m| m.dedup_chunks_skipped.load(Relaxed))
+        );
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    // Read once each, then skipped for the round.
+    assert_eq!(sum(&|m| m.dedup_chunks_read.load(Relaxed)), CHUNKS);
+    // `IndexPath::ALL`'s order: ..., strays, dedup. The restarted node
+    // read its passes' pages, through the ring at least in part.
+    let m0 = c.nodes[0].as_ref().unwrap().metrics[0].1.clone();
+    assert!(
+        m0.index_ring_reads.load(Relaxed) > 0,
+        "pages read in batches"
+    );
+    eprintln!(
+        "node 0: {} pages through the ring, {} dedup reads in its calls",
+        m0.index_ring_reads.load(Relaxed),
+        m0.index_sync_reads[8].load(Relaxed)
+    );
+    // The gauges work out `other` once a second.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert_eq!(
+        sum(&|m| m.index_sync_reads_other.load(Relaxed)),
+        0,
+        "nothing unlabelled"
+    );
     c.stop();
 }
 

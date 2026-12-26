@@ -297,17 +297,25 @@ impl ShardState {
     /// looked up and converted; those passed at the same revision this
     /// round skipped (D546). Whether the pass goes on: false once the
     /// pool's dedup is off (#736).
+    ///
+    /// The PG is listed, and each version's revision read, with the index
+    /// pages read through the ring a batch at a time and the reactor given
+    /// up every [`crate::Pacer`] slice (#763): in one poll, a pass over a
+    /// tree device's PG held its reactor for up to 39 s, past its map
+    /// lease. A version whose skip needs no revision isn't read at all
+    /// (D572): a head seen within `cold-after`, or a version passed this
+    /// round and not named by a `DedupConvert`.
     async fn dedup_pg(&self, pool: u32, pg: u32, d: DedupSettings) -> bool {
         let cold = Duration::from_secs(d.cold_after.into());
         let round = round(d);
         let keys: Vec<ObjKey> = self
-            .shard
-            .get()
-            .await
-            .list_pg(pool, pg)
-            .into_iter()
-            .filter(|k| k.ns == Namespace::Vol)
-            .collect();
+            .off_reactor(crate::IndexPath::Dedup, |sh| {
+                sh.list_pg(pool, pg)
+                    .into_iter()
+                    .filter(|k| k.ns == Namespace::Vol)
+                    .collect()
+            })
+            .await;
         // The newest version of each chunk's branch is its head; the
         // others are snapshots', which never change.
         let mut heads: HashMap<&[u8], u64> = HashMap::new();
@@ -315,12 +323,43 @@ impl ShardState {
             let h = heads.entry(&k.name).or_default();
             *h = (*h).max(k.version);
         }
+        let is_head = |k: &ObjKey| heads.get(k.name.as_slice()) == Some(&k.version);
         let now = Instant::now();
-        for k in &keys {
-            let Some(rev) = self.shard.get().await.stat(k).map(|s| s.revision) else {
+        let mut pacer = crate::Pacer::new();
+        for (i, k) in keys.iter().enumerate() {
+            pacer.pace().await;
+            // A batch's index pages read through the ring together, before
+            // its revisions are read one at a time (D462, D464).
+            if i % crate::WALK_BATCH == 0 {
+                let batch: Vec<&ObjKey> = keys[i..(i + crate::WALK_BATCH).min(keys.len())]
+                    .iter()
+                    .filter(|k| self.passed_over(k, is_head(k), now, cold, round).is_none())
+                    .collect();
+                if !batch.is_empty() {
+                    self.off_reactor(crate::IndexPath::Dedup, |sh| {
+                        for k in &batch {
+                            std::hint::black_box(sh.stat(k));
+                        }
+                    })
+                    .await;
+                }
+            }
+            match self.passed_over(k, is_head(k), now, cold, round) {
+                Some(true) => {
+                    self.dedup.skipped.set(self.dedup.skipped.get() + 1);
+                    crate::metrics::ShardMetrics::add(&self.metrics.dedup_chunks_skipped, 1);
+                    continue;
+                }
+                Some(false) => continue,
+                None => {}
+            }
+            let Some(rev) = self
+                .off_reactor(crate::IndexPath::Dedup, |sh| sh.stat(k).map(|s| s.revision))
+                .await
+            else {
                 continue;
             };
-            if heads.get(k.name.as_slice()) == Some(&k.version) {
+            if is_head(k) {
                 let mut seen = self.dedup.seen.borrow_mut();
                 let at = seen.entry(k.clone()).or_insert((rev, now));
                 if at.0 != rev {
@@ -354,6 +393,25 @@ impl ShardState {
         self.dedup.passed.borrow_mut().retain(|k, _| mine(k));
         self.dedup.told.borrow_mut().retain(|k| mine(k));
         true
+    }
+
+    /// [`passed_over`] on this device's dedup state.
+    fn passed_over(
+        &self,
+        k: &ObjKey,
+        head: bool,
+        now: Instant,
+        cold: Duration,
+        round: Duration,
+    ) -> Option<bool> {
+        passed_over(
+            &self.dedup.seen.borrow(),
+            &self.dedup.passed.borrow(),
+            &self.dedup.told.borrow(),
+            k,
+            head,
+            (now, cold, round),
+        )
     }
 
     /// Hashes one cold chunk version's units, looks them up, stores the
@@ -584,13 +642,26 @@ impl ShardState {
         }
         let pg_count = self.map().pools.get(&to.pool).map(|p| p.pg_count);
         let sweep = self.dedup.sweeps.borrow().get(&to.pool).map_or(0, |s| s.0);
-        // After the check's awaits: a commit may be in flight (I613).
-        let sh = self.shard.get().await;
+        // After the check's awaits: a commit may be in flight (I613). The
+        // content objects' index pages read through the ring, not in this
+        // reactor's own calls (#763, D462).
+        let present: Vec<bool> = self
+            .off_reactor(crate::IndexPath::Dedup, |sh| {
+                ids.iter()
+                    .map(|(id, _)| {
+                        let name = hyperstor_engine::cas_name(domain, id);
+                        let okey = ObjKey::new(to.pool, to.pg, Namespace::Cas, name, 0);
+                        sh.stat(&okey).is_some()
+                    })
+                    .collect()
+            })
+            .await;
         let mut cands = self.dedup.candidates.borrow_mut();
         let now = Instant::now();
         let answers = ids
             .iter()
-            .map(|(id, at)| {
+            .zip(present)
+            .map(|((id, at), present)| {
                 let name = hyperstor_engine::cas_name(domain, id);
                 let here = pg_count.and_then(|_| {
                     self.map()
@@ -601,8 +672,7 @@ impl ShardState {
                 if !here {
                     return DEDUP_NEW;
                 }
-                let okey = ObjKey::new(to.pool, to.pg, Namespace::Cas, name.clone(), 0);
-                if sh.stat(&okey).is_some() {
+                if present {
                     return DEDUP_PRESENT;
                 }
                 match cands.get(&(to.pool, name.clone())) {
@@ -721,7 +791,7 @@ impl ShardState {
             .filter(|p| p.ms > 0)
             .map(|p| Instant::now() + Duration::from_millis(u64::from(p.ms)));
         let keys: Vec<ObjKey> = self
-            .off_reactor(crate::IndexPath::Background, |sh| {
+            .off_reactor(crate::IndexPath::Dedup, |sh| {
                 sh.list_pg(pool, pg)
                     .into_iter()
                     .filter(|k| k.ns != Namespace::Cas)
@@ -737,7 +807,7 @@ impl ShardState {
             rewritten += self.undo_chunk(&key, kib_s, max_bytes - rewritten).await;
         }
         let left: u64 = self
-            .off_reactor(crate::IndexPath::Background, |sh| {
+            .off_reactor(crate::IndexPath::Dedup, |sh| {
                 sh.list_pg(pool, pg)
                     .iter()
                     .filter(|k| k.ns != Namespace::Cas)
@@ -964,8 +1034,20 @@ impl ShardState {
         if info.epoch != epoch || !self.peer_pg(pool, pg, &info).await {
             return None;
         }
+        // The scan's pages read through the ring a batch at a time first,
+        // paced (#763): the scan itself stays one call, whole at one
+        // moment, and finds them cached rather than reading them in this
+        // reactor's own calls.
+        self.warm_pg(pool, pg, |sh, k| {
+            if k.ns == Namespace::Cas {
+                std::hint::black_box(sh.stat(k));
+            } else {
+                std::hint::black_box(sh.referenced_blocks(k));
+            }
+        })
+        .await;
         let (ids, bytes): (Contents, (u64, u64)) = self
-            .off_reactor(crate::IndexPath::Background, |sh| {
+            .off_reactor(crate::IndexPath::Dedup, |sh| {
                 let mut ids = BTreeSet::new();
                 let (mut referenced, mut content) = (0u64, 0u64);
                 for k in sh.list_pg(pool, pg) {
@@ -1051,26 +1133,66 @@ impl ShardState {
         )
     }
 
+    /// Reads PG `pg`'s index pages that `touch` needs for each object
+    /// through the ring, [`crate::WALK_BATCH`] objects at a time, the
+    /// reactor given up between batches (#763, D462): a call over the
+    /// whole PG after this finds them cached, as long as the cache holds
+    /// them.
+    async fn warm_pg(&self, pool: u32, pg: u32, touch: impl Fn(&hyperstor_engine::Shard, &ObjKey)) {
+        let keys = self
+            .off_reactor(crate::IndexPath::Dedup, |sh| sh.list_pg(pool, pg))
+            .await;
+        for batch in keys.chunks(crate::WALK_BATCH) {
+            self.off_reactor(crate::IndexPath::Dedup, |sh| {
+                for k in batch {
+                    touch(sh, k);
+                }
+            })
+            .await;
+            hyperstor_reactor::yield_now().await;
+        }
+    }
+
     /// Frees the content objects of PG `pg` whose mark is at most `max`:
     /// each deleted only if its mark still is, so a mark made meanwhile
     /// keeps it. Whether every one was dealt with.
+    ///
+    /// The marks are read a batch at a time through the ring, the reactor
+    /// given up between (#763): each delete checks its mark again, so the
+    /// list needn't be taken at one moment.
     async fn free_pg(&self, pool: u32, pg: u32, max: u64) -> bool {
-        let gone: Vec<Vec<u8>> = self
-            .off_reactor(crate::IndexPath::Background, |sh| {
+        let keys: Vec<ObjKey> = self
+            .off_reactor(crate::IndexPath::Dedup, |sh| {
                 sh.list_pg(pool, pg)
                     .into_iter()
                     .filter(|k| k.ns == Namespace::Cas)
-                    .filter(|k| {
-                        let m = sh
-                            .attrs(k)
-                            .and_then(|a| a.get(MARK))
-                            .map_or(0, |v| be_u64(v));
-                        m <= max
-                    })
-                    .map(|k| k.name)
                     .collect()
             })
             .await;
+        let mut gone: Vec<Vec<u8>> = Vec::new();
+        for batch in keys.chunks(crate::WALK_BATCH) {
+            let marked: Vec<bool> = self
+                .off_reactor(crate::IndexPath::Dedup, |sh| {
+                    batch
+                        .iter()
+                        .map(|k| {
+                            sh.attrs(k)
+                                .and_then(|a| a.get(MARK))
+                                .map_or(0, |v| be_u64(v))
+                                <= max
+                        })
+                        .collect()
+                })
+                .await;
+            gone.extend(
+                batch
+                    .iter()
+                    .zip(marked)
+                    .filter(|(_, m)| *m)
+                    .map(|(k, _)| k.name.clone()),
+            );
+            hyperstor_reactor::yield_now().await;
+        }
         let mut all = true;
         for name in gone {
             let ops = [
@@ -1207,9 +1329,77 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Whether chunk version `k` is passed over at `now` without its revision
+/// being read (D572, #763), given when heads were `seen` at a revision,
+/// when versions were `passed`, and those `told` to convert since:
+/// `Some(false)` for a head seen within `cold`, which can't be cold
+/// whatever its revision is; `Some(true)` for a version passed within
+/// `round` and not told since, counted as skipped; `None` when the
+/// revision decides. So a head written after it was seen is noticed when
+/// it would have been cold, and waits `cold` from then; a version written
+/// after it was passed is noticed at its next round.
+fn passed_over(
+    seen: &HashMap<ObjKey, (u64, Instant)>,
+    passed: &HashMap<ObjKey, (u64, Instant)>,
+    told: &BTreeSet<ObjKey>,
+    k: &ObjKey,
+    head: bool,
+    (now, cold, round): (Instant, Duration, Duration),
+) -> Option<bool> {
+    if head
+        && seen
+            .get(k)
+            .is_some_and(|(_, at)| now.duration_since(*at) < cold)
+    {
+        return Some(false);
+    }
+    let passed = passed
+        .get(k)
+        .is_some_and(|(_, at)| now.duration_since(*at) < round);
+    (passed && !told.contains(k)).then_some(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D572 (#763): a pass reads a chunk version's revision only when it
+    /// decides: not for a head seen within cold-after, nor for a version
+    /// passed this round that no `DedupConvert` named since.
+    #[test]
+    fn a_pass_reads_a_revision_only_when_it_decides() {
+        let k = ObjKey::new(3, 1, Namespace::Vol, vec![7; 24], 2);
+        let t0 = Instant::now();
+        let (cold, round) = (Duration::from_secs(100), Duration::from_secs(1000));
+        let at = |s: u64| (t0 + Duration::from_secs(s), cold, round);
+        let none = HashMap::new();
+        let told = BTreeSet::new();
+        // Never seen nor passed: the revision decides.
+        assert_eq!(passed_over(&none, &none, &told, &k, true, at(0)), None);
+        assert_eq!(passed_over(&none, &none, &told, &k, false, at(0)), None);
+        // A head seen at 0 can't be cold before 100, at any revision.
+        let seen = HashMap::from([(k.clone(), (5, t0))]);
+        assert_eq!(
+            passed_over(&seen, &none, &told, &k, true, at(99)),
+            Some(false)
+        );
+        assert_eq!(passed_over(&seen, &none, &told, &k, true, at(100)), None);
+        // A snapshot's version isn't timed by `seen`.
+        assert_eq!(passed_over(&seen, &none, &told, &k, false, at(99)), None);
+        // Passed at 100: skipped for the round, head or not, unless told.
+        let passed = HashMap::from([(k.clone(), (5, t0 + Duration::from_secs(100)))]);
+        assert_eq!(
+            passed_over(&seen, &passed, &told, &k, true, at(1099)),
+            Some(true)
+        );
+        assert_eq!(
+            passed_over(&none, &passed, &told, &k, false, at(1099)),
+            Some(true)
+        );
+        assert_eq!(passed_over(&seen, &passed, &told, &k, true, at(1100)), None);
+        let told = BTreeSet::from([k.clone()]);
+        assert_eq!(passed_over(&seen, &passed, &told, &k, true, at(500)), None);
+    }
 
     /// D568 (#745): a sweep's mark or free waits a block on each copy at
     /// the pool's rate: 12 ms at 1 MiB/s with 3 copies, so a device marks
