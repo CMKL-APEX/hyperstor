@@ -28,6 +28,7 @@ mod dedup;
 pub mod diag;
 pub mod drive;
 pub mod faults;
+mod governor;
 pub mod heat;
 mod kv;
 pub mod metrics;
@@ -949,6 +950,7 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
                         spawn(st.clone().strays(stray_grace));
                         spawn(st.clone().scrubbers(scrub_interval));
                         spawn(st.clone().dedup_passes());
+                        spawn(st.clone().govern());
                         spawn(st.clone().asked_scrubs());
                         spawn(st.clone().checkpoint_scrub(scrub_interval));
                         if discard {
@@ -1215,6 +1217,8 @@ struct ShardState {
     metrics: Arc<metrics::ShardMetrics>,
     /// This window's load, for the leader (`perf`, D218).
     heat: heat::Heat,
+    /// The background I/O governor (D573–D575, #746).
+    governor: governor::Governor,
     /// The drive's latest reading (`drive::watch`), if it has one.
     drive: RefCell<Option<drive::Cell>>,
 }
@@ -2182,6 +2186,7 @@ impl ShardState {
             cache_gens: RefCell::new(HashMap::new()),
             metrics,
             heat: heat::Heat::default(),
+            governor: governor::Governor::default(),
             drive: RefCell::new(None),
         }))
     }
@@ -2338,11 +2343,11 @@ impl ShardState {
         self.heat.begin();
         let began = std::time::Instant::now();
         let r = hyperstor_reactor::time::timeout(limit, io).await;
-        self.heat.end(
-            hyperstor_proto::perf::Service::COMMIT,
-            began.elapsed(),
-            commit_bytes,
-        );
+        let took = began.elapsed();
+        self.heat
+            .end(hyperstor_proto::perf::Service::COMMIT, took, commit_bytes);
+        self.governor
+            .note(hyperstor_proto::perf::Service::COMMIT, took, commit_bytes);
         match r {
             Ok(r) => r,
             Err(_) => Err(std::io::Error::new(
@@ -6779,10 +6784,11 @@ impl ShardState {
                         .map_or(ScrubSettings::default().deep_rate_mib, |p| {
                             p.scrub.deep_rate_mib
                         });
-                    sleep(Duration::from_secs_f64(
-                        b.len() as f64 / (rate as f64 * (1 << 20) as f64),
-                    ))
-                    .await;
+                    // Slowed further while the device's latency is high
+                    // (D573).
+                    let pause =
+                        Duration::from_secs_f64(b.len() as f64 / (rate as f64 * (1 << 20) as f64));
+                    sleep(self.governor.stretch(pause, f64::from(rate))).await;
                 }
                 Err(EngineError::Checksum { .. }) => {
                     if self.damaged.borrow_mut().insert(key) {
@@ -9795,11 +9801,11 @@ impl ShardState {
         let began = std::time::Instant::now();
         let r = hyperstor_reactor::time::timeout(limit, io).await;
         spans.lap(Stage::NodeDevice);
-        self.heat.end(
-            hyperstor_proto::perf::Service::READ,
-            began.elapsed(),
-            read_bytes,
-        );
+        let took = began.elapsed();
+        self.heat
+            .end(hyperstor_proto::perf::Service::READ, took, read_bytes);
+        self.governor
+            .note(hyperstor_proto::perf::Service::READ, took, read_bytes);
         // Abandoned or not, what the read gets no longer matters.
         self.shard.end_read(&plan);
         match r {

@@ -458,7 +458,10 @@ hsctl pool dedup undo --pool 1 --wait 3600 # give the blocks back (optional)
   savings after a change or to free space sooner after an undo; space
   comes back after two.
 - **Passes read each chunk once when it turns cold**, at up to 64 MiB/s
-  per device (`--dedup-rate MIB`, 1 to 1024). An unchanged chunk is read again only
+  per device (`--dedup-rate MIB`, 1 to 1024). Passes, sweeps and undo
+  run slower than their rate while the device's I/O is slow (its small
+  reads or commits taking over four times their usual), never below 1
+  MiB/s, and back at it once the device is quick again. An unchanged chunk is read again only
   once a day (`--dedup-every HOURS`), to find copies written since. A
   pass checks whether a chunk changed only when it would be cold, so a
   chunk written after a pass first saw it turns cold up to twice
