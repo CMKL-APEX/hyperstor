@@ -388,7 +388,11 @@ read again at the same revision only once a round, per pool
 (`--dedup-rate`, default 64 MiB/s; 1 to 1024 since D566), and `convert` is sent: the lookup
 names the unit's chunk version, and the content PG's primary, once
 another unit stores the content, asks that chunk's PG to read it again
-at its next pass. S3 objects and `hsfs` files come next.
+at its next pass. Since I646 (#763, D572), a pass lists its PGs and
+reads its chunk versions' revisions with the index pages it misses read
+through the ring a batch at a time, giving the reactor up every 5 ms, and
+reads no revision where it needn't: a head seen within `cold-after`, a
+version passed this round. S3 objects and `hsfs` files come next.
 
 Each PG's primary runs a **dedup pass** over its chunks on pools with
 dedup on, at a rate per device like deep scrub's (28-scrub.md), in its
@@ -399,7 +403,11 @@ own budget.
    (default 24 h, settable per pool, D503): the pass keeps each
    chunk's revision and when it
    first saw it in the PG's key–value table (about 40 bytes a 4 MiB
-   chunk, 10 KiB a GiB). S3 objects and `hsfs` files written once are
+   chunk, 10 KiB a GiB). It reads the revision again only when the
+   chunk would be cold (D572): a head written after it was seen waits
+   `cold-after` from when the pass notices, so it turns cold between
+   `cold-after` and twice that after its last write; a version written
+   after a pass dealt with it is noticed at its next round. S3 objects and `hsfs` files written once are
    cold once their revision has held that long.
 2. **Units:** aligned 64 KiB units with all 16 blocks held, not all
    zeros (A drops those), not reference runs already. A unit with holes
