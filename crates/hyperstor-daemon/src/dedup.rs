@@ -447,11 +447,12 @@ impl ShardState {
         };
         crate::metrics::ShardMetrics::add(&self.metrics.dedup_chunks_read, 1);
         crate::metrics::ShardMetrics::add(&self.metrics.dedup_read_bytes, buf.len() as u64);
-        // Paced at the pool's rate (D546).
-        sleep(Duration::from_micros(
+        // Paced at the pool's rate (D546), slowed further while the
+        // device's latency is high (D573).
+        let pause = Duration::from_micros(
             buf.len() as u64 * 1_000_000 / (u64::from(rate_mib.max(1)) << 20),
-        ))
-        .await;
+        );
+        sleep(self.governor.stretch(pause, f64::from(rate_mib))).await;
         let units = units(&buf, &runs);
         if units.is_empty() {
             return true;
@@ -894,10 +895,9 @@ impl ShardState {
         if bytes == 0 {
             return 0;
         }
-        sleep(Duration::from_micros(
-            bytes * 1_000_000 / (u64::from(kib_s.max(1)) << 10),
-        ))
-        .await;
+        // Slowed further while the device's latency is high (D573).
+        let pause = Duration::from_micros(bytes * 1_000_000 / (u64::from(kib_s.max(1)) << 10));
+        sleep(self.governor.stretch(pause, kib_s as f64 / 1024.0)).await;
         match self
             .client
             .exec_chunk(key.pool, lineage, chunk, branch, key.version, &ops)
@@ -1117,20 +1117,20 @@ impl ShardState {
     /// #745): about a block on each of the pool's copies, at the pool's
     /// dedup rate a device (the default once dedup is off). Unpaced, a
     /// sweep's marks came in bursts of about 500 MB on a 16-device test
-    /// cluster.
+    /// cluster. Slowed further while the device's latency is high (D573).
     fn sweep_pace(&self, pool: u32) -> Duration {
         let map = self.map();
         let Some(p) = map.pools.get(&pool) else {
             return Duration::ZERO;
         };
-        sweep_pause(
-            // Off, the rate it kept (D570).
-            p.dedup
-                .map(|d| d.rate_mib)
-                .or(p.dedup_off_rate)
-                .unwrap_or(DedupSettings::RATE_MIB),
-            p.size,
-        )
+        // Off, the rate it kept (D570).
+        let rate = p
+            .dedup
+            .map(|d| d.rate_mib)
+            .or(p.dedup_off_rate)
+            .unwrap_or(DedupSettings::RATE_MIB);
+        self.governor
+            .stretch(sweep_pause(rate, p.size), f64::from(rate))
     }
 
     /// Reads PG `pg`'s index pages that `touch` needs for each object

@@ -40,7 +40,7 @@ measurement, by a recorded run.
 | AD0: Administration API, identities and CLI | In progress |
 | AD1: Installer and cluster join | In progress |
 | AD2: Management service and read-only web UI | In progress |
-| AD3: Administration from the UI and CLI, with roles, trash and audit | Done |
+| AD3: Administration from the UI and CLI, with roles, trash and audit | In progress |
 | AD5: People from glidex directories | Done |
 | AD4: A tenant's storage in glidex's UI | In progress |
 
@@ -416,6 +416,7 @@ measurement, by a recorded run.
 | A grid of each pool's PGs in the web UI and hsctl pg-grid, sent a byte per PG and only when the map's epoch has moved; one PG's sets on request | Done |
 | Each PG's usage in the grid: primaries report the bytes their copies hold, the leader answers with a level per PG as a share of the fullest, the UI shades each cell and hsctl pg-grid --usage prints a digit | Done |
 | Load and drives: per-PG requests and top volumes from primaries, each device's service time and in flight, drives' sysfs and NVMe SMART (through hyperstor-smart), kept by the leader 15 minutes; pg-grid --heat, perf, top-volumes and advise; the PG grid's Reads and Writes views, the device matrix and panel, busiest volumes with Move to pool, and the Advisor in the web UI | Done |
+| Background I/O governor: each device slows dedup passes, sweeps, undo and deep scrub in proportion while its small reads or commits take over four times their quietest, with metrics and log lines | In progress |
 | Each pool's usable space and each device's raw space in GetStatus: every device reports its data region and free bytes to the leader, divided by the pool's redundancy for pools; hsctl pools and nodes show FREE and TOTAL and status the raw space summed over the devices in, the web UI bars on the Pools, Nodes and Overview pages | Done |
 | Device weights from capacity: each device's weight is its data region in TiB, set by the leader from its space reports (all at once, so devices of one size move nothing), 0 for a joining host until it reports; hsctl weight sets one, kept and marked until set back to auto | Done |
 | Fullness thresholds: cluster-wide ratios in the map, set with hsctl full-ratios; past full a device refuses new objects and writes to unwritten blocks while overwrites, keys of existing objects and deletes go on; devices past backfillfull get no new backfill; each device's and pool's fullness in health, the tables, the UI and the audit log, and no new volume, clone or snapshot in a full pool | Done |
