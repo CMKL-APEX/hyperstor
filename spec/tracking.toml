@@ -1250,8 +1250,8 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "Fabric readiness checks: no separate traffic class on a converged or compute port, a PFC priority that isn't lossless, a service level equal to NCCL's"
-spec = ["13-protocol.md §13.2", "19-administration.md §23.4.1", "D31", "I589"]
+what = "Fabric readiness checks: no separate traffic class on a converged or compute port, a PFC priority that isn't lossless, a service level equal to NCCL's, a RoCE address on a port of another device without neighbour entries"
+spec = ["13-protocol.md §13.2", "19-administration.md §23.4.1", "D31", "I589", "I643"]
 status = "done"
 tests = [
     "hyperstor_fabric::readiness::tests::a_shared_port_without_a_class_of_its_own_warns",
@@ -1263,6 +1263,8 @@ tests = [
     "hyperstor_install::tests::the_fabric_checks_ask_the_api_where_the_member_serves_it",
     "hyperstor_install::tests::the_fabric_checks_read_a_ports_partition_key_from_sysfs",
     "hyperstor_install::tests::the_fabric_checks_read_pfc_from_dcb_or_say_why_not",
+    "hyperstor_fabric::readiness::tests::a_roce_address_on_a_port_of_another_device_needs_neighbour_entries",
+    "hyperstor_install::tests::the_fabric_checks_read_a_roce_gids_netdev_and_its_neighbours",
 ]
 
 [[milestone.item]]
