@@ -77,6 +77,13 @@ pub struct ShardMetrics {
     /// read again for a `DedupConvert`; bytes read; units converted to
     /// references and content objects stored.
     pub dedup_chunks_read: AtomicU64,
+    /// The background I/O governor (D573–D575, #746): the scale of
+    /// background rates in thousandths, the windows that lowered it, and
+    /// the last window's small-I/O p90 and baseline, in microseconds:
+    /// reads' p90, reads' baseline, commits' p90, commits' baseline.
+    pub background_scale_permille: AtomicU64,
+    pub background_backoffs: AtomicU64,
+    pub background_latency_us: [AtomicU64; 4],
     pub dedup_chunks_skipped: AtomicU64,
     pub dedup_chunks_convert: AtomicU64,
     pub dedup_read_bytes: AtomicU64,
@@ -349,6 +356,32 @@ pub fn render(node: u32, shards: &[(u32, Arc<ShardMetrics>)]) -> String {
                 ("read", g(&m.dedup_chunks_read)),
                 ("skipped", g(&m.dedup_chunks_skipped)),
                 ("convert", g(&m.dedup_chunks_convert)),
+            ]
+        },
+    );
+    family(
+        "hyperstor_background_scale_permille",
+        "gauge",
+        "The background I/O governor's scale of dedup's, sweeps', undo's and deep scrub's rates, in thousandths: 1000 at their full rates, lower while the device's small I/Os take over four times their quietest (D573).",
+        &|m| vec![("", g(&m.background_scale_permille))],
+    );
+    family(
+        "hyperstor_background_backoffs_total",
+        "counter",
+        "Windows (1 s) in which the background I/O governor lowered its scale (D575).",
+        &|m| vec![("", g(&m.background_backoffs))],
+    );
+    family(
+        "hyperstor_background_latency_microseconds",
+        "gauge",
+        "The background I/O governor's last window: the p90 latency of the device's small reads and commits (128 KiB or less), and each one's baseline, its quietest window p90 in the last hour (D574).",
+        &|m| {
+            let a = &m.background_latency_us;
+            vec![
+                ("read_p90", g(&a[0])),
+                ("read_baseline", g(&a[1])),
+                ("commit_p90", g(&a[2])),
+                ("commit_baseline", g(&a[3])),
             ]
         },
     );
@@ -833,8 +866,13 @@ mod tests {
         let region = hyperstor_client::rpc::verbs::region_bytes().is_some();
         assert_eq!(
             t.matches("# TYPE ").count(),
-            45 + timed + 2 * region as usize
+            48 + timed + 2 * region as usize
         );
+        // The background I/O governor (D573): full rates before a window.
+        assert!(t.contains(
+            "hyperstor_background_latency_microseconds{node=\"4\",device=\"4000\",kind=\"commit_baseline\"} 0\n"
+        ));
+        assert!(t.contains("hyperstor_background_backoffs_total{node=\"4\",device=\"4000\"} 0\n"));
         // Dedup's pass (D546).
         for kind in ["read", "skipped", "convert"] {
             assert!(t.contains(&format!(

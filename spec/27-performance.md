@@ -7,7 +7,7 @@ the Advisor's rules. Part of the hyperstor design; sections keep their
 numbers across documents, so `§N` in one document is the same section
 everywhere (see [README.md](README.md)).
 
-Status: **built** (2026-11-02, branch `feat/perf-heat`;
+Status: **built** (2026-11-02, branch `feat/perf-heat`; §30.9, the background I/O governor, 2026-12-26, I647;
 01-implementation-notes.md I247–I248, I251). D218–D222 are settled with the
 owner (points 181–182 of [05-decision-log.md](05-decision-log.md)). G54
 and G55 are the host checks they rest on. It builds on the metrics of
@@ -195,3 +195,52 @@ shown (every 5 s; findings every 10 s).
   log, once their rules are trusted.
 - **Per-volume QoS limits** (10-volumes.md §10.5), the fix when the hot
   spot is one noisy volume.
+
+### 30.9 Background work and the device's latency (D573–D575)
+
+Configured rates (`--dedup-rate`, an undo's `--rate`, the deep scrub
+rate) are ceilings a person sets once. A node can't see what makes them
+too high on the day: a host's write cap, a VM's `io.max`, a host page
+cache absorbing writes until it can't, other tenants of a shared disk.
+It sees how long its own I/Os take. So each storage device runs a
+**governor** that scales its background work down while its latency is
+high, and back up once it is low (#746).
+
+- **What it slows** (D573): dedup's passes, sweeps' marks and frees, and
+  undo's rewrites (34-dedup.md §37.10), and deep scrub's reads
+  (28-scrub.md). Each divides its rate by the governor's scale, in
+  (0, 1]; none goes below 1 MiB/s (D566's floor). Backfill and recovery
+  aren't slowed: they restore copies, and slowing them leaves data with
+  fewer for longer.
+- **What it watches** (D574): every second, the p90 latency of the
+  device's small reads and small commits (128 KiB or less: a large I/O
+  is slow because it is large), each against four times its
+  **baseline**, the lowest such p90 of a second in the last hour, and
+  never against less than 2 ms. The worse of the two decides. A second
+  with fewer than 16 small I/Os of a kind tells nothing of it; with
+  neither, it counts as quiet. No setting: the baseline is the device's
+  own, measured where it runs, VM or not.
+- **How it moves** (D575): in proportion, by the square root of target
+  over measured each second, at most halved and at most a tenth up. A
+  device at sixteen times its baseline halves its background rates in a
+  second; at the target they hold; under it they come back over tens of
+  seconds.
+- **What it shows:** `hyperstor_background_scale_permille`,
+  `hyperstor_background_backoffs_total` and
+  `hyperstor_background_latency_microseconds{kind}` (the p90s and
+  baselines) per device, and a log line when background work falls
+  below half its rates and when it is back at full.
+
+The governor only slows work down; a configured rate stays the most
+work can run at. It reacts to latency it sees, so a cap that holds
+latency flat (a host page cache, until it fills) shows late: the
+configured rates stay the bound there (G81).
+
+- **G81. Caps outside a VM show as latency inside it.** In a VM whose
+  disk is limited by a cgroup `io.max` (write bandwidth, then IOPS) on
+  the host, and on a disk whose host page cache absorbs writes, run a
+  dedup pass or an undo past the limit and watch the governor's p90s: a
+  limit that queues I/O should push small commits past the target within
+  seconds and the scale down; a cache should show nothing until it
+  fills, then the same. Record how long each took to show, and whether
+  the scale held the host's dirty memory and the VM's leases steady.

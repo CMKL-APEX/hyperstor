@@ -294,7 +294,10 @@ hsctl scrub start --pool 1 --pg 7 --pg 12
 It is an operation: `op list` shows how many PGs are done, `op cancel`
 stops it, and the audit log records who started it. The PGs' primaries
 scrub them one at a time, a deep one at the pool's deep rate, while the
-regular schedule goes on.
+regular schedule goes on. A device whose I/O is slow at the time (its
+small reads or commits taking over four times their usual) reads
+slower than that rate until it is quick again
+(`hyperstor_background_scale_permille`).
 
 Only the map service's leader starts operations. Asked of another
 member, `scrub start` goes on to the leader's API, with the

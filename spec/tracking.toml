@@ -3010,6 +3010,19 @@ tests = [
 ]
 
 [[milestone.item]]
+what = "Background I/O governor: each device slows dedup passes, sweeps, undo and deep scrub in proportion while its small reads or commits take over four times their quietest, with metrics and log lines"
+spec = ["27-performance.md §30.9", "D573", "D574", "D575", "I647"]
+status = "partial"
+tests = [
+    "hyperstor_daemon::governor::tests::work_slows_in_proportion_to_latency_over_the_baseline_and_comes_back_slowly",
+    "hyperstor_daemon::governor::tests::only_small_ios_count_and_the_worse_kind_decides",
+    "hyperstor_daemon::governor::tests::the_baseline_is_the_quietest_window_of_the_last_hour",
+    "hyperstor_daemon::governor::tests::latency_under_two_milliseconds_never_slows_work",
+    "hyperstor_daemon::governor::tests::a_stretched_pause_keeps_one_mib_a_second",
+    "cluster::background_work_backs_off_while_a_device_is_slow",
+]
+
+[[milestone.item]]
 what = "Each pool's usable space and each device's raw space in GetStatus: every device reports its data region and free bytes to the leader, divided by the pool's redundancy for pools; hsctl pools and nodes show FREE and TOTAL and status the raw space summed over the devices in, the web UI bars on the Pools, Nodes and Overview pages"
 spec = ["16-glidex.md §17", "19-administration.md §23.7", "D156", "I192", "I193", "I197"]
 status = "done"

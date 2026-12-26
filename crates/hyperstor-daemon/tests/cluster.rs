@@ -22157,6 +22157,73 @@ fn dedup_passes_read_the_index_through_the_ring() {
     c.stop();
 }
 
+/// #746 (D573–D575): a device whose small commits take far longer than its
+/// quietest slows its background work: the governor's scale falls below
+/// half within seconds, counted as back-offs; once the device is quick
+/// again the scale grows back to full, a step at a time.
+#[test]
+fn background_work_backs_off_while_a_device_is_slow() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let c = Cluster::start(3, 1);
+    let meta = c.meta_addr;
+    let m = c.nodes[0].as_ref().unwrap().metrics[0].clone();
+    let (dev, m) = (m.0, m.1);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Small writes all along, so every window has commits to measure.
+    let writer = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            with_client(meta, 5, move |cl| async move {
+                let mut i = 0u64;
+                while !stop.load(Relaxed) {
+                    cl.write(POOL, 1, (i % 64) * CHUNK as u64, vec![i as u8; 4096])
+                        .await
+                        .unwrap();
+                    i += 1;
+                }
+            })
+        })
+    };
+    let wait = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
+        let t = std::time::Instant::now();
+        while !f() {
+            assert!(
+                t.elapsed().as_secs() < secs,
+                "{what}: scale {}, backoffs {}, commits p90 {} µs, baseline {} µs",
+                m.background_scale_permille.load(Relaxed),
+                m.background_backoffs.load(Relaxed),
+                m.background_latency_us[2].load(Relaxed),
+                m.background_latency_us[3].load(Relaxed),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    };
+    // A baseline first, at full rates.
+    wait("a baseline", 30, &|| {
+        m.background_latency_us[3].load(Relaxed) > 0
+    });
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert_eq!(m.background_scale_permille.load(Relaxed), 1000);
+    let before = m.background_backoffs.load(Relaxed);
+    c.commit_delays
+        .set(dev, std::time::Duration::from_millis(30));
+    wait("backed off", 30, &|| {
+        m.background_scale_permille.load(Relaxed) < 500
+    });
+    assert!(m.background_backoffs.load(Relaxed) > before);
+    assert!(
+        m.background_latency_us[2].load(Relaxed) >= 4 * m.background_latency_us[3].load(Relaxed),
+        "commits over four times their baseline"
+    );
+    c.commit_delays.set(dev, std::time::Duration::ZERO);
+    wait("back at full rates", 90, &|| {
+        m.background_scale_permille.load(Relaxed) == 1000
+    });
+    stop.store(true, Relaxed);
+    writer.join().unwrap();
+    c.stop();
+}
+
 /// Dedup DD3 (34-dedup.md §37.10.5, §37.10.7; D555): a sweep measures
 /// what dedup saved in the pool, as the leader answers it; `undo` is
 /// refused while dedup is on; with it off, rounds of `undo` give every
