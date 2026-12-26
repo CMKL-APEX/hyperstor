@@ -1836,17 +1836,28 @@ fn gid_netdev(sys: &Path, device: &str, port: u32, addr: std::net::IpAddr) -> Op
 }
 
 /// What a netdev is a port of, as sysfs gives it (its `master` link): a
-/// bond, a bridge, or `ovs-system` under Open vSwitch.
+/// bond, a bridge, a VRF, or `ovs-system` under Open vSwitch.
 fn master_of(sys: &Path, netdev: &str) -> Option<String> {
     let link = fs::read_link(sys.join(format!("class/net/{netdev}/master"))).ok()?;
     Some(link.file_name()?.to_str()?.to_string())
 }
 
+/// Whether `master` takes the frames its ports receive, their ARP
+/// replies among them: a bridge or a bond, which sysfs gives a `bridge`
+/// or a `bonding` directory, or `ovs-system`. A VRF doesn't: its ports
+/// get their ARP replies. A team has no mark in sysfs to tell it by,
+/// and is taken as one that doesn't.
+fn takes_frames(sys: &Path, master: &str) -> bool {
+    let dir = sys.join("class/net").join(master);
+    master == "ovs-system" || dir.join("bridge").is_dir() || dir.join("bonding").is_dir()
+}
+
 /// How the RoCE address `addr` of an RDMA port is reached (#678): the
 /// netdev its GID is on, what that netdev is a port of, and then its
 /// neighbours, as `command` (`ip`) shows them. They are asked for only
-/// where the netdev is a port of another device: one that isn't gets
-/// its ARP replies, and the check says nothing of it.
+/// where the netdev is a port of a device that takes its frames
+/// ([`takes_frames`]): one that isn't gets its ARP replies, and the
+/// check says nothing of it.
 fn roce_via(
     sys: &Path,
     command: &[&str],
@@ -1855,7 +1866,7 @@ fn roce_via(
     wait: std::time::Duration,
 ) -> Option<hyperstor_fabric::readiness::Via> {
     let netdev = gid_netdev(sys, device, port, addr)?;
-    let master = master_of(sys, &netdev);
+    let master = master_of(sys, &netdev).filter(|m| takes_frames(sys, m));
     let neighbours = match master {
         Some(_) => neighbours_shown(command, &netdev, wait),
         None => Ok(Vec::new()),
@@ -7669,6 +7680,21 @@ mod tests {
         assert_eq!(master_of(s, "br0"), Some("ovs-system".into()));
         assert_eq!(master_of(s, "ovs-system"), None);
         assert_eq!(master_of(s, "ens9"), None);
+        // A bridge, a bond and Open vSwitch take their ports' frames. A
+        // VRF, which sysfs gives no such mark, doesn't.
+        for (dev, mark) in [("br0", "bridge"), ("bond0", "bonding")] {
+            fs::create_dir_all(s.join("class/net").join(dev).join(mark)).unwrap();
+        }
+        fs::create_dir_all(s.join("class/net/vrf-blue")).unwrap();
+        for (master, takes) in [
+            ("ovs-system", true),
+            ("br0", true),
+            ("bond0", true),
+            ("vrf-blue", false),
+            ("ens9", false),
+        ] {
+            assert_eq!(takes_frames(s, master), takes, "{master}");
+        }
 
         // A stand-in for ip: a script the shell reads, given ip's
         // arguments.
@@ -7713,6 +7739,15 @@ mod tests {
         );
         // A netdev that is no port of another: `ip` isn't run.
         fs::remove_file(s.join("class/net/br0/master")).unwrap();
+        let got = via(&["/nonexistent/ip"], "198.51.100.7").unwrap();
+        assert_eq!(
+            (got.netdev.as_str(), got.master, got.neighbours),
+            ("br0", None, Ok(vec![]))
+        );
+        // A port of a VRF gets its ARP replies: `ip` isn't run, and the
+        // check has nothing to say of it.
+        std::os::unix::fs::symlink("../vrf-blue", s.join("class/net/br0/master")).unwrap();
+        assert_eq!(master_of(s, "br0"), Some("vrf-blue".into()));
         let got = via(&["/nonexistent/ip"], "198.51.100.7").unwrap();
         assert_eq!(
             (got.netdev.as_str(), got.master, got.neighbours),

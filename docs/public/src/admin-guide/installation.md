@@ -170,7 +170,9 @@ warn  class     fast on ibp12s0 (converged): service level 0: the port carries o
   them last over a reboot in the host's network configuration. It is
   information where some entries aren't permanent, or where they can't
   be read. The check doesn't know the peers: `ok` says the netdev has
-  permanent entries, not that every peer has one.
+  permanent entries, not that every peer has one. A port of a bridge,
+  of a bond or of Open vSwitch has the line; a port of a VRF gets its
+  ARP replies and has none.
 
 On a host that runs several nodes, a port has the role each node gives
 it, and the `class` line names them all: the port counts as carrying
@@ -216,7 +218,7 @@ them; `detail` is for people and may change.
 | `rdma` | on a host with an RDMA port, one line a port: its link layer and state; on InfiniBand its subnet manager and partition key |
 | `class` | one line for each port a network that lists `ib` or `roce` is on: the network's traffic class; warn on a `converged` or `compute` port without a class of its own, or a service level that NCCL is set to use |
 | `pfc` | one line for each port a network that lists `roce` is on: whether the network's PFC priority is lossless there |
-| `neighbour` | one line for each network that lists `roce` whose address is on a netdev that is a port of another device (a bridge under Open vSwitch): warn when that netdev has no neighbour entry in the network's subnet |
+| `neighbour` | one line for each network that lists `roce` whose address is on a netdev that is a port of another device (a bridge, a bond or Open vSwitch): warn when that netdev has no neighbour entry in the network's subnet |
 | `libblkid` | libblkid knows Hyperstor's devices, and apt is whole; may appear twice |
 
 Checks that don't apply to the host are left out, and later versions may

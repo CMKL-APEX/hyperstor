@@ -312,4 +312,6 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   port of, so it learns no neighbour and connections fail as their
   queue pairs are set up. The `neighbour` line warns when that netdev
   has no neighbour entry in the network's subnet, as
-  `ip neigh show dev` prints them.
+  `ip neigh show dev` prints them. A bridge, a bond and Open vSwitch
+  are taken as such devices; a VRF leaves its ports their ARP
+  replies, and a port of one has no line.

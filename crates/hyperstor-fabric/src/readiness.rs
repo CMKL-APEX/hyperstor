@@ -56,8 +56,10 @@ pub struct Via {
     /// The netdev of the address's RoCE v2 GID: the port, or the bond
     /// or bridge over it that has the address.
     pub netdev: String,
-    /// What that netdev is itself a port of (`ovs-system` under Open
-    /// vSwitch), which then takes the frames it receives.
+    /// What that netdev is itself a port of, where that takes the
+    /// frames it receives: a bridge, a bond, or `ovs-system` under Open
+    /// vSwitch. None for one that leaves the netdev its ARP replies, as
+    /// a VRF does.
     pub master: Option<String>,
     /// Its neighbours ([`neighbours`]), or why they couldn't be read.
     pub neighbours: Result<Vec<(IpAddr, bool)>, String>,
@@ -393,7 +395,8 @@ fn lossless(seen: &Seen, on: &[(&NetPort, &Network)]) -> Vec<Finding> {
 /// warning where it has none in the network's subnet; information where
 /// some aren't permanent, or where they can't be read. The check knows
 /// no peers, so it can't say that every one has an entry. Nothing where
-/// the netdev is no port of another.
+/// the netdev is no port of another, or is a port of one that leaves it
+/// its ARP replies, as a VRF does.
 fn reached(seen: &Seen, on: &[(&NetPort, &Network)]) -> Vec<Finding> {
     let mut found = Vec::new();
     // One line for both members of a LAG: they share the netdev.
