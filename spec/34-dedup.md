@@ -392,7 +392,7 @@ at its next pass. Since I646 (#763, D572), a pass lists its PGs and
 reads its chunk versions' revisions with the index pages it misses read
 through the ring a batch at a time, giving the reactor up every 5 ms, and
 reads no revision where it needn't: a head seen within `cold-after`, a
-version passed this round. S3 objects and `hsfs` files come next.
+version passed this round. Since I648 (#770), the rest of a PG's pass gives the reactor up too: it lists the PG's chunk versions 2048 at a time, tells heads from the sorted list, and forgets only that PG's state, 2048 entries at a time. S3 objects and `hsfs` files come next.
 
 Each PG's primary runs a **dedup pass** over its chunks on pools with
 dedup on, at a rate per device like deep scrub's (28-scrub.md), in its
