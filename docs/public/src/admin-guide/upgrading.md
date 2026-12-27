@@ -183,6 +183,28 @@ leader last. What changed since rc2:
   target before the switch are served at once, rather than waiting for
   its next kick (#738). Upgrade `hyperstor-vhost` on both hosts.
 
+#### Since v0.0.9-rc3
+
+No storage protocol or map format changed since rc3 (protocol 30), so
+nodes of both builds work together while hosts are upgraded.
+
+- **Background work backs off when a device is slow.** Each device
+  scales dedup's passes, sweeps and undo, and deep scrub's reads, by
+  one factor, from full speed down to a 64th, after the latency its
+  small reads and commits see. The configured rates are ceilings. A
+  storage node logs when that work falls below half its rates and when
+  it is back; the metrics are `hyperstor_background_scale_permille`,
+  `hyperstor_background_backoffs_total` and
+  `hyperstor_background_latency_microseconds`. Backfill and recovery
+  aren't slowed. Expect deep scrub and dedup to take longer on a busy
+  or slow device.
+- **`hsctl pool dedup sweep --pool P`** starts a pool's next sweep now
+  rather than at its daily time. Only the map service's leader serves
+  it: it needs the leader on this release.
+- **Dedup passes read the index through the reactor's ring** and give
+  the reactor up between versions, so a pass no longer holds a device's
+  client I/O while it reads index pages.
+
 ### While members are still on v0.0.8
 
 - **`hsctl member list` shows `-` for BEHIND and STATE** while a v0.0.8
