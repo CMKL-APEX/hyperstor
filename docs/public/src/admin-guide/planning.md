@@ -200,7 +200,12 @@ A data network on Ethernet can carry them by RDMA too, on RoCE v2:
   that has their address on that network, and `libibverbs` installed.
   The port's GID table must hold a RoCE v2 entry for the address; the
   kernel adds one when the address is set (`ibv_devinfo -v` lists the
-  entries). An end without one stays on TCP.
+  entries). Where the address sessions use has none, an end takes the
+  first RoCE v2 entry in the network's subnet instead: a separate RoCE
+  address beside the host's, as glidex keeps one on a host whose uplink
+  is on Open vSwitch. Sessions still start on TCP to the host's address,
+  and the installer proposes no endpoint on an address glidex keeps for
+  RoCE: those carry RDMA only. An end with neither stays on TCP.
 - Sessions that stay encrypted, changes on a running cluster, the
   counters and the payload region are as on InfiniBand. There is no
   service level.

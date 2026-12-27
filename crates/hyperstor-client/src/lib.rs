@@ -396,7 +396,15 @@ pub fn bare_from_before(map: &ClusterMap, c: &Conn, calling: bool) -> bool {
 pub fn rdma_class(map: &ClusterMap, ip: std::net::IpAddr) -> Option<rpc::verbs::Class> {
     map.rdma(ip).map(|to| match to {
         hyperstor_map::Rdma::Ib { service_level } => rpc::verbs::Class::Ib { service_level },
-        hyperstor_map::Rdma::Roce { dscp, priority } => rpc::verbs::Class::Roce { dscp, priority },
+        hyperstor_map::Rdma::Roce {
+            dscp,
+            priority,
+            subnet,
+        } => rpc::verbs::Class::Roce {
+            dscp,
+            priority,
+            subnet,
+        },
     })
 }
 
@@ -846,9 +854,10 @@ impl Client {
             });
             if let Ok(local) = local
                 && !warmed.contains(&local.ip())
+                && let Some(class) = rdma_class(&map, node.ip())
             {
                 warmed.push(local.ip());
-                rpc::verbs::warm(local.ip(), false);
+                rpc::verbs::warm(local.ip(), class, false);
             }
         }
     }

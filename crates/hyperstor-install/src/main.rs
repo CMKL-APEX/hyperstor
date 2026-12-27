@@ -1803,6 +1803,51 @@ fn neighbours_shown(
     Ok(hyperstor_fabric::readiness::neighbours(&out))
 }
 
+/// The protocol number glidex marks its addresses with, routes and
+/// neighbour entries too (glidex issue 975: its networking spec, section 8.7.2).
+const GLIDEX_PROTOCOL: u64 = 77;
+
+/// The addresses glidex keeps for RoCE, from what `ip -j addr show`
+/// prints: those whose `protocol` is glidex's, as a number, in hex
+/// (`0x4d`, where iproute2 has no name for it) or by the name `glidex`.
+/// They carry RDMA only (D578), so no endpoint takes one.
+fn glidex_roce_in(json: &str) -> std::collections::BTreeSet<std::net::IpAddr> {
+    let marked = |p: &serde_json::Value| match p {
+        serde_json::Value::Number(n) => n.as_u64() == Some(GLIDEX_PROTOCOL),
+        serde_json::Value::String(t) => {
+            t == "glidex"
+                || t.strip_prefix("0x")
+                    .and_then(|h| u64::from_str_radix(h, 16).ok())
+                    .or_else(|| t.parse().ok())
+                    == Some(GLIDEX_PROTOCOL)
+        }
+        _ => false,
+    };
+    let Ok(serde_json::Value::Array(links)) = serde_json::from_str(json) else {
+        return Default::default();
+    };
+    links
+        .iter()
+        .filter_map(|l| l.get("addr_info")?.as_array())
+        .flatten()
+        .filter(|a| a.get("protocol").is_some_and(marked))
+        .filter_map(|a| a.get("local")?.as_str()?.parse().ok())
+        .collect()
+}
+
+/// [`glidex_roce_in`] of this host, as `command` (`ip`, or a test's
+/// stand-in) shows its addresses. None where it can't be asked: then
+/// no address is left out.
+fn glidex_roce_addresses(
+    command: &[&str],
+    wait: std::time::Duration,
+) -> std::collections::BTreeSet<std::net::IpAddr> {
+    match answer(command, &["-j", "addr", "show"], wait) {
+        Ok((true, out, _)) => glidex_roce_in(&out),
+        _ => Default::default(),
+    }
+}
+
 /// The netdev of the RoCE v2 GID an RDMA port has for `addr`, as sysfs
 /// gives it (`gid_attrs/ndevs`): the port's own, or the bond or bridge
 /// over it that has the address. The entry is the one the data path
@@ -4396,7 +4441,13 @@ fn keep_endpoints(root: &Path, s: &Settings, p: &mut Plan) {
         }
         return;
     }
-    let host = glidex_topology::Host::read();
+    let mut host = glidex_topology::Host::read();
+    // Endpoints take TCP: not the addresses glidex keeps for RoCE, which
+    // carry RDMA only (D577, D578).
+    let roce = glidex_roce_addresses(&["ip"], DCB_WAIT);
+    for port in &mut host.ports {
+        port.addresses.retain(|a| !roce.contains(&a.addr));
+    }
     let data = under(root, &s.data_dir);
     for node in &mut p.nodes {
         let files = node.paths.iter().filter(|p| p.is_none()).count();
@@ -7616,6 +7667,47 @@ mod tests {
             pfc_shown(&["/nonexistent/dcb"], "ens1", wait),
             Err("dcb, of iproute2, isn't installed".into())
         );
+    }
+
+    /// D577, D578: the installer's endpoints leave out the addresses
+    /// glidex keeps for RoCE, which carry RDMA only. They are those
+    /// `ip -j addr show` gives glidex's protocol: 77, as a number, in
+    /// hex where iproute2 has no name for it, or by its name. Where `ip`
+    /// can't be asked, none is left out.
+    #[test]
+    fn endpoints_leave_out_the_addresses_glidex_keeps_for_roce() {
+        use std::time::Duration;
+        let ip = |a: &str| a.parse::<std::net::IpAddr>().unwrap();
+        let shown = r#"[
+            {"ifname": "br-up", "addr_info": [
+                {"family": "inet", "local": "198.51.100.7", "prefixlen": 24},
+                {"family": "inet6", "local": "fe80::1", "prefixlen": 64, "protocol": "kernel_ll"}]},
+            {"ifname": "br0", "addr_info": [
+                {"family": "inet", "local": "198.51.100.17", "prefixlen": 32, "protocol": "0x4d"},
+                {"family": "inet", "local": "198.51.100.18", "prefixlen": 32, "protocol": "glidex"},
+                {"family": "inet", "local": "198.51.100.19", "prefixlen": 32, "protocol": 77},
+                {"family": "inet", "local": "198.51.100.20", "prefixlen": 32, "protocol": "0x4e"}]},
+            {"ifname": "lo"}
+        ]"#;
+        let want: std::collections::BTreeSet<_> =
+            ["198.51.100.17", "198.51.100.18", "198.51.100.19"]
+                .map(ip)
+                .into();
+        assert_eq!(glidex_roce_in(shown), want);
+        assert!(glidex_roce_in("").is_empty());
+        assert!(glidex_roce_in("{}").is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ip");
+        let script = path.to_string_lossy().to_string();
+        let asked = |body: &str| {
+            fs::write(&path, body).unwrap();
+            glidex_roce_addresses(&["/bin/sh", &script], Duration::from_secs(30))
+        };
+        let prints = format!("[ \"$*\" = '-j addr show' ] || exit 1\ncat <<'EOF'\n{shown}\nEOF\n");
+        assert_eq!(asked(&prints), want);
+        assert!(asked("exit 1\n").is_empty());
+        assert!(glidex_roce_addresses(&["/nonexistent/ip"], Duration::from_secs(1)).is_empty());
     }
 
     /// #678: for a RoCE address the fabric checks read the netdev of its
