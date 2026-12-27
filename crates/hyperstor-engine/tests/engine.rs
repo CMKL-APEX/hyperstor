@@ -2769,6 +2769,65 @@ fn reference(c: u8, offset: u8, blocks: u8) -> Reference {
     }
 }
 
+/// D576: a PG counts the references added or moved into its objects (a
+/// `Refer`, an `Absorb` that moves references, a `Take`), so a sweep
+/// scanning it in slices can tell one passed under it; other writes, and
+/// other PGs' references, leave its count alone.
+#[test]
+fn a_pg_counts_the_references_added_or_moved_into_it() {
+    let (d, sh) = dev_with(100_000, Features::with_tree());
+    drop(sh);
+    enable_references(&d).unwrap();
+    let mut sh = reopen(&d);
+    let v = |pg, name: &str, version| {
+        ObjKey::new(1, pg, Namespace::Vol, name.as_bytes().to_vec(), version)
+    };
+    let write = |c: u8| Op::Write {
+        off: 0,
+        data: (0..16u8)
+            .flat_map(|i| [c + i; BLOCK])
+            .collect::<Vec<u8>>()
+            .into(),
+        crcs: None,
+    };
+    let (a, b) = (v(3, "a", 1), v(3, "a", 2));
+    one(&mut sh, a.clone(), vec![write(40)]).unwrap();
+    one(&mut sh, v(4, "x", 0), vec![write(90)]).unwrap();
+    assert_eq!((sh.ref_moves(1, 3), sh.ref_moves(1, 4)), (0, 0));
+    one(
+        &mut sh,
+        a.clone(),
+        vec![Op::Refer {
+            off: 0,
+            reference: reference(40, 0, 16),
+        }],
+    )
+    .unwrap();
+    let after_refer = sh.ref_moves(1, 3);
+    assert!(after_refer > 0, "a Refer counts");
+    assert_eq!(sh.ref_moves(1, 4), 0, "only in its own PG");
+    one(
+        &mut sh,
+        a.clone(),
+        vec![Op::SetAttr(b"x".to_vec(), b"1".to_vec())],
+    )
+    .unwrap();
+    one(&mut sh, v(3, "c", 0), vec![write(60)]).unwrap();
+    assert_eq!(sh.ref_moves(1, 3), after_refer, "plain writes don't");
+    // The newer version takes the older one's reference.
+    one(&mut sh, b.clone(), vec![Op::Absorb(a.clone())]).unwrap();
+    let after_absorb = sh.ref_moves(1, 3);
+    assert!(
+        after_absorb > after_refer,
+        "an Absorb moving references counts"
+    );
+    assert!(sh.referenced(&b).is_some_and(|r| !r.is_empty()));
+    // A Take into another PG counts there.
+    one(&mut sh, v(4, "b", 2), vec![Op::Take(b.clone())]).unwrap();
+    assert!(sh.ref_moves(1, 4) > 0);
+    assert_eq!(sh.ref_moves(1, 3), after_absorb);
+}
+
 /// Dedup DD0 (34-dedup.md §37.10.2): a device of format 6 takes
 /// references only once its flag is set; a unit converted reads through
 /// its reference, frees its blocks, digests as before, and survives a

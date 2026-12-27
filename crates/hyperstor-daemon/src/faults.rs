@@ -7,11 +7,17 @@ use std::collections::HashSet;
 use std::io;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 /// Linux's `EIO`.
 const EIO: i32 = 5;
+
+/// Keys a dedup sweep's scan of a PG reads between yields (D576). Tests
+/// set it small, so their small PGs are scanned in several slices and a
+/// reference moved between slices is seen; process-wide, so other tests
+/// running meanwhile scan in small slices too, which is as correct.
+pub static SCAN_SLICE: AtomicUsize = AtomicUsize::new(2048);
 
 /// Pairs of nodes that can't reach each other, both ways. A node's reactors
 /// consult it before every request to a peer (`NodeConfig::partitions`).

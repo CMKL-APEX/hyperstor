@@ -316,7 +316,7 @@ impl ShardState {
             let after = keys.last().cloned();
             let slice = self
                 .off_reactor(crate::IndexPath::Dedup, |sh| {
-                    sh.list_pg_slice(pool, pg, Namespace::Vol, after.as_ref(), PG_SLICE)
+                    sh.list_pg_slice(pool, pg, Some(Namespace::Vol), after.as_ref(), PG_SLICE)
                 })
                 .await;
             let more = slice.len() == PG_SLICE;
@@ -1072,8 +1072,9 @@ impl ShardState {
     }
 
     /// Marks with `sweep` every content object PG `pg`'s reference runs
-    /// name, as this device's copy holds them, whole at one moment (an
-    /// `Absorb` moving references between versions can't pass the scan).
+    /// name, as this device's copy holds them, as of one moment: an
+    /// `Absorb` moving references between versions can't pass the scan
+    /// ([`Self::scan_pg`], D576).
     /// The PG is peered first, so its members hold what this copy does.
     /// If the PG was scanned whole at `epoch`, as its primary: the bytes
     /// its reference runs name and the bytes of its own content objects,
@@ -1084,9 +1085,8 @@ impl ShardState {
             return None;
         }
         // The scan's pages read through the ring a batch at a time first,
-        // paced (#763): the scan itself stays one call, whole at one
-        // moment, and finds them cached rather than reading them in this
-        // reactor's own calls.
+        // paced (#763), so the scan finds them cached rather than reading
+        // them in this reactor's own calls.
         self.warm_pg(pool, pg, |sh, k| {
             if k.ns == Namespace::Cas {
                 std::hint::black_box(sh.stat(k));
@@ -1095,23 +1095,7 @@ impl ShardState {
             }
         })
         .await;
-        let (ids, bytes): (Contents, (u64, u64)) = self
-            .off_reactor(crate::IndexPath::Dedup, |sh| {
-                let mut ids = BTreeSet::new();
-                let (mut referenced, mut content) = (0u64, 0u64);
-                for k in sh.list_pg(pool, pg) {
-                    if k.ns == Namespace::Cas {
-                        content += sh.stat(&k).map_or(0, |s| s.blocks) * 4096;
-                    } else if let Some(r) = sh.referenced(&k) {
-                        if !r.is_empty() {
-                            referenced += sh.referenced_blocks(&k).unwrap_or(0) * 4096;
-                        }
-                        ids.extend(r);
-                    }
-                }
-                (ids, (referenced, content))
-            })
-            .await;
+        let (ids, bytes) = self.scan_pg(pool, pg).await;
         for (domain, id) in ids {
             let name = hyperstor_engine::cas_name(domain, &id);
             match self.mark(pool, &name, sweep).await {
@@ -1129,6 +1113,54 @@ impl ShardState {
             }
         }
         self.still_primary(pool, pg, epoch).then_some(bytes)
+    }
+
+    /// PG `pg`'s scan for a sweep: the content ids its reference runs
+    /// name, and the bytes they name and its own content objects hold
+    /// (D555). In slices of [`crate::faults::SCAN_SLICE`] keys with a
+    /// yield between, so a large PG doesn't hold the reactor (D576). A
+    /// reference added or moved into the PG between slices (an `Absorb`
+    /// taking an older version's, a `Take`, a `Refer`) could pass the
+    /// scan, so the engine counts them per PG: if the count changed, the
+    /// scan starts again; after [`SCAN_TRIES`] such tries it is one call,
+    /// whole at one moment, as before.
+    async fn scan_pg(&self, pool: u32, pg: u32) -> (Contents, (u64, u64)) {
+        let slice = crate::faults::SCAN_SLICE
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(1);
+        let m = &self.metrics;
+        let (scanned, again) = scan_in_slices(
+            async || self.shard.get().await.ref_moves(pool, pg),
+            async |after: Option<ObjKey>| {
+                self.off_reactor(crate::IndexPath::Dedup, |sh| {
+                    let keys = sh.list_pg_slice(pool, pg, None, after.as_ref(), slice);
+                    let mut s = scan_keys(sh, &keys);
+                    s.more = keys.len() == slice;
+                    s.last = keys.last().cloned();
+                    s.moves = sh.ref_moves(pool, pg);
+                    s
+                })
+                .await
+            },
+            async || hyperstor_reactor::yield_now().await,
+        )
+        .await;
+        crate::metrics::ShardMetrics::add(&m.dedup_scans_again, again.into());
+        if let Some(scanned) = scanned {
+            crate::metrics::ShardMetrics::add(&m.dedup_scans_sliced, 1);
+            return scanned;
+        }
+        crate::metrics::ShardMetrics::add(&m.dedup_scans_whole, 1);
+        eprintln!(
+            "hyperstord: device {}: PG {pool}.{pg}: references moved under {SCAN_TRIES} sliced scans; scanned in one call",
+            self.me
+        );
+        let s = self
+            .off_reactor(crate::IndexPath::Dedup, |sh| {
+                scan_keys(sh, &sh.list_pg(pool, pg))
+            })
+            .await;
+        (s.ids.into_iter().collect(), s.bytes)
     }
 
     /// Marks content object `name` of `pool` with `sweep`, unless this
@@ -1383,6 +1415,76 @@ fn hex(b: &[u8]) -> String {
 /// millisecond of a reactor.
 const PG_SLICE: usize = 2048;
 
+/// Sliced scans of a PG a sweep tries before it scans it in one call
+/// (D576): each started again because a reference moved into the PG.
+const SCAN_TRIES: u32 = 3;
+
+/// One slice of a sweep's scan of a PG (D576).
+#[derive(Default)]
+struct ScanSlice {
+    /// The content ids its keys' reference runs name.
+    ids: Vec<(u64, [u8; 32])>,
+    /// The bytes those runs name, and the bytes of its content objects.
+    bytes: (u64, u64),
+    /// Whether the PG may hold more keys, and the last key scanned.
+    more: bool,
+    last: Option<ObjKey>,
+    /// The PG's count of references added or moved, after the slice.
+    moves: u64,
+}
+
+/// A PG's scan in slices (D576): `moves` reads the PG's count of
+/// references added or moved, `slice` scans the keys after one, and
+/// `pause` waits between slices. A try whose count changed between its
+/// start and any slice's end starts again, up to [`SCAN_TRIES`]. The
+/// scan, if a try saw no reference move, and the tries started again.
+async fn scan_in_slices(
+    moves: impl AsyncFn() -> u64,
+    slice: impl AsyncFn(Option<ObjKey>) -> ScanSlice,
+    pause: impl AsyncFn(),
+) -> (Option<(Contents, (u64, u64))>, u32) {
+    let mut again = 0;
+    'scan: for _ in 0..SCAN_TRIES {
+        let at = moves().await;
+        let mut ids = BTreeSet::new();
+        let mut bytes = (0, 0);
+        let mut after = None;
+        loop {
+            let s = slice(after).await;
+            if s.moves != at {
+                again += 1;
+                continue 'scan;
+            }
+            ids.extend(s.ids);
+            bytes.0 += s.bytes.0;
+            bytes.1 += s.bytes.1;
+            if !s.more {
+                return (Some((ids, bytes)), again);
+            }
+            after = s.last;
+            pause().await;
+        }
+    }
+    (None, again)
+}
+
+/// Scans `keys` of one PG for a sweep: a content object's bytes, or the
+/// content ids a version's reference runs name and the bytes they name.
+fn scan_keys(sh: &hyperstor_engine::Shard, keys: &[ObjKey]) -> ScanSlice {
+    let mut s = ScanSlice::default();
+    for k in keys {
+        if k.ns == Namespace::Cas {
+            s.bytes.1 += sh.stat(k).map_or(0, |st| st.blocks) * 4096;
+        } else if let Some(r) = sh.referenced(k) {
+            if !r.is_empty() {
+                s.bytes.0 += sh.referenced_blocks(k).unwrap_or(0) * 4096;
+            }
+            s.ids.extend(r);
+        }
+    }
+    s
+}
+
 /// Whether `keys[i]` is its chunk's head, its newest version: a PG's keys
 /// are sorted, a chunk's versions together and rising, so the head is the
 /// last before another chunk's (#770; a map of heads was built in one
@@ -1520,6 +1622,63 @@ mod tests {
         assert_eq!(passed_over(&seen, &passed, &told, &k, true, at(1100)), None);
         let told = BTreeSet::from([k.clone()]);
         assert_eq!(passed_over(&seen, &passed, &told, &k, true, at(500)), None);
+    }
+
+    /// D576: a scan in slices whose PG saw a reference move between slices
+    /// starts again, from the PG's first key, and reports only a try that
+    /// saw none; after three moved tries it gives up, for one call.
+    #[test]
+    fn a_sliced_scan_starts_again_when_a_reference_moved_under_it() {
+        let k = |i: u8| ObjKey::new(3, 1, Namespace::Vol, vec![i], 1);
+        // A PG of 5 keys, each naming content id i, scanned 2 at a time;
+        // `move_at` lists the slice calls after which a reference moves.
+        let run = |move_at: &'static [u32]| {
+            let moves = Cell::new(0u64);
+            let calls = Cell::new(0u32);
+            let starts = RefCell::new(Vec::new());
+            let f = scan_in_slices(
+                async || moves.get(),
+                async |after: Option<ObjKey>| {
+                    let from = after.map_or(0, |a| a.name[0] + 1);
+                    if from == 0 {
+                        starts.borrow_mut().push(calls.get());
+                    }
+                    calls.set(calls.get() + 1);
+                    if move_at.contains(&calls.get()) {
+                        moves.set(moves.get() + 1);
+                    }
+                    let to = (from + 2).min(5);
+                    ScanSlice {
+                        ids: (from..to).map(|i| (5, [i; 32])).collect(),
+                        bytes: (u64::from(to - from) * 4096, 0),
+                        more: to < 5,
+                        last: Some(k(to - 1)),
+                        moves: moves.get(),
+                    }
+                },
+                async || {},
+            );
+            let mut f = std::pin::pin!(f);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let std::task::Poll::Ready(out) = f.as_mut().poll(&mut cx) else {
+                panic!("waits for nothing");
+            };
+            let starts = starts.borrow().clone();
+            (out, starts)
+        };
+        let all: Contents = (0..5).map(|i| (5, [i; 32])).collect();
+        // Nothing moves: one try of three slices.
+        let ((scanned, again), starts) = run(&[]);
+        assert_eq!(scanned, Some((all.clone(), (5 * 4096, 0))));
+        assert_eq!((again, starts), (0, vec![0]));
+        // A move during the second slice: started again from the first
+        // key, and only the clean try's ids and bytes count.
+        let ((scanned, again), starts) = run(&[2]);
+        assert_eq!(scanned, Some((all.clone(), (5 * 4096, 0))));
+        assert_eq!((again, starts), (1, vec![0, 2]));
+        // Moves in every try: none reported, for the one-call scan.
+        let ((scanned, again), _) = run(&[1, 2, 3]);
+        assert_eq!((scanned, again), (None, 3));
     }
 
     /// #770: heads are told from a PG's sorted keys, the last version of

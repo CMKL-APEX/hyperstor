@@ -193,6 +193,11 @@ pub struct Index {
     /// metadata change is written through to, one entry per record,
     /// attribute and key–value pair (D440).
     pub meta: Option<crate::tree::SharedMeta>,
+    /// Per PG, how many references were added or moved into its objects
+    /// since the shard opened (`ROp::Ref`, which `Refer` and `Absorb`
+    /// log, and `ROp::Take`): a dedup sweep scanning a PG in slices starts
+    /// it again if this changed under it (D576). Not part of the content.
+    pub ref_moves: BTreeMap<(u32, u32), u64>,
 }
 
 impl PartialEq for Index {
@@ -249,6 +254,9 @@ impl Index {
     /// Applies one resolved operation to the object `key`, writing it
     /// through to the metadata tree if the shard has one.
     pub fn apply_op(&mut self, key: &ObjKey, op: &ROp, fx: &mut Effects) {
+        if matches!(op, ROp::Ref { .. } | ROp::Take(_)) {
+            *self.ref_moves.entry((key.pool, key.pg)).or_default() += 1;
+        }
         self.apply_op_inner(key, op, fx);
         if self.meta.is_some() {
             self.meta_apply(key, op);
