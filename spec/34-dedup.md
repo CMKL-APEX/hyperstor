@@ -558,7 +558,10 @@ map service's leader, frees those nothing refers to.
    (`mark s`) to their PGs, which mark each with `s`. A PG starts its
    scan only when no conversion it looked up before `s` started is
    still pending; conversions are in memory at the primary, so this is
-   a wait of at most one batch.
+   a wait of at most one batch. The scan reads the PG a slice of keys
+   at a time, yielding between slices, and starts again if the engine's
+   count of references added or moved into the PG changed meanwhile;
+   after three such tries it scans the PG in one call (D576, I649).
 3. **Complete:** when every PG of the pool has reported under the same
    map epoch. A PG whose primary changed or that split during the sweep
    scans again.

@@ -2553,3 +2553,4 @@ open. The owner was asked:
 | 514 | Latency back-off for background I/O (#746): which work a per-device governor slows: dedup, sweeps and undo (recommended); also deep scrub; everything, backfill included, with a floor | Also deep scrub | D573 |
 | 515 | What latency it reacts to: the device's own baseline, p99 over a multiple of its quiet median (recommended); a set target per pool; the baseline with a per-pool override | Device's own baseline | D574 |
 | 516 | How the rate moves: halve over target, grow 10% a window under it (recommended); proportional to target over measured, smoothed | Proportional | D575 |
+| 517 | The sweep's one-call scan of a PG can hold its reactor in proportion to the PG while a sweep runs (#770, after point 513): scan in slices and start again if a per-PG count of references added or moved changed (recommended); mark what moves while a sweep runs (a write barrier); leave it one call | Rescan if references moved | D576 |

@@ -95,6 +95,12 @@ pub struct ShardMetrics {
     pub dedup_marks_written: AtomicU64,
     pub dedup_marks_unchanged: AtomicU64,
     pub dedup_contents_freed: AtomicU64,
+    /// Sweep scans of a PG (D576): done in slices, started again because
+    /// a reference moved under one, and done in one call after
+    /// [`crate::dedup`]'s tries ran out.
+    pub dedup_scans_sliced: AtomicU64,
+    pub dedup_scans_again: AtomicU64,
+    pub dedup_scans_whole: AtomicU64,
     /// Times the reactor's thread was held for [`crate::STALL`] or more,
     /// which delays every ping it answers (I188).
     pub stalls: AtomicU64,
@@ -400,6 +406,18 @@ pub fn render(node: u32, shards: &[(u32, Arc<ShardMetrics>)]) -> String {
                 ("marked", g(&m.dedup_marks_written)),
                 ("unchanged", g(&m.dedup_marks_unchanged)),
                 ("freed", g(&m.dedup_contents_freed)),
+            ]
+        },
+    );
+    family(
+        "hyperstor_dedup_sweep_scans_total",
+        "counter",
+        "Dedup's sweeps' scans of a PG: done in slices with yields between, started again because a reference moved into the PG during one, and done in one call once three tries saw references move (D576).",
+        &|m| {
+            vec![
+                ("sliced", g(&m.dedup_scans_sliced)),
+                ("again", g(&m.dedup_scans_again)),
+                ("whole", g(&m.dedup_scans_whole)),
             ]
         },
     );
@@ -866,7 +884,7 @@ mod tests {
         let region = hyperstor_client::rpc::verbs::region_bytes().is_some();
         assert_eq!(
             t.matches("# TYPE ").count(),
-            48 + timed + 2 * region as usize
+            49 + timed + 2 * region as usize
         );
         // The background I/O governor (D573): full rates before a window.
         assert!(t.contains(
@@ -884,6 +902,11 @@ mod tests {
         for kind in ["marked", "unchanged", "freed"] {
             assert!(t.contains(&format!(
                 "hyperstor_dedup_sweep_objects_total{{node=\"4\",device=\"4000\",kind=\"{kind}\"}} 0\n"
+            )));
+        }
+        for kind in ["sliced", "again", "whole"] {
+            assert!(t.contains(&format!(
+                "hyperstor_dedup_sweep_scans_total{{node=\"4\",device=\"4000\",kind=\"{kind}\"}} 0\n"
             )));
         }
         assert!(t.contains(
