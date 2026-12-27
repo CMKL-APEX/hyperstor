@@ -1389,8 +1389,10 @@ fn checks(root: &Path, s: &Settings) -> Vec<Finding> {
         }
     }
     // The fabric (13-protocol.md §13.2, D31): this host's RDMA ports, the
-    // class of the networks whose sessions may move to them, and PFC for
-    // the RoCE ones. Warnings at most: the switches can't be asked.
+    // class of the networks whose sessions may move to them, and for the
+    // RoCE ones PFC and, where their address is on a port of another
+    // device, its neighbours. Warnings at most: the switches can't be
+    // asked.
     let mut ports = glidex_topology::Host::read().ports;
     hyperstor_fabric::readiness::lag_members(&mut ports);
     if ports.iter().any(|p| p.rdma.is_some()) {
@@ -1691,45 +1693,52 @@ fn partition_key(sys: &Path, device: &str, port: u32) -> Option<u16> {
     u16::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
 }
 
-/// How long `dcb` may take over one port. It asks the driver over
-/// netlink and answers at once; one that doesn't mustn't hold the whole
-/// check.
+/// How long `dcb` or `ip` may take over one port. They ask the kernel
+/// over netlink and answer at once; one that doesn't mustn't hold the
+/// whole check.
 const DCB_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Which priorities are lossless on `netdev`, as `dcb pfc show dev`
-/// prints them, or why that couldn't be read: no `dcb`, no answer within
-/// `wait`, or what it said instead. `command` is `dcb`, or a test's
-/// stand-in for it. Its answer is a few lines, so it is read once the
+/// Why a command gave no answer.
+enum Unanswered {
+    /// It couldn't be started.
+    Missing,
+    /// It hadn't ended in time, and was stopped.
+    Late,
+}
+
+/// Whether `command` with `args` succeeded, and what it printed on
+/// standard output and on standard error. Stopped where it hasn't ended
+/// within `wait`. Its answer is a few lines, so it is read once the
 /// command has ended.
-fn pfc_shown(
+fn answer(
     command: &[&str],
-    netdev: &str,
+    args: &[&str],
     wait: std::time::Duration,
-) -> Result<[bool; 8], String> {
+) -> Result<(bool, String, String), Unanswered> {
     use std::io::Read;
     use std::process::Stdio;
     let mut child = Command::new(command[0])
         .args(&command[1..])
-        .args(["pfc", "show", "dev", netdev])
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| "dcb, of iproute2, isn't installed".to_string())?;
+        .map_err(|_| Unanswered::Missing)?;
     let until = std::time::Instant::now() + wait;
-    loop {
+    let ok = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status.success(),
             Ok(None) if std::time::Instant::now() < until => {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("dcb didn't answer within {wait:?}"));
+                return Err(Unanswered::Late);
             }
         }
-    }
+    };
     let read = |pipe: Option<&mut dyn Read>| {
         let mut bytes = Vec::new();
         if let Some(p) = pipe {
@@ -1739,6 +1748,23 @@ fn pfc_shown(
     };
     let out = read(child.stdout.as_mut().map(|p| p as &mut dyn Read));
     let err = read(child.stderr.as_mut().map(|p| p as &mut dyn Read));
+    Ok((ok, out, err))
+}
+
+/// Which priorities are lossless on `netdev`, as `dcb pfc show dev`
+/// prints them, or why that couldn't be read: no `dcb`, no answer within
+/// `wait`, or what it said instead. `command` is `dcb`, or a test's
+/// stand-in for it.
+fn pfc_shown(
+    command: &[&str],
+    netdev: &str,
+    wait: std::time::Duration,
+) -> Result<[bool; 8], String> {
+    let (_, out, err) =
+        answer(command, &["pfc", "show", "dev", netdev], wait).map_err(|e| match e {
+            Unanswered::Missing => "dcb, of iproute2, isn't installed".to_string(),
+            Unanswered::Late => format!("dcb didn't answer within {wait:?}"),
+        })?;
     hyperstor_fabric::readiness::pfc(&out).ok_or_else(|| {
         let said = err + &out;
         let said = said.lines().next().unwrap_or("").trim().to_string();
@@ -1750,18 +1776,121 @@ fn pfc_shown(
     })
 }
 
+/// The neighbours `netdev` knows the link address of, as
+/// `ip neigh show dev` prints them, each with whether its entry is
+/// permanent; or why they couldn't be read: no `ip`, no answer within
+/// `wait`, or what it said instead. `command` is `ip`, or a test's
+/// stand-in for it.
+fn neighbours_shown(
+    command: &[&str],
+    netdev: &str,
+    wait: std::time::Duration,
+) -> Result<Vec<(std::net::IpAddr, bool)>, String> {
+    let (ok, out, err) =
+        answer(command, &["neigh", "show", "dev", netdev], wait).map_err(|e| match e {
+            Unanswered::Missing => "ip, of iproute2, isn't installed".to_string(),
+            Unanswered::Late => format!("ip didn't answer within {wait:?}"),
+        })?;
+    if !ok {
+        let said = err + &out;
+        let said = said.lines().next().unwrap_or("").trim().to_string();
+        return Err(if said.is_empty() {
+            "ip failed".into()
+        } else {
+            format!("ip: {said}")
+        });
+    }
+    Ok(hyperstor_fabric::readiness::neighbours(&out))
+}
+
+/// The netdev of the RoCE v2 GID an RDMA port has for `addr`, as sysfs
+/// gives it (`gid_attrs/ndevs`): the port's own, or the bond or bridge
+/// over it that has the address. The entry is the one the data path
+/// takes for the address (`roce_gid` of hyperstor-rpc): the first that
+/// holds it and is RoCE v2.
+fn gid_netdev(sys: &Path, device: &str, port: u32, addr: std::net::IpAddr) -> Option<String> {
+    let v6 = match addr {
+        std::net::IpAddr::V4(a) => a.to_ipv6_mapped(),
+        std::net::IpAddr::V6(a) => a,
+    };
+    let groups: Vec<String> = v6.segments().iter().map(|g| format!("{g:04x}")).collect();
+    let want = groups.join(":");
+    let dir = sys.join(format!("class/infiniband/{device}/ports/{port}"));
+    for at in 0..=u8::MAX {
+        // Past the table's end there is no entry to read.
+        let Ok(gid) = fs::read_to_string(dir.join(format!("gids/{at}"))) else {
+            break;
+        };
+        if gid.trim() != want {
+            continue;
+        }
+        let kind = fs::read_to_string(dir.join(format!("gid_attrs/types/{at}")));
+        if kind.unwrap_or_default().trim() != "RoCE v2" {
+            continue;
+        }
+        let netdev = fs::read_to_string(dir.join(format!("gid_attrs/ndevs/{at}"))).ok()?;
+        let netdev = netdev.trim();
+        return (!netdev.is_empty()).then(|| netdev.to_string());
+    }
+    None
+}
+
+/// What a netdev is a port of, as sysfs gives it (its `master` link): a
+/// bond, a bridge, a VRF, or `ovs-system` under Open vSwitch.
+fn master_of(sys: &Path, netdev: &str) -> Option<String> {
+    let link = fs::read_link(sys.join(format!("class/net/{netdev}/master"))).ok()?;
+    Some(link.file_name()?.to_str()?.to_string())
+}
+
+/// Whether `master` takes the frames its ports receive, their ARP
+/// replies among them: a bridge or a bond, which sysfs gives a `bridge`
+/// or a `bonding` directory, or `ovs-system`. A VRF doesn't: its ports
+/// get their ARP replies. A team has no mark in sysfs to tell it by,
+/// and is taken as one that doesn't.
+fn takes_frames(sys: &Path, master: &str) -> bool {
+    let dir = sys.join("class/net").join(master);
+    master == "ovs-system" || dir.join("bridge").is_dir() || dir.join("bonding").is_dir()
+}
+
+/// How the RoCE address `addr` of an RDMA port is reached (#678): the
+/// netdev its GID is on, what that netdev is a port of, and then its
+/// neighbours, as `command` (`ip`) shows them. They are asked for only
+/// where the netdev is a port of a device that takes its frames
+/// ([`takes_frames`]): one that isn't gets its ARP replies, and the
+/// check says nothing of it.
+fn roce_via(
+    sys: &Path,
+    command: &[&str],
+    (device, port): (&str, u32),
+    addr: std::net::IpAddr,
+    wait: std::time::Duration,
+) -> Option<hyperstor_fabric::readiness::Via> {
+    let netdev = gid_netdev(sys, device, port, addr)?;
+    let master = master_of(sys, &netdev).filter(|m| takes_frames(sys, m));
+    let neighbours = match master {
+        Some(_) => neighbours_shown(command, &netdev, wait),
+        None => Ok(Vec::new()),
+    };
+    Some(hyperstor_fabric::readiness::Via {
+        netdev,
+        master,
+        neighbours,
+    })
+}
+
 /// What this host says of itself for the fabric checks: its InfiniBand
 /// ports' partition keys, the service level NCCL is set to use (this
 /// environment, `/etc/nccl.conf`, the file `NCCL_CONF_FILE`
-/// names, `/etc/environment`), and PFC on the ports a RoCE network's
-/// sessions may move to, as `dcb` shows it.
+/// names, `/etc/environment`), and for the ports a RoCE network's
+/// sessions may move to, PFC as `dcb` shows it and how the network's
+/// address is reached ([`roce_via`]).
 fn fabric_seen(
     root: &Path,
     ports: &[glidex_topology::net::NetPort],
     networks: &[hyperstor_fabric::model::Network],
     roles: Roles,
 ) -> hyperstor_fabric::readiness::Seen {
-    use hyperstor_fabric::readiness::{carried, levels};
+    use hyperstor_fabric::readiness::{carried, levels, roce_address};
     let mut seen = hyperstor_fabric::readiness::Seen {
         roles,
         ..Default::default()
@@ -1795,6 +1924,15 @@ fn fabric_seen(
         }
         seen.pfc
             .insert(p.name.clone(), pfc_shown(&["dcb"], &p.name, DCB_WAIT));
+    }
+    for (p, n) in carried(ports, networks) {
+        let (Some(addr), Some(r)) = (roce_address(p, n), p.rdma.as_ref()) else {
+            continue;
+        };
+        let at = (r.device.as_str(), r.port);
+        if let Some(via) = roce_via(Path::new("/sys"), &["ip"], at, addr, DCB_WAIT) {
+            seen.via.insert((p.name.clone(), n.name.clone()), via);
+        }
     }
     seen
 }
@@ -7478,6 +7616,145 @@ mod tests {
             pfc_shown(&["/nonexistent/dcb"], "ens1", wait),
             Err("dcb, of iproute2, isn't installed".into())
         );
+    }
+
+    /// #678: for a RoCE address the fabric checks read the netdev of its
+    /// RoCE v2 GID from sysfs and what that netdev is a port of, and
+    /// where it is one, its neighbours from `ip`, or why not: what `ip`
+    /// said instead, an `ip` that doesn't answer, or none installed.
+    #[test]
+    fn the_fabric_checks_read_a_roce_gids_netdev_and_its_neighbours() {
+        use std::time::Duration;
+        let sys = tempfile::tempdir().unwrap();
+        let s = sys.path();
+        // As on a host whose address is on a bridge over a bond, the
+        // bridge a port of Open vSwitch: the bond has the link-local
+        // GIDs, the bridge the address's, each as RoCE v1 and as v2.
+        let port = s.join("class/infiniband/mlx5_bond_0/ports/1");
+        fs::create_dir_all(port.join("gids")).unwrap();
+        fs::create_dir_all(port.join("gid_attrs/types")).unwrap();
+        fs::create_dir_all(port.join("gid_attrs/ndevs")).unwrap();
+        let local = "fe80:0000:0000:0000:0200:00ff:fe00:0007";
+        let mapped = "0000:0000:0000:0000:0000:ffff:c633:6407";
+        for (at, gid, kind, netdev) in [
+            (0, local, "IB/RoCE v1", "bond0"),
+            (1, local, "RoCE v2", "bond0"),
+            (2, mapped, "IB/RoCE v1", "br0"),
+            (3, mapped, "RoCE v2", "br0"),
+        ] {
+            fs::write(port.join(format!("gids/{at}")), format!("{gid}\n")).unwrap();
+            fs::write(
+                port.join(format!("gid_attrs/types/{at}")),
+                format!("{kind}\n"),
+            )
+            .unwrap();
+            fs::write(
+                port.join(format!("gid_attrs/ndevs/{at}")),
+                format!("{netdev}\n"),
+            )
+            .unwrap();
+        }
+        // An empty entry: no kind and no netdev to read.
+        fs::write(
+            port.join("gids/4"),
+            "0000:0000:0000:0000:0000:0000:0000:0000\n",
+        )
+        .unwrap();
+        let ip = |a: &str| a.parse::<std::net::IpAddr>().unwrap();
+        let netdev = |device, port, addr| gid_netdev(s, device, port, ip(addr));
+        assert_eq!(netdev("mlx5_bond_0", 1, "198.51.100.7"), Some("br0".into()));
+        assert_eq!(
+            netdev("mlx5_bond_0", 1, "fe80::200:ff:fe00:7"),
+            Some("bond0".into())
+        );
+        assert_eq!(netdev("mlx5_bond_0", 1, "198.51.100.8"), None);
+        assert_eq!(netdev("mlx5_bond_0", 2, "198.51.100.7"), None);
+        assert_eq!(netdev("mlx5_1", 1, "198.51.100.7"), None);
+
+        for dev in ["bond0", "br0", "ovs-system"] {
+            fs::create_dir_all(s.join("class/net").join(dev)).unwrap();
+        }
+        std::os::unix::fs::symlink("../br0", s.join("class/net/bond0/master")).unwrap();
+        std::os::unix::fs::symlink("../ovs-system", s.join("class/net/br0/master")).unwrap();
+        assert_eq!(master_of(s, "bond0"), Some("br0".into()));
+        assert_eq!(master_of(s, "br0"), Some("ovs-system".into()));
+        assert_eq!(master_of(s, "ovs-system"), None);
+        assert_eq!(master_of(s, "ens9"), None);
+        // A bridge, a bond and Open vSwitch take their ports' frames. A
+        // VRF, which sysfs gives no such mark, doesn't.
+        for (dev, mark) in [("br0", "bridge"), ("bond0", "bonding")] {
+            fs::create_dir_all(s.join("class/net").join(dev).join(mark)).unwrap();
+        }
+        fs::create_dir_all(s.join("class/net/vrf-blue")).unwrap();
+        for (master, takes) in [
+            ("ovs-system", true),
+            ("br0", true),
+            ("bond0", true),
+            ("vrf-blue", false),
+            ("ens9", false),
+        ] {
+            assert_eq!(takes_frames(s, master), takes, "{master}");
+        }
+
+        // A stand-in for ip: a script the shell reads, given ip's
+        // arguments.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ip");
+        let shown = |script: &str, netdev: &str, wait| {
+            fs::write(&path, script).unwrap();
+            neighbours_shown(&["/bin/sh", &path.to_string_lossy()], netdev, wait)
+        };
+        let wait = Duration::from_secs(30);
+        let prints = "[ \"$*\" = 'neigh show dev br0' ] || { echo \"Cannot find device \\\"$4\\\"\" >&2; exit 1; }\n\
+                      echo '198.51.100.8 lladdr 02:00:00:00:00:08 PERMANENT'\n\
+                      echo '198.51.100.9 lladdr 02:00:00:00:00:09 STALE'\n\
+                      echo '198.51.100.10  FAILED'\n";
+        let known = vec![(ip("198.51.100.8"), true), (ip("198.51.100.9"), false)];
+        assert_eq!(shown(prints, "br0", wait), Ok(known.clone()));
+        assert_eq!(
+            shown(prints, "br9", wait),
+            Err("ip: Cannot find device \"br9\"".into())
+        );
+        // None known isn't a failure.
+        assert_eq!(shown("exit 0\n", "br0", wait), Ok(vec![]));
+        assert_eq!(shown("exit 1\n", "br0", wait), Err("ip failed".into()));
+        assert_eq!(
+            shown("exec sleep 60\n", "br0", Duration::from_millis(200)),
+            Err("ip didn't answer within 200ms".into())
+        );
+        assert_eq!(
+            neighbours_shown(&["/nonexistent/ip"], "br0", wait),
+            Err("ip, of iproute2, isn't installed".into())
+        );
+
+        // Together: the bridge is a port of another device, so its
+        // neighbours are asked for.
+        fs::write(&path, prints).unwrap();
+        let script = path.to_string_lossy();
+        let via = |command: &[&str], addr| roce_via(s, command, ("mlx5_bond_0", 1), ip(addr), wait);
+        let got = via(&["/bin/sh", &script], "198.51.100.7").unwrap();
+        assert_eq!(
+            (got.netdev.as_str(), got.master.as_deref(), got.neighbours),
+            ("br0", Some("ovs-system"), Ok(known))
+        );
+        // A netdev that is no port of another: `ip` isn't run.
+        fs::remove_file(s.join("class/net/br0/master")).unwrap();
+        let got = via(&["/nonexistent/ip"], "198.51.100.7").unwrap();
+        assert_eq!(
+            (got.netdev.as_str(), got.master, got.neighbours),
+            ("br0", None, Ok(vec![]))
+        );
+        // A port of a VRF gets its ARP replies: `ip` isn't run, and the
+        // check has nothing to say of it.
+        std::os::unix::fs::symlink("../vrf-blue", s.join("class/net/br0/master")).unwrap();
+        assert_eq!(master_of(s, "br0"), Some("vrf-blue".into()));
+        let got = via(&["/nonexistent/ip"], "198.51.100.7").unwrap();
+        assert_eq!(
+            (got.netdev.as_str(), got.master, got.neighbours),
+            ("br0", None, Ok(vec![]))
+        );
+        // No GID for the address: nothing to say.
+        assert!(via(&["/nonexistent/ip"], "198.51.100.8").is_none());
     }
 
     /// #528: an `AddDevice` the map service couldn't confirm yet is asked
