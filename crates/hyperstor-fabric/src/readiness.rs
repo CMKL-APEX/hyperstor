@@ -359,6 +359,7 @@ mod tests {
                 rate_gbps: Some(200),
                 subnet_prefix: Some("fe80:0000:0000:0000".into()),
                 sm_lid: sm,
+                ..Default::default()
             }),
             addresses: vec![PortAddr {
                 addr: "192.0.2.1".parse().unwrap(),
