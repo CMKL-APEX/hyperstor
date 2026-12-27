@@ -1050,8 +1050,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-auth"
-version = "0.3.0"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?branch=topology%2Froce-gids#e0963f0bfd668b18081ff1518276eec15a7fe100"
+version = "0.4.0"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.4.0#e266ceec6537d8b0763aaa09f0b6e61fcb740fbb"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -1070,8 +1070,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-authd"
-version = "0.3.0"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?branch=topology%2Froce-gids#e0963f0bfd668b18081ff1518276eec15a7fe100"
+version = "0.4.0"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.4.0#e266ceec6537d8b0763aaa09f0b6e61fcb740fbb"
 dependencies = [
  "libc",
  "libloading",
@@ -1086,8 +1086,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-ops"
-version = "0.3.0"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?branch=topology%2Froce-gids#e0963f0bfd668b18081ff1518276eec15a7fe100"
+version = "0.4.0"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.4.0#e266ceec6537d8b0763aaa09f0b6e61fcb740fbb"
 dependencies = [
  "glidex-raftstore",
  "redb",
@@ -1098,8 +1098,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-raftstore"
-version = "0.3.0"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?branch=topology%2Froce-gids#e0963f0bfd668b18081ff1518276eec15a7fe100"
+version = "0.4.0"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.4.0#e266ceec6537d8b0763aaa09f0b6e61fcb740fbb"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1121,8 +1121,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-tls"
-version = "0.3.0"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?branch=topology%2Froce-gids#e0963f0bfd668b18081ff1518276eec15a7fe100"
+version = "0.4.0"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.4.0#e266ceec6537d8b0763aaa09f0b6e61fcb740fbb"
 dependencies = [
  "arc-swap",
  "http",
@@ -1147,8 +1147,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-topology"
-version = "0.3.0"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?branch=topology%2Froce-gids#e0963f0bfd668b18081ff1518276eec15a7fe100"
+version = "0.4.0"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.4.0#e266ceec6537d8b0763aaa09f0b6e61fcb740fbb"
 dependencies = [
  "nix 0.32.0",
  "serde",
@@ -1156,8 +1156,8 @@ dependencies = [
 
 [[package]]
 name = "glidex-trust"
-version = "0.3.0"
-source = "git+https://github.com/CMKL-APEX/glidex-commons?branch=topology%2Froce-gids#e0963f0bfd668b18081ff1518276eec15a7fe100"
+version = "0.4.0"
+source = "git+https://github.com/CMKL-APEX/glidex-commons?tag=v0.4.0#e266ceec6537d8b0763aaa09f0b6e61fcb740fbb"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
