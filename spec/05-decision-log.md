@@ -2554,3 +2554,24 @@ open. The owner was asked:
 | 515 | What latency it reacts to: the device's own baseline, p99 over a multiple of its quiet median (recommended); a set target per pool; the baseline with a per-pool override | Device's own baseline | D574 |
 | 516 | How the rate moves: halve over target, grow 10% a window under it (recommended); proportional to target over measured, smoothed | Proportional | D575 |
 | 517 | The sweep's one-call scan of a PG can hold its reactor in proportion to the PG while a sweep runs (#770, after point 513): scan in slices and start again if a per-PG count of references added or moved changed (recommended); mark what moves while a sweep runs (a write barrier); leave it one call | Rescan if references moved | D576 |
+
+## RoCE on an untagged network, and HS6's open points (2026-12-28)
+
+From RoCE on the apex hosts (#678's comments of 2026-12-23), glidex's
+RoCE uplinks (glidex#975, glidex spec/09-networking.md §8.7), #771, and
+the points left open in #678 (2026-12-19) and #682. The owner took the
+recommendations:
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 518 | Under glidex §8.7 the host address has no RoCE GID and the RoCE address takes RDMA only, but a session takes the GID of its TCP connection's address: choose the GID in the network's subnet, TCP on the host address, no protocol change (recommended); a RoCE address per endpoint in the map; a separate RoCE subnet per network | GID in the subnet | D577 |
+| 519 | RoCE addresses carry RDMA only, TCP on the main addresses (recommended); allow TCP to them | RDMA only | D578 |
+| 520 | A RoCE network's DSCP maps to a lossless priority, values from the network team, DSCP trust on untagged networks (recommended) | Yes | D579 |
+| 521 | #678 point 1, RoCE networks on a VLAN: RoCE ports from the GID table and TCP endpoints from any host address in the subnet (recommended); VLAN addresses in `glidex-topology`; in the installer for the checks only | GID table, any address | D580 |
+| 522 | #682 point 2: the path MTU in `StartRdma`, the smaller used, a new protocol version (recommended); leave it | Add it | D581 |
+| 523 | #682 point 4: `SetNetwork` refuses `ib`/`roce` until every storage node reads them (recommended); no check | Refuse | D582 |
+| 524 | #678 point 2: InfiniBand fabrics sharing a prefix: a port with no role hyperstor may use carries no network for the checks (recommended); a network names its fabric (partition key) | By role | D583 |
+| 525 | #678 point 3: NCCL counts as used when `/etc/nccl.conf` exists or an `NCCL_` variable is set, then an unset level is 0 (recommended); say nothing | Yes | D584 |
+| 526 | #682 point 1: no `bulk` class in HS6, designed only if bare metal shows backfill slowing client I/O (recommended); a second session for backfill now | Leave it out | D585 |
+| 527 | #682 point 3: a transport per endpoint and the rest of §29.6 to HS19 | Already done in #683 | I599 |
+
