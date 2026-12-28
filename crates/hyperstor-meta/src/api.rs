@@ -2652,6 +2652,11 @@ impl ClusterService for Api {
                 ConnectError::failed_precondition,
                 "network_in_use",
             )),
+            Some(Err(e)) if e.starts_with(crate::NOT_CARRIED) => Err(meta_error(
+                e,
+                ConnectError::failed_precondition,
+                "nodes_not_ready",
+            )),
             Some(Err(e)) => Err(meta_error(
                 e,
                 ConnectError::invalid_argument,

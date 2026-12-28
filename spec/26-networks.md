@@ -537,6 +537,11 @@ interface.
   map; the installer leaves glidex's RoCE addresses out of its
   endpoints. D580's port matching from the GID table is still to
   build (#771).
+- **When a network may list `ib` or `roce`** (D582, I655): `SetNetwork`
+  asks every storage node that is up which protocol it speaks, and
+  refuses to add `ib` before version 15 and `roce` before version 31
+  (13-protocol.md §13.1). A change to a network that lists the
+  transport already isn't held up.
 
 Why: the alternatives were a RoCE address per endpoint in the map, or a
 VLAN. The first changes the map for what the GID table already says;

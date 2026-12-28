@@ -151,7 +151,9 @@ of TCP over IPoIB:
   `network` line, or on a running cluster `hsctl network set --name fast
   --kind data --match "subnet 192.0.2.0/24" --transports tcp,ib`.
   Upgrade every storage node, client and map service member first: an
-  older build can't read a map that lists it.
+  older build can't read a map that lists it. The map service refuses
+  the change, naming the node, while a storage node that is up is too
+  old; it doesn't ask clients or its own other members.
 - Two ends use it when both have an InfiniBand port with an address on
   that network (IPoIB) and `libibverbs` installed. Every session still
   starts on TCP and stays there otherwise, so hosts without such a port
@@ -216,8 +218,9 @@ A data network on Ethernet can carry them by RDMA too, on RoCE v2:
   storage, by priority flow control or ECN, and set both: a port takes
   a packet's priority from one or the other, by its trust setting.
   Both are 0 unless set, which is the port's default class.
-- Give both ends' ports the same MTU: each end sends packets as large
-  as its own port takes.
+- Two ends whose ports have different MTUs use the smaller. An end from
+  before protocol 31 sends packets as large as its own port takes, so
+  until both are newer give their ports the same MTU.
 - So far this has run on the kernel's RoCE in software (`rdma_rxe`)
   only, not on RoCE NICs.
 

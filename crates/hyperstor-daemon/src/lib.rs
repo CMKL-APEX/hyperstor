@@ -3516,6 +3516,7 @@ impl ShardState {
                     gid,
                     window,
                     chunk,
+                    mtu,
                 } => {
                     rdma_asked = true;
                     let theirs = hyperstor_client::rpc::verbs::Params {
@@ -3525,6 +3526,7 @@ impl ShardState {
                         gid,
                         window,
                         chunk,
+                        mtu,
                     };
                     let no = err(
                         Code::Invalid,

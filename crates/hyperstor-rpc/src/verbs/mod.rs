@@ -239,6 +239,10 @@ pub struct Params {
     pub window: u32,
     /// The largest chunk the other end may send.
     pub chunk: u32,
+    /// The port's active path MTU in bytes: both ends use the smaller
+    /// (D581). None from a peer before
+    /// [`hyperstor_proto::PATH_MTU_VERSION`], and to one.
+    pub mtu: Option<u16>,
 }
 
 impl Params {
@@ -251,6 +255,7 @@ impl Params {
                 gid,
                 window,
                 chunk,
+                mtu,
             }
             | Msg::StartRdmaOk {
                 qpn,
@@ -259,6 +264,7 @@ impl Params {
                 gid,
                 window,
                 chunk,
+                mtu,
             } => Some(Params {
                 qpn,
                 psn,
@@ -266,6 +272,7 @@ impl Params {
                 gid,
                 window,
                 chunk,
+                mtu,
             }),
             _ => None,
         }
@@ -293,6 +300,7 @@ impl Params {
             gid,
             window,
             chunk,
+            mtu,
         } = *self;
         Msg::StartRdma {
             qpn,
@@ -301,6 +309,7 @@ impl Params {
             gid,
             window,
             chunk,
+            mtu,
         }
     }
 
@@ -312,6 +321,7 @@ impl Params {
             gid,
             window,
             chunk,
+            mtu,
         } = *self;
         Msg::StartRdmaOk {
             qpn,
@@ -320,6 +330,7 @@ impl Params {
             gid,
             window,
             chunk,
+            mtu,
         }
     }
 }
@@ -2863,8 +2874,25 @@ pub fn prepare(
         gid,
         window: WINDOW,
         chunk: CHUNK as u32,
+        mtu: mtu_bytes(dev.mtu),
     };
     Some((Pending(s), mine))
+}
+
+/// An `ibv_mtu` value (1 to 5) in bytes: 256 to 4096.
+fn mtu_bytes(mtu: u32) -> Option<u16> {
+    (1..=5).contains(&mtu).then(|| 128 << mtu)
+}
+
+/// The `ibv_mtu` value a queue pair takes: the smaller of its own port's
+/// and the peer's, in bytes (D581). Its own where the peer says none, as
+/// before. Queue pairs whose MTUs differ fail at the first large message.
+fn path_mtu(own: u32, peer: Option<u16>) -> Result<u32, RpcError> {
+    let Some(bytes) = peer else { return Ok(own) };
+    (1..=5)
+        .find(|m| mtu_bytes(*m) == Some(bytes))
+        .map(|m| m.min(own))
+        .ok_or_else(|| protocol("the peer's path MTU is none that RDMA has"))
 }
 
 /// Connects a prepared queue pair to the peer's and starts the session's
@@ -2880,10 +2908,11 @@ pub fn connect(p: Pending, peer: &Params) -> Result<Verbs, RpcError> {
     s.chunk.set((peer.chunk as usize).min(CHUNK));
     // No more than this end could be promised of a queue like its own.
     s.credits.set(peer.window.min(WINDOW));
+    let mtu = path_mtu(s.dev.mtu, peer.mtu)?;
     // SAFETY: zeroes are a valid attribute structure to fill in.
     let mut a: sys::ibv_qp_attr = unsafe { std::mem::zeroed() };
     a.qp_state = sys::IBV_QPS_RTR;
-    a.path_mtu = s.dev.mtu;
+    a.path_mtu = mtu;
     a.dest_qp_num = peer.qpn;
     a.rq_psn = peer.psn & 0xff_ffff;
     a.max_dest_rd_atomic = RD_ATOMIC as u8;
@@ -3519,6 +3548,20 @@ pub(crate) mod probe {
             )
         }
 
+        /// The path MTU the device says this end's queue pair uses, in
+        /// bytes.
+        pub(crate) fn path_mtu(&self) -> Option<u16> {
+            let s = &self.0;
+            // SAFETY: zeroes are valid attribute structures to fill in.
+            let (mut a, mut init): (sys::ibv_qp_attr, sys::ibv_qp_init_attr) =
+                unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+            // SAFETY: the session's live queue pair and two structures
+            // of the library's layout, which it fills.
+            let r = unsafe { (s.dev.lib.query_qp)(s.qp, &mut a, sys::IBV_QP_PATH_MTU, &mut init) };
+            assert_eq!(r, 0, "ibv_query_qp");
+            mtu_bytes(a.path_mtu)
+        }
+
         /// The IP traffic class (the DSCP value and two bits below it)
         /// the device says this end's queue pair sends with.
         pub(crate) fn traffic_class(&self) -> u8 {
@@ -3698,6 +3741,35 @@ mod tests {
     /// interface), it takes the first RoCE v2 GID in the network's
     /// subnet: not a v1 entry, not one of another subnet or of a port
     /// that is down or InfiniBand's, and IPv6 subnets as well as IPv4.
+    /// D581: both ends come to the smaller path MTU, whichever has it;
+    /// with a peer that says none, each keeps its own.
+    #[test]
+    fn both_ends_of_a_session_use_the_smaller_path_mtu() {
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5, 6].map(mtu_bytes),
+            [
+                None,
+                Some(256),
+                Some(512),
+                Some(1024),
+                Some(2048),
+                Some(4096),
+                None
+            ]
+        );
+        for a in 1..=5 {
+            assert_eq!(path_mtu(a, None).unwrap(), a);
+            for b in 1..=5 {
+                let (at_a, at_b) = (path_mtu(a, mtu_bytes(b)), path_mtu(b, mtu_bytes(a)));
+                assert_eq!(at_a.unwrap(), a.min(b));
+                assert_eq!(at_b.unwrap(), a.min(b));
+            }
+        }
+        for bad in [0, 1, 1500, 4095, 8192] {
+            assert!(path_mtu(3, Some(bad)).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn a_session_takes_a_roce_v2_gid_in_its_networks_subnet() {
         let root = std::env::temp_dir().join(format!("hs-subnet-gids-{}", std::process::id()));
