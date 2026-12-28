@@ -517,7 +517,7 @@ ones.
 
 Built in DD2 (I614), per pool for every domain in it (D536), with these
 differences for now: the leader numbers each pool's sweeps as PGs'
-primaries ask (`DedupSweep`), not as an operation; the pass marks the
+primaries ask (`DedupSweep`), each sweep an operation (D586, below); the pass marks the
 content it converts to with the running sweep just before it makes the
 reference, rather than the content PG at its lookup, so a node's pass
 and its scans take turns and step 2 waits for nothing; a sweep completes
@@ -551,6 +551,12 @@ waits for every PG again; since I653 (#779), a PG's primary sends its
 reports for the running sweep again, with what each measured, at most
 once a minute, or a PG reported to the old leader would wait for its
 next PG epoch and the sweep would not complete.
+Every sweep, daily or started, is an operation `dedup-sweep` (D586,
+#778): its progress is the PGs reported, and it ends with what the sweep
+measured. Cancelled, the sweep is abandoned (D587): the leader puts
+`running` back to `complete` and drops its reports, nodes forget theirs,
+and the next sweep takes the same number, so that "marked at most
+`complete` − 2" still means missed by two complete sweeps.
 
 A content object has no count. A **sweep** per pool (D536), run by the
 map service's leader, frees those nothing refers to.

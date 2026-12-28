@@ -2990,14 +2990,26 @@ where
                 })
                 .await?
                 .into_owned();
+            // None from a map service member from before D586.
+            let op = r.operation.as_option().map(|o| o.id.clone());
             show(a, &r, || {
-                if r.started {
-                    format!("pool {pool}: dedup sweep {} started\n", r.sweep)
+                let what = if r.started {
+                    "started"
                 } else {
-                    format!("pool {pool}: dedup sweep {} already running\n", r.sweep)
-                }
+                    "already running"
+                };
+                let follow = op.as_ref().map_or(String::new(), |id| {
+                    format!(": operation {id} (hsctl op watch --id {id})")
+                });
+                format!("pool {pool}: dedup sweep {} {what}{follow}\n", r.sweep)
             });
-            return Ok(Next::Exit(0));
+            return match (a.wait, op) {
+                (Some(_), Some(id)) => follow(&ops, id, a).await,
+                (Some(_), None) => Err(connectrpc::ConnectError::unimplemented(
+                    "the map service answered no operation to wait for: upgrade it",
+                )),
+                (None, _) => Ok(Next::Exit(0)),
+            };
         }
         "pool delete" => {
             let Some(pool) = a.pool else {

@@ -565,7 +565,7 @@ export default function Pools() {
           cli={`pool dedup sweep --pool ${dialog.p.id}`}
           run={async () => {
             const r = await cluster.startDedupSweep({ pool: dialog.p.id });
-            setNotice(`Pool ${dialog.p.id}: dedup sweep ${r.sweep} ${r.started ? "started" : "already running"}.`);
+            setNotice(`Pool ${dialog.p.id}: dedup sweep ${r.sweep} ${r.started ? "started" : "already running"}${r.operation ? `: operation ${r.operation.id} (Operations)` : ""}.`);
           }}
           onClose={close}
         >
@@ -573,7 +573,7 @@ export default function Pools() {
             Starts the pool's next sweep now rather than when its day comes; while one runs, that one goes on. Each PG
             marks the content objects its references name, writing at most the pool's dedup rate on each device. Content
             objects marked in neither of the last two complete sweeps are freed, so space comes back after two sweeps, and
-            what dedup saved is measured again.
+            what dedup saved is measured again. It runs as an operation, followed and cancelled on the Operations page.
           </p>
         </ActionDialog>
       )}
