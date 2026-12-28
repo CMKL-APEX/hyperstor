@@ -333,8 +333,9 @@ fn dedup_is_turned_on_and_off_with_hsctl() {
             .to_string();
         c.ctl(&["op", "cancel", "--id", &id]);
         let op = wait_for("the sweep's operation ended", 60, || {
-            let o = c.ctl(&["op", "get", "--id", &id, "-o", "yaml"]).ok();
-            (!o.has("OPERATION_STATE_RUNNING")).then_some(o)
+            // Exit status 1 for a cancelled one.
+            let o = c.ctl(&["op", "get", "--id", &id, "-o", "yaml"]);
+            (o.has("state: ") && !o.has("OPERATION_STATE_RUNNING")).then_some(o)
         });
         op.has("OPERATION_STATE_CANCELLED") && op.has("abandoned")
     });
