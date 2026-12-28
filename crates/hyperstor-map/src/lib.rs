@@ -138,6 +138,7 @@ impl ClusterMap {
                 true => Rdma::Roce {
                     dscp: n.dscp,
                     priority: n.priority,
+                    subnet: n.subnet,
                 },
                 false => Rdma::Ib {
                     service_level: n.service_level,
@@ -774,8 +775,13 @@ pub enum Rdma {
     /// InfiniBand queue pairs, sending with this service level.
     Ib { service_level: u8 },
     /// RoCE v2 queue pairs, sending with this DSCP value in this PFC
-    /// priority.
-    Roce { dscp: u8, priority: u8 },
+    /// priority, on a GID in the network's subnet where the session's
+    /// own address has none (D577).
+    Roce {
+        dscp: u8,
+        priority: u8,
+        subnet: Option<(std::net::IpAddr, u8)>,
+    },
 }
 
 /// The highest service level InfiniBand has.
@@ -3866,6 +3872,7 @@ pool 1 v replicated size 2 min 1 pgs 8
         let roce = Some(Rdma::Roce {
             dscp: 0,
             priority: 0,
+            subnet: Some((ip("198.51.100.0"), 24)),
         });
         assert_eq!(m.rdma(ip("198.51.100.7")), roce);
         assert_eq!(m.rdma(ip("::ffff:198.51.100.7")), roce);
@@ -3901,7 +3908,13 @@ pool 1 v replicated size 2 min 1 pgs 8
         let m = parse_cluster(&file).unwrap();
         let eth = &m.networks["eth"];
         assert_eq!((eth.dscp, eth.priority, eth.service_level), (26, 3, 0));
-        let class = |dscp, priority| Some(Rdma::Roce { dscp, priority });
+        let class = |dscp, priority| {
+            Some(Rdma::Roce {
+                dscp,
+                priority,
+                subnet: Some((ip("198.51.100.0"), 24)),
+            })
+        };
         assert_eq!(m.rdma(ip("198.51.100.7")), class(26, 3));
         assert_eq!(m.rdma(ip("192.0.2.10")), None);
         // Format 28: `eth` is the first network by name, before `ib`

@@ -532,6 +532,11 @@ interface.
   and checks; glidex or the administrator sets the NICs.
 - **The readiness check** `neighbour` (I643) warns where the GID's
   netdev is under OVS and has no neighbour entries in the subnet.
+- **As built (I650):** D577's GID choice in `verbs::prepare` and
+  `verbs::warm`, with the subnet carried in the RoCE class from the
+  map; the installer leaves glidex's RoCE addresses out of its
+  endpoints. D580's port matching from the GID table is still to
+  build (#771).
 
 Why: the alternatives were a RoCE address per endpoint in the map, or a
 VLAN. The first changes the map for what the GID table already says;
