@@ -1104,7 +1104,11 @@ mod tests {
             let keeps_priority = !name.starts_with("rxe");
             for (dscp, priority) in [(0, 0), (26, 3), (verbs::MAX_DSCP, verbs::MAX_PRIORITY)] {
                 let before = probe::faults(&name);
-                let class = verbs::Class::Roce { dscp, priority };
+                let class = verbs::Class::Roce {
+                    dscp,
+                    priority,
+                    subnet: None,
+                };
                 let (a, b) = verbs_pair_in(class).await.expect("a queue pair");
                 for end in [&a, &b] {
                     assert_eq!(verbs_of(end).traffic_class(), dscp << 2, "DSCP {dscp}");
@@ -1126,7 +1130,11 @@ mod tests {
                 assert_eq!(probe::faults(&name), before, "DSCP {dscp}");
             }
             for (dscp, priority) in [(verbs::MAX_DSCP + 1, 0), (0, verbs::MAX_PRIORITY + 1)] {
-                let none = verbs::Class::Roce { dscp, priority };
+                let none = verbs::Class::Roce {
+                    dscp,
+                    priority,
+                    subnet: None,
+                };
                 assert!(verbs_pair_in(none).await.is_none());
             }
         });

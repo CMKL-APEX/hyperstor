@@ -413,11 +413,21 @@ impl Fabric {
 /// level its queue pair's packets carry; on RoCE, their DSCP value and
 /// the priority they are sent in. The map names it for the networks
 /// that list `ib` or `roce`, and whoever opens or answers a session
-/// there hands it to [`prepare`].
+/// there hands it to [`prepare`]. On RoCE it names the network's
+/// subnet too, where a session takes its GID when its connection's own
+/// address has none (D577).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
-    Ib { service_level: u8 },
-    Roce { dscp: u8, priority: u8 },
+    Ib {
+        service_level: u8,
+    },
+    Roce {
+        dscp: u8,
+        priority: u8,
+        /// The network's subnet, address and prefix length. None with
+        /// no network (tests).
+        subnet: Option<(IpAddr, u8)>,
+    },
 }
 
 impl Default for Class {
@@ -435,6 +445,7 @@ impl Class {
             Fabric::Roce => Class::Roce {
                 dscp: 0,
                 priority: 0,
+                subnet: None,
             },
         }
     }
@@ -450,7 +461,7 @@ impl Class {
     fn fits(self) -> bool {
         match self {
             Class::Ib { service_level } => service_level <= MAX_SERVICE_LEVEL,
-            Class::Roce { dscp, priority } => dscp <= MAX_DSCP && priority <= MAX_PRIORITY,
+            Class::Roce { dscp, priority, .. } => dscp <= MAX_DSCP && priority <= MAX_PRIORITY,
         }
     }
 }
@@ -554,7 +565,8 @@ pub fn use_device(dev: Option<(&str, u8)>) {
 }
 
 /// With a payload region in the process ([`arena`]): opens this
-/// thread's device for the port `ip` is on and makes its calling side
+/// thread's device for the port a session of `class` from `ip` takes
+/// (`device_for`) and makes its calling side
 /// now, and its answering side too if `answers`, so the region is
 /// registered before a session needs it. A registration pins the
 /// region's pages, which takes long enough to hold a reactor (24 to
@@ -562,13 +574,13 @@ pub fn use_device(dev: Option<(&str, u8)>) {
 /// it serves, a client before it asks. Nothing without a region, where
 /// the host has no such port, or where a side is made already. A
 /// calling side with no windows is made and registers nothing.
-pub fn warm(ip: IpAddr, answers: bool) {
+pub fn warm(ip: IpAddr, class: Class, answers: bool) {
     if !enabled() || arena::region().is_none() {
         return;
     }
     let found = match FORCED.with(|f| f.borrow().clone()) {
         Some(d) => Some(d),
-        None => device_of(ip).map(|(name, port, _)| (name, port)),
+        None => device_for(ip, class).map(|(name, port, _)| (name, port)),
     };
     if let Some((name, port)) = found
         && let Some(dev) = Device::get(&name, port)
@@ -826,6 +838,90 @@ fn roce_of(root: &Path, ip: IpAddr) -> Option<(String, u8, u8)> {
         .into_iter()
         .filter(|(_, _, fabric, _)| *fabric == Fabric::Roce)
         .find_map(|(name, port, _, dir)| Some((name, port, roce_gid(&dir, Some(&want))?)))
+}
+
+/// The device and port a session of `class` whose end has address `ip`
+/// moves on, and on RoCE its GID's index (D577; 26-networks.md §29.16).
+/// The port `ip` is on, where it is on one of the class's fabric
+/// ([`device_of`]). Else, on RoCE, the first port with a RoCE v2 GID in
+/// the network's subnet ([`roce_in`]): under glidex's RoCE uplinks the
+/// host address, which TCP uses, is on the OVS bridge's internal
+/// interface and has no GID, and the RoCE address beside it takes RDMA
+/// only (D578).
+fn device_for(ip: IpAddr, class: Class) -> Option<(String, u8, Option<u8>)> {
+    let own =
+        device_of(ip).filter(|(name, port, _)| fabric_of(name, *port) == Some(class.fabric()));
+    if own.is_some() {
+        return own;
+    }
+    match class {
+        Class::Roce {
+            subnet: Some((net, len)),
+            ..
+        } => roce_in(Path::new(SYSFS), net, len).map(|(name, port, at)| (name, port, Some(at))),
+        _ => None,
+    }
+}
+
+/// The first Ethernet port under `root`, in the order of their names,
+/// that is up and has a RoCE v2 GID for an address in `net`/`len`:
+/// device, port number and the GID's index.
+fn roce_in(root: &Path, net: IpAddr, len: u8) -> Option<(String, u8, u8)> {
+    ports(root)
+        .into_iter()
+        .filter(|(_, _, fabric, _)| *fabric == Fabric::Roce)
+        .find_map(|(name, port, _, dir)| Some((name, port, roce_gid_in(&dir, net, len)?)))
+}
+
+/// The index of the first RoCE v2 entry in the GID table of the port
+/// whose sysfs directory is `port` that holds an address in
+/// `net`/`len`.
+fn roce_gid_in(port: &Path, net: IpAddr, len: u8) -> Option<u8> {
+    for at in 0..=u8::MAX {
+        // Past the table's end there is no entry to read.
+        let Ok(gid) = std::fs::read_to_string(port.join(format!("gids/{at}"))) else {
+            break;
+        };
+        let Some(ip) = gid_ip(gid.trim()) else {
+            continue;
+        };
+        if !in_net(ip, net, len) {
+            continue;
+        }
+        let kind = std::fs::read_to_string(port.join(format!("gid_attrs/types/{at}")));
+        if kind.unwrap_or_default().trim() == "RoCE v2" {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// The address a GID holds, as sysfs writes it ([`gid_text`]): IPv4 for
+/// an IPv4-mapped one. None for an empty entry or text that isn't one.
+fn gid_ip(text: &str) -> Option<IpAddr> {
+    if text == NO_GID {
+        return None;
+    }
+    let groups: Vec<u16> = text
+        .split(':')
+        .map(|g| u16::from_str_radix(g, 16).ok())
+        .collect::<Option<_>>()?;
+    let groups: [u16; 8] = groups.try_into().ok()?;
+    let v6 = Ipv6Addr::from(groups);
+    Some(v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4))
+}
+
+/// Whether `ip` is in `net`/`len`, both of one family.
+fn in_net(ip: IpAddr, net: IpAddr, len: u8) -> bool {
+    match (ip, net) {
+        (IpAddr::V4(a), IpAddr::V4(n)) if len <= 32 => {
+            len == 0 || (u32::from(a) ^ u32::from(n)) >> (32 - u32::from(len)) == 0
+        }
+        (IpAddr::V6(a), IpAddr::V6(n)) if len <= 128 => {
+            len == 0 || (u128::from(a) ^ u128::from(n)) >> (128 - u32::from(len)) == 0
+        }
+        _ => false,
+    }
 }
 
 /// Registered memory cut into buffers of one size, handed out and taken
@@ -2619,7 +2715,9 @@ pub struct Verbs(Rc<Inner>);
 /// class names a service level InfiniBand doesn't have (or a DSCP
 /// value or a priority a packet can't carry), the address
 /// isn't on a port of the class's fabric that is up (on RoCE, one with
-/// a RoCE v2 GID for the address), the host has no rdma-core, the
+/// a RoCE v2 GID for the address) and, on RoCE, no port that is up has
+/// a RoCE v2 GID in the network's subnet (`device_for`), the host has
+/// no rdma-core, the
 /// device lets a queue pair have fewer reads outstanding than both
 /// ends set, or the reactor's side there has promised all its receive
 /// buffers or the device has [`MAX_SESSIONS`] queue pairs already.
@@ -2634,7 +2732,7 @@ pub fn prepare(
     }
     let (name, port, found) = match FORCED.with(|f| f.borrow().clone()) {
         Some((name, port)) => (name, port, None),
-        None => device_of(tcp.local_addr().ok()?.ip())?,
+        None => device_for(tcp.local_addr().ok()?.ip(), class)?,
     };
     let dev = Device::get(&name, port)?;
     // The network's fabric is the port's, or the two ends would not
@@ -2797,7 +2895,7 @@ pub fn connect(p: Pending, peer: &Params) -> Result<Verbs, RpcError> {
             // sends on the queue pair carries it, acknowledgements too.
             a.ah_attr.sl = service_level;
         }
-        Class::Roce { dscp, priority } => {
+        Class::Roce { dscp, priority, .. } => {
             // By the GID the peer told, from the one this end told it
             // (the module's note).
             a.ah_attr.is_global = 1;
@@ -3592,6 +3690,89 @@ mod tests {
         assert_eq!(roce_gid(&eth, None), Some(4));
         assert_eq!(roce_gid(&soft, None), Some(0));
         assert_eq!(roce_gid(&port_dir(&root, "mlx5_0", 1), Some(v6)), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// D577: where a session's own address has no GID (under glidex's
+    /// RoCE uplinks the host address is on the OVS bridge's internal
+    /// interface), it takes the first RoCE v2 GID in the network's
+    /// subnet: not a v1 entry, not one of another subnet or of a port
+    /// that is down or InfiniBand's, and IPv6 subnets as well as IPv4.
+    #[test]
+    fn a_session_takes_a_roce_v2_gid_in_its_networks_subnet() {
+        let root = std::env::temp_dir().join(format!("hs-subnet-gids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let port = |dev: &str, state: &str, layer: &str, gids: &[(&str, &str)]| {
+            let dir = port_dir(&root, dev, 1);
+            std::fs::create_dir_all(dir.join("gids")).unwrap();
+            std::fs::create_dir_all(dir.join("gid_attrs/types")).unwrap();
+            std::fs::write(dir.join("state"), format!("{state}\n")).unwrap();
+            std::fs::write(dir.join("link_layer"), format!("{layer}\n")).unwrap();
+            for (at, (gid, kind)) in gids.iter().enumerate() {
+                std::fs::write(dir.join(format!("gids/{at}")), format!("{gid}\n")).unwrap();
+                if !kind.is_empty() {
+                    let file = dir.join(format!("gid_attrs/types/{at}"));
+                    std::fs::write(file, format!("{kind}\n")).unwrap();
+                }
+            }
+        };
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let text = |a: &str| gid_text(gid_of(ip(a)));
+        let (v1, v2) = ("IB/RoCE v1", "RoCE v2");
+        let (local, other, roce, six) = (
+            text("fe80::5eff:fe00:5301"),
+            text("203.0.113.9"),
+            text("198.51.100.7"),
+            text("2001:db8::7"),
+        );
+        // A bond's table, as on a host with a RoCE address on the
+        // bridge over it: link-local entries, another subnet's, then
+        // the RoCE address's, v1 before v2.
+        port(
+            "mlx5_bond_0",
+            "4: ACTIVE",
+            "Ethernet",
+            &[
+                (&local, v1),
+                (&local, v2),
+                (&other, v2),
+                (NO_GID, ""),
+                (&roce, v1),
+                (&roce, v2),
+                (&six, v2),
+            ],
+        );
+        // Ports that never count: one that is down, and InfiniBand's.
+        port("mlx5_0", "4: ACTIVE", "InfiniBand", &[(&roce, v2)]);
+        port("mlx5_1", "1: DOWN", "Ethernet", &[(&roce, v2)]);
+        let bond = Some(("mlx5_bond_0".to_string(), 1, 5));
+        assert_eq!(roce_in(&root, ip("198.51.100.0"), 24), bond);
+        assert_eq!(roce_in(&root, ip("198.51.100.7"), 32), bond);
+        assert_eq!(roce_in(&root, ip("198.51.100.0"), 25), bond);
+        assert_eq!(roce_in(&root, ip("198.51.100.128"), 25), None);
+        assert_eq!(roce_in(&root, ip("192.0.2.0"), 24), None);
+        assert_eq!(
+            roce_in(&root, ip("2001:db8::"), 64),
+            Some(("mlx5_bond_0".to_string(), 1, 6))
+        );
+        // IPv4 entries aren't in an IPv6 subnet, nor the other way.
+        assert_eq!(
+            roce_in(&root, ip("::"), 0),
+            Some(("mlx5_bond_0".to_string(), 1, 1))
+        );
+        assert_eq!(
+            roce_in(&root, ip("0.0.0.0"), 0),
+            Some(("mlx5_bond_0".to_string(), 1, 2))
+        );
+
+        assert_eq!(gid_ip(&roce), Some(ip("198.51.100.7")));
+        assert_eq!(gid_ip(&six), Some(ip("2001:db8::7")));
+        assert_eq!(gid_ip(NO_GID), None);
+        assert_eq!(gid_ip("not a gid"), None);
+        assert!(in_net(ip("198.51.100.255"), ip("198.51.100.0"), 24));
+        assert!(!in_net(ip("198.51.101.0"), ip("198.51.100.0"), 24));
+        assert!(!in_net(ip("198.51.100.7"), ip("198.51.100.0"), 33));
+        assert!(!in_net(ip("198.51.100.7"), ip("::"), 0));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -414,7 +414,7 @@ fn large_reads_and_writes_count_their_stages_together() {
             "queue pairs skipped: no InfiniBand port that is up, with an address, on this host, and no such Ethernet port with RoCE that HS_TEST_RDMA_DEVICE names"
         );
     };
-    let (listed, moves) = moving();
+    let (listed, moves) = moving(ip);
     let network = NetworkDef::parse("data", true, &format!("subnet {ip}/32"))
         .and_then(|d| d.carried_by(listed.names(), 0))
         .unwrap();
