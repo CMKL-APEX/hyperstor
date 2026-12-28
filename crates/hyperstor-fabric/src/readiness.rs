@@ -5,7 +5,7 @@
 
 use crate::endpoints::fabric;
 use crate::model::{Class, NetMatch, Network, Role, Transport, in_subnet};
-use glidex_topology::net::{LinkLayer, NetPort};
+use glidex_topology::net::{GidKind, LinkLayer, NetPort};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
@@ -90,25 +90,24 @@ pub fn lag_members(ports: &mut [NetPort]) {
     }
 }
 
-/// The host's RDMA ports that a network's sessions may move to: those of
-/// the network's fabric that are on it, for each network that lists `ib`
-/// or `roce`.
+/// The host's RDMA ports that a network's sessions may move to, for each
+/// network that lists `ib` or `roce`: InfiniBand ports of its subnet
+/// prefix, or RoCE ports with an address on it ([`roce_address`]).
 pub fn carried<'a>(
     ports: &'a [NetPort],
     networks: &'a [Network],
 ) -> Vec<(&'a NetPort, &'a Network)> {
     let mut found = Vec::new();
     for n in networks {
-        let layer = if n.transports.contains(&Transport::Ib) {
-            LinkLayer::Infiniband
-        } else if n.transports.contains(&Transport::Roce) {
-            LinkLayer::Ethernet
-        } else {
-            continue;
-        };
+        let ib = n.transports.contains(&Transport::Ib);
         for p in ports {
-            let rdma = p.rdma.as_ref().is_some_and(|r| r.link_layer == layer);
-            if rdma && fabric(p, n).is_some() {
+            let on = if ib {
+                let r = p.rdma.as_ref();
+                r.is_some_and(|r| r.link_layer == LinkLayer::Infiniband) && fabric(p, n).is_some()
+            } else {
+                roce_address(p, n).is_some()
+            };
+            if on {
                 found.push((p, n));
             }
         }
@@ -138,23 +137,26 @@ pub fn levels(text: &str, from: &str) -> Vec<(String, u8)> {
         .collect()
 }
 
-/// The address a RoCE network's sessions use on a port: the one the
-/// port, or a bond or bridge over it, has in the network's subnet. None
-/// where the network doesn't list `roce` or the port has no RoCE device.
+/// The address a RoCE network's sessions use on a port: the first RoCE v2
+/// entry of its GID table in the network's subnet, as the data path takes
+/// it (D577, D580). The kernel keeps an entry for each address of the
+/// port and of a bond, bridge or VLAN over it, and none for an address on
+/// an Open vSwitch internal interface. None where the network doesn't
+/// list `roce` or the port has no such entry.
 pub fn roce_address(port: &NetPort, network: &Network) -> Option<IpAddr> {
     let NetMatch::Subnet { net, prefix } = &network.matches else {
         return None;
     };
-    let roce = port
-        .rdma
-        .as_ref()
-        .is_some_and(|r| r.link_layer == LinkLayer::Ethernet);
-    if !roce || !network.transports.contains(&Transport::Roce) {
+    if !network.transports.contains(&Transport::Roce) {
         return None;
     }
-    port.addresses
+    port.rdma
+        .as_ref()
+        .filter(|r| r.link_layer == LinkLayer::Ethernet)?
+        .gids
         .iter()
-        .map(|a| a.addr)
+        .filter(|g| g.kind == GidKind::RoceV2)
+        .map(|g| g.gid)
         .find(|a| in_subnet(*a, *net, *prefix))
 }
 
@@ -487,7 +489,7 @@ pub fn check(ports: &[NetPort], networks: &[Network], seen: &Seen) -> Vec<Findin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glidex_topology::net::{PortAddr, RdmaPort};
+    use glidex_topology::net::{Gid, PortAddr, RdmaPort};
 
     fn ib_port(name: &str, state: &str, sm: Option<u32>) -> NetPort {
         NetPort {
@@ -513,6 +515,23 @@ mod tests {
         }
     }
 
+    /// The GID table's two entries for address `ip` of `ndev`, from
+    /// `index`: v1, then v2.
+    fn gids(index: u32, ip: &str, ndev: &str) -> Vec<Gid> {
+        [GidKind::RoceV1, GidKind::RoceV2]
+            .into_iter()
+            .zip(index..)
+            .map(|(kind, index)| Gid {
+                index,
+                gid: ip.parse().unwrap(),
+                kind,
+                ndev: ndev.into(),
+                ndev_mac: None,
+                ndev_master: None,
+            })
+            .collect()
+    }
+
     fn eth_port(name: &str, ip: &str, rdma: bool) -> NetPort {
         NetPort {
             name: name.into(),
@@ -524,6 +543,7 @@ mod tests {
                 port: 1,
                 link_layer: LinkLayer::Ethernet,
                 state: "ACTIVE".into(),
+                gids: gids(0, ip, name),
                 ..Default::default()
             }),
             addresses: vec![PortAddr {
@@ -892,6 +912,45 @@ mod tests {
     /// them, and each RDMA port is reported: one that carries a network
     /// warns when it is down, has no subnet manager, is a limited
     /// member of its partition, or has no partition key at index 0.
+    /// D580: the GID table says which RoCE networks a port carries, not
+    /// the addresses found on the port and what it is enslaved to.
+    #[test]
+    fn a_port_carries_the_roce_networks_its_gid_table_has() {
+        let net = roce_net(24, 3);
+        let on =
+            |p: &NetPort| !carried(std::slice::from_ref(p), std::slice::from_ref(&net)).is_empty();
+        let with = |addr: &str, table: Vec<Gid>| {
+            let mut p = eth_port("ens1", addr, true);
+            p.rdma.as_mut().unwrap().gids = table;
+            p
+        };
+        // On a VLAN over the port: in no address of the port's chain.
+        let vlan = with("203.0.113.7", {
+            let mut t = gids(0, "203.0.113.7", "ens1");
+            t.extend(gids(2, "198.51.100.7", "ens1.101"));
+            t
+        });
+        assert_eq!(
+            roce_address(&vlan, &net),
+            Some("198.51.100.7".parse().unwrap())
+        );
+        assert!(on(&vlan));
+        // The port's chain has the address and the table doesn't.
+        assert!(!on(&with("198.51.100.7", gids(0, "203.0.113.7", "ens1"))));
+        assert!(!on(&with("198.51.100.7", Vec::new())));
+        // A v1 entry alone carries nothing.
+        let mut v1 = gids(0, "198.51.100.7", "ens1");
+        v1.truncate(1);
+        assert!(!on(&with("198.51.100.7", v1)));
+        // The first in the subnet, of two.
+        let mut two = gids(0, "198.51.100.9", "br0");
+        two.extend(gids(2, "198.51.100.7", "ens1"));
+        assert_eq!(
+            roce_address(&with("198.51.100.7", two), &net),
+            Some("198.51.100.9".parse().unwrap())
+        );
+    }
+
     #[test]
     fn rdma_ports_are_reported_with_the_networks_they_carry() {
         let tcp = Network::from_parts("slow", "data", true, "subnet 198.51.100.0/24").unwrap();

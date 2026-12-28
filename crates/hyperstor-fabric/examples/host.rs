@@ -101,7 +101,11 @@ fn main() {
             addr: std::net::SocketAddr::from(([127, 0, 0, 1], 9100)),
         })
         .collect();
-    let proposed = propose(&host, &devices, &networks, 2);
+    let others: Vec<_> = glidex_topology::net::addresses()
+        .into_iter()
+        .map(|(n, a)| (n, a.addr))
+        .collect();
+    let proposed = propose(&host, &others, &devices, &networks, 2);
     for d in &devices {
         println!("Proposed for NVMe {}:", d.pci.as_deref().unwrap_or("?"));
         for (n, a) in proposed.get(&d.id).into_iter().flatten() {

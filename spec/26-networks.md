@@ -535,8 +535,12 @@ interface.
 - **As built (I650):** D577's GID choice in `verbs::prepare` and
   `verbs::warm`, with the subnet carried in the RoCE class from the
   map; the installer leaves glidex's RoCE addresses out of its
-  endpoints. D580's port matching from the GID table is still to
-  build (#771).
+  endpoints.
+- **As built (I654):** D580's port matching in the readiness checks.
+  The installer proposes an address that is on no port only where no
+  port gives the device an endpoint on that network and the device's
+  own address isn't on it: such an address may be a virtual one that
+  moves between hosts.
 
 Why: the alternatives were a RoCE address per endpoint in the map, or a
 VLAN. The first changes the map for what the GID table already says;

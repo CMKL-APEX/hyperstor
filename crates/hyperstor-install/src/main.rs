@@ -1848,6 +1848,24 @@ fn glidex_roce_addresses(
     }
 }
 
+/// The addresses of `all` an endpoint may take (D580), by netdev: not
+/// those kept for RoCE, nor those of an interface that is down.
+fn endpoint_addresses(
+    sys: &Path,
+    all: Vec<(String, glidex_topology::net::PortAddr)>,
+    roce: &std::collections::BTreeSet<std::net::IpAddr>,
+) -> Vec<(String, std::net::IpAddr)> {
+    let down = |netdev: &str| {
+        // An Open vSwitch internal interface says `unknown` while it is up.
+        fs::read_to_string(sys.join(format!("class/net/{netdev}/operstate")))
+            .is_ok_and(|s| s.trim() == "down")
+    };
+    all.into_iter()
+        .filter(|(netdev, a)| !roce.contains(&a.addr) && !down(netdev))
+        .map(|(netdev, a)| (netdev, a.addr))
+        .collect()
+}
+
 /// The netdev of the RoCE v2 GID an RDMA port has for `addr`, as sysfs
 /// gives it (`gid_attrs/ndevs`): the port's own, or the bond or bridge
 /// over it that has the address. The entry is the one the data path
@@ -4448,6 +4466,7 @@ fn keep_endpoints(root: &Path, s: &Settings, p: &mut Plan) {
     for port in &mut host.ports {
         port.addresses.retain(|a| !roce.contains(&a.addr));
     }
+    let others = endpoint_addresses(Path::new("/sys"), glidex_topology::net::addresses(), &roce);
     let data = under(root, &s.data_dir);
     for node in &mut p.nodes {
         let files = node.paths.iter().filter(|p| p.is_none()).count();
@@ -4474,7 +4493,7 @@ fn keep_endpoints(root: &Path, s: &Settings, p: &mut Plan) {
                 }
             })
             .collect();
-        let proposed = hyperstor_fabric::endpoints::propose(&host, &devices, &networks, 2);
+        let proposed = hyperstor_fabric::endpoints::propose(&host, &others, &devices, &networks, 2);
         for d in &devices {
             let want = proposed.get(&d.id).cloned().unwrap_or_default();
             let have: Vec<(String, std::net::SocketAddr)> = status
@@ -7674,6 +7693,39 @@ mod tests {
     /// `ip -j addr show` gives glidex's protocol: 77, as a number, in
     /// hex where iproute2 has no name for it, or by its name. Where `ip`
     /// can't be asked, none is left out.
+    /// D580: any interface's address may be an endpoint, but glidex's
+    /// RoCE ones and those of an interface that is down.
+    #[test]
+    fn endpoints_may_take_the_address_of_any_interface_that_is_up() {
+        let dir = tempfile::tempdir().unwrap();
+        for (n, state) in [("ovs-up", "unknown"), ("br0", "up"), ("old0", "down")] {
+            let d = dir.path().join(format!("class/net/{n}"));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("operstate"), format!("{state}\n")).unwrap();
+        }
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let all = [
+            ("ovs-up", "198.51.100.7"),
+            ("br0", "198.51.100.107"),
+            ("br0", "198.51.100.8"),
+            ("old0", "198.51.100.9"),
+        ]
+        .map(|(n, a)| {
+            let addr = glidex_topology::net::PortAddr {
+                addr: ip(a),
+                prefix: 24,
+            };
+            (n.to_string(), addr)
+        });
+        assert_eq!(
+            endpoint_addresses(dir.path(), all.into(), &[ip("198.51.100.107")].into()),
+            [
+                ("ovs-up".to_string(), ip("198.51.100.7")),
+                ("br0".to_string(), ip("198.51.100.8"))
+            ]
+        );
+    }
+
     #[test]
     fn endpoints_leave_out_the_addresses_glidex_keeps_for_roce() {
         use std::time::Duration;
