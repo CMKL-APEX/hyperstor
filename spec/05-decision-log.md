@@ -2578,13 +2578,13 @@ recommendations:
 ## hsfs ids for VMs that users own (2026-12-28)
 
 Asked by the owner: how to map ids when users own their VMs, so the
-server can't trust the uids a guest sends. The owner asked for these to
-be written up as proposals; none is settled yet.
+server can't trust the uids a guest sends. The owner had these written
+up as proposals, then accepted them as written (2026-12-28).
 
 | # | Point | Answer | Result |
 |---|---|---|---|
-| 532 | Which policy a user-owned VM gets: a map into its owner's range, passthrough named explicitly for the tenant's own (recommended); squash to one id; passthrough as today | Open | D590 |
-| 533 | Who gives out ranges: hyperstor's registry, a start may be suggested (recommended); glidex. How big: 65536 with more extents when needed (recommended); one larger range each | Open | D591 |
-| 534 | Where ids are mapped and checked: the metadata server (recommended); `hyperstor-vhost`. POSIX ACLs under a map: refused until ACLs are built, then mapped (recommended); mapped now | Open | D592 |
-| 535 | Bare-metal hosts whose root is a user's: grants per filesystem, capabilities and TLS required, no map (recommended); a realm per user; VMs only | Open | D593 |
-| 536 | How a hostile guest is kept from files it names by a made-up node id or handle: ids encrypted per mount, handles opened again by the server's record (recommended); a table of ids given out; the server checks the parents; files' own modes alone | Open | D594 |
+| 532 | Which policy a user-owned VM gets: a map into its owner's range, passthrough named explicitly for the tenant's own (recommended); squash to one id; passthrough as today | Map, passthrough named | D590 |
+| 533 | Who gives out ranges: hyperstor's registry, a start may be suggested (recommended); glidex. How big: 65536 with more extents when needed (recommended); one larger range each | Hyperstor's registry, 65536 and extents | D591 |
+| 534 | Where ids are mapped and checked: the metadata server (recommended); `hyperstor-vhost`. POSIX ACLs under a map: refused until ACLs are built, then mapped (recommended); mapped now | The metadata server; ACLs refused for now | D592 |
+| 535 | Bare-metal hosts whose root is a user's: grants per filesystem, capabilities and TLS required, no map (recommended); a realm per user; VMs only | Grants, no map | D593 |
+| 536 | How a hostile guest is kept from files it names by a made-up node id or handle: ids encrypted per mount, handles opened again by the server's record (recommended); a table of ids given out; the server checks the parents; files' own modes alone | Encrypted ids, the server's record | D594 |

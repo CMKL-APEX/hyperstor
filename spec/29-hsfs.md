@@ -7,7 +7,7 @@ hyperstor design; sections keep their numbers across documents, so `§N`
 in one document is the same section everywhere (see
 [README.md](README.md)).
 
-Status: **H0 and H2 built; H1 and H3 mostly built; usage and quotas (§32.12) built; ids of users' own VMs (§32.13, D590–D594) proposed, open for review** (01-implementation-notes.md I439,
+Status: **H0 and H2 built; H1 and H3 mostly built; usage and quotas (§32.12) built; ids of users' own VMs (§32.13, D590–D594) settled 2026-12-28, not built** (01-implementation-notes.md I439,
 I440, I442: the sealing keys, the capability's format, storage nodes
 holding the keys, and reactors checking capabilities in pools that
 require them; metadata servers issue capabilities since H2b (I567), and peers aren't told
@@ -782,7 +782,7 @@ it, with the same meanings as ZFS's and the same counting as volumes'
 - The walk's cost with file chunks added: measured as D338's was
   (02-benchmarks.md, 2026-11-15).
 
-### 32.13 Ids of VMs that users own (D590–D594; proposed, not built)
+### 32.13 Ids of VMs that users own (D590–D594; settled, not built)
 
 **The gap.** A guest's uids reach the metadata server as they are
 (D489), and the server refuses a VM's mount nothing for permissions
