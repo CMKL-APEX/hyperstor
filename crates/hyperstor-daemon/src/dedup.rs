@@ -61,15 +61,28 @@ type Candidate = (u64, Instant, u64, Option<(Vec<u8>, u64)>);
 /// table: a hash map's growth rehashed every entry in one insert, and
 /// evicting by age sorted a million times. Here, ordered maps grow a node
 /// at a time; when the young generation reaches half the cap it becomes
-/// the old one, and the previous old one is retired, dropped
-/// [`CANDIDATE_SLICE`] entries at a time by later calls. A candidate
+/// the old one, and the previous old one is retired: handed back to be
+/// freed by a task of its own ([`free_in_slices`]), so it goes whether or
+/// not lookups and sweeps keep coming (I652). A candidate
 /// refreshed moves to the young generation, so the half dropped is the
 /// one no lookup refreshed for longest, as the age sort kept.
+/// One generation of [`Candidates`].
+type Generation = BTreeMap<CandidateKey, Candidate>;
+
+/// Frees a retired generation [`CANDIDATE_SLICE`] candidates at a time,
+/// with a yield between, in a task of its own (I652): freeing half a
+/// million at once held a reactor, and made glibc's next large allocation
+/// merge every small chunk freed (293 ms measured, #777).
+async fn free_in_slices(retired: Generation) {
+    let mut it = retired.into_iter();
+    while it.by_ref().take(CANDIDATE_SLICE).count() == CANDIDATE_SLICE {
+        hyperstor_reactor::yield_now().await;
+    }
+}
+
 struct Candidates {
     young: BTreeMap<CandidateKey, Candidate>,
     old: BTreeMap<CandidateKey, Candidate>,
-    /// Generations retired, not yet dropped.
-    retired: Vec<BTreeMap<CandidateKey, Candidate>>,
     /// The most kept: half in each generation.
     cap: usize,
 }
@@ -85,7 +98,6 @@ impl Candidates {
         Candidates {
             young: BTreeMap::new(),
             old: BTreeMap::new(),
-            retired: Vec::new(),
             cap: cap.max(2),
         }
     }
@@ -95,17 +107,17 @@ impl Candidates {
     }
 
     /// Records `k`, in the young generation; retires the old one when the
-    /// young is full.
-    fn insert(&mut self, k: CandidateKey, v: Candidate) {
+    /// young is full, and hands it back to be freed in slices.
+    #[must_use]
+    fn insert(&mut self, k: CandidateKey, v: Candidate) -> Option<Generation> {
         self.old.remove(&k);
         self.young.insert(k, v);
-        if self.young.len() >= self.cap / 2 {
-            let young = std::mem::take(&mut self.young);
-            let old = std::mem::replace(&mut self.old, young);
-            if !old.is_empty() {
-                self.retired.push(old);
-            }
+        if self.young.len() < self.cap / 2 {
+            return None;
         }
+        let young = std::mem::take(&mut self.young);
+        let old = std::mem::replace(&mut self.old, young);
+        (!old.is_empty()).then_some(old)
     }
 
     fn remove(&mut self, k: &CandidateKey) -> Option<Candidate> {
@@ -115,21 +127,6 @@ impl Candidates {
     /// Candidates kept, retired ones not counted.
     fn len(&self) -> usize {
         self.young.len() + self.old.len()
-    }
-
-    /// Drops up to `n` retired candidates.
-    fn drop_retired(&mut self, mut n: usize) {
-        while n > 0 {
-            let Some(g) = self.retired.last_mut() else {
-                return;
-            };
-            while n > 0 && g.pop_first().is_some() {
-                n -= 1;
-            }
-            if g.is_empty() {
-                self.retired.pop();
-            }
-        }
     }
 
     /// Checks up to `n` of `pool`'s candidates in one generation (the
@@ -843,13 +840,16 @@ impl ShardState {
                 match cands.get(&(to.pool, name.clone())) {
                     Some((was, ..)) if was != at => DEDUP_SEEN,
                     _ => {
-                        cands.insert((to.pool, name), (*at, now, sweep, from.clone()));
+                        if let Some(retired) =
+                            cands.insert((to.pool, name), (*at, now, sweep, from.clone()))
+                        {
+                            hyperstor_reactor::spawn(free_in_slices(retired));
+                        }
                         DEDUP_NEW
                     }
                 }
             })
             .collect();
-        cands.drop_retired(CANDIDATE_SLICE);
         self.metrics
             .dedup_candidates
             .store(cands.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1156,7 +1156,6 @@ impl ShardState {
             loop {
                 let last = {
                     let mut c = self.dedup.candidates.borrow_mut();
-                    c.drop_retired(CANDIDATE_SLICE);
                     c.retain_slice(young, pool, &from, CANDIDATE_SLICE, |(_, at, sweep, _)| {
                         *sweep + 1 >= complete || at.elapsed() < keep
                     })
@@ -1719,45 +1718,67 @@ mod tests {
         (at, t, sweep, None)
     }
 
-    /// #776: the candidates never exceed their cap; a generation is
-    /// retired whole when the young one fills, and dropped a slice at a
-    /// time; a candidate refreshed survives the retirement, one not
+    /// #776, I652: the candidates never exceed their cap; a generation is
+    /// retired whole when the young one fills, and handed back to be
+    /// freed; a candidate refreshed survives the retirement, one not
     /// refreshed for longest doesn't.
     #[test]
     fn candidates_keep_the_newer_half_without_going_over_the_table() {
         let t = Instant::now();
         let key = |i: u32| (1u32, i.to_be_bytes().to_vec());
         let mut c = Candidates::with_cap(8);
-        for i in 0..4 {
-            c.insert(key(i), cand(u64::from(i), t, 0));
+        for i in 0..3 {
+            assert!(c.insert(key(i), cand(u64::from(i), t, 0)).is_none());
         }
-        // The young generation filled: it is now the old one.
-        assert_eq!((c.young.len(), c.old.len(), c.retired.len()), (0, 4, 0));
+        // The young generation filled: it is now the old one, and the
+        // empty old one isn't handed back.
+        assert!(c.insert(key(3), cand(3, t, 0)).is_none());
+        assert_eq!((c.young.len(), c.old.len()), (0, 4));
         // Key 0 is refreshed: it moves to the young generation.
-        c.insert(key(0), cand(10, t, 0));
+        assert!(c.insert(key(0), cand(10, t, 0)).is_none());
         assert_eq!((c.young.len(), c.old.len()), (1, 3));
         assert_eq!(c.get(&key(0)).map(|v| v.0), Some(10));
-        for i in 4..7 {
-            c.insert(key(i), cand(u64::from(i), t, 0));
+        for i in 4..6 {
+            assert!(c.insert(key(i), cand(u64::from(i), t, 0)).is_none());
             assert!(c.len() <= 8);
         }
-        // Keys 1–3, not refreshed, were retired, not dropped at once.
-        assert_eq!((c.young.len(), c.old.len(), c.retired.len()), (0, 4, 1));
+        // Keys 1–3, not refreshed, were retired and handed back whole.
+        let retired = c
+            .insert(key(6), cand(6, t, 0))
+            .expect("a retired generation");
+        assert_eq!(
+            retired.into_keys().collect::<Vec<_>>(),
+            vec![key(1), key(2), key(3)]
+        );
+        assert_eq!((c.young.len(), c.old.len()), (0, 4));
         assert!(c.get(&key(1)).is_none());
         assert!(c.get(&key(0)).is_some());
-        c.drop_retired(2);
-        assert_eq!(c.retired[0].len(), 1);
-        c.drop_retired(5);
-        assert!(c.retired.is_empty());
         assert_eq!(c.remove(&key(0)).map(|v| v.0), Some(10));
         assert!(c.get(&key(0)).is_none());
-        // A long run stays under the cap, with little left to drop.
+        // A long run stays under the cap.
         for i in 100..10_000 {
-            c.insert(key(i), cand(0, t, 0));
-            c.drop_retired(CANDIDATE_SLICE);
+            let _ = c.insert(key(i), cand(0, t, 0));
             assert!(c.len() <= 8);
         }
-        assert!(c.retired.is_empty());
+    }
+
+    /// I652: a retired generation is freed a slice at a time, yielding
+    /// between, by a task that needs nothing else to run.
+    #[test]
+    fn a_retired_generation_is_freed_a_slice_at_a_time() {
+        let t = Instant::now();
+        let g: Generation = (0..2 * CANDIDATE_SLICE as u32 + 1)
+            .map(|i| ((1, i.to_be_bytes().to_vec()), cand(0, t, 0)))
+            .collect();
+        // Polled by hand: it waits for nothing but its own yields.
+        let mut f = std::pin::pin!(free_in_slices(g));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut polls = 1;
+        while f.as_mut().poll(&mut cx).is_pending() {
+            polls += 1;
+        }
+        // Two full slices and the last one: a yield after each full one.
+        assert_eq!(polls, 3);
     }
 
     /// #776: a sweep drops a pool's stale candidates a slice at a time,
@@ -1769,10 +1790,11 @@ mod tests {
         // 1000 of pool 1 in the old generation, 1000 in the young; odd
         // ones of an old sweep, dropped. Pools 0 and 2 have 10 each.
         for i in 0..2000u32 {
-            c.insert(
+            let none = c.insert(
                 (1, i.to_be_bytes().to_vec()),
                 cand(0, t, u64::from(i % 2) * 5),
             );
+            assert!(none.is_none());
             if i == 999 {
                 // Retire nothing yet: move this half to old by hand.
                 c.old = std::mem::take(&mut c.young);
@@ -1780,7 +1802,10 @@ mod tests {
         }
         for p in [0, 2] {
             for i in 0..10u32 {
-                c.insert((p, i.to_be_bytes().to_vec()), cand(0, t, 0));
+                assert!(
+                    c.insert((p, i.to_be_bytes().to_vec()), cand(0, t, 0))
+                        .is_none()
+                );
             }
         }
         let mut slices = 0;
