@@ -2575,3 +2575,15 @@ recommendations:
 | 526 | #682 point 1: no `bulk` class in HS6, designed only if bare metal shows backfill slowing client I/O (recommended); a second session for backfill now | Leave it out | D585 |
 | 527 | #682 point 3: a transport per endpoint and the rest of §29.6 to HS19 | Already done in #683 | I599 |
 
+## hsfs ids for VMs that users own (2026-12-28)
+
+Asked by the owner: how to map ids when users own their VMs, so the
+server can't trust the uids a guest sends. The owner asked for these to
+be written up as proposals; none is settled yet.
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 532 | Which policy a user-owned VM gets: a map into its owner's range, passthrough named explicitly for the tenant's own (recommended); squash to one id; passthrough as today | Open | D590 |
+| 533 | Who gives out ranges: hyperstor's registry, a start may be suggested (recommended); glidex. How big: 65536 with more extents when needed (recommended); one larger range each | Open | D591 |
+| 534 | Where ids are mapped and checked: the metadata server (recommended); `hyperstor-vhost`. POSIX ACLs under a map: refused until ACLs are built, then mapped (recommended); mapped now | Open | D592 |
+| 535 | Bare-metal hosts whose root is a user's: grants per filesystem, capabilities and TLS required, no map (recommended); a realm per user; VMs only | Open | D593 |

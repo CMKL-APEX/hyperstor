@@ -259,6 +259,7 @@ measurement, by a recorded run.
 | hsfs usage, part 1: each filesystem's referenced and snapshot-only bytes from the primaries' 30 s walk over file chunks, laid over each filesystem's head (its chain, less the epochs its rollbacks skipped); each fence records its cuts, and what a cut hides of versions a snapshot keeps counts as snapshot-only; attributed by the leader, used summed over children when read; in ListDatasets, hsctl dataset list, hsfs list, hsctl space and the Filesystems page | Done |
 | hsfs usage, part 2: each filesystem's files (inodes, directories and orphans included), counted exactly by the transactions that make and free them as deltas in the committing operation (kv transactions count, Txn::count), by rollbacks and by clones' copies; read by the leader with its catalog; in ListDatasets, hsctl dataset list, hsfs list and the Filesystems page | Done |
 | hsfs usage, part 3: refquota and quota enforced by the metadata servers from the latest counts (EDQUOT on growth, the set in the map); df shows the nearest limit, sent with heartbeats' answers | Done |
+| hsfs ids for VMs that users own: a registry of owners and id ranges, mapped and enforced by the metadata servers, and mounts granted per filesystem to hosts whose root is a user's (proposed, open for the owner's review) | Planned |
 
 ## HS15: Tenancy: quotas and fair share between tenants
 
