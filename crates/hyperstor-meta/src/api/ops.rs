@@ -741,8 +741,8 @@ impl Runner {
 impl Runner {
     /// A `dedup-sweep` operation for each pool's running sweep that has
     /// none (D586): sweeps the leader starts at their time, and any a
-    /// `StartDedupSweep` started before its operation was recorded. One a
-    /// sweep: one that ended (done, cancelled, failed) isn't made again.
+    /// `StartDedupSweep` started before its operation was recorded. A
+    /// cancelled one doesn't count: the next sweep takes its number (D587).
     async fn sweep_ops(&self, all: &[Op]) {
         let (reply, rx) = oneshot();
         if self.tx.send(Admin::DedupSweeps(reply)).is_err() {
@@ -753,6 +753,7 @@ impl Runner {
         };
         let have: HashSet<(u32, u64)> = all
             .iter()
+            .filter(|o| o.status.state != State::Cancelled)
             .filter_map(|o| match o.spec.work {
                 Work::DedupSweep { pool, sweep } => Some((pool, sweep)),
                 _ => None,
@@ -831,7 +832,7 @@ impl Runner {
                 return;
             }
             // Abandoned, by this cancel or before a new leader resumed it.
-            if cancelling || s.abandoned >= sweep || s.running > sweep {
+            if cancelling || s.running < sweep {
                 let m = format!(
                     "cancelled; sweep {sweep} abandoned with {} of {} PG(s) reported: the \
                      next starts at its time or with Sweep now",

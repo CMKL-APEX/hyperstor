@@ -2510,12 +2510,9 @@ impl Meta {
         pool: u32,
         pgs: Vec<(u32, u64, u32, u64)>,
         bytes: Option<Vec<(u64, u64)>>,
-        freed: Option<Vec<(u32, u64)>>,
     ) -> hyperstor_proto::Msg {
         use hyperstor_proto::{Code, Msg, SweptPool};
-        let new_node = bytes.is_some() || freed.is_some();
-        // A node of protocol 31 sends `freed`, and reads `abandoned` (D587).
-        let reads_abandoned = freed.is_some();
+        let new_node = bytes.is_some();
         let map_epoch = self.published.borrow().epoch;
         if !self.leads() {
             return Msg::Error {
@@ -2561,7 +2558,6 @@ impl Meta {
             pool: new_node.then_some(SweptPool {
                 measured: s.measured,
                 swept_off: !on && s.swept_off(),
-                abandoned: reads_abandoned.then_some(s.is_abandoned()),
             }),
         };
         let all_in = {
@@ -2609,7 +2605,6 @@ impl Meta {
             } else {
                 e.0.measured
             },
-            abandoned: e.0.abandoned.max(next.abandoned),
         };
         if s.complete > e.0.complete {
             e.1 = Instant::now();
@@ -2696,8 +2691,9 @@ impl Meta {
     /// A `dedup-sweep` operation's view of `pool`'s sweep `sweep` (D586):
     /// the pool's numbers, and how many of its PGs reported `sweep` under
     /// the PG epoch and PG count the published map has now. With
-    /// `abandon`, abandons it first if it is the one running (D587): it
-    /// never completes, and nodes of protocol 31 stop scanning for it.
+    /// `abandon`, abandons it first if it is the one running (D587): its
+    /// reports are dropped, nodes see no sweep run at their next ask, and
+    /// the next sweep takes its number.
     /// Only the leader; reports are its own, so a new leader counts from
     /// nothing until the PGs send theirs again (I653).
     pub async fn dedup_sweep_progress(
@@ -2732,11 +2728,14 @@ impl Meta {
                 let e = st.pools.entry(pool).or_insert((next, Instant::now()));
                 let completed = e.0.complete >= sweep;
                 if !completed {
-                    e.0.abandoned = e.0.abandoned.max(sweep);
                     // The next counts its day from now, as from an end.
-                    e.1 = Instant::now();
+                    *e = (next, Instant::now());
                 }
                 s = e.0;
+                if !completed {
+                    st.reports.retain(|(p, _), _| *p != pool);
+                    st.counts.retain(|(p, _), _| *p != pool);
+                }
                 completed
             };
             if completed {
@@ -8280,16 +8279,10 @@ pub async fn serve(listener: hyperstor_reactor::net::TcpListener, meta: Rc<Meta>
                     continue;
                 }
                 // Answered later too: the store may be written first.
-                if let Ok(Msg::DedupSweep {
-                    pool,
-                    pgs,
-                    bytes,
-                    freed,
-                }) = msg
-                {
+                if let Ok(Msg::DedupSweep { pool, pgs, bytes }) = msg {
                     let (meta, tx) = (meta.clone(), tx.clone());
                     spawn(async move {
-                        let reply = meta.clone().dedup_sweep(pool, pgs, bytes, freed).await;
+                        let reply = meta.clone().dedup_sweep(pool, pgs, bytes).await;
                         let reply = meta.redirect_for(local, reply);
                         let _ = tx.send(encode_frame(h.req, &reply, &[]).into());
                     });

@@ -1878,10 +1878,9 @@ impl ClusterService for Api {
                         (Some(o), true) => {
                             format!("ok, sweep {sweep} started, operation {}", o.meta.id)
                         }
-                        (Some(o), false) => format!(
-                            "ok, sweep {sweep} already running, operation {}",
-                            o.meta.id
-                        ),
+                        (Some(o), false) => {
+                            format!("ok, sweep {sweep} already running, operation {}", o.meta.id)
+                        }
                         (None, true) => format!("ok, sweep {sweep} started"),
                         (None, false) => format!("ok, sweep {sweep} already running"),
                     },

@@ -59,14 +59,8 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// rate in KiB/s and a time limit (D567). 29: hsfs quotas (29-hsfs.md
 /// §32.12, D558, D561): [`Msg::FsBeat`] and [`Msg::FsBeatOk`], and the
 /// map's format 33 with the filesystems over a quota. 30: the map's
-/// format 34, with the sweep rates of pools with dedup off (D570). 31:
-/// [`Msg::DedupSweep`]'s `freed` and [`SweptPool`]'s `abandoned` (D587,
-/// D588).
-pub const VERSION: u16 = 31;
-/// The first version whose nodes send [`Msg::DedupSweep`]'s `freed`, and
-/// read [`SweptPool`]'s `abandoned`, which the map service answers only
-/// to an ask that carried `freed` (34-dedup.md §37.10.6, D587, D588).
-pub const ABANDON_VERSION: u16 = 31;
+/// format 34, with the sweep rates of pools with dedup off (D570).
+pub const VERSION: u16 = 30;
 /// The first version that reads a map with a pool's sweep rate while its
 /// dedup is off (format 34, 34-dedup.md §37.10.6, D570): what the map
 /// service wants of every storage node that is up before it puts one in
@@ -760,17 +754,10 @@ pub enum Msg {
     /// always, empty for an ask), gives per PG of `pgs`, in order, the
     /// bytes its reference runs name and the bytes of its own content
     /// objects, as its scan found them (§37.10.5, D555).
-    ///
-    /// `freed`, sent only to a member of [`ABANDON_VERSION`] (and then
-    /// always, with `bytes`): the PGs whose content this primary freed
-    /// since its last ask, each with the complete sweep it freed for
-    /// (D588). Its presence also says the node reads [`SweptPool`]'s
-    /// `abandoned`.
     DedupSweep {
         pool: u32,
         pgs: Vec<(u32, u64, u32, u64)>,
         bytes: Option<Vec<(u64, u64)>>,
-        freed: Option<Vec<(u32, u64)>>,
     },
     /// The pool's running sweep and the last one complete: `running` is
     /// `complete` while none runs. Content objects marked neither
@@ -1453,10 +1440,6 @@ pub struct SweptPool {
     /// Whether the pool is swept although dedup is off: it still holds
     /// content objects, or hasn't been measured since it had dedup on.
     pub swept_off: bool,
-    /// Whether `running` was abandoned (D587): it never completes, and
-    /// nodes stop scanning for it. Only answering an ask that carried
-    /// `freed` ([`ABANDON_VERSION`]).
-    pub abandoned: Option<bool>,
 }
 
 /// [`Msg::DedupLookupOk`]'s answers.
@@ -2421,24 +2404,14 @@ impl Msg {
             Msg::SafePointOk { ts, collect } => {
                 e.u64(*ts).u64(*collect);
             }
-            Msg::DedupSweep {
-                pool,
-                pgs,
-                bytes,
-                freed,
-            } => {
+            Msg::DedupSweep { pool, pgs, bytes } => {
                 e.u32(*pool).seq(pgs, |e, (g, ep, n, s)| {
                     e.u32(*g).u64(*ep).u32(*n).u64(*s);
                 });
                 // Only to a member that reads it: builds before read no more.
-                if bytes.is_some() || freed.is_some() {
-                    e.seq(bytes.as_deref().unwrap_or_default(), |e, (r, c)| {
+                if let Some(b) = bytes {
+                    e.seq(b, |e, (r, c)| {
                         e.u64(*r).u64(*c);
-                    });
-                }
-                if let Some(f) = freed {
-                    e.seq(f, |e, (g, s)| {
-                        e.u32(*g).u64(*s);
                     });
                 }
             }
@@ -2454,9 +2427,6 @@ impl Msg {
                         None => e.bool(false),
                     };
                     e.bool(p.swept_off);
-                    if let Some(a) = p.abandoned {
-                        e.bool(a);
-                    }
                 }
             }
             Msg::KvHold { name, ts } => {
@@ -3071,11 +3041,6 @@ impl Msg {
                 } else {
                     None
                 },
-                freed: if d.remaining() > 0 {
-                    Some(d.seq(12, |d| Ok((d.u32()?, d.u64()?)))?)
-                } else {
-                    None
-                },
             },
             DEDUP_SWEEP_OK => Msg::DedupSweepOk {
                 running: d.u64()?,
@@ -3089,11 +3054,6 @@ impl Msg {
                     Some(SweptPool {
                         measured,
                         swept_off: d.bool()?,
-                        abandoned: if d.remaining() > 0 {
-                            Some(d.bool()?)
-                        } else {
-                            None
-                        },
                     })
                 } else {
                     None
@@ -4463,31 +4423,16 @@ mod tests {
                 pool: 3,
                 pgs: vec![(1, 9, 128, 4), (2, 1 << 40, 64, 5)],
                 bytes: None,
-                freed: None,
             },
             Msg::DedupSweep {
                 pool: 3,
                 pgs: vec![(1, 9, 128, 4), (2, 1 << 40, 64, 5)],
                 bytes: Some(vec![(1 << 30, 1 << 20), (0, 0)]),
-                freed: None,
-            },
-            Msg::DedupSweep {
-                pool: 3,
-                pgs: vec![(1, 9, 128, 4)],
-                bytes: Some(vec![(1 << 30, 1 << 20)]),
-                freed: Some(vec![(7, 4), (9, 1 << 40)]),
             },
             Msg::DedupSweep {
                 pool: 3,
                 pgs: vec![],
                 bytes: Some(vec![]),
-                freed: None,
-            },
-            Msg::DedupSweep {
-                pool: 3,
-                pgs: vec![],
-                bytes: Some(vec![]),
-                freed: Some(vec![]),
             },
             Msg::DedupSweepOk {
                 running: 5,
@@ -4500,16 +4445,6 @@ mod tests {
                 pool: Some(SweptPool {
                     measured: Some((1 << 33, 1 << 31)),
                     swept_off: true,
-                    abandoned: None,
-                }),
-            },
-            Msg::DedupSweepOk {
-                running: 5,
-                complete: 4,
-                pool: Some(SweptPool {
-                    measured: None,
-                    swept_off: false,
-                    abandoned: Some(true),
                 }),
             },
             Msg::DedupSweepOk {
@@ -4518,7 +4453,6 @@ mod tests {
                 pool: Some(SweptPool {
                     measured: None,
                     swept_off: false,
-                    abandoned: Some(false),
                 }),
             },
             Msg::KvHold {

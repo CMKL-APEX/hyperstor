@@ -244,9 +244,6 @@ pub(crate) struct State {
     reported_again: RefCell<HashMap<u32, Instant>>,
     /// The last sweep complete each PG's content was freed after.
     freed: RefCell<HashMap<(u32, u32), u64>>,
-    /// Per pool, the PGs freed and the complete sweep each freed for, not
-    /// yet told to the leader (D588).
-    freed_unsent: RefCell<HashMap<u32, Vec<(u32, u64)>>>,
     /// Content objects marked, freed, and found missing for a reference
     /// (which must never happen), by this node's sweeps.
     pub marked: Cell<u64>,
@@ -661,7 +658,7 @@ impl ShardState {
         // node's own PGs report a sweep only after this list is done.
         let Ok((sweep, ..)) = self
             .client
-            .dedup_sweep(key.pool, Vec::new(), Vec::new(), Vec::new())
+            .dedup_sweep(key.pool, Vec::new(), Vec::new())
             .await
         else {
             return false;
@@ -1108,35 +1105,25 @@ impl ShardState {
             .pools
             .get(&pool)
             .is_some_and(|p| p.dedup.is_some());
-        // The PGs freed since the last ask go with it (D588); kept for the
-        // next if it isn't answered.
-        let freed = self
-            .dedup
-            .freed_unsent
-            .borrow_mut()
-            .remove(&pool)
-            .unwrap_or_default();
-        let asked = self
-            .client
-            .dedup_sweep(pool, Vec::new(), Vec::new(), freed.clone())
-            .await;
-        let Ok((running, complete, info)) = asked else {
-            if !freed.is_empty() {
-                let mut f = self.dedup.freed_unsent.borrow_mut();
-                let e = f.entry(pool).or_default();
-                e.splice(0..0, freed);
-            }
+        let Ok((running, complete, info)) =
+            self.client.dedup_sweep(pool, Vec::new(), Vec::new()).await
+        else {
             return false;
         };
         if !on && !info.is_some_and(|i| i.swept_off) {
             return false;
         }
-        // An abandoned sweep (D587) is scanned for no more: it never
-        // completes, and the next takes the number after it.
-        let abandoned = info.is_some_and(|i| i.abandoned == Some(true));
         let mut s = (running, complete);
         self.dedup.sweeps.borrow_mut().insert(pool, s);
-        if running > complete && !abandoned {
+        if running == complete {
+            // A sweep reported for that isn't running nor complete was
+            // abandoned (D587): the next takes its number, and scans anew.
+            self.dedup
+                .reported
+                .borrow_mut()
+                .retain(|(p, _), (_, _, n)| *p != pool || *n <= complete);
+        }
+        if running > complete {
             let mut done = Vec::new();
             let mut bytes = Vec::new();
             // A new leader starts without the PGs' reports (I614), and a
@@ -1174,7 +1161,7 @@ impl ShardState {
             if !done.is_empty() {
                 let Ok((r, c, _)) = self
                     .client
-                    .dedup_sweep(pool, done.clone(), bytes.clone(), Vec::new())
+                    .dedup_sweep(pool, done.clone(), bytes.clone())
                     .await
                 else {
                     return true;
@@ -1199,12 +1186,6 @@ impl ShardState {
             }
             if self.free_pg(pool, pg, max).await {
                 self.dedup.freed.borrow_mut().insert((pool, pg), complete);
-                self.dedup
-                    .freed_unsent
-                    .borrow_mut()
-                    .entry(pool)
-                    .or_default()
-                    .push((pg, complete));
             }
         }
         // Candidates no lookup refreshed in the last two sweeps, nor in

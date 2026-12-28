@@ -1202,24 +1202,17 @@ impl Client {
     /// sent only to a leader of [`hyperstor_proto::ACCOUNTING_VERSION`],
     /// which answers what the pool's last sweep measured and whether it
     /// is swept with dedup off (D555); `None` from a leader before.
-    ///
-    /// `freed`: the PGs whose content this primary freed since its last
-    /// ask, each with the complete sweep it freed for (D588), sent only to
-    /// a leader of [`hyperstor_proto::ABANDON_VERSION`], which then also
-    /// answers whether the running sweep was abandoned (D587).
     pub async fn dedup_sweep(
         &self,
         pool: u32,
         pgs: Vec<(u32, u64, u32, u64)>,
         bytes: Vec<(u64, u64)>,
-        freed: Vec<(u32, u64)>,
     ) -> Result<(u64, u64, Option<hyperstor_proto::SweptPool>), ClientError> {
         let ask = |v: u16| Msg::DedupSweep {
             pool,
             pgs: pgs.clone(),
             bytes: (v >= hyperstor_proto::ACCOUNTING_VERSION && bytes.len() == pgs.len())
                 .then(|| bytes.clone()),
-            freed: (v >= hyperstor_proto::ABANDON_VERSION).then(|| freed.clone()),
         };
         match self.call_meta_as(ask, &[]).await? {
             (

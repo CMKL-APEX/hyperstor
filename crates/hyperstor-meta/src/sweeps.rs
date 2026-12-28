@@ -35,29 +35,17 @@ pub const EVERY: Duration = Duration::from_secs(24 * 3600);
 /// `complete` while none runs. Both start at 0, which no sweep is.
 /// `measured`: bytes referenced and bytes in content objects, as the last
 /// complete sweep that every PG counted for found them (D555).
-/// `abandoned`: the last sweep a cancel abandoned (D587), 0 for none; it
-/// never completes, and while it is `running` no sweep runs. The next
-/// takes the number after it, so a mark made with its number counts as
-/// made in a sweep that ran (§37.10.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Sweep {
     pub running: u64,
     pub complete: u64,
     pub measured: Option<(u64, u64)>,
-    pub abandoned: u64,
 }
 
 impl Sweep {
-    /// Whether a sweep is running: one started since the last complete,
-    /// and not abandoned.
+    /// Whether a sweep is running.
     pub fn runs(&self) -> bool {
-        self.running > self.complete && self.running != self.abandoned
-    }
-
-    /// Whether the running sweep was abandoned (D587): nodes stop
-    /// scanning for it.
-    pub fn is_abandoned(&self) -> bool {
-        self.running > self.complete && self.running == self.abandoned
+        self.running > self.complete
     }
 
     /// Whether the pool is swept with dedup off (D555): it was swept
@@ -137,28 +125,21 @@ pub fn all_reported(reports: &Reports, map: &ClusterMap, pool: u32, sweep: u64) 
 pub fn step(s: Sweep, all_in: bool, since: Duration, every: Duration) -> Option<Sweep> {
     if s.runs() {
         return all_in.then_some(Sweep {
+            running: s.running,
             complete: s.running,
-            ..s
+            measured: s.measured,
         });
     }
     (since >= every).then_some(Sweep {
         running: s.running + 1,
-        ..s
+        complete: s.complete,
+        measured: s.measured,
     })
 }
 
 /// Why a sweep can't start now ([`start_now`]): a pool with dedup off
 /// that isn't swept (D555).
 pub const NOTHING_TO_SWEEP: &str = "nothing to sweep";
-
-/// `s` with its running sweep `sweep` abandoned (D587): `Some` with the
-/// new numbers, `None` if `sweep` isn't the one running.
-pub fn abandon(s: Sweep, sweep: u64) -> Option<Sweep> {
-    (s.runs() && s.running == sweep).then_some(Sweep {
-        abandoned: sweep,
-        ..s
-    })
-}
 
 /// A sweep started at once rather than when its time comes (D571):
 /// `Ok(Some)` with the new numbers; `Ok(None)` while one runs, which goes
@@ -177,6 +158,18 @@ pub fn start_now(s: Sweep, on: bool) -> Result<Option<Sweep>, String> {
         running: s.running + 1,
         ..s
     }))
+}
+
+/// `s` with its running sweep `sweep` abandoned (D587): none runs, and the
+/// next takes the same number. So complete sweeps are numbered one after
+/// another, and what [`free_at_most`] frees was still missed by two of
+/// them (D504); a mark the abandoned one made only keeps its object a
+/// sweep longer. `None` if `sweep` isn't the one running.
+pub fn abandon(s: Sweep, sweep: u64) -> Option<Sweep> {
+    (s.runs() && s.running == sweep).then_some(Sweep {
+        running: s.complete,
+        ..s
+    })
 }
 
 /// The highest mark a content object may carry and still be freed once
@@ -200,23 +193,15 @@ fn parse_key(k: &str) -> Option<u32> {
     u32::from_str_radix(rest, 16).ok()
 }
 
-/// Format 1 until a sweep has been measured, which format 2 adds, and
-/// format 3 once one was abandoned (D587), which adds its number: a
-/// member from before reads the formats it knows only, and skips a row
-/// of a later one (it then numbers the pool's sweeps from 0, which frees
-/// less, never more).
+/// Format 1 until a sweep has been measured, which format 2 adds: a
+/// member from before reads format 1 only, and skips a row of format 2
+/// (it then numbers the pool's sweeps from 0, which frees less, never
+/// more).
 pub fn encode(s: &Sweep) -> Vec<u8> {
     let mut e = Enc::new();
-    match (s.measured, s.abandoned) {
-        (None, 0) => e.u8(1).u64(s.running).u64(s.complete),
-        (Some((r, c)), 0) => e.u8(2).u64(s.running).u64(s.complete).u64(r).u64(c),
-        (m, a) => {
-            e.u8(3).u64(s.running).u64(s.complete).u64(a);
-            match m {
-                Some((r, c)) => e.bool(true).u64(r).u64(c),
-                None => e.bool(false),
-            }
-        }
+    match s.measured {
+        None => e.u8(1).u64(s.running).u64(s.complete),
+        Some((r, c)) => e.u8(2).u64(s.running).u64(s.complete).u64(r).u64(c),
     };
     e.into_vec()
 }
@@ -224,24 +209,22 @@ pub fn encode(s: &Sweep) -> Vec<u8> {
 pub fn decode(b: &[u8]) -> Result<Sweep, DecodeError> {
     let mut d = Dec::new(b);
     let format = d.u8()?;
-    if !(1..=3).contains(&format) {
+    if format != 1 && format != 2 {
         return Err(DecodeError::Invalid {
             field: "dedup sweep record format",
             value: format as u64,
         });
     }
     let (running, complete) = (d.u64()?, d.u64()?);
-    let abandoned = if format == 3 { d.u64()? } else { 0 };
-    let measured = match format {
-        2 => Some((d.u64()?, d.u64()?)),
-        3 if d.bool()? => Some((d.u64()?, d.u64()?)),
-        _ => None,
+    let measured = if format == 2 {
+        Some((d.u64()?, d.u64()?))
+    } else {
+        None
     };
     Ok(Sweep {
         running,
         complete,
         measured,
-        abandoned,
     })
 }
 
@@ -292,7 +275,6 @@ mod tests {
                 running: 1,
                 complete: 0,
                 measured: None,
-                abandoned: 0,
             }
         );
         assert!(s1.runs());
@@ -304,7 +286,6 @@ mod tests {
                 running: 1,
                 complete: 1,
                 measured: None,
-                abandoned: 0,
             }
         );
         assert!(!done.runs());
@@ -373,7 +354,6 @@ mod tests {
             running: 3,
             complete: 3,
             measured: Some((16 << 20, 4 << 20)),
-            abandoned: 0,
         };
         assert_eq!(s.saved(), Some(12 << 20));
         assert_eq!(decode(&encode(&s)).unwrap(), s);
@@ -382,7 +362,6 @@ mod tests {
             running: 4,
             complete: 3,
             measured: None,
-            abandoned: 0,
         };
         assert_eq!(encode(&old)[0], 1, "format 1 until measured");
         assert_eq!(decode(&encode(&old)).unwrap(), old);
@@ -394,8 +373,7 @@ mod tests {
             Sweep {
                 running: 2,
                 complete: 2,
-                measured: None,
-                abandoned: 0
+                measured: None
             }
             .swept_off(),
             "not measured yet"
@@ -414,6 +392,28 @@ mod tests {
         assert_eq!(more_held.saved(), Some(0));
     }
 
+    /// D587: an abandoned sweep doesn't complete, however many PGs report
+    /// it; the next takes its number, so complete ones stay consecutive
+    /// and freeing waits for two of them (D504).
+    #[test]
+    fn an_abandoned_sweep_never_completes_and_the_next_takes_its_number() {
+        let every = Duration::from_secs(10);
+        let s4 = Sweep {
+            running: 4,
+            complete: 3,
+            measured: Some((8, 2)),
+        };
+        assert_eq!(abandon(s4, 3), None, "not the one running");
+        let a = abandon(s4, 4).unwrap();
+        assert!(!a.runs());
+        assert_eq!((a.running, a.complete, a.measured), (3, 3, s4.measured));
+        assert_eq!(abandon(a, 4), None, "once");
+        assert_eq!(step(a, true, Duration::ZERO, every), None);
+        assert_eq!(step(a, false, every, every), Some(s4), "at its time");
+        assert_eq!(start_now(a, true), Ok(Some(s4)), "or now");
+        assert_eq!(free_at_most(a.complete), free_at_most(s4.complete));
+    }
+
     #[test]
     fn a_sweep_started_now_waits_for_nothing_but_one_running() {
         let measured = Some((3 << 20, 1 << 20));
@@ -422,7 +422,6 @@ mod tests {
             running: 4,
             complete: 4,
             measured,
-            abandoned: 0,
         };
         assert_eq!(
             start_now(idle, true),
@@ -430,7 +429,6 @@ mod tests {
                 running: 5,
                 complete: 4,
                 measured,
-                abandoned: 0,
             }))
         );
         // Never swept, on: sweep 1.
@@ -457,45 +455,5 @@ mod tests {
             let e = start_now(s, false).unwrap_err();
             assert!(e.starts_with(NOTHING_TO_SWEEP), "{e}");
         }
-    }
-
-    /// D587: an abandoned sweep doesn't run and never completes; the
-    /// next, at its time or started now, takes the number after it, and
-    /// freeing still counts complete sweeps only (D504). Kept in format 3.
-    #[test]
-    fn an_abandoned_sweep_never_completes_and_the_next_takes_the_number_after_it() {
-        let every = Duration::from_secs(10);
-        let measured = Some((8, 2));
-        let s4 = Sweep {
-            running: 4,
-            complete: 3,
-            measured,
-            abandoned: 0,
-        };
-        assert_eq!(abandon(s4, 3), None, "not the one running");
-        assert_eq!(abandon(Sweep { running: 3, ..s4 }, 3), None, "none running");
-        let a = abandon(s4, 4).unwrap();
-        assert!(!a.runs() && a.is_abandoned());
-        assert!(!s4.is_abandoned());
-        assert_eq!(abandon(a, 4), None, "abandoned once");
-        // Never completes, however many PGs report it.
-        assert_eq!(step(a, true, Duration::ZERO, every), None);
-        // The next at its time: 5, with 3 still the last complete.
-        let s5 = step(a, true, every, every).unwrap();
-        assert_eq!((s5.running, s5.complete, s5.abandoned), (5, 3, 4));
-        assert!(s5.runs() && !s5.is_abandoned());
-        assert_eq!(start_now(a, true).unwrap().map(|s| s.running), Some(5));
-        // It completes as any other; freeing counts complete sweeps.
-        let done = step(s5, true, Duration::ZERO, every).unwrap();
-        assert_eq!((done.running, done.complete), (5, 5));
-        assert!(!done.runs() && !done.is_abandoned());
-        assert_eq!(free_at_most(a.complete), Some(1), "abandoning frees nothing more");
-        // Kept in format 3, measured or not; formats 1 and 2 until then.
-        assert_eq!(encode(&a)[0], 3);
-        assert_eq!(decode(&encode(&a)).unwrap(), a);
-        let unmeasured = Sweep { measured: None, ..a };
-        assert_eq!(decode(&encode(&unmeasured)).unwrap(), unmeasured);
-        assert_eq!(encode(&s4)[0], 2);
-        assert!(decode(&[4, 0]).is_err());
     }
 }
