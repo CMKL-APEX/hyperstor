@@ -466,6 +466,15 @@ pub enum Admin {
         pool: u32,
         reply: hyperstor_reactor::chan::OneSender<Result<(u64, bool), String>>,
     },
+    /// A `dedup-sweep` operation's progress (D586): `pool`'s sweeps and
+    /// the PGs that reported `sweep`; abandons it first if `abandon` and
+    /// it runs (D587). Only the leader.
+    DedupSweepProgress {
+        pool: u32,
+        sweep: u64,
+        abandon: bool,
+        reply: hyperstor_reactor::chan::OneSender<Result<SweepProgress, String>>,
+    },
     /// `StartScrub`'s progress (D229): asks the primaries of `pool`'s
     /// `pgs` (every PG if empty) not yet scrubbed since `since` (Unix
     /// seconds; deep if `deep`) to scrub them now, and answers how many
@@ -1921,6 +1930,16 @@ struct ScrubStore {
 /// PGs whose last scrub left objects unresolved, with how many.
 pub type Inconsistent = BTreeMap<(u32, u32), u32>;
 
+/// A `dedup-sweep` operation's progress, as
+/// [`Admin::DedupSweepProgress`] answers it (D586): the pool's sweeps,
+/// and how many of its `pgs` reported the sweep asked about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SweepProgress {
+    pub sweep: sweeps::Sweep,
+    pub reported: u32,
+    pub pgs: u32,
+}
+
 /// One device's stuck PGs, as `Stuck` reports them: (pool, PG, epoch).
 type StuckPgs = Vec<(u32, u32, u64)>;
 
@@ -2491,9 +2510,12 @@ impl Meta {
         pool: u32,
         pgs: Vec<(u32, u64, u32, u64)>,
         bytes: Option<Vec<(u64, u64)>>,
+        freed: Option<Vec<(u32, u64)>>,
     ) -> hyperstor_proto::Msg {
         use hyperstor_proto::{Code, Msg, SweptPool};
-        let new_node = bytes.is_some();
+        let new_node = bytes.is_some() || freed.is_some();
+        // A node of protocol 31 sends `freed`, and reads `abandoned` (D587).
+        let reads_abandoned = freed.is_some();
         let map_epoch = self.published.borrow().epoch;
         if !self.leads() {
             return Msg::Error {
@@ -2539,6 +2561,7 @@ impl Meta {
             pool: new_node.then_some(SweptPool {
                 measured: s.measured,
                 swept_off: !on && s.swept_off(),
+                abandoned: reads_abandoned.then_some(s.is_abandoned()),
             }),
         };
         let all_in = {
@@ -2586,6 +2609,7 @@ impl Meta {
             } else {
                 e.0.measured
             },
+            abandoned: e.0.abandoned.max(next.abandoned),
         };
         if s.complete > e.0.complete {
             e.1 = Instant::now();
@@ -2667,6 +2691,80 @@ impl Meta {
             e.0.running
         );
         Ok((e.0.running, true))
+    }
+
+    /// A `dedup-sweep` operation's view of `pool`'s sweep `sweep` (D586):
+    /// the pool's numbers, and how many of its PGs reported `sweep` under
+    /// the PG epoch and PG count the published map has now. With
+    /// `abandon`, abandons it first if it is the one running (D587): it
+    /// never completes, and nodes of protocol 31 stop scanning for it.
+    /// Only the leader; reports are its own, so a new leader counts from
+    /// nothing until the PGs send theirs again (I653).
+    pub async fn dedup_sweep_progress(
+        self: Rc<Self>,
+        pool: u32,
+        sweep: u64,
+        abandon: bool,
+    ) -> Result<SweepProgress, String> {
+        if !self.leads() {
+            return Err(self.not_leader());
+        }
+        let pgs = match self.published.borrow().pools.get(&pool) {
+            Some(p) => p.pg_count,
+            None => return Err(format!("no pool {pool}")),
+        };
+        let term = self.lead_gen.get();
+        let cur = {
+            let mut st = self.sweep_state.borrow_mut();
+            self.sweeps_of_lead(&mut st, term);
+            st.pools
+                .get(&pool)
+                .map_or_else(sweeps::Sweep::default, |e| e.0)
+        };
+        let mut s = cur;
+        if abandon && let Some(next) = sweeps::abandon(cur, sweep) {
+            self.write_sweep(pool, next).await?;
+            let completed = {
+                let mut st = self.sweep_state.borrow_mut();
+                if st.term != term {
+                    return Err(self.not_leader());
+                }
+                let e = st.pools.entry(pool).or_insert((next, Instant::now()));
+                let completed = e.0.complete >= sweep;
+                if !completed {
+                    e.0.abandoned = e.0.abandoned.max(sweep);
+                    // The next counts its day from now, as from an end.
+                    e.1 = Instant::now();
+                }
+                s = e.0;
+                completed
+            };
+            if completed {
+                // An ask completed it meanwhile: it stays complete, and the
+                // store has it so again.
+                self.write_sweep(pool, s).await?;
+            } else {
+                eprintln!("hyperstor-meta: pool {pool}: dedup sweep {sweep} abandoned on request");
+            }
+        }
+        let reported = {
+            let st = self.sweep_state.borrow();
+            let map = self.published.borrow();
+            st.reports
+                .iter()
+                .filter(|((p, pg), (epoch, count, sw))| {
+                    *p == pool
+                        && *sw == sweep
+                        && *count == pgs
+                        && map.pg(pool, *pg).is_some_and(|i| i.epoch == *epoch)
+                })
+                .count() as u32
+        };
+        Ok(SweepProgress {
+            sweep: s,
+            reported,
+            pgs,
+        })
     }
 
     /// Each pool's sweeps as this member's copy of the store has them, with
@@ -5526,6 +5624,18 @@ impl Meta {
                         let _ = reply.send(me.dedup_sweep_now(pool).await);
                     });
                 }
+                Admin::DedupSweepProgress {
+                    pool,
+                    sweep,
+                    abandon,
+                    reply,
+                } => {
+                    let me = self.clone();
+                    hyperstor_reactor::spawn(async move {
+                        let r = me.dedup_sweep_progress(pool, sweep, abandon).await;
+                        let _ = reply.send(r);
+                    });
+                }
                 Admin::ScrubNow {
                     pool,
                     pgs,
@@ -8170,10 +8280,16 @@ pub async fn serve(listener: hyperstor_reactor::net::TcpListener, meta: Rc<Meta>
                     continue;
                 }
                 // Answered later too: the store may be written first.
-                if let Ok(Msg::DedupSweep { pool, pgs, bytes }) = msg {
+                if let Ok(Msg::DedupSweep {
+                    pool,
+                    pgs,
+                    bytes,
+                    freed,
+                }) = msg
+                {
                     let (meta, tx) = (meta.clone(), tx.clone());
                     spawn(async move {
-                        let reply = meta.clone().dedup_sweep(pool, pgs, bytes).await;
+                        let reply = meta.clone().dedup_sweep(pool, pgs, bytes, freed).await;
                         let reply = meta.redirect_for(local, reply);
                         let _ = tx.send(encode_frame(h.req, &reply, &[]).into());
                     });

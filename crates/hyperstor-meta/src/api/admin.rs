@@ -1914,6 +1914,7 @@ impl OperationService for Api {
                 | Work::Move { .. }
                 | Work::Scrub { .. }
                 | Work::DedupUndo { .. }
+                | Work::DedupSweep { .. }
         ) {
             return Err(with_reason(
                 ConnectError::failed_precondition(format!(
