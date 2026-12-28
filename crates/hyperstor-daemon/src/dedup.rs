@@ -37,6 +37,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+/// How often a node sends its reports for a pool's running sweep again
+/// (#779, I653): a new leader waits for them at most this long.
+fn report_again() -> Duration {
+    Duration::from_millis(crate::faults::REPORT_AGAIN_MS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Blocks of a unit: 64 KiB (D496).
 const UNIT: usize = 16 * 4096;
 /// Candidates a content PG's primary keeps in memory, at most (about 64
@@ -230,6 +236,12 @@ pub(crate) struct State {
     /// PGs this node scanned and reported, as reported: (pool, PG) →
     /// (PG epoch, PG count, sweep).
     reported: RefCell<hyperstor_meta::sweeps::Reports>,
+    /// What each reported PG measured for its sweep (referenced bytes,
+    /// content bytes), sent again with its report (#779).
+    reported_bytes: RefCell<HashMap<(u32, u32), (u64, u64)>>,
+    /// When each pool's reports for its running sweep were last all sent
+    /// again (#779).
+    reported_again: RefCell<HashMap<u32, Instant>>,
     /// The last sweep complete each PG's content was freed after.
     freed: RefCell<HashMap<(u32, u32), u64>>,
     /// Content objects marked, freed, and found missing for a reference
@@ -1106,9 +1118,25 @@ impl ShardState {
         if running > complete {
             let mut done = Vec::new();
             let mut bytes = Vec::new();
+            // A new leader starts without the PGs' reports (I614), and a
+            // PG reported isn't scanned again for the same sweep: its
+            // report is sent again, with what it measured, at most every
+            // [`report_again`], or the sweep would wait for the PG's next
+            // epoch (#779, I653). The leader notes a report twice as once.
+            let again = self
+                .dedup
+                .reported_again
+                .borrow()
+                .get(&pool)
+                .is_none_or(|t| t.elapsed() >= report_again());
             for (pg, epoch, count) in self.primary_pgs(pool) {
                 let k = (pool, pg);
                 if self.dedup.reported.borrow().get(&k) == Some(&(epoch, count, running)) {
+                    let b = self.dedup.reported_bytes.borrow().get(&k).copied();
+                    if let Some(b) = b.filter(|_| again) {
+                        done.push((pg, epoch, count, running));
+                        bytes.push(b);
+                    }
                     continue;
                 }
                 if let Some(b) = self.sweep_pg(pool, pg, epoch, running).await {
@@ -1116,15 +1144,27 @@ impl ShardState {
                     bytes.push(b);
                 }
             }
+            if again {
+                self.dedup
+                    .reported_again
+                    .borrow_mut()
+                    .insert(pool, Instant::now());
+            }
             if !done.is_empty() {
-                let Ok((r, c, _)) = self.client.dedup_sweep(pool, done.clone(), bytes).await else {
+                let Ok((r, c, _)) = self
+                    .client
+                    .dedup_sweep(pool, done.clone(), bytes.clone())
+                    .await
+                else {
                     return true;
                 };
                 s = (r, c);
                 self.dedup.sweeps.borrow_mut().insert(pool, s);
                 let mut r = self.dedup.reported.borrow_mut();
-                for (pg, epoch, count, sweep) in done {
+                let mut rb = self.dedup.reported_bytes.borrow_mut();
+                for ((pg, epoch, count, sweep), b) in done.into_iter().zip(bytes) {
                     r.insert((pool, pg), (epoch, count, sweep));
+                    rb.insert((pool, pg), b);
                 }
             }
         }

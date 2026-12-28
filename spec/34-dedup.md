@@ -546,6 +546,11 @@ leader goes on with it, and nodes take it at their next ask, within a
 pass; while one runs, it answers that one; refused for a pool with dedup
 off that isn't swept, whose nodes don't ask. The next daily sweep
 counts its day from the end of this one.
+The leader keeps the PGs' reports for one lead term, so a new leader
+waits for every PG again; since I653 (#779), a PG's primary sends its
+reports for the running sweep again, with what each measured, at most
+once a minute, or a PG reported to the old leader would wait for its
+next PG epoch and the sweep would not complete.
 
 A content object has no count. A **sweep** per pool (D536), run by the
 map service's leader, frees those nothing refers to.
