@@ -201,9 +201,11 @@ nodes of both builds work together while hosts are upgraded.
 - **`hsctl pool dedup sweep --pool P`** starts a pool's next sweep now
   rather than at its daily time. Only the map service's leader serves
   it: it needs the leader on this release.
-- **Dedup passes read the index through the reactor's ring** and give
-  the reactor up between versions, so a pass no longer holds a device's
-  client I/O while it reads index pages.
+- **Dedup no longer holds a device's client I/O for long.** On rc3, its
+  passes, sweeps and lookups could each hold a device's reactor for
+  hundreds of milliseconds or more on large pools, enough for the device
+  to be reported slow. They now read the index through the reactor's
+  ring and work in slices.
 
 ### While members are still on v0.0.8
 
