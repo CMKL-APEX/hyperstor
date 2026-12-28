@@ -22551,7 +22551,7 @@ fn a_dedup_sweep_started_now_completes_without_waiting_for_its_day() {
     }
 }
 
-/// #779 (I653): a new leader starts without the running sweep's reports,
+/// #779 (I655): a new leader starts without the running sweep's reports,
 /// and a PG reported isn't scanned again for the same sweep; its primary
 /// sends its report again, so the sweep completes, measured, with no PG
 /// epoch changing.
