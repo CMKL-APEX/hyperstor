@@ -7,7 +7,7 @@ hyperstor design; sections keep their numbers across documents, so `§N`
 in one document is the same section everywhere (see
 [README.md](README.md)).
 
-Status: **H0 and H2 built; H1 and H3 mostly built; usage and quotas (§32.12) built; ids of users' own VMs (§32.13, D590–D593) proposed, open for review** (01-implementation-notes.md I439,
+Status: **H0 and H2 built; H1 and H3 mostly built; usage and quotas (§32.12) built; ids of users' own VMs (§32.13, D590–D594) proposed, open for review** (01-implementation-notes.md I439,
 I440, I442: the sealing keys, the capability's format, storage nodes
 holding the keys, and reactors checking capabilities in pools that
 require them; metadata servers issue capabilities since H2b (I567), and peers aren't told
@@ -782,7 +782,7 @@ it, with the same meanings as ZFS's and the same counting as volumes'
 - The walk's cost with file chunks added: measured as D338's was
   (02-benchmarks.md, 2026-11-15).
 
-### 32.13 Ids of VMs that users own (D590–D593; proposed, not built)
+### 32.13 Ids of VMs that users own (D590–D594; proposed, not built)
 
 **The gap.** A guest's uids reach the metadata server as they are
 (D489), and the server refuses a VM's mount nothing for permissions
@@ -860,6 +860,38 @@ the first.
   can't create there. An administrator makes each owner a directory and
   gives it to the owner's stored start.
 
+**What a guest can name (D594).** Today a node id is the inode number
+under its slot (D551), and a handle from before a restart is opened
+again as root, in the mode it carries (D488). A hostile guest can make
+up both. In a mapped mount:
+
+- **Node ids are encrypted**, all 64 bits (slot and inode number), under
+  a key made for the mount. The device's root stays 1, as FUSE asks.
+  - The key is in `hyperstor-vhost`'s state file, so ids outlive a
+    restart or a crash, with no table.
+  - A made-up id almost always decrypts to a slot that isn't there. In
+    64 bits a lucky guess is unlikely, not impossible, so a mount that
+    keeps sending such ids is detached, and the server's check of the
+    inode's own mode still applies to a lucky one.
+  - The cipher is a vetted 64-bit construction, not one of ours; which,
+    and its cost, are settled when building.
+- **A handle is opened again by the server's record.** The metadata
+  keeps each session's opens (F11), and a restarted service resumes the
+  session (D499).
+  - If the record has the file open in the handle's mode, it is opened
+    without a check: its opener was checked then.
+  - If not, as when the session expired, it is a fresh open by the
+    request's caller, checked. An open whose file's mode changed since
+    may then fail.
+  - The record counts opens and those that write; it must count those
+    that read too.
+- **What stays:** a guest keeps the ids it was given. Closing a parent
+  directory later doesn't take away files it already looked up: change
+  the file's own mode, or detach the mount. Files already open stay
+  open, as in POSIX.
+- `passthrough` mounts keep plain ids, so nothing changes under a
+  running guest.
+
 **Bare metal (D593).** A FUSE host holds the capability itself, for the
 whole filesystem. Its root can read and write any chunk without asking
 the metadata server, so a map there would protect names and not data. A
@@ -879,14 +911,12 @@ attaches any volume of its realms; it is not covered here.
 
 **Open, to check when building.**
 
-- **G82. What a hostile guest can name.** On a virtio-fs device a node
-  id is an inode number (§32.4), and a file handle from before a restart
-  is opened again from what it carries (D488). A guest that makes them
-  up must get nothing the server wouldn't give it by path: every reopen
-  is checked, and an inode under a directory it may not search isn't
-  reached by its number. The second needs `hyperstor-vhost` to serve
-  only node ids it has given out, across restarts too, or a rule that
-  files are protected by their own mode alone.
+- **G82. A hostile guest gets nothing by making ids up** (D594). A FUSE
+  client of our own, on a mapped mount's rings, sends made-up node ids,
+  slots, handles and modes, and ids of another mount, also across a
+  restart, a crash and an expired session. It must get only what the
+  server gives it by path, or by an id it was given. Must pass before
+  `map` ships. Also the cipher's cost per request.
 - That overlayfs works with its upper directory on a mapped mount
   (whiteouts, `userxattr`), as rootless containers may ask for.
 - That a guest's page and attribute caches never show it another

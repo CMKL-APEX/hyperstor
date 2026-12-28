@@ -2587,3 +2587,4 @@ be written up as proposals; none is settled yet.
 | 533 | Who gives out ranges: hyperstor's registry, a start may be suggested (recommended); glidex. How big: 65536 with more extents when needed (recommended); one larger range each | Open | D591 |
 | 534 | Where ids are mapped and checked: the metadata server (recommended); `hyperstor-vhost`. POSIX ACLs under a map: refused until ACLs are built, then mapped (recommended); mapped now | Open | D592 |
 | 535 | Bare-metal hosts whose root is a user's: grants per filesystem, capabilities and TLS required, no map (recommended); a realm per user; VMs only | Open | D593 |
+| 536 | How a hostile guest is kept from files it names by a made-up node id or handle: ids encrypted per mount, handles opened again by the server's record (recommended); a table of ids given out; the server checks the parents; files' own modes alone | Open | D594 |

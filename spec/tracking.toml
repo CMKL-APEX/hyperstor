@@ -1871,7 +1871,7 @@ tests = [
 
 [[milestone.item]]
 what = "hsfs ids for VMs that users own: a registry of owners and id ranges, mapped and enforced by the metadata servers, and mounts granted per filesystem to hosts whose root is a user's (proposed, open for the owner's review)"
-spec = ["29-hsfs.md §32.13", "D590", "D591", "D592", "D593"]
+spec = ["29-hsfs.md §32.13", "D590", "D591", "D592", "D593", "D594"]
 status = "planned"
 
 [[milestone]]
