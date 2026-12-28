@@ -330,9 +330,13 @@ impl Api {
                     created_by: actor.to_string(),
                 };
                 let in_use = self.bare_tenants().await?;
+                // An admission decided meanwhile may have made it (#586).
                 self.realm_rows("tenant", move |db| {
-                    let (id, _) = tenancy::create_tenant(db, &n, &in_use)?;
-                    crate::realms::set_tenant(db, id, realm, &[])
+                    let (id, made) = tenancy::linked_tenant(db, &n, false, &in_use)?;
+                    if made {
+                        crate::realms::set_tenant(db, id, realm, &[])?;
+                    }
+                    Ok(())
                 })
                 .await
             }
@@ -475,12 +479,12 @@ impl Api {
         {
             return Ok(x.id);
         }
-        let name = if name.is_empty() {
-            trust::free_name(&trust::name_of(&glidex.slug), |n| {
-                t.tenant_named(n).is_some()
-            })
+        // Named after its slug, the name picked in the write: the feed's
+        // reconcile may make it meanwhile (#586).
+        let (name, free) = if name.is_empty() {
+            (trust::name_of(&glidex.slug), true)
         } else {
-            name.to_string()
+            (name.to_string(), false)
         };
         let n = NewTenant {
             name,
@@ -491,14 +495,18 @@ impl Api {
             created_by: format!("directory {issuer}"),
         };
         let in_use = self.bare_tenants().await?;
-        let id = self
+        let (id, made) = self
             .realm_rows("tenant", move |db| {
-                let (id, _) = tenancy::create_tenant(db, &n, &in_use)?;
-                crate::realms::set_tenant(db, id, realm, &[])?;
-                Ok(id)
+                let (id, made) = tenancy::linked_tenant(db, &n, free, &in_use)?;
+                if made {
+                    crate::realms::set_tenant(db, id, realm, &[])?;
+                }
+                Ok((id, made))
             })
             .await?;
-        self.sync_realms().await?;
+        if made {
+            self.sync_realms().await?;
+        }
         Ok(id)
     }
 
