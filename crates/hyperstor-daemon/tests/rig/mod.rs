@@ -152,12 +152,18 @@ impl Rig {
 
 /// What a network on the port the tests use (`verbs::any_device`)
 /// lists so that its sessions move, and what the map then says of an
-/// address there: `ib` on an InfiniBand port, `roce` on an Ethernet one.
-pub fn moving() -> (Transports, Rdma) {
+/// address there: `ib` on an InfiniBand port, `roce` on an Ethernet one,
+/// for a network of `ip` alone.
+pub fn moving(ip: IpAddr) -> (Transports, Rdma) {
     match hyperstor_rpc::verbs::any_class() {
-        hyperstor_rpc::verbs::Class::Roce { dscp, priority } => {
-            (Transports::TCP_ROCE, Rdma::Roce { dscp, priority })
-        }
+        hyperstor_rpc::verbs::Class::Roce { dscp, priority, .. } => (
+            Transports::TCP_ROCE,
+            Rdma::Roce {
+                dscp,
+                priority,
+                subnet: Some((ip, 32)),
+            },
+        ),
         _ => (Transports::TCP_IB, Rdma::Ib { service_level: 0 }),
     }
 }
