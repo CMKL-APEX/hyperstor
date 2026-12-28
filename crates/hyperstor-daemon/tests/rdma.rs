@@ -108,6 +108,7 @@ fn sessions_follow_their_networks_transports_in_the_map() {
         false => Rdma::Roce {
             dscp: dscp_of(n),
             priority: n,
+            subnet: Some((ip, 32)),
         },
     };
     let before = faults(&dev, port);

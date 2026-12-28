@@ -962,8 +962,10 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
                         }
                         // A payload region is registered now, before
                         // the reactor serves: not by its first session.
-                        if let Ok(a) = l.local_addr() {
-                            hyperstor_client::rpc::verbs::warm(a.ip(), true);
+                        if let Ok(a) = l.local_addr()
+                            && let Some(class) = hyperstor_client::rdma_class(&st.map(), a.ip())
+                        {
+                            hyperstor_client::rpc::verbs::warm(a.ip(), class, true);
                         }
                         spawn(st.clone().accept(l));
                         // The same reactor answers on each endpoint (D207),
@@ -974,8 +976,11 @@ pub fn start(cfg: NodeConfig) -> NodeHandle {
                             {
                                 spawn(st.clone().udp_pings(Rc::new(u), node));
                             }
-                            if let Ok(a) = l.local_addr() {
-                                hyperstor_client::rpc::verbs::warm(a.ip(), true);
+                            if let Ok(a) = l.local_addr()
+                                && let Some(class) =
+                                    hyperstor_client::rdma_class(&st.map(), a.ip())
+                            {
+                                hyperstor_client::rpc::verbs::warm(a.ip(), class, true);
                             }
                             spawn(st.clone().accept(TcpListener::from_std(l)));
                         }

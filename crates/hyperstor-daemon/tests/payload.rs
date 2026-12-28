@@ -185,7 +185,7 @@ fn payloads_go_through_the_region_and_every_piece_comes_back() {
             "queue pairs skipped: no InfiniBand port that is up, with an address, on this host, and no such Ethernet port with RoCE that HS_TEST_RDMA_DEVICE names"
         );
     };
-    let (listed, moves) = moving();
+    let (listed, moves) = moving(ip);
     let network = NetworkDef::parse("data", true, &format!("subnet {ip}/32"))
         .and_then(|d| d.carried_by(listed.names(), 0))
         .unwrap();
