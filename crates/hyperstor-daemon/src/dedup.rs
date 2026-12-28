@@ -39,19 +39,131 @@ use std::time::{Duration, Instant};
 
 /// Blocks of a unit: 64 KiB (D496).
 const UNIT: usize = 16 * 4096;
-/// Candidates a content PG's primary keeps in memory, at most; the oldest
-/// half go when full (about 64 bytes each).
+/// Candidates a content PG's primary keeps in memory, at most (about 64
+/// bytes each): once the newer half fills, the older half goes (#776).
 const MAX_CANDIDATES: usize = 1 << 20;
+/// Candidates dropped, or checked by a sweep, at a time between yields
+/// (#776): a few milliseconds of a reactor at most.
+const CANDIDATE_SLICE: usize = 1024;
 /// Ids per lookup.
 const BATCH: usize = 256;
 
-/// (pool, content object name) → where the unit was, when, the pool's
-/// running sweep then, and its chunk version (name, version) if the
-/// lookup named it, to ask its PG to convert (D546).
-type Candidates = HashMap<(u32, Vec<u8>), Candidate>;
+/// A candidate's key: (pool, content object name).
+type CandidateKey = (u32, Vec<u8>);
 
-/// A candidate: see [`Candidates`].
+/// A candidate: where the unit was, when, the pool's running sweep then,
+/// and its chunk version (name, version) if the lookup named it, to ask
+/// its PG to convert (D546).
 type Candidate = (u64, Instant, u64, Option<(Vec<u8>, u64)>);
+
+/// The content PGs' candidates, in two generations (#776). A lookup's
+/// answer runs on its connection's task, so no step may go over the whole
+/// table: a hash map's growth rehashed every entry in one insert, and
+/// evicting by age sorted a million times. Here, ordered maps grow a node
+/// at a time; when the young generation reaches half the cap it becomes
+/// the old one, and the previous old one is retired: handed back to be
+/// freed by a task of its own ([`free_in_slices`]), so it goes whether or
+/// not lookups and sweeps keep coming (I652). A candidate
+/// refreshed moves to the young generation, so the half dropped is the
+/// one no lookup refreshed for longest, as the age sort kept.
+/// One generation of [`Candidates`].
+type Generation = BTreeMap<CandidateKey, Candidate>;
+
+/// Frees a retired generation [`CANDIDATE_SLICE`] candidates at a time,
+/// with a yield between, in a task of its own (I652): freeing half a
+/// million at once held a reactor, and made glibc's next large allocation
+/// merge every small chunk freed (293 ms measured, #777).
+async fn free_in_slices(retired: Generation) {
+    let mut it = retired.into_iter();
+    while it.by_ref().take(CANDIDATE_SLICE).count() == CANDIDATE_SLICE {
+        hyperstor_reactor::yield_now().await;
+    }
+}
+
+struct Candidates {
+    young: BTreeMap<CandidateKey, Candidate>,
+    old: BTreeMap<CandidateKey, Candidate>,
+    /// The most kept: half in each generation.
+    cap: usize,
+}
+
+impl Default for Candidates {
+    fn default() -> Self {
+        Self::with_cap(MAX_CANDIDATES)
+    }
+}
+
+impl Candidates {
+    fn with_cap(cap: usize) -> Self {
+        Candidates {
+            young: BTreeMap::new(),
+            old: BTreeMap::new(),
+            cap: cap.max(2),
+        }
+    }
+
+    fn get(&self, k: &CandidateKey) -> Option<&Candidate> {
+        self.young.get(k).or_else(|| self.old.get(k))
+    }
+
+    /// Records `k`, in the young generation; retires the old one when the
+    /// young is full, and hands it back to be freed in slices.
+    #[must_use]
+    fn insert(&mut self, k: CandidateKey, v: Candidate) -> Option<Generation> {
+        self.old.remove(&k);
+        self.young.insert(k, v);
+        if self.young.len() < self.cap / 2 {
+            return None;
+        }
+        let young = std::mem::take(&mut self.young);
+        let old = std::mem::replace(&mut self.old, young);
+        (!old.is_empty()).then_some(old)
+    }
+
+    fn remove(&mut self, k: &CandidateKey) -> Option<Candidate> {
+        self.young.remove(k).or_else(|| self.old.remove(k))
+    }
+
+    /// Candidates kept, retired ones not counted.
+    fn len(&self) -> usize {
+        self.young.len() + self.old.len()
+    }
+
+    /// Checks up to `n` of `pool`'s candidates in one generation (the
+    /// young one if `young`), from `from` on, and drops those `keep`
+    /// refuses: the last key checked, or `None` once the pool's are done.
+    fn retain_slice(
+        &mut self,
+        young: bool,
+        pool: u32,
+        from: &std::ops::Bound<CandidateKey>,
+        n: usize,
+        keep: impl Fn(&Candidate) -> bool,
+    ) -> Option<CandidateKey> {
+        let g = if young {
+            &mut self.young
+        } else {
+            &mut self.old
+        };
+        let mut gone = Vec::new();
+        let mut last = None;
+        for (k, v) in g
+            .range((from.clone(), std::ops::Bound::Unbounded))
+            .take_while(|(k, _)| k.0 == pool)
+            .take(n)
+        {
+            if !keep(v) {
+                gone.push(k.clone());
+            }
+            last = Some(k);
+        }
+        let last = last.cloned();
+        for k in gone {
+            g.remove(&k);
+        }
+        last
+    }
+}
 
 /// A content object's attribute: the sweep that last marked it, a
 /// big-endian u64; absent counts as 0 (34-dedup.md §37.10.6).
@@ -84,11 +196,11 @@ enum Marked {
 pub(crate) struct State {
     /// Head chunk versions: the revision last seen and when it was first
     /// seen at it, to tell when one has held for `cold-after` (D503).
-    seen: RefCell<HashMap<ObjKey, (u64, Instant)>>,
+    seen: RefCell<BTreeMap<ObjKey, (u64, Instant)>>,
     /// Chunk versions the pass dealt with whole: the revision and when
     /// (D546). One isn't read again at that revision until its round has
     /// passed, or a [`Msg::DedupConvert`] names it.
-    passed: RefCell<HashMap<ObjKey, (u64, Instant)>>,
+    passed: RefCell<BTreeMap<ObjKey, (u64, Instant)>>,
     /// Chunk versions a [`Msg::DedupConvert`] named since the pass last
     /// began reading them: read at the next pass, and not recorded as
     /// passed by a read that began before it came.
@@ -308,32 +420,38 @@ impl ShardState {
     async fn dedup_pg(&self, pool: u32, pg: u32, d: DedupSettings) -> bool {
         let cold = Duration::from_secs(d.cold_after.into());
         let round = round(d);
-        let keys: Vec<ObjKey> = self
-            .off_reactor(crate::IndexPath::Dedup, |sh| {
-                sh.list_pg(pool, pg)
-                    .into_iter()
-                    .filter(|k| k.ns == Namespace::Vol)
-                    .collect()
-            })
-            .await;
-        // The newest version of each chunk's branch is its head; the
-        // others are snapshots', which never change.
-        let mut heads: HashMap<&[u8], u64> = HashMap::new();
-        for k in &keys {
-            let h = heads.entry(&k.name).or_default();
-            *h = (*h).max(k.version);
+        // Listed a slice at a time (#770): in one poll, a large PG's
+        // listing, with a map of its heads and the forgetting below, held
+        // a pilot device's reactor for 270–350 ms.
+        let mut keys: Vec<ObjKey> = Vec::new();
+        loop {
+            let after = keys.last().cloned();
+            let slice = self
+                .off_reactor(crate::IndexPath::Dedup, |sh| {
+                    sh.list_pg_slice(pool, pg, Some(Namespace::Vol), after.as_ref(), PG_SLICE)
+                })
+                .await;
+            let more = slice.len() == PG_SLICE;
+            keys.extend(slice);
+            if !more {
+                break;
+            }
+            hyperstor_reactor::yield_now().await;
         }
-        let is_head = |k: &ObjKey| heads.get(k.name.as_slice()) == Some(&k.version);
         let now = Instant::now();
         let mut pacer = crate::Pacer::new();
-        for (i, k) in keys.iter().enumerate() {
+        for i in 0..keys.len() {
             pacer.pace().await;
+            let k = &keys[i];
             // A batch's index pages read through the ring together, before
             // its revisions are read one at a time (D462, D464).
             if i % crate::WALK_BATCH == 0 {
-                let batch: Vec<&ObjKey> = keys[i..(i + crate::WALK_BATCH).min(keys.len())]
-                    .iter()
-                    .filter(|k| self.passed_over(k, is_head(k), now, cold, round).is_none())
+                let batch: Vec<&ObjKey> = (i..(i + crate::WALK_BATCH).min(keys.len()))
+                    .filter(|&j| {
+                        self.passed_over(&keys[j], is_head(&keys, j), now, cold, round)
+                            .is_none()
+                    })
+                    .map(|j| &keys[j])
                     .collect();
                 if !batch.is_empty() {
                     self.off_reactor(crate::IndexPath::Dedup, |sh| {
@@ -344,7 +462,8 @@ impl ShardState {
                     .await;
                 }
             }
-            match self.passed_over(k, is_head(k), now, cold, round) {
+            let head = is_head(&keys, i);
+            match self.passed_over(k, head, now, cold, round) {
                 Some(true) => {
                     self.dedup.skipped.set(self.dedup.skipped.get() + 1);
                     crate::metrics::ShardMetrics::add(&self.metrics.dedup_chunks_skipped, 1);
@@ -359,7 +478,7 @@ impl ShardState {
             else {
                 continue;
             };
-            if is_head(k) {
+            if head {
                 let mut seen = self.dedup.seen.borrow_mut();
                 let at = seen.entry(k.clone()).or_insert((rev, now));
                 if at.0 != rev {
@@ -386,13 +505,55 @@ impl ShardState {
                     .insert(k.clone(), (rev, Instant::now()));
             }
         }
-        // What this PG no longer holds is forgotten.
-        let held: std::collections::HashSet<&ObjKey> = keys.iter().collect();
-        let mine = |k: &ObjKey| (k.pool, k.pg) != (pool, pg) || held.contains(k);
-        self.dedup.seen.borrow_mut().retain(|k, _| mine(k));
-        self.dedup.passed.borrow_mut().retain(|k, _| mine(k));
-        self.dedup.told.borrow_mut().retain(|k| mine(k));
+        self.forget_gone(pool, pg, &keys).await;
         true
+    }
+
+    /// Forgets what PG `pool`.`pg` no longer holds (`held`, sorted): its
+    /// own entries of `seen`, `passed` and `told`, [`PG_SLICE`] at a time
+    /// with yields between, not a walk of the device's whole state per PG
+    /// (#770).
+    async fn forget_gone(&self, pool: u32, pg: u32, held: &[ObjKey]) {
+        let s = &self.dedup;
+        let from = |after: Option<&ObjKey>| pg_from(pool, pg, after);
+        forget_in_slices(
+            |after| {
+                gone(
+                    s.seen.borrow().range(from(after)).map(|(k, _)| k),
+                    pool,
+                    pg,
+                    held,
+                )
+            },
+            |ks| {
+                let mut m = s.seen.borrow_mut();
+                ks.iter().for_each(|k| _ = m.remove(k));
+            },
+        )
+        .await;
+        forget_in_slices(
+            |after| {
+                gone(
+                    s.passed.borrow().range(from(after)).map(|(k, _)| k),
+                    pool,
+                    pg,
+                    held,
+                )
+            },
+            |ks| {
+                let mut m = s.passed.borrow_mut();
+                ks.iter().for_each(|k| _ = m.remove(k));
+            },
+        )
+        .await;
+        forget_in_slices(
+            |after| gone(s.told.borrow().range(from(after)), pool, pg, held),
+            |ks| {
+                let mut m = s.told.borrow_mut();
+                ks.iter().for_each(|k| _ = m.remove(k));
+            },
+        )
+        .await;
     }
 
     /// [`passed_over`] on this device's dedup state.
@@ -679,18 +840,19 @@ impl ShardState {
                 match cands.get(&(to.pool, name.clone())) {
                     Some((was, ..)) if was != at => DEDUP_SEEN,
                     _ => {
-                        cands.insert((to.pool, name), (*at, now, sweep, from.clone()));
+                        if let Some(retired) =
+                            cands.insert((to.pool, name), (*at, now, sweep, from.clone()))
+                        {
+                            hyperstor_reactor::spawn(free_in_slices(retired));
+                        }
                         DEDUP_NEW
                     }
                 }
             })
             .collect();
-        if cands.len() > MAX_CANDIDATES {
-            let mut ages: Vec<Instant> = cands.values().map(|(_, t, ..)| *t).collect();
-            ages.sort_unstable();
-            let cut = ages[ages.len() / 2];
-            cands.retain(|_, (_, t, ..)| *t > cut);
-        }
+        self.metrics
+            .dedup_candidates
+            .store(cands.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Msg::DedupLookupOk { answers }
     }
 
@@ -988,12 +1150,27 @@ impl ShardState {
             .get(&pool)
             .and_then(|p| p.dedup)
             .map_or(Duration::ZERO, candidate_life);
-        self.dedup
-            .candidates
-            .borrow_mut()
-            .retain(|(p, _), (_, at, sweep, _)| {
-                *p != pool || *sweep + 1 >= complete || at.elapsed() < keep
-            });
+        // A slice at a time, with yields between (#776).
+        for young in [true, false] {
+            let mut from = std::ops::Bound::Included((pool, Vec::new()));
+            loop {
+                let last = {
+                    let mut c = self.dedup.candidates.borrow_mut();
+                    c.retain_slice(young, pool, &from, CANDIDATE_SLICE, |(_, at, sweep, _)| {
+                        *sweep + 1 >= complete || at.elapsed() < keep
+                    })
+                };
+                let Some(k) = last else {
+                    break;
+                };
+                from = std::ops::Bound::Excluded(k);
+                hyperstor_reactor::yield_now().await;
+            }
+        }
+        let n = self.dedup.candidates.borrow().len();
+        self.metrics
+            .dedup_candidates
+            .store(n as u64, std::sync::atomic::Ordering::Relaxed);
         true
     }
 
@@ -1023,8 +1200,9 @@ impl ShardState {
     }
 
     /// Marks with `sweep` every content object PG `pg`'s reference runs
-    /// name, as this device's copy holds them, whole at one moment (an
-    /// `Absorb` moving references between versions can't pass the scan).
+    /// name, as this device's copy holds them, as of one moment: an
+    /// `Absorb` moving references between versions can't pass the scan
+    /// ([`Self::scan_pg`], D576).
     /// The PG is peered first, so its members hold what this copy does.
     /// If the PG was scanned whole at `epoch`, as its primary: the bytes
     /// its reference runs name and the bytes of its own content objects,
@@ -1035,9 +1213,8 @@ impl ShardState {
             return None;
         }
         // The scan's pages read through the ring a batch at a time first,
-        // paced (#763): the scan itself stays one call, whole at one
-        // moment, and finds them cached rather than reading them in this
-        // reactor's own calls.
+        // paced (#763), so the scan finds them cached rather than reading
+        // them in this reactor's own calls.
         self.warm_pg(pool, pg, |sh, k| {
             if k.ns == Namespace::Cas {
                 std::hint::black_box(sh.stat(k));
@@ -1046,23 +1223,7 @@ impl ShardState {
             }
         })
         .await;
-        let (ids, bytes): (Contents, (u64, u64)) = self
-            .off_reactor(crate::IndexPath::Dedup, |sh| {
-                let mut ids = BTreeSet::new();
-                let (mut referenced, mut content) = (0u64, 0u64);
-                for k in sh.list_pg(pool, pg) {
-                    if k.ns == Namespace::Cas {
-                        content += sh.stat(&k).map_or(0, |s| s.blocks) * 4096;
-                    } else if let Some(r) = sh.referenced(&k) {
-                        if !r.is_empty() {
-                            referenced += sh.referenced_blocks(&k).unwrap_or(0) * 4096;
-                        }
-                        ids.extend(r);
-                    }
-                }
-                (ids, (referenced, content))
-            })
-            .await;
+        let (ids, bytes) = self.scan_pg(pool, pg).await;
         for (domain, id) in ids {
             let name = hyperstor_engine::cas_name(domain, &id);
             match self.mark(pool, &name, sweep).await {
@@ -1080,6 +1241,54 @@ impl ShardState {
             }
         }
         self.still_primary(pool, pg, epoch).then_some(bytes)
+    }
+
+    /// PG `pg`'s scan for a sweep: the content ids its reference runs
+    /// name, and the bytes they name and its own content objects hold
+    /// (D555). In slices of [`crate::faults::SCAN_SLICE`] keys with a
+    /// yield between, so a large PG doesn't hold the reactor (D576). A
+    /// reference added or moved into the PG between slices (an `Absorb`
+    /// taking an older version's, a `Take`, a `Refer`) could pass the
+    /// scan, so the engine counts them per PG: if the count changed, the
+    /// scan starts again; after [`SCAN_TRIES`] such tries it is one call,
+    /// whole at one moment, as before.
+    async fn scan_pg(&self, pool: u32, pg: u32) -> (Contents, (u64, u64)) {
+        let slice = crate::faults::SCAN_SLICE
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(1);
+        let m = &self.metrics;
+        let (scanned, again) = scan_in_slices(
+            async || self.shard.get().await.ref_moves(pool, pg),
+            async |after: Option<ObjKey>| {
+                self.off_reactor(crate::IndexPath::Dedup, |sh| {
+                    let keys = sh.list_pg_slice(pool, pg, None, after.as_ref(), slice);
+                    let mut s = scan_keys(sh, &keys);
+                    s.more = keys.len() == slice;
+                    s.last = keys.last().cloned();
+                    s.moves = sh.ref_moves(pool, pg);
+                    s
+                })
+                .await
+            },
+            async || hyperstor_reactor::yield_now().await,
+        )
+        .await;
+        crate::metrics::ShardMetrics::add(&m.dedup_scans_again, again.into());
+        if let Some(scanned) = scanned {
+            crate::metrics::ShardMetrics::add(&m.dedup_scans_sliced, 1);
+            return scanned;
+        }
+        crate::metrics::ShardMetrics::add(&m.dedup_scans_whole, 1);
+        eprintln!(
+            "hyperstord: device {}: PG {pool}.{pg}: references moved under {SCAN_TRIES} sliced scans; scanned in one call",
+            self.me
+        );
+        let s = self
+            .off_reactor(crate::IndexPath::Dedup, |sh| {
+                scan_keys(sh, &sh.list_pg(pool, pg))
+            })
+            .await;
+        (s.ids.into_iter().collect(), s.bytes)
     }
 
     /// Marks content object `name` of `pool` with `sweep`, unless this
@@ -1329,6 +1538,148 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Keys a PG is listed, and its forgotten entries walked, at a time
+/// between yields (#770): a slice of 2048 keys is well under a
+/// millisecond of a reactor.
+const PG_SLICE: usize = 2048;
+
+/// Sliced scans of a PG a sweep tries before it scans it in one call
+/// (D576): each started again because a reference moved into the PG.
+const SCAN_TRIES: u32 = 3;
+
+/// One slice of a sweep's scan of a PG (D576).
+#[derive(Default)]
+struct ScanSlice {
+    /// The content ids its keys' reference runs name.
+    ids: Vec<(u64, [u8; 32])>,
+    /// The bytes those runs name, and the bytes of its content objects.
+    bytes: (u64, u64),
+    /// Whether the PG may hold more keys, and the last key scanned.
+    more: bool,
+    last: Option<ObjKey>,
+    /// The PG's count of references added or moved, after the slice.
+    moves: u64,
+}
+
+/// A PG's scan in slices (D576): `moves` reads the PG's count of
+/// references added or moved, `slice` scans the keys after one, and
+/// `pause` waits between slices. A try whose count changed between its
+/// start and any slice's end starts again, up to [`SCAN_TRIES`]. The
+/// scan, if a try saw no reference move, and the tries started again.
+async fn scan_in_slices(
+    moves: impl AsyncFn() -> u64,
+    slice: impl AsyncFn(Option<ObjKey>) -> ScanSlice,
+    pause: impl AsyncFn(),
+) -> (Option<(Contents, (u64, u64))>, u32) {
+    let mut again = 0;
+    'scan: for _ in 0..SCAN_TRIES {
+        let at = moves().await;
+        let mut ids = BTreeSet::new();
+        let mut bytes = (0, 0);
+        let mut after = None;
+        loop {
+            let s = slice(after).await;
+            if s.moves != at {
+                again += 1;
+                continue 'scan;
+            }
+            ids.extend(s.ids);
+            bytes.0 += s.bytes.0;
+            bytes.1 += s.bytes.1;
+            if !s.more {
+                return (Some((ids, bytes)), again);
+            }
+            after = s.last;
+            pause().await;
+        }
+    }
+    (None, again)
+}
+
+/// Scans `keys` of one PG for a sweep: a content object's bytes, or the
+/// content ids a version's reference runs name and the bytes they name.
+fn scan_keys(sh: &hyperstor_engine::Shard, keys: &[ObjKey]) -> ScanSlice {
+    let mut s = ScanSlice::default();
+    for k in keys {
+        if k.ns == Namespace::Cas {
+            s.bytes.1 += sh.stat(k).map_or(0, |st| st.blocks) * 4096;
+        } else if let Some(r) = sh.referenced(k) {
+            if !r.is_empty() {
+                s.bytes.0 += sh.referenced_blocks(k).unwrap_or(0) * 4096;
+            }
+            s.ids.extend(r);
+        }
+    }
+    s
+}
+
+/// Whether `keys[i]` is its chunk's head, its newest version: a PG's keys
+/// are sorted, a chunk's versions together and rising, so the head is the
+/// last before another chunk's (#770; a map of heads was built in one
+/// poll).
+fn is_head(keys: &[ObjKey], i: usize) -> bool {
+    keys.get(i + 1).is_none_or(|n| n.name != keys[i].name)
+}
+
+/// From PG `pool`.`pg`'s first key (`Vol` is the least namespace), or
+/// from just after `after`.
+fn pg_from(
+    pool: u32,
+    pg: u32,
+    after: Option<&ObjKey>,
+) -> (std::ops::Bound<ObjKey>, std::ops::Bound<ObjKey>) {
+    use std::ops::Bound;
+    let lo = match after {
+        Some(k) => Bound::Excluded(k.clone()),
+        None => Bound::Included(ObjKey::new(pool, pg, Namespace::Vol, Vec::new(), 0)),
+    };
+    (lo, Bound::Unbounded)
+}
+
+/// Of the next [`PG_SLICE`] keys of `entries` in PG `pool`.`pg`, those
+/// `held` (sorted) doesn't hold; and the last key walked while the PG may
+/// have more, `None` at its end.
+fn gone<'a>(
+    entries: impl Iterator<Item = &'a ObjKey>,
+    pool: u32,
+    pg: u32,
+    held: &[ObjKey],
+) -> (Vec<ObjKey>, Option<ObjKey>) {
+    let mut out = Vec::new();
+    let mut last: Option<&ObjKey> = None;
+    for (n, k) in entries
+        .take_while(|k| k.pool == pool && k.pg == pg)
+        .enumerate()
+    {
+        if n == PG_SLICE {
+            return (out, last.cloned());
+        }
+        if held.binary_search(k).is_err() {
+            out.push(k.clone());
+        }
+        last = Some(k);
+    }
+    (out, None)
+}
+
+/// Walks with `walk` a slice at a time, from where the last slice
+/// stopped, dropping what each finds with `forget`, and yields between.
+async fn forget_in_slices(
+    walk: impl Fn(Option<&ObjKey>) -> (Vec<ObjKey>, Option<ObjKey>),
+    forget: impl Fn(&[ObjKey]),
+) {
+    let mut after: Option<ObjKey> = None;
+    loop {
+        let (found, next) = walk(after.as_ref());
+        forget(&found);
+        let Some(next) = next else {
+            return;
+        };
+        after = Some(next);
+        hyperstor_reactor::yield_now().await;
+    }
+}
+
 /// Whether chunk version `k` is passed over at `now` without its revision
 /// being read (D572, #763), given when heads were `seen` at a revision,
 /// when versions were `passed`, and those `told` to convert since:
@@ -1339,8 +1690,8 @@ fn hex(b: &[u8]) -> String {
 /// it would have been cold, and waits `cold` from then; a version written
 /// after it was passed is noticed at its next round.
 fn passed_over(
-    seen: &HashMap<ObjKey, (u64, Instant)>,
-    passed: &HashMap<ObjKey, (u64, Instant)>,
+    seen: &BTreeMap<ObjKey, (u64, Instant)>,
+    passed: &BTreeMap<ObjKey, (u64, Instant)>,
     told: &BTreeSet<ObjKey>,
     k: &ObjKey,
     head: bool,
@@ -1363,6 +1714,120 @@ fn passed_over(
 mod tests {
     use super::*;
 
+    fn cand(at: u64, t: Instant, sweep: u64) -> Candidate {
+        (at, t, sweep, None)
+    }
+
+    /// #776, I652: the candidates never exceed their cap; a generation is
+    /// retired whole when the young one fills, and handed back to be
+    /// freed; a candidate refreshed survives the retirement, one not
+    /// refreshed for longest doesn't.
+    #[test]
+    fn candidates_keep_the_newer_half_without_going_over_the_table() {
+        let t = Instant::now();
+        let key = |i: u32| (1u32, i.to_be_bytes().to_vec());
+        let mut c = Candidates::with_cap(8);
+        for i in 0..3 {
+            assert!(c.insert(key(i), cand(u64::from(i), t, 0)).is_none());
+        }
+        // The young generation filled: it is now the old one, and the
+        // empty old one isn't handed back.
+        assert!(c.insert(key(3), cand(3, t, 0)).is_none());
+        assert_eq!((c.young.len(), c.old.len()), (0, 4));
+        // Key 0 is refreshed: it moves to the young generation.
+        assert!(c.insert(key(0), cand(10, t, 0)).is_none());
+        assert_eq!((c.young.len(), c.old.len()), (1, 3));
+        assert_eq!(c.get(&key(0)).map(|v| v.0), Some(10));
+        for i in 4..6 {
+            assert!(c.insert(key(i), cand(u64::from(i), t, 0)).is_none());
+            assert!(c.len() <= 8);
+        }
+        // Keys 1–3, not refreshed, were retired and handed back whole.
+        let retired = c
+            .insert(key(6), cand(6, t, 0))
+            .expect("a retired generation");
+        assert_eq!(
+            retired.into_keys().collect::<Vec<_>>(),
+            vec![key(1), key(2), key(3)]
+        );
+        assert_eq!((c.young.len(), c.old.len()), (0, 4));
+        assert!(c.get(&key(1)).is_none());
+        assert!(c.get(&key(0)).is_some());
+        assert_eq!(c.remove(&key(0)).map(|v| v.0), Some(10));
+        assert!(c.get(&key(0)).is_none());
+        // A long run stays under the cap.
+        for i in 100..10_000 {
+            let _ = c.insert(key(i), cand(0, t, 0));
+            assert!(c.len() <= 8);
+        }
+    }
+
+    /// I652: a retired generation is freed a slice at a time, yielding
+    /// between, by a task that needs nothing else to run.
+    #[test]
+    fn a_retired_generation_is_freed_a_slice_at_a_time() {
+        let t = Instant::now();
+        let g: Generation = (0..2 * CANDIDATE_SLICE as u32 + 1)
+            .map(|i| ((1, i.to_be_bytes().to_vec()), cand(0, t, 0)))
+            .collect();
+        // Polled by hand: it waits for nothing but its own yields.
+        let mut f = std::pin::pin!(free_in_slices(g));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut polls = 1;
+        while f.as_mut().poll(&mut cx).is_pending() {
+            polls += 1;
+        }
+        // Two full slices and the last one: a yield after each full one.
+        assert_eq!(polls, 3);
+    }
+
+    /// #776: a sweep drops a pool's stale candidates a slice at a time,
+    /// in both generations, and leaves other pools' alone.
+    #[test]
+    fn candidates_are_swept_in_slices() {
+        let t = Instant::now();
+        let mut c = Candidates::with_cap(1 << 12);
+        // 1000 of pool 1 in the old generation, 1000 in the young; odd
+        // ones of an old sweep, dropped. Pools 0 and 2 have 10 each.
+        for i in 0..2000u32 {
+            let none = c.insert(
+                (1, i.to_be_bytes().to_vec()),
+                cand(0, t, u64::from(i % 2) * 5),
+            );
+            assert!(none.is_none());
+            if i == 999 {
+                // Retire nothing yet: move this half to old by hand.
+                c.old = std::mem::take(&mut c.young);
+            }
+        }
+        for p in [0, 2] {
+            for i in 0..10u32 {
+                assert!(
+                    c.insert((p, i.to_be_bytes().to_vec()), cand(0, t, 0))
+                        .is_none()
+                );
+            }
+        }
+        let mut slices = 0;
+        for young in [true, false] {
+            let mut from = std::ops::Bound::Included((1, Vec::new()));
+            while let Some(k) = c.retain_slice(young, 1, &from, 64, |v| v.2 == 0) {
+                assert_eq!(k.0, 1);
+                from = std::ops::Bound::Excluded(k);
+                slices += 1;
+            }
+        }
+        // 1000 a generation, 64 at a time.
+        assert_eq!(slices, 2 * 1000usize.div_ceil(64));
+        assert_eq!(c.len(), 1000 + 20);
+        assert!(
+            c.young
+                .keys()
+                .chain(c.old.keys())
+                .all(|k| k.0 != 1 || u32::from_be_bytes(k.1[..4].try_into().unwrap()) % 2 == 0)
+        );
+    }
+
     /// D572 (#763): a pass reads a chunk version's revision only when it
     /// decides: not for a head seen within cold-after, nor for a version
     /// passed this round that no `DedupConvert` named since.
@@ -1372,13 +1837,13 @@ mod tests {
         let t0 = Instant::now();
         let (cold, round) = (Duration::from_secs(100), Duration::from_secs(1000));
         let at = |s: u64| (t0 + Duration::from_secs(s), cold, round);
-        let none = HashMap::new();
+        let none = BTreeMap::new();
         let told = BTreeSet::new();
         // Never seen nor passed: the revision decides.
         assert_eq!(passed_over(&none, &none, &told, &k, true, at(0)), None);
         assert_eq!(passed_over(&none, &none, &told, &k, false, at(0)), None);
         // A head seen at 0 can't be cold before 100, at any revision.
-        let seen = HashMap::from([(k.clone(), (5, t0))]);
+        let seen = BTreeMap::from([(k.clone(), (5, t0))]);
         assert_eq!(
             passed_over(&seen, &none, &told, &k, true, at(99)),
             Some(false)
@@ -1387,7 +1852,7 @@ mod tests {
         // A snapshot's version isn't timed by `seen`.
         assert_eq!(passed_over(&seen, &none, &told, &k, false, at(99)), None);
         // Passed at 100: skipped for the round, head or not, unless told.
-        let passed = HashMap::from([(k.clone(), (5, t0 + Duration::from_secs(100)))]);
+        let passed = BTreeMap::from([(k.clone(), (5, t0 + Duration::from_secs(100)))]);
         assert_eq!(
             passed_over(&seen, &passed, &told, &k, true, at(1099)),
             Some(true)
@@ -1399,6 +1864,123 @@ mod tests {
         assert_eq!(passed_over(&seen, &passed, &told, &k, true, at(1100)), None);
         let told = BTreeSet::from([k.clone()]);
         assert_eq!(passed_over(&seen, &passed, &told, &k, true, at(500)), None);
+    }
+
+    /// D576: a scan in slices whose PG saw a reference move between slices
+    /// starts again, from the PG's first key, and reports only a try that
+    /// saw none; after three moved tries it gives up, for one call.
+    #[test]
+    fn a_sliced_scan_starts_again_when_a_reference_moved_under_it() {
+        let k = |i: u8| ObjKey::new(3, 1, Namespace::Vol, vec![i], 1);
+        // A PG of 5 keys, each naming content id i, scanned 2 at a time;
+        // `move_at` lists the slice calls after which a reference moves.
+        let run = |move_at: &'static [u32]| {
+            let moves = Cell::new(0u64);
+            let calls = Cell::new(0u32);
+            let starts = RefCell::new(Vec::new());
+            let f = scan_in_slices(
+                async || moves.get(),
+                async |after: Option<ObjKey>| {
+                    let from = after.map_or(0, |a| a.name[0] + 1);
+                    if from == 0 {
+                        starts.borrow_mut().push(calls.get());
+                    }
+                    calls.set(calls.get() + 1);
+                    if move_at.contains(&calls.get()) {
+                        moves.set(moves.get() + 1);
+                    }
+                    let to = (from + 2).min(5);
+                    ScanSlice {
+                        ids: (from..to).map(|i| (5, [i; 32])).collect(),
+                        bytes: (u64::from(to - from) * 4096, 0),
+                        more: to < 5,
+                        last: Some(k(to - 1)),
+                        moves: moves.get(),
+                    }
+                },
+                async || {},
+            );
+            let mut f = std::pin::pin!(f);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let std::task::Poll::Ready(out) = f.as_mut().poll(&mut cx) else {
+                panic!("waits for nothing");
+            };
+            let starts = starts.borrow().clone();
+            (out, starts)
+        };
+        let all: Contents = (0..5).map(|i| (5, [i; 32])).collect();
+        // Nothing moves: one try of three slices.
+        let ((scanned, again), starts) = run(&[]);
+        assert_eq!(scanned, Some((all.clone(), (5 * 4096, 0))));
+        assert_eq!((again, starts), (0, vec![0]));
+        // A move during the second slice: started again from the first
+        // key, and only the clean try's ids and bytes count.
+        let ((scanned, again), starts) = run(&[2]);
+        assert_eq!(scanned, Some((all.clone(), (5 * 4096, 0))));
+        assert_eq!((again, starts), (1, vec![0, 2]));
+        // Moves in every try: none reported, for the one-call scan.
+        let ((scanned, again), _) = run(&[1, 2, 3]);
+        assert_eq!((scanned, again), (None, 3));
+    }
+
+    /// #770: heads are told from a PG's sorted keys, the last version of
+    /// each chunk, with no map.
+    #[test]
+    fn a_chunks_head_is_its_last_version_in_the_sorted_list() {
+        let k = |n: &[u8], v| ObjKey::new(3, 1, Namespace::Vol, n.to_vec(), v);
+        let keys = [k(b"a", 1), k(b"a", 4), k(b"b", 2), k(b"c", 1), k(b"c", 2)];
+        let heads: Vec<bool> = (0..keys.len()).map(|i| is_head(&keys, i)).collect();
+        assert_eq!(heads, [false, true, true, false, true]);
+        assert!(!(0..0).any(|i| is_head(&[], i)));
+    }
+
+    /// #770: what a PG no longer holds is forgotten a slice at a time,
+    /// from where the last slice stopped, and only the PG's own entries:
+    /// another PG's, before or after it, are kept.
+    #[test]
+    fn a_pgs_gone_entries_are_forgotten_a_slice_at_a_time() {
+        let k = |pg, i: u32| ObjKey::new(3, pg, Namespace::Vol, i.to_be_bytes().to_vec(), 1);
+        let n = 2 * PG_SLICE as u32 + 7;
+        let mut seen: BTreeMap<ObjKey, ()> = BTreeMap::new();
+        for i in 0..n {
+            seen.insert(k(5, i), ());
+        }
+        seen.insert(k(4, 0), ());
+        seen.insert(k(6, 0), ());
+        // The PG holds every third of them now.
+        let held: Vec<ObjKey> = (0..n).filter(|i| i % 3 == 0).map(|i| k(5, i)).collect();
+        let seen = RefCell::new(seen);
+        let slices = Cell::new(0);
+        let walk = |after: Option<&ObjKey>| {
+            slices.set(slices.get() + 1);
+            let (found, next) = gone(
+                seen.borrow().range(pg_from(3, 5, after)).map(|(k, _)| k),
+                3,
+                5,
+                &held,
+            );
+            assert!(found.len() <= PG_SLICE);
+            (found, next)
+        };
+        let forget = |ks: &[ObjKey]| {
+            let mut m = seen.borrow_mut();
+            ks.iter().for_each(|k| _ = m.remove(k));
+        };
+        // Polled by hand: it yields between slices and waits for nothing.
+        let mut f = std::pin::pin!(forget_in_slices(walk, forget));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut polls = 1;
+        while f.as_mut().poll(&mut cx).is_pending() {
+            polls += 1;
+        }
+        // Three slices: two full, and the last 7 with the PG's end; a
+        // yield between each.
+        assert_eq!((slices.get(), polls), (3, 3));
+        let left: Vec<ObjKey> = seen.borrow().keys().cloned().collect();
+        let mut want = vec![k(4, 0)];
+        want.extend(held.iter().cloned());
+        want.push(k(6, 0));
+        assert_eq!(left, want);
     }
 
     /// D568 (#745): a sweep's mark or free waits a block on each copy at

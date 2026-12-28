@@ -304,3 +304,14 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   path's is smaller) and the subnet manager's LID and the first
   partition key on InfiniBand.
   Not yet: the RoCE mode and GID table, the trust settings and ECN.
+  Of the GID table, one case is checked (I643, #678): where a RoCE
+  network's address is on a netdev that is itself a port of another
+  device (a Linux bridge that is a port of an Open vSwitch bridge), the
+  address's RoCE v2 GID is on that netdev, and the kernel finds a
+  peer's link address through it. ARP replies go to the device it is a
+  port of, so it learns no neighbour and connections fail as their
+  queue pairs are set up. The `neighbour` line warns when that netdev
+  has no neighbour entry in the network's subnet, as
+  `ip neigh show dev` prints them. A bridge, a bond and Open vSwitch
+  are taken as such devices; a VRF leaves its ports their ARP
+  replies, and a port of one has no line.

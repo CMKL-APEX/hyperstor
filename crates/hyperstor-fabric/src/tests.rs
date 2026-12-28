@@ -40,11 +40,13 @@ fn ib_port(name: &str, pci: &str, ip: &str, sm: u32) -> NetPort {
             rate_gbps: Some(200),
             subnet_prefix: Some("fe80:0000:0000:0000".into()),
             sm_lid: Some(sm),
+            ..Default::default()
         }),
         addresses: vec![PortAddr {
             addr: ip.parse().unwrap(),
             prefix: 24,
         }],
+        ..Default::default()
     }
 }
 

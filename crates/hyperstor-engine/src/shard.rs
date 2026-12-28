@@ -5236,6 +5236,42 @@ impl Shard {
             .collect()
     }
 
+    /// At most `max` keys in one PG, of namespace `ns` or of every one, in
+    /// order, from just after `after` (from the first if `None`): a large
+    /// PG listed a slice at a time, so a caller on a reactor can yield
+    /// between slices (#770, D576). Fewer than `max` when the slice
+    /// reached the end.
+    pub fn list_pg_slice(
+        &self,
+        pool: u32,
+        pg: u32,
+        ns: Option<crate::types::Namespace>,
+        after: Option<&ObjKey>,
+        max: usize,
+    ) -> Vec<ObjKey> {
+        use std::ops::Bound;
+        let first = ns.unwrap_or(crate::types::Namespace::Vol);
+        let lo = match after {
+            Some(k) => Bound::Excluded(k.clone()),
+            None => Bound::Included(ObjKey::new(pool, pg, first, Vec::new(), 0)),
+        };
+        self.index
+            .objects
+            .range((lo, Bound::Unbounded))
+            .map(|(k, _)| k)
+            .take_while(|k| k.pool == pool && k.pg == pg && ns.is_none_or(|n| k.ns == n))
+            .take(max)
+            .cloned()
+            .collect()
+    }
+
+    /// How many references were added or moved into PG `pool`.`pg`'s
+    /// objects since the shard opened (D576): unchanged across a sliced
+    /// scan, the scan saw every reference exactly once.
+    pub fn ref_moves(&self, pool: u32, pg: u32) -> u64 {
+        self.index.ref_moves.get(&(pool, pg)).copied().unwrap_or(0)
+    }
+
     /// Blocks mapped by at most `max` objects of one PG, from just after
     /// `after` (from the PG's first if `None`), and the last key counted
     /// while the PG may hold more: a PG is summed a slice at a time (D155).
@@ -6325,6 +6361,29 @@ mod tests {
         assert_eq!(sh.list_pg(1, u32::MAX), keys[4..5]);
         assert_eq!(sh.list_pg(0, 5), keys[0..1]);
         assert!(sh.list_pg(1, 3).is_empty());
+        // #770: a namespace of a PG a slice at a time, from after a key.
+        assert_eq!(
+            sh.list_pg_slice(1, 2, Some(Namespace::Vol), None, 1),
+            keys[1..2]
+        );
+        assert_eq!(
+            sh.list_pg_slice(1, 2, Some(Namespace::Vol), Some(&keys[1]), 5),
+            keys[2..3]
+        );
+        assert!(
+            sh.list_pg_slice(1, 2, Some(Namespace::Vol), Some(&keys[2]), 5)
+                .is_empty()
+        );
+        assert_eq!(
+            sh.list_pg_slice(1, 2, Some(Namespace::Kv), None, 5),
+            keys[3..4]
+        );
+        assert_eq!(
+            sh.list_pg_slice(1, u32::MAX, Some(Namespace::Vol), None, 5),
+            keys[4..5]
+        );
+        // Every namespace, from after a key.
+        assert_eq!(sh.list_pg_slice(1, 2, None, Some(&keys[1]), 5), keys[2..4]);
         let deletes = sh
             .list_pg(1, 2)
             .into_iter()

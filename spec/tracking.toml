@@ -873,17 +873,19 @@ tests = [
 
 [[milestone.item]]
 what = "Dedup DD2: the sweep frees unreferenced content, per pool, two sweeps after the last reference goes; candidates trimmed"
-spec = ["34-dedup.md §37.10.6", "D494", "D504", "D536", "I614"]
+spec = ["34-dedup.md §37.10.6", "D494", "D504", "D536", "I614", "D576", "I649"]
 status = "done"
 tests = [
     "cluster::sweeps_free_unreferenced_content_and_never_referenced_content",
+    "hyperstor_daemon::dedup::tests::a_sliced_scan_starts_again_when_a_reference_moved_under_it",
+    "engine::a_pg_counts_the_references_added_or_moved_into_it",
     "hyperstor_meta::sweeps::tests::a_sweep_starts_after_its_interval_and_completes_when_all_report",
     "hyperstor_meta::sweeps::tests::a_sweep_completes_only_with_every_pg_at_its_epoch_and_count",
 ]
 
 [[milestone.item]]
 what = "Dedup DD3: logical usage with savings apart, hsctl, web UI, metrics, undo"
-spec = ["34-dedup.md §37.10.5", "34-dedup.md §37.10.7", "D497", "I615", "D546", "I621", "D555", "I625", "D563", "I628", "D564", "I629", "D566", "I633", "D567", "I636", "D568", "I638", "D570", "I641", "I642", "D571", "I644", "D572", "I646"]
+spec = ["34-dedup.md §37.10.5", "34-dedup.md §37.10.7", "D497", "I615", "D546", "I621", "D555", "I625", "D563", "I628", "D564", "I629", "D566", "I633", "D567", "I636", "D568", "I638", "D570", "I641", "I642", "D571", "I644", "D572", "I646", "I648"]
 status = "partial"
 tests = [
     "dedup::dedup_is_turned_on_and_off_with_hsctl",
@@ -892,6 +894,11 @@ tests = [
     "cluster::a_pass_stops_within_a_chunk_once_dedup_goes_off",
     "cluster::dedup_passes_read_the_index_through_the_ring",
     "hyperstor_daemon::dedup::tests::a_pass_reads_a_revision_only_when_it_decides",
+    "hyperstor_daemon::dedup::tests::a_chunks_head_is_its_last_version_in_the_sorted_list",
+    "hyperstor_daemon::dedup::tests::a_pgs_gone_entries_are_forgotten_a_slice_at_a_time",
+    "hyperstor_daemon::dedup::tests::candidates_keep_the_newer_half_without_going_over_the_table",
+    "hyperstor_daemon::dedup::tests::candidates_are_swept_in_slices",
+    "hyperstor_daemon::dedup::tests::a_retired_generation_is_freed_a_slice_at_a_time",
     "hyperstor_meta::operations::tests::an_undo_keeps_its_rate_and_rows_from_before_read",
     "hyperstor_meta::tests::an_undo_budget_is_split_over_devices_and_copies",
     "hyperstor_proto::tests::an_undo_rate_from_protocol_27_reads_as_a_pace_without_a_limit",
@@ -1229,12 +1236,14 @@ tests = [
 
 [[milestone.item]]
 what = "Transports per network in the map (`tcp`, `roce`, `ib`), RDMA to a peer when both have it on a common network, TCP otherwise"
-spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "I525", "I575", "I599"]
+spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "26-networks.md §29.16", "I525", "I575", "I599", "D577", "I650"]
 status = "done"
 tests = [
     "hyperstor_map::network_tests::a_networks_transports_say_which_sessions_may_move_to_rdma",
     "hyperstor_map::network_tests::a_network_that_lists_roce_moves_its_sessions_there",
     "hyperstor_rpc::verbs::tests::a_roce_address_is_found_by_its_v2_gid",
+    "hyperstor_rpc::verbs::tests::a_session_takes_a_roce_v2_gid_in_its_networks_subnet",
+    "hyperstor_install::tests::endpoints_leave_out_the_addresses_glidex_keeps_for_roce",
     "hyperstor_rpc::transport::tests::a_queue_pair_reaches_its_peer_as_its_fabric_has_it",
     "hyperstor_map::network_tests::a_networks_transports_and_service_level_are_checked",
     "hyperstor_meta::tests::a_network_change_keeps_what_it_doesnt_name_of_its_transports",
@@ -1252,8 +1261,8 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "Fabric readiness checks: no separate traffic class on a converged or compute port, a PFC priority that isn't lossless, a service level equal to NCCL's"
-spec = ["13-protocol.md §13.2", "19-administration.md §23.4.1", "D31", "I589"]
+what = "Fabric readiness checks: no separate traffic class on a converged or compute port, a PFC priority that isn't lossless, a service level equal to NCCL's, a RoCE address on a port of another device without neighbour entries"
+spec = ["13-protocol.md §13.2", "19-administration.md §23.4.1", "D31", "I589", "I643"]
 status = "done"
 tests = [
     "hyperstor_fabric::readiness::tests::a_shared_port_without_a_class_of_its_own_warns",
@@ -1265,6 +1274,8 @@ tests = [
     "hyperstor_install::tests::the_fabric_checks_ask_the_api_where_the_member_serves_it",
     "hyperstor_install::tests::the_fabric_checks_read_a_ports_partition_key_from_sysfs",
     "hyperstor_install::tests::the_fabric_checks_read_pfc_from_dcb_or_say_why_not",
+    "hyperstor_fabric::readiness::tests::a_roce_address_on_a_port_of_another_device_needs_neighbour_entries",
+    "hyperstor_install::tests::the_fabric_checks_read_a_roce_gids_netdev_and_its_neighbours",
 ]
 
 [[milestone.item]]

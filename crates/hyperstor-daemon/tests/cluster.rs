@@ -22541,6 +22541,9 @@ fn sweep_round(seed: u64) {
     const UNITS: usize = 16;
     const PALETTE: u64 = 6;
     TREE_FORMAT.with(|f| f.set(true));
+    // Scans a key at a time (D576), with a yield between keys while
+    // volumes are written, snapshotted, deleted and split.
+    hyperstor_daemon::faults::SCAN_SLICE.store(1, std::sync::atomic::Ordering::Relaxed);
     let mut c = Cluster::start(4, 1);
     let meta = c.meta_addr;
     let t = Instant::now();
@@ -22756,6 +22759,21 @@ fn sweep_round(seed: u64) {
     // content is freed, and the passes have long converted what they can.
     sweeps(4);
     check(heads.clone(), snaps.clone(), log.clone());
+    let scans = |f: &dyn Fn(&hyperstor_daemon::metrics::ShardMetrics) -> u64| -> u64 {
+        c.nodes
+            .iter()
+            .flatten()
+            .flat_map(|n| n.metrics.iter().map(|(_, m)| f(m)))
+            .sum()
+    };
+    use std::sync::atomic::Ordering::Relaxed;
+    let sliced = scans(&|m| m.dedup_scans_sliced.load(Relaxed));
+    eprintln!(
+        "seed {seed}: scans since the last restarts: {sliced} in slices, {} started again, {} whole",
+        scans(&|m| m.dedup_scans_again.load(Relaxed)),
+        scans(&|m| m.dedup_scans_whole.load(Relaxed))
+    );
+    assert!(sliced > 0, "scans in slices");
     let settled = c.published();
     let (_, devs) = c.stop();
     let shards: BTreeMap<u32, hyperstor_engine::Shard> = devs

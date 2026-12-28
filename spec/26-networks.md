@@ -147,7 +147,10 @@ running cluster.
 - **Data traffic** (client I/O, replication, recovery and backfill, NFS
   data servers) uses `data` networks.
 - **Replication isn't split from client I/O.** Backfill keeps its
-  per-target budget (I187) and, on RDMA, its own traffic class.
+  per-target budget (I187). It shares its session, and so its traffic
+  class, with replication: a class of its own is **not built** (D585).
+  Backfill relies on the order of one connection, and a second session
+  would let a live write overtake a push.
 - **One network may be both** (a cluster with one port per host, like
   the pilot today). Then nothing changes from now.
 
@@ -502,3 +505,40 @@ port on the 100 GbE bond, with no RDMA work.
     GPU VM spec.
 - **hyperstor:** 13-protocol.md §13.2 ("Several ports", port roles) and
   D31 point here; the cluster API gains the `orchestrator` role.
+
+### 29.16 RoCE on an untagged network (D577–D580)
+
+Where the network carries RoCE only on the hosts' untagged network, and
+the host's uplink is on an OVS bridge, glidex keeps a separate RoCE
+address on the Linux bridge over the bond (glidex spec/09-networking.md
+§8.7, issue glidex#975). The host address is on the OVS internal
+interface.
+
+- **TCP to the host address, RDMA to the RoCE GID** (D577, D578). A
+  session starts on TCP to the endpoint's address, as always. Its
+  queue pair takes the RoCE v2 GID in the network's subnet, not the GID
+  of the TCP connection's address, which on such a host has none.
+  `StartRdma` carries the GID, so the peer needs nothing more.
+- **Endpoints are addresses that take TCP** (D578, D580): any host
+  address in the subnet, on any netdev, less the RoCE addresses glidex
+  marks (protocol 77). TCP and `ping` to a RoCE address prove nothing.
+- **Which ports carry a RoCE network** (D580): those whose RDMA device
+  has a RoCE v2 GID in the subnet, from the GID table
+  (`RdmaPort.gids`, glidex-commons 0.4.0). This covers an address on a
+  VLAN or a bridge over the port.
+- **The class** (D579): the network's DSCP maps to a lossless priority
+  on the switches and the NICs, with the network team's values. On an
+  untagged network the NICs trust DSCP. hyperstor marks its queue pairs
+  and checks; glidex or the administrator sets the NICs.
+- **The readiness check** `neighbour` (I643) warns where the GID's
+  netdev is under OVS and has no neighbour entries in the subnet.
+- **As built (I650):** D577's GID choice in `verbs::prepare` and
+  `verbs::warm`, with the subnet carried in the RoCE class from the
+  map; the installer leaves glidex's RoCE addresses out of its
+  endpoints. D580's port matching from the GID table is still to
+  build (#771).
+
+Why: the alternatives were a RoCE address per endpoint in the map, or a
+VLAN. The first changes the map for what the GID table already says;
+the second is the better layout, and needs nothing from hyperstor, but
+the network may not offer it.

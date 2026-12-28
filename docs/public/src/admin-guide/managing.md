@@ -1010,6 +1010,8 @@ hyperstor_requests_total{node="0",device="0",kind="push"} 0
 | `hyperstor_background_latency_microseconds{kind="read_p90\|read_baseline\|commit_p90\|commit_baseline"}` | What the governor saw in its last second: the p90 latency of the device's small reads and commits (128 KiB or less), and each one's baseline, its quietest second's p90 in the last hour |
 | `hyperstor_dedup_units_total{kind="converted\|stored"}` | 64 KiB units dedup converted to references, and content objects it stored |
 | `hyperstor_dedup_sweep_objects_total{kind="marked\|unchanged\|freed"}` | Dedup's sweeps: content objects this device marked (a small write on each copy, paced at the pool's `--dedup-rate`), found already marked by the same sweep (nothing written), and freed |
+| `hyperstor_dedup_sweep_scans_total{kind="sliced\|again\|whole"}` | Dedup's sweeps' scans of a PG on this device: done in slices, started again because a reference moved into the PG during one (a snapshot deleted, a split), and done in one call after three such tries. `whole` growing means a PG's references keep moving during sweeps; each such scan holds the device's reactor for the whole PG |
+| `hyperstor_dedup_candidates` | Content ids this device's content PGs remember from dedup lookups, as their primary, to tell a unit seen a second time. At most 2^20 (about 64 MiB); once the newer half fills, the older half is dropped a slice at a time, and sweeps drop those no lookup refreshed in two sweeps or two rounds |
 | `hyperstor_device_objects` | Objects on the device |
 | `hyperstor_device_free_bytes`, `hyperstor_device_data_bytes` | Free space and data area |
 | `hyperstor_log_used_bytes`, `hyperstor_log_bytes` | Log in use since the last checkpoint, and its size |
