@@ -922,6 +922,7 @@ tests = [
     "ui::dedup::a_sweep_starts_now_with_dedup_on_or_off_while_content_objects_are_left_d571",
     "hyperstor_meta::sweeps::tests::a_sweep_started_now_waits_for_nothing_but_one_running",
     "cluster::a_dedup_sweep_started_now_completes_without_waiting_for_its_day",
+    "cluster::a_dedup_sweep_completes_after_a_new_lead_lost_its_reports",
 ]
 
 [[milestone.item]]
