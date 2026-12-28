@@ -19,6 +19,11 @@ const EIO: i32 = 5;
 /// running meanwhile scan in small slices too, which is as correct.
 pub static SCAN_SLICE: AtomicUsize = AtomicUsize::new(2048);
 
+/// How often, in milliseconds, a node sends its reports for a pool's
+/// running dedup sweep again, for a new leader that lost them (#779):
+/// a minute; tests set it small. Process-wide.
+pub static REPORT_AGAIN_MS: AtomicU64 = AtomicU64::new(60_000);
+
 /// Pairs of nodes that can't reach each other, both ways. A node's reactors
 /// consult it before every request to a peer (`NodeConfig::partitions`).
 #[derive(Default)]

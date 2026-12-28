@@ -896,6 +896,9 @@ tests = [
     "hyperstor_daemon::dedup::tests::a_pass_reads_a_revision_only_when_it_decides",
     "hyperstor_daemon::dedup::tests::a_chunks_head_is_its_last_version_in_the_sorted_list",
     "hyperstor_daemon::dedup::tests::a_pgs_gone_entries_are_forgotten_a_slice_at_a_time",
+    "hyperstor_daemon::dedup::tests::candidates_keep_the_newer_half_without_going_over_the_table",
+    "hyperstor_daemon::dedup::tests::candidates_are_swept_in_slices",
+    "hyperstor_daemon::dedup::tests::a_retired_generation_is_freed_a_slice_at_a_time",
     "hyperstor_meta::operations::tests::an_undo_keeps_its_rate_and_rows_from_before_read",
     "hyperstor_meta::tests::an_undo_budget_is_split_over_devices_and_copies",
     "hyperstor_proto::tests::an_undo_rate_from_protocol_27_reads_as_a_pace_without_a_limit",
@@ -919,6 +922,7 @@ tests = [
     "ui::dedup::a_sweep_starts_now_with_dedup_on_or_off_while_content_objects_are_left_d571",
     "hyperstor_meta::sweeps::tests::a_sweep_started_now_waits_for_nothing_but_one_running",
     "cluster::a_dedup_sweep_started_now_completes_without_waiting_for_its_day",
+    "cluster::a_dedup_sweep_completes_after_a_new_lead_lost_its_reports",
 ]
 
 [[milestone.item]]
@@ -1233,7 +1237,7 @@ tests = [
 
 [[milestone.item]]
 what = "Transports per network in the map (`tcp`, `roce`, `ib`), RDMA to a peer when both have it on a common network, TCP otherwise"
-spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "26-networks.md §29.16", "I525", "I575", "I599", "D577", "I650", "D581", "D582", "I655"]
+spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "26-networks.md §29.16", "I525", "I575", "I599", "D577", "I650", "D581", "D582", "I657"]
 status = "done"
 tests = [
     "hyperstor_map::network_tests::a_networks_transports_say_which_sessions_may_move_to_rdma",

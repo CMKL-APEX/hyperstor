@@ -55,6 +55,12 @@ enum MetaCmd {
     Sweeps(std::sync::mpsc::Sender<std::collections::BTreeMap<u32, hyperstor_meta::sweeps::Sweep>>),
     /// `StartDedupSweep` on a pool (D571).
     SweepNow(u32, std::sync::mpsc::Sender<Result<(u64, bool), String>>),
+    /// Holds every sweep back from completing, or lets them (#779).
+    HoldSweeps(bool),
+    /// The PGs of a pool reported for its running sweep.
+    SweepReports(u32, std::sync::mpsc::Sender<usize>),
+    /// Forgets the sweeps' reports, as a new leader starts without them.
+    DropSweepReports,
     /// A round of `UndoDedup` on a pool (D555), at a rate (D566).
     UndoRound(
         u32,
@@ -622,6 +628,11 @@ impl Cluster {
                                 let _ = tx.send(meta.dedup_sweep_now(pool).await);
                             });
                         }
+                        MetaCmd::HoldSweeps(held) => meta.hold_sweeps(held),
+                        MetaCmd::SweepReports(pool, tx) => {
+                            let _ = tx.send(meta.sweep_reports(pool));
+                        }
+                        MetaCmd::DropSweepReports => meta.drop_sweep_reports(),
                         MetaCmd::UndoRound(pool, rate, tx) => {
                             let meta = meta.clone();
                             spawn(async move {
@@ -1044,6 +1055,25 @@ impl Cluster {
         let (tx, rx) = std::sync::mpsc::channel();
         assert!(self.meta_tx.send(MetaCmd::SweepNow(pool, tx)).is_ok());
         rx.recv().unwrap()
+    }
+
+    /// Holds every dedup sweep back from completing, or lets them (#779).
+    fn hold_sweeps(&self, held: bool) {
+        assert!(self.meta_tx.send(MetaCmd::HoldSweeps(held)).is_ok());
+    }
+
+    /// The PGs of `pool` reported for its running sweep, as the leader
+    /// holds them.
+    fn sweep_reports(&self, pool: u32) -> usize {
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(self.meta_tx.send(MetaCmd::SweepReports(pool, tx)).is_ok());
+        rx.recv().unwrap()
+    }
+
+    /// The leader forgets the sweeps' reports, as a new one starts
+    /// without them (#779).
+    fn drop_sweep_reports(&self) {
+        assert!(self.meta_tx.send(MetaCmd::DropSweepReports).is_ok());
     }
 
     /// One round of `UndoDedup` on `pool` (D555), within `rate` MiB/s of
@@ -22601,6 +22631,71 @@ fn a_dedup_sweep_started_now_completes_without_waiting_for_its_day() {
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+/// #779 (I655): a new leader starts without the running sweep's reports,
+/// and a PG reported isn't scanned again for the same sweep; its primary
+/// sends its report again, so the sweep completes, measured, with no PG
+/// epoch changing.
+#[test]
+fn a_dedup_sweep_completes_after_a_new_lead_lost_its_reports() {
+    use std::time::{Duration, Instant};
+    TREE_FORMAT.with(|f| f.set(true));
+    hyperstor_daemon::faults::REPORT_AGAIN_MS.store(500, std::sync::atomic::Ordering::Relaxed);
+    let c = Cluster::start(4, 1);
+    let t = Instant::now();
+    while let Err(e) = c.dedup(POOL, Some(0)) {
+        assert!(t.elapsed().as_secs() < 30, "dedup on: {e}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let pgs = c.published().pools[&POOL].pg_count as usize;
+    c.hold_sweeps(true);
+    // Once the leader publishes dedup on.
+    let t = Instant::now();
+    loop {
+        match c.sweep_now(POOL) {
+            Ok(r) => {
+                assert_eq!(r, (1, true));
+                break;
+            }
+            Err(e) => assert!(t.elapsed().as_secs() < 30, "{e}"),
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    // Every PG reported to this lead, which then loses them all.
+    let t = Instant::now();
+    while c.sweep_reports(POOL) < pgs {
+        assert!(
+            t.elapsed().as_secs() < 60,
+            "{} of {pgs} reported",
+            c.sweep_reports(POOL)
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let epochs = |c: &Cluster| -> Vec<u64> {
+        let m = c.published();
+        (0..m.pools[&POOL].pg_count)
+            .map(|pg| m.pg(POOL, pg).map_or(0, |i| i.epoch))
+            .collect()
+    };
+    let before = epochs(&c);
+    c.drop_sweep_reports();
+    c.hold_sweeps(false);
+    let t = Instant::now();
+    loop {
+        let s = c.sweeps().get(&POOL).copied().unwrap_or_default();
+        if !s.runs() && s.complete >= 1 {
+            assert_eq!(
+                s.measured,
+                Some((0, 0)),
+                "measured from the reports sent again"
+            );
+            break;
+        }
+        assert!(t.elapsed().as_secs() < 30, "not complete: {s:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(epochs(&c), before, "no PG epoch changed");
 }
 
 #[test]

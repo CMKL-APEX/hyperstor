@@ -1772,6 +1772,8 @@ pub struct Meta {
     sweep_state: RefCell<SweepState>,
     /// How often a pool is swept: [`sweeps::EVERY`] but in tests.
     sweep_every: Cell<Duration>,
+    /// Tests: sweeps don't complete while set ([`Meta::hold_sweeps`]).
+    sweeps_held: Cell<bool>,
     /// The map service's extra addresses (D457): this member's, recorded
     /// when it takes the lead, and the store the leader's are read from
     /// for redirects. `None` without Raft or without extra addresses.
@@ -2221,6 +2223,7 @@ impl Meta {
             sweep_store: RefCell::new(None),
             sweep_state: RefCell::default(),
             sweep_every: Cell::new(sweeps::EVERY),
+            sweeps_held: Cell::new(false),
             map_addrs: RefCell::new(None),
             scrub_asked: RefCell::new(HashMap::new()),
             undo_left: RefCell::default(),
@@ -2448,6 +2451,33 @@ impl Meta {
         self.sweep_every.set(every);
     }
 
+    /// Tests: while `held`, no sweep completes, however many PGs report
+    /// (#779).
+    pub fn hold_sweeps(&self, held: bool) {
+        self.sweeps_held.set(held);
+    }
+
+    /// Tests: the PGs of `pool` reported for its running sweep, as this
+    /// lead holds them.
+    pub fn sweep_reports(&self, pool: u32) -> usize {
+        let st = self.sweep_state.borrow();
+        let Some((s, _)) = st.pools.get(&pool) else {
+            return 0;
+        };
+        st.reports
+            .iter()
+            .filter(|((p, _), r)| *p == pool && r.2 == s.running)
+            .count()
+    }
+
+    /// Tests: forgets every sweep's reports and counts, as a new lead
+    /// starts without them ([`Meta::sweeps_of_lead`], #779).
+    pub fn drop_sweep_reports(&self) {
+        let mut st = self.sweep_state.borrow_mut();
+        st.reports = sweeps::Reports::new();
+        st.counts = sweeps::Counts::new();
+    }
+
     /// A PG primary's ask about `pool`'s dedup sweeps (34-dedup.md
     /// §37.10.6), with the PGs it scanned and marked for: notes those of
     /// the running sweep, ends it once every PG of the pool reported it
@@ -2518,6 +2548,7 @@ impl Meta {
         let all_in = {
             let st = self.sweep_state.borrow();
             sweeps::all_reported(&st.reports, &self.published.borrow(), pool, cur.running)
+                && !self.sweeps_held.get()
         };
         let next = (on || cur.swept_off())
             .then(|| sweeps::step(cur, all_in, since.elapsed(), self.sweep_every.get()))
