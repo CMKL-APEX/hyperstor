@@ -38,7 +38,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// How often a node sends its reports for a pool's running sweep again
-/// (#779, I653): a new leader waits for them at most this long.
+/// (#779, I655): a new leader waits for them at most this long.
 fn report_again() -> Duration {
     Duration::from_millis(crate::faults::REPORT_AGAIN_MS.load(std::sync::atomic::Ordering::Relaxed))
 }
@@ -1130,7 +1130,7 @@ impl ShardState {
             // PG reported isn't scanned again for the same sweep: its
             // report is sent again, with what it measured, at most every
             // [`report_again`], or the sweep would wait for the PG's next
-            // epoch (#779, I653). The leader notes a report twice as once.
+            // epoch (#779, I655). The leader notes a report twice as once.
             let again = self
                 .dedup
                 .reported_again

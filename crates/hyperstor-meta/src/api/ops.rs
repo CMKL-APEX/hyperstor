@@ -783,7 +783,7 @@ impl Runner {
     /// as progress, done when it completes with what it measured. A cancel
     /// abandons it (D587): it never completes, and the next starts at its
     /// time or with Sweep now. A new leader resumes it, counting the PGs
-    /// again as they send their reports (I653).
+    /// again as they send their reports (I655).
     async fn follow_sweep(&self, op: &Op, pool: u32, sweep: u64) {
         loop {
             let id = op.meta.id.clone();

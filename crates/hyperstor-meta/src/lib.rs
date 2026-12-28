@@ -2695,7 +2695,7 @@ impl Meta {
     /// reports are dropped, nodes see no sweep run at their next ask, and
     /// the next sweep takes its number.
     /// Only the leader; reports are its own, so a new leader counts from
-    /// nothing until the PGs send theirs again (I653).
+    /// nothing until the PGs send theirs again (I655).
     pub async fn dedup_sweep_progress(
         self: Rc<Self>,
         pool: u32,
