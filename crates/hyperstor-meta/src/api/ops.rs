@@ -854,7 +854,16 @@ impl Runner {
                     })
                 })
                 .await;
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            // Progress every 2 s; a cancel is looked for sooner, or a sweep
+            // of a small pool would complete before it was seen.
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let id = op.meta.id.clone();
+                match self.store(move |s| s.get(&id)).await {
+                    Ok(Some(o)) if o.running() && !o.cancelling() => {}
+                    _ => break,
+                }
+            }
         }
     }
 }
