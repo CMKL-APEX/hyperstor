@@ -98,6 +98,7 @@ cargo fmt --check
 cargo build --workspace --release
 cargo test --workspace --release
 python3 scripts/spec-check.py
+python3 scripts/skills-check.py
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p hyperstor-client -p hyperstor-reactor
 ```
 

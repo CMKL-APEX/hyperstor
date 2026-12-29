@@ -111,7 +111,8 @@ design is split by topic, with section numbers kept across files.
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo fmt --check`, `cargo build --workspace --release`, then
   `cargo test --workspace --release` (the end-to-end suite runs the built
-  binaries and refuses stale ones), and `scripts/spec-check.py`. CI
+  binaries and refuses stale ones), `scripts/spec-check.py` and
+  `scripts/skills-check.py`. CI
   (`.github/workflows/ci.yml`) runs them all.
 - **Track what is built** in `spec/tracking.toml`: each milestone's items,
   their status (`done`, `partial`, `planned`) and the tests that show them
@@ -143,6 +144,9 @@ design is split by topic, with section numbers kept across files.
   [glidex-commons](https://github.com/CMKL-APEX/glidex-commons) at one
   release tag (D356); changes to them are glidex-commons pull requests and
   a release, then a repin here (the kit with `scripts/ui-kit-sync.sh TAG`).
+- **Skills** for agents are in `.claude/skills/`: `hyperstor-dev` for work
+  here, `hyperstor-admin` and `hyperstor-user` for people who run or build
+  on Hyperstor. Keep them short and let them point at `docs/public/`.
 - License: MIT OR Apache-2.0. Vendored third-party code keeps its own
   license, noted where it lives.
 
