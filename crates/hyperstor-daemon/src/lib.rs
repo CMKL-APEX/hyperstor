@@ -8906,9 +8906,11 @@ impl ShardState {
     /// Scrub's check of holes (D223), on the objects whose copies' digests
     /// agree: they hold the same data, but a copy may hold blocks of zeros
     /// where another has holes, which a volume's version reads through to
-    /// its older versions and its parent (issue #158). Only a dense copy,
-    /// as pushes made before I243, does that, so the copy holding the
-    /// fewest blocks is right, whatever the vote. Checked again after a
+    /// its older versions and its parent (issue #158). Either the copy is
+    /// dense, as pushes made before I243, or its node was away while the
+    /// others dropped the zeros (I658: a write of zeros drops them only
+    /// with nothing under them, so they read the same). The copy holding the fewest blocks is right in both,
+    /// whatever the vote. Checked again after a
     /// pause, as [`Self::scrub_pg`] does. Reported, and repaired only with
     /// the pool's hole repair (D225).
     async fn scrub_holes(

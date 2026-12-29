@@ -603,6 +603,7 @@ tests = [
     "cluster::scrub_reports_zeros_where_a_copy_has_holes",
     "cluster::scrub_counts_pgs_whose_holes_it_cannot_check",
     "cluster::scrub_repairs_zeros_where_a_copy_has_holes",
+    "cluster::zeros_dropped_while_a_node_is_away_read_the_same_from_its_copy",
     "cluster::scrub_repairs_an_outvoted_primary_and_reports_what_it_cant",
     "cluster::deep_scrub_finds_a_damaged_block_and_repairs_it",
     "cluster::deep_scrub_repairs_a_damaged_block_in_a_pool_of_two_copies",
