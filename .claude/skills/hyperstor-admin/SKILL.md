@@ -100,17 +100,17 @@ leader last. Turn no new feature on until every host runs the release.
 
 ## Where to read
 
-`docs/public/src/admin-guide/` in https://github.com/CMKL-APEX/hyperstor:
+`docs/public/src/` in https://github.com/CMKL-APEX/hyperstor:
 
 | Page | For |
 |---|---|
-| `installation.md` | Requirements, trial cluster, joining hosts, VMs, S3, realms, glidex |
-| `managing.md` | Health, logins, volumes, datasets and hsfs, tenants, TLS, metrics |
-| `pools-and-devices.md` | Devices in and out, classes, copies, dedup, full devices |
-| `failures.md`, `troubleshooting.md` | What happens when things fail; symptoms and fixes |
-| `map-service.md` | Members, backups, recovering a lost majority |
-| `planning.md`, `upgrading.md` | Sizing and networks; upgrades and going back |
-| `../reference/hsctl.md`, `../reference/hyperstor-install.md` | Every option |
+| `admin-guide/installation.md` | Requirements, trial cluster, joining hosts, VMs, S3, realms, glidex |
+| `admin-guide/managing.md` | Health, logins, volumes, datasets and hsfs, tenants, TLS, metrics |
+| `admin-guide/pools-and-devices.md` | Devices in and out, classes, copies, dedup, full devices |
+| `admin-guide/failures.md`, `admin-guide/troubleshooting.md` | What happens when things fail; symptoms and fixes |
+| `admin-guide/map-service.md` | Members, backups, recovering a lost majority |
+| `admin-guide/planning.md`, `admin-guide/upgrading.md` | Sizing and networks; upgrades and going back |
+| `reference/hsctl.md`, `reference/hyperstor-install.md` | Every option |
 
 Hyperstor is an early implementation, not for production data; hsfs,
-dedup and RDMA are new. `docs/public/src/status.md` says what is built.
+dedup and RDMA are new. `status.md` says what is built.
