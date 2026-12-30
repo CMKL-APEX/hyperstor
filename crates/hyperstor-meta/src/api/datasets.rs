@@ -9,7 +9,9 @@
 use super::realms::Scope;
 use super::{Api, audit, volume_result, with_reason};
 use crate::datasets::{self, Entry, Id, Kind, Level, Path, Props, Source, Unresolved};
+use crate::idowners;
 use crate::tenancy::Tenancy;
+use crate::tokens::TokenError;
 use crate::{Admin, BucketDone, BucketOp, FsDone, FsOp, NameDone, NameOp};
 use connectrpc::{ConnectError, RequestContext, ServiceRequest, ServiceResult};
 use hyperstor_api::proto::hyperstor::v1 as pb;
@@ -38,6 +40,37 @@ fn not_found(what: &str) -> ConnectError {
     with_reason(ConnectError::not_found(format!("no {what}")), "not_found")
 }
 
+/// Extents as a request gives them: (guest, stored, len), 0 for a stored
+/// start to pick and for the default length.
+fn asks(e: impl Iterator<Item = (u32, u32, u32)>) -> Vec<idowners::Ask> {
+    e.map(|(guest, stored, len)| idowners::Ask {
+        guest,
+        stored: (stored != 0).then_some(stored),
+        len: if len == 0 { idowners::LEN } else { len },
+    })
+    .collect()
+}
+
+fn owner_pb(o: idowners::Owner) -> pb::FsOwner {
+    pb::FsOwner {
+        name: o.name,
+        extents: o
+            .extents
+            .iter()
+            .map(|e| pb::FsOwnerExtent {
+                guest: e.guest,
+                stored: e.stored,
+                len: e.len,
+                ..Default::default()
+            })
+            .collect(),
+        created_unix: o.created_unix,
+        created_by: o.created_by,
+        deleted_unix: o.deleted_unix,
+        ..Default::default()
+    }
+}
+
 /// What a path resolved to, with what its properties come through.
 struct Resolved {
     path: Path,
@@ -50,6 +83,33 @@ struct Resolved {
 }
 
 impl Api {
+    /// Runs `f` on the owners' rows (D591) off the API's thread.
+    async fn owner_rows<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&crate::store::Db) -> Result<T, TokenError> + Send + 'static,
+    ) -> Result<T, ConnectError> {
+        let db = self.s3_store()?;
+        match tokio::task::spawn_blocking(move || f(&db)).await {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(TokenError::NotFound)) => Err(not_found("such owner")),
+            Ok(Err(TokenError::Refused {
+                reason: reason @ ("already_exists" | "id_range_taken"),
+                why,
+            })) => Err(with_reason(ConnectError::already_exists(why), reason)),
+            Ok(Err(TokenError::Refused {
+                reason: "exhausted",
+                why,
+            })) => Err(with_reason(
+                ConnectError::failed_precondition(why),
+                "exhausted",
+            )),
+            Ok(Err(e)) => Err(self
+                .store_error(e, "owners are written by the leader")
+                .await),
+            Err(e) => Err(ConnectError::internal(e.to_string())),
+        }
+    }
+
     /// Every live dataset: buckets and volumes not in the trash, with their
     /// tenant and project as the records say now (D300, D303).
     pub(super) async fn datasets(&self, tenancy: &Tenancy) -> Result<Vec<Entry>, ConnectError> {
@@ -2046,6 +2106,90 @@ impl DatasetService for Api {
             .await?;
         Ok(pb::FlattenFilesystemResponse {
             operation: buffa::MessageField::some(op),
+            ..Default::default()
+        }
+        .into())
+    }
+
+    async fn list_fs_owners(
+        &self,
+        ctx: RequestContext,
+        req: ServiceRequest<'_, pb::ListFsOwnersRequest>,
+    ) -> ServiceResult<pb::ListFsOwnersResponse> {
+        self.authorize(&ctx, "ListFsOwners", "owners", false)?;
+        let mut owners = self.owner_rows(idowners::all).await?;
+        owners.retain(|o| req.deleted || o.deleted_unix == 0);
+        Ok(pb::ListFsOwnersResponse {
+            owners: owners.into_iter().map(owner_pb).collect(),
+            ..Default::default()
+        }
+        .into())
+    }
+
+    async fn create_fs_owner(
+        &self,
+        ctx: RequestContext,
+        req: ServiceRequest<'_, pb::CreateFsOwnerRequest>,
+    ) -> ServiceResult<pb::CreateFsOwnerResponse> {
+        const OP: &str = "CreateFsOwner";
+        let name = req.name.to_string();
+        let target = format!("owner {name}");
+        let who = self.authorize(&ctx, OP, &target, true)?;
+        let mut asks = asks(req.extents.iter().map(|e| (e.guest, e.stored, e.len)));
+        if asks.is_empty() {
+            asks = self::asks([(0, 0, 0)].into_iter());
+        }
+        let by = who.clone();
+        let r = self
+            .owner_rows(move |db| idowners::create(db, &name, &asks, super::admin::now_unix(), &by))
+            .await;
+        let o = Self::audited(&who, OP, &target, r)?;
+        Ok(pb::CreateFsOwnerResponse {
+            owner: buffa::MessageField::some(owner_pb(o)),
+            ..Default::default()
+        }
+        .into())
+    }
+
+    async fn extend_fs_owner(
+        &self,
+        ctx: RequestContext,
+        req: ServiceRequest<'_, pb::ExtendFsOwnerRequest>,
+    ) -> ServiceResult<pb::ExtendFsOwnerResponse> {
+        const OP: &str = "ExtendFsOwner";
+        let name = req.name.to_string();
+        let target = format!("owner {name}");
+        let who = self.authorize(&ctx, OP, &target, true)?;
+        let asks = asks(req.extents.iter().map(|e| (e.guest, e.stored, e.len)));
+        let r = if asks.is_empty() {
+            Err(invalid("no extent to add"))
+        } else {
+            self.owner_rows(move |db| idowners::extend(db, &name, &asks))
+                .await
+        };
+        let o = Self::audited(&who, OP, &target, r)?;
+        Ok(pb::ExtendFsOwnerResponse {
+            owner: buffa::MessageField::some(owner_pb(o)),
+            ..Default::default()
+        }
+        .into())
+    }
+
+    async fn delete_fs_owner(
+        &self,
+        ctx: RequestContext,
+        req: ServiceRequest<'_, pb::DeleteFsOwnerRequest>,
+    ) -> ServiceResult<pb::DeleteFsOwnerResponse> {
+        const OP: &str = "DeleteFsOwner";
+        let name = req.name.to_string();
+        let target = format!("owner {name}");
+        let who = self.authorize(&ctx, OP, &target, true)?;
+        let r = self
+            .owner_rows(move |db| idowners::delete(db, &name, super::admin::now_unix()))
+            .await;
+        let o = Self::audited(&who, OP, &target, r)?;
+        Ok(pb::DeleteFsOwnerResponse {
+            owner: buffa::MessageField::some(owner_pb(o)),
             ..Default::default()
         }
         .into())

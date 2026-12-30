@@ -642,6 +642,7 @@ impl FuseFs {
             },
             // The server's to set, from the session (D490).
             checked: false,
+            map: None,
         }
     }
 

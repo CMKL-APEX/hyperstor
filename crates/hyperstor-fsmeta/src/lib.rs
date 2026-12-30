@@ -24,6 +24,7 @@ pub mod data;
 pub mod errno;
 pub mod file;
 pub mod flatten;
+pub mod idmap;
 pub mod info;
 pub mod keys;
 pub mod lock;
@@ -47,7 +48,7 @@ use hyperstor_kv::txn::{MAX_VALUE, StopAfter, Txn};
 use hyperstor_kv::{KvError, Scan, Store, Table};
 use hyperstor_reactor::time::sleep;
 use keys::*;
-use perm::{R, W, X, check, may_remove};
+use perm::{R, W, X, allowed, check, may_remove};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -617,6 +618,12 @@ impl<'s> Fs<'s> {
         if matches!(kind, Kind::Dir | Kind::Symlink) {
             return Err(Errno::Inval.into());
         }
+        // A mapped VM's device would open on a mount without `nodev`
+        // (D592). Overlayfs's whiteout, 0:0, opens nothing.
+        let whiteout = kind == Kind::Char && rdev == 0;
+        if c.map.is_some() && matches!(kind, Kind::Char | Kind::Block) && !whiteout {
+            return Err(Errno::Perm.into());
+        }
         self.make_entry(c, parent, name, kind, perm, rdev, &[])
             .await
     }
@@ -673,6 +680,7 @@ impl<'s> Fs<'s> {
         target: &[u8],
     ) -> Result<(u64, Attr)> {
         check_name(name)?;
+        c.makes()?;
         let ino = self.next_ino().await?;
         let at = Time::now();
         self.run(async |x| {
@@ -706,7 +714,7 @@ impl<'s> Fs<'s> {
                 }
                 Kind::Fifo | Kind::Socket => {}
             }
-            if kind != Kind::Dir && !c.privileged() && !c.in_group(a.gid) {
+            if kind != Kind::Dir && !c.privileged_over(&a) && !c.in_group(a.gid) {
                 a.perm &= !S_ISGID;
             }
             let subdir = kind == Kind::Dir;
@@ -747,6 +755,19 @@ impl<'s> Fs<'s> {
             }
             if a.nlink == 0 {
                 return Err(Errno::NoEnt.into());
+            }
+            // As Linux's `fs.protected_hardlinks`, which a mapped VM's
+            // root can turn off: it can't keep another owner's file it
+            // may not write (D592).
+            if c.map.is_some()
+                && !c.privileged_over(&a)
+                && !c.owns(&a)
+                && !(a.kind == Kind::File
+                    && a.perm & S_ISUID == 0
+                    && a.perm & (S_ISGID | 0o010) != S_ISGID | 0o010
+                    && allowed(c, &a, R | W))
+            {
+                return Err(Errno::Perm.into());
             }
             a.nlink += 1;
             a.ctime = at;
@@ -973,23 +994,25 @@ impl<'s> Fs<'s> {
         self.run(async |x| {
             let mut w = Work::default();
             let mut a = w.get(self, x, ino).await?;
-            let owner = c.privileged() || c.owns(&a);
+            // Over the inode as it is, before any new owner.
+            let over = c.privileged_over(&a);
+            let owner = over || c.owns(&a);
             if let Some(m) = s.mode {
                 if !owner {
                     return Err(Errno::Perm.into());
                 }
                 a.perm = m & MODE_BITS;
-                if !c.privileged() && !c.in_group(a.gid) {
+                if !over && !c.in_group(a.gid) {
                     a.perm &= !S_ISGID;
                 }
             }
             let new_uid = s.uid.filter(|u| *u != a.uid);
             let new_gid = s.gid.filter(|g| *g != a.gid);
-            if new_uid.is_some() && !c.privileged() {
+            if new_uid.is_some() && !over {
                 return Err(Errno::Perm.into());
             }
             if let Some(g) = new_gid
-                && !c.privileged()
+                && !over
                 && !(c.owns(&a) && c.in_group(g))
             {
                 return Err(Errno::Perm.into());
@@ -1113,14 +1136,20 @@ impl<'s> Fs<'s> {
             }
             return Ok(check(c, a, if write { W } else { R })?);
         }
+        // Another mount would honour what a mapped VM's root planted: file
+        // capabilities, overlayfs's marks (D592). Unknown to it rather
+        // than refused, as `exec` fails on any other error.
+        if c.map.is_some() && !name.starts_with(b"system.") {
+            return Err(Errno::NotSup.into());
+        }
         if name.starts_with(b"trusted.") {
-            return match c.privileged() {
+            return match c.privileged_over(a) {
                 true => Ok(()),
                 false => Err(Errno::Perm.into()),
             };
         }
         if name.starts_with(b"security.") {
-            return match !write || c.privileged() || c.owns(a) {
+            return match !write || c.privileged_over(a) || c.owns(a) {
                 true => Ok(()),
                 false => Err(Errno::Perm.into()),
             };
@@ -1141,11 +1170,17 @@ impl<'s> Fs<'s> {
     /// The names of `ino`'s extended attributes that `c` may see.
     pub async fn listxattr(&self, c: &Creds, ino: u64) -> Result<Vec<Vec<u8>>> {
         let x = self.begin().await?;
+        let a = Work::default().get(self, &x, ino).await?;
         let mut names = Vec::new();
         for (column, _) in x.row(&self.table, &inode(ino)).await? {
             if column.first() == Some(&XATTR) {
                 let name = column[1..].to_vec();
-                if c.privileged() || !name.starts_with(b"trusted.") {
+                let seen = if c.map.is_some() {
+                    name.starts_with(b"user.")
+                } else {
+                    c.privileged_over(&a) || !name.starts_with(b"trusted.")
+                };
+                if seen {
                     names.push(name);
                 }
             }

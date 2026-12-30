@@ -1378,6 +1378,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "DatasetService.FlattenFilesystem",
         "dataset flatten, hsfs flatten",
     ),
+    ("DatasetService.ListFsOwners", "fs-owner list"),
+    ("DatasetService.CreateFsOwner", "fs-owner create"),
+    ("DatasetService.ExtendFsOwner", "fs-owner extend"),
+    ("DatasetService.DeleteFsOwner", "fs-owner delete"),
     (
         "DatasetService.InheritDatasetProperty",
         "dataset inherit, hsfs inherit",
@@ -1677,6 +1681,57 @@ pub fn data_tls_status_text(r: &pb::GetDataTlsResponse) -> String {
         );
     }
     o
+}
+
+/// `--extent`: `GUEST:LEN`, or `GUEST:STORED:LEN` as a container's map is
+/// written, as (guest, stored, len) with 0 for a stored start to pick.
+pub fn parse_extent(s: &str) -> Option<(u32, u32, u32)> {
+    let n: Vec<u32> = s
+        .split(':')
+        .map(|x| x.parse().ok())
+        .collect::<Option<_>>()?;
+    match n[..] {
+        [guest, len] if len > 0 => Some((guest, 0, len)),
+        [guest, stored, len] if stored > 0 && len > 0 => Some((guest, stored, len)),
+        _ => None,
+    }
+}
+
+/// `hsctl fs-owner list`, and an owner made or changed: a line per extent.
+pub fn fs_owners_text(owners: &[pb::FsOwner]) -> String {
+    if owners.is_empty() {
+        return "no owners\n".to_string();
+    }
+    let mut o = String::new();
+    let _ = writeln!(
+        o,
+        "{:<24} {:<22} {:<22} {:<8} MADE (UTC)",
+        "OWNER", "IDS IN ITS VMS", "STORED AS", "STATE"
+    );
+    let span = |a: u32, n: u32| format!("{a}-{}", u64::from(a) + u64::from(n).max(1) - 1);
+    for w in owners {
+        for (i, e) in w.extents.iter().enumerate() {
+            let _ = writeln!(
+                o,
+                "{:<24} {:<22} {:<22} {:<8} {}",
+                if i == 0 { w.name.as_str() } else { "" },
+                span(e.guest, e.len),
+                span(e.stored, e.len),
+                match (i, w.deleted_unix) {
+                    (0, 0) => "live",
+                    (0, _) => "deleted",
+                    _ => "",
+                },
+                if i == 0 {
+                    utc(w.created_unix)
+                } else {
+                    String::new()
+                },
+            );
+        }
+    }
+    o.lines()
+        .fold(String::new(), |t, l| t + l.trim_end() + "\n")
 }
 
 /// `hsctl sealing-key list`.
