@@ -176,6 +176,13 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   34-dedup.md §37.10.6). The map's format 34 carries, per pool with
   dedup off, the rate its sweeps write at, only while one has a rate
   other than the default. No new message.
+- **Owners of ids** (version 31, D591, I660; 29-hsfs.md §32.13).
+  `FsOwner { name, groups }` (kind 140), from a metadata server to the
+  map service's leader at a mapped mount, is answered `FsOwnerOk {
+  extents }` (kind 141), each (guest start, stored start, length), or
+  `Denied` for no such owner or a group that can't be shared. In
+  `hyperstor-fsmeta`'s encoding, `MountMapped { readonly, checked,
+  resume, owner, groups }` (37) is answered as `Mount`.
 - **Security** per D25.
 
 ### 13.2 Transports (D30)

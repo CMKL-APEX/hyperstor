@@ -160,6 +160,12 @@ pub const ACTIONS: &[(&str, Group, bool)] = &[
     ("DatasetService.CloneFilesystem", Group::Store, false),
     // As a volume's flatten: no data is lost.
     ("DatasetService.FlattenFilesystem", Group::Store, false),
+    // Owners of ids (D591): the cluster's, and named after people. A
+    // deleted one's VMs mount nothing more.
+    ("DatasetService.ListFsOwners", Group::Store, false),
+    ("DatasetService.CreateFsOwner", Group::Store, false),
+    ("DatasetService.ExtendFsOwner", Group::Store, false),
+    ("DatasetService.DeleteFsOwner", Group::Store, true),
     // Weakening scrub is a deliberate choice (D226): a fresh login.
     ("ClusterService.SetScrubSettings", Group::Store, false),
     ("ClusterService.WeakenScrubSettings", Group::Store, true),

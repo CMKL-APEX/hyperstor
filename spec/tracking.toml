@@ -1875,8 +1875,27 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "hsfs ids for VMs that users own: a registry of owners and id ranges, mapped and enforced by the metadata servers, and mounts granted per filesystem to hosts whose root is a user's"
-spec = ["29-hsfs.md §32.13", "D590", "D591", "D592", "D593", "D594"]
+what = "hsfs ids for VMs that users own, part 1: a registry of owners and id ranges that no two ever share, through the API and hsctl, and mounts whose ids the metadata servers map into an owner's ranges and check; no command mounts so yet"
+spec = ["29-hsfs.md §32.13", "D590", "D591", "D592", "I660"]
+status = "done"
+tests = [
+    "cluster::hsfs_mapped_mounts_keep_their_owners_apart",
+    "security::owners_of_ids_never_share_a_range",
+    "hyperstor_fsmeta::idmap::tests::ids_map_both_ways_and_others_have_none",
+    "hyperstor_fsmeta::idmap::tests::maps_with_two_meanings_or_none_are_refused",
+    "hyperstor_fsmeta::idmap::tests::maps_round_trip",
+    "hyperstor_meta::idowners::tests::ranges_are_picked_apart_and_never_given_out_again",
+    "hyperstor_meta::idowners::tests::owners_get_more_extents_and_no_two_overlap",
+    "hyperstor_meta::idowners::tests::owners_ids_are_not_shared_as_groups",
+    "hyperstor_meta::idowners::tests::names_are_checked",
+    "hyperstor_fsmeta::perm::tests::a_mapped_vm_decides_only_for_its_own",
+    "hyperstor_fsmeta::perm::tests::a_mapped_host_mount_is_checked_by_user",
+    "hyperstor_fsmeta::perm::tests::callers_without_a_stored_id_make_nothing",
+]
+
+[[milestone.item]]
+what = "hsfs ids for VMs that users own, parts 2 and 3: attaching for an owner, filesystems that require it, node ids a guest can't make up and handles opened by the server's record, and mounts granted per filesystem to hosts whose root is a user's"
+spec = ["29-hsfs.md §32.13", "D590", "D593", "D594", "G82"]
 status = "planned"
 
 [[milestone]]

@@ -213,6 +213,10 @@
 //! - `sealing-key list`, `sealing-key rotate`: the keys that seal NFS
 //!   stateids and dataset capabilities (D133, D363); a rotation makes a
 //!   new one and keeps the one before it valid;
+//! - `fs-owner list [--all]`, `fs-owner create|extend --name N [--extent
+//!   GUEST[:STORED]:LEN]...`, `fs-owner delete --name N`: users whose VMs
+//!   mount filesystems with their ids mapped into ranges of their own
+//!   (D591; 29-hsfs.md §32.13);
 //! - `cert list`, `cert revoke --serial S`: certificates the API issued
 //!   and the revocation list (D56); `cert show --file F` prints a
 //!   certificate file's identity, serial and expiry, without the API;
@@ -271,7 +275,7 @@ use hyperstor_ctl::*;
 mod login;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] status|nodes|pools|pgs|pg-grid|pg promote|pg objects|perf|top-volumes|advise|volumes|space|create-volume|delete-volume|io-test|out|in|weight|full-ratios|device add|device remove|device class|device endpoints|device upgrade|port list|port role|port lending|network list|network set|network remove|claim list|claim port|claim renew|claim release|pool create|pool set|pool copies|pool add-device|pool remove-device|pool delete|pool dedup undo|pool dedup sweep|drain|token create|token list|token revoke|op list|op get|op watch|op cancel|cert list|cert revoke|cert show|cert renew|sealing-key list|sealing-key rotate|data-tls status|data-tls set|map backup|security claim-code|member list|member add|member remove|snapshot list|snapshot create|snapshot delete|snapshot group|snapshot group-delete|clone-volume|rollback-volume|flatten-volume|copy-volume|move-volume|expand-volume|write-volume|read-volume|dedup-estimate|enroll|trash list|trash restore|trash purge|trash settings|audit list|audit settings|kv holds|kv hold|kv release|scrub status|scrub pgs|scrub start|scrub set|s3 key create|s3 key list|s3 key revoke|s3 placement set|s3 placement list|s3 placement delete|s3 bucket list|s3 bucket show|s3 bucket delete|realm create|realm list|realm delete|realm tenant|realm pool|realm host|realm client|realm client-tokens|tenant create|tenant list|tenant rename|tenant delete|project create|project list|project rename|project delete|project move|dataset list|dataset get|dataset set|dataset inherit|dataset create|dataset destroy|dataset mount|dataset snapshot|dataset snapshots|dataset snapshot-destroy|dataset rollback|dataset clone|dataset flatten|admission offer|admission list|admission revoke|admission directories|admission end|admission staleness|admission pending|admission approve|admission reject|admission directory|cluster set-operator|auth login [--wait SECS] [--pool P] [--pg N] [--mib N] [--networks NAME[,NAME...]|none] [--device D] [--weight W|auto] [--nearfull PCT] [--backfillfull PCT] [--full PCT] [--node N] [--address A] [--class C] [--endpoints NET=ADDR[,NET=ADDR...]|none] [--classes C,C...|any] [--kind K] [--copies N] [--min N] [--pgs N] [--autoscale on|off] [--cache-grace SECS] [--capabilities on|off] [--dedup on|off] [--cold-after SECS] [--dedup-every HOURS] [--dedup-rate MIB] [--chunk B] [--domain D] [--size S] [--name N] [--id ID] [--force] [--role R] [--ttl SECS] [--holder H] [--host H] [--client C] [--exclusive] [--all] [--lending off|idle|always|default] [--mode off|allow|require] [--encrypt on|off] [--match subnet CIDR|ib PREFIX] [--trusted] [--transports tcp[,ib|,roce]] [--service-level N] [--dscp N] [--pfc-priority N] [--dry-run] [--serial S] [--file F] [--out FILE] [--raft ADDR] [--map ADDR[,ADDR...]] [--epoch E] [--ts T] [--ids ID,ID...] [--group G] [--new-id ID] [--grace SECS] [--on-full keep|purge] [--since AGO] [--principal P] [--op OP] [--limit N] [--retention-days N] [--offset O] [--sparse] [--sample N] [--rate MIB] [--index runs|tree] [--usage] [--overdue] [--differing] [--deep] [--heat read|write] [--hours N] [--deep-every N] [--hole-repair repair|report] [--deep-rate MIB] [--reason TEXT] [--tenant N] [--project N] [--directory-project ID] [--to N] [--realm R[,R...]|any] [--description TEXT] [--data-pool NAME] [--index-pool NAME] [--directory ISSUER] [--url URL] [--pin SHA256] [--ui URL] [--days N] [--minutes N] [--admit open|approval] [--cap POOL=BYTES[,POOL=BYTES...]|none] [--directory-pin SHA256] [--dataset D] [--recursive] [--property P[=V]]... [--under TENANT[/PROJECT]] [--mountpoint DIR] [--mount-option O]... [--target TENANT/PROJECT/NAME]";
+const USAGE: &str = "usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt URL [--token-file F] [--mgmt-ca FILE] [--in-realm R]] [--timeout-secs N] [--json | -o json|yaml] status|nodes|pools|pgs|pg-grid|pg promote|pg objects|perf|top-volumes|advise|volumes|space|create-volume|delete-volume|io-test|out|in|weight|full-ratios|device add|device remove|device class|device endpoints|device upgrade|port list|port role|port lending|network list|network set|network remove|claim list|claim port|claim renew|claim release|pool create|pool set|pool copies|pool add-device|pool remove-device|pool delete|pool dedup undo|pool dedup sweep|drain|token create|token list|token revoke|op list|op get|op watch|op cancel|cert list|cert revoke|cert show|cert renew|sealing-key list|sealing-key rotate|data-tls status|data-tls set|map backup|security claim-code|member list|member add|member remove|snapshot list|snapshot create|snapshot delete|snapshot group|snapshot group-delete|clone-volume|rollback-volume|flatten-volume|copy-volume|move-volume|expand-volume|write-volume|read-volume|dedup-estimate|enroll|trash list|trash restore|trash purge|trash settings|audit list|audit settings|kv holds|kv hold|kv release|scrub status|scrub pgs|scrub start|scrub set|s3 key create|s3 key list|s3 key revoke|s3 placement set|s3 placement list|s3 placement delete|s3 bucket list|s3 bucket show|s3 bucket delete|realm create|realm list|realm delete|realm tenant|realm pool|realm host|realm client|realm client-tokens|tenant create|tenant list|tenant rename|tenant delete|project create|project list|project rename|project delete|project move|dataset list|dataset get|dataset set|dataset inherit|dataset create|dataset destroy|dataset mount|dataset snapshot|dataset snapshots|dataset snapshot-destroy|dataset rollback|dataset clone|dataset flatten|fs-owner list|fs-owner create|fs-owner extend|fs-owner delete|admission offer|admission list|admission revoke|admission directories|admission end|admission staleness|admission pending|admission approve|admission reject|admission directory|cluster set-operator|auth login [--wait SECS] [--pool P] [--pg N] [--mib N] [--networks NAME[,NAME...]|none] [--device D] [--weight W|auto] [--nearfull PCT] [--backfillfull PCT] [--full PCT] [--node N] [--address A] [--class C] [--endpoints NET=ADDR[,NET=ADDR...]|none] [--classes C,C...|any] [--kind K] [--copies N] [--min N] [--pgs N] [--autoscale on|off] [--cache-grace SECS] [--capabilities on|off] [--dedup on|off] [--cold-after SECS] [--dedup-every HOURS] [--dedup-rate MIB] [--chunk B] [--domain D] [--size S] [--name N] [--id ID] [--force] [--role R] [--ttl SECS] [--holder H] [--host H] [--client C] [--exclusive] [--all] [--lending off|idle|always|default] [--mode off|allow|require] [--encrypt on|off] [--match subnet CIDR|ib PREFIX] [--trusted] [--transports tcp[,ib|,roce]] [--service-level N] [--dscp N] [--pfc-priority N] [--dry-run] [--serial S] [--file F] [--out FILE] [--raft ADDR] [--map ADDR[,ADDR...]] [--epoch E] [--ts T] [--ids ID,ID...] [--group G] [--new-id ID] [--grace SECS] [--on-full keep|purge] [--since AGO] [--principal P] [--op OP] [--limit N] [--retention-days N] [--offset O] [--sparse] [--sample N] [--rate MIB] [--index runs|tree] [--usage] [--overdue] [--differing] [--deep] [--heat read|write] [--hours N] [--deep-every N] [--hole-repair repair|report] [--deep-rate MIB] [--reason TEXT] [--tenant N] [--project N] [--directory-project ID] [--to N] [--realm R[,R...]|any] [--description TEXT] [--data-pool NAME] [--index-pool NAME] [--directory ISSUER] [--url URL] [--pin SHA256] [--ui URL] [--days N] [--minutes N] [--admit open|approval] [--cap POOL=BYTES[,POOL=BYTES...]|none] [--directory-pin SHA256] [--dataset D] [--recursive] [--property P[=V]]... [--under TENANT[/PROJECT]] [--mountpoint DIR] [--mount-option O]... [--target TENANT/PROJECT/NAME] [--extent GUEST[:STORED]:LEN]...";
 
 /// Prints with `ok` on success; a refusal the caller can act on (not
 /// found, invalid, claimed) as a message and exit 1. Not being allowed
@@ -560,6 +564,8 @@ struct Args {
     mount_options: Vec<String>,
     /// `dataset clone`: the clone's `tenant/project/name` (D528).
     target: Option<String>,
+    /// `fs-owner create|extend`: (guest, stored, len), stored 0 to pick.
+    extents: Vec<(u32, u32, u32)>,
 }
 
 /// `S` bytes, or with a K, M, G or T suffix (powers of 1024).
@@ -738,6 +744,7 @@ fn main() {
         under: None,
         mountpoint: None,
         target: None,
+        extents: Vec::new(),
         mount_options: Vec::new(),
     };
     let mut cmd = None;
@@ -815,6 +822,11 @@ fn main() {
             "--under" => a.under = Some(it.next().cloned().unwrap_or_else(|| usage())),
             "--mountpoint" => a.mountpoint = Some(it.next().cloned().unwrap_or_else(|| usage())),
             "--target" => a.target = Some(it.next().cloned().unwrap_or_else(|| usage())),
+            "--extent" => a.extents.push(
+                it.next()
+                    .and_then(|s| hyperstor_ctl::parse_extent(s))
+                    .unwrap_or_else(|| usage()),
+            ),
             "--mount-option" => a
                 .mount_options
                 .push(it.next().cloned().unwrap_or_else(|| usage())),
@@ -1058,7 +1070,7 @@ fn main() {
             "token" | "op" | "cert" | "map" | "member" | "snapshot" | "trash" | "audit"
             | "device" | "pool" | "scrub" | "port" | "claim" | "realm" | "network" | "tenant"
             | "project" | "admission" | "cluster" | "auth" | "pg" | "sealing-key" | "data-tls"
-            | "dataset" | "kv" | "security"
+            | "dataset" | "kv" | "security" | "fs-owner"
                 if cmd.is_none() =>
             {
                 let sub = it.next().map(String::as_str);
@@ -1069,6 +1081,9 @@ fn main() {
                     "security" => matches!(sub, Some("claim-code")),
                     "sealing-key" => matches!(sub, Some("list" | "rotate")),
                     "data-tls" => matches!(sub, Some("status" | "set")),
+                    "fs-owner" => {
+                        matches!(sub, Some("list" | "create" | "extend" | "delete"))
+                    }
                     "dataset" => matches!(
                         sub,
                         Some(
@@ -1305,6 +1320,14 @@ fn main() {
     {
         usage();
     }
+    // Owners of ids (D591): all but the list name one; extents are given
+    // to a new one or added.
+    if (cmd.starts_with("fs-owner") && (cmd == "fs-owner list") != a.name.is_empty())
+        || (cmd == "fs-owner extend" && a.extents.is_empty())
+        || (!matches!(cmd.as_str(), "fs-owner create" | "fs-owner extend") && !a.extents.is_empty())
+    {
+        usage();
+    }
     let timeout = timeout.or_else(|| {
         let v = std::env::var("HYPERSTOR_TIMEOUT").ok()?;
         Some(v.parse().unwrap_or_else(|_| {
@@ -1412,7 +1435,7 @@ fn main() {
         || (!cmd.starts_with("claim ") && a.holder.is_some())
         || (cmd != "claim port" && a.exclusive)
         || (cmd == "device upgrade" && (a.all == a.device.is_some() || a.node.is_some()))
-        || (cmd != "device upgrade" && a.all)
+        || (!matches!(cmd.as_str(), "device upgrade" | "fs-owner list") && a.all)
         || (cmd != "device upgrade" && a.index.is_some())
         || (matches!(cmd.as_str(), "claim port" | "claim renew") && a.ttl == 0)
     {
@@ -2071,6 +2094,10 @@ const LEADER_ONLY: &[&str] = &[
     // And properties (D360).
     "dataset set",
     "dataset inherit",
+    // And owners of ids (D591).
+    "fs-owner create",
+    "fs-owner extend",
+    "fs-owner delete",
 ];
 
 /// Where the API calls go.
@@ -2400,6 +2427,9 @@ where
         "cert" => return certs(CaServiceClient::new(transport, config), cmd, a).await,
         "sealing-key" => {
             return sealing_keys(CaServiceClient::new(transport, config), cmd, a).await;
+        }
+        "fs-owner" => {
+            return fs_owners(DatasetServiceClient::new(transport, config), cmd, a).await;
         }
         "dataset" => {
             let ops = OperationServiceClient::new(transport.clone(), config.clone());
@@ -5593,6 +5623,81 @@ where
              on a host that runs it) with it: you become the first security administrator.",
             utc(r.expires_unix)
         );
+    }
+    Ok(Next::Exit(0))
+}
+
+/// `fs-owner list|create|extend|delete` (D591, 29-hsfs.md §32.13).
+async fn fs_owners<T>(
+    client: DatasetServiceClient<T>,
+    cmd: &str,
+    a: &Args,
+) -> Result<Next, connectrpc::ConnectError>
+where
+    T: connectrpc::client::ClientTransport,
+    <T::ResponseBody as http_body::Body>::Error:
+        std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let name = a.name.clone();
+    let extents = a
+        .extents
+        .iter()
+        .map(|&(guest, stored, len)| pb::FsOwnerExtent {
+            guest,
+            stored,
+            len,
+            ..Default::default()
+        })
+        .collect();
+    let one = |o: Option<&pb::FsOwner>| fs_owners_text(o.map(std::slice::from_ref).unwrap_or(&[]));
+    match cmd {
+        "fs-owner list" => {
+            let r = client
+                .list_fs_owners(pb::ListFsOwnersRequest {
+                    deleted: a.all,
+                    ..Default::default()
+                })
+                .await?
+                .into_owned();
+            show(a, &r, || fs_owners_text(&r.owners));
+        }
+        "fs-owner create" => {
+            let r = client
+                .create_fs_owner(pb::CreateFsOwnerRequest {
+                    name,
+                    extents,
+                    ..Default::default()
+                })
+                .await?
+                .into_owned();
+            show(a, &r, || one(r.owner.as_option()));
+        }
+        "fs-owner extend" => {
+            let r = client
+                .extend_fs_owner(pb::ExtendFsOwnerRequest {
+                    name,
+                    extents,
+                    ..Default::default()
+                })
+                .await?
+                .into_owned();
+            show(a, &r, || one(r.owner.as_option()));
+        }
+        _ => {
+            let r = client
+                .delete_fs_owner(pb::DeleteFsOwnerRequest {
+                    name,
+                    ..Default::default()
+                })
+                .await?
+                .into_owned();
+            show(a, &r, || {
+                format!(
+                    "owner {} deleted: it mounts nothing more, and its stored ids stay taken\n",
+                    a.name
+                )
+            });
+        }
     }
     Ok(Next::Exit(0))
 }

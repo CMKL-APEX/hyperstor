@@ -14,15 +14,19 @@
 
 use crate::attr::{Attr, Kind, Time};
 use crate::errno::{Errno, Result, corrupt};
+use crate::idmap::IdMap;
 use crate::keys::*;
 use crate::perm::{Creds, R, W, check};
 use crate::{Fs, Work};
 use hyperstor_codec::{Dec, Enc};
 use hyperstor_kv::Scan;
 use hyperstor_kv::txn::Txn;
+use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const V1: u8 = 1;
+/// A session with a map.
+const V2: u8 = 2;
 
 /// How many of a session's opens one transaction drops.
 const DROP_BATCH: usize = 256;
@@ -49,6 +53,9 @@ pub struct Session {
     /// Mounted for a VM, whose kernel checks permissions itself (D490):
     /// its calls aren't refused for them here.
     pub checked: bool,
+    /// Its mount's ids (D590, D591), as they were when it was mounted;
+    /// none for a mount whose ids pass as they are.
+    pub map: Option<Rc<IdMap>>,
     pub made_ms: u64,
     /// When it ends unless renewed.
     pub expires_ms: u64,
@@ -63,7 +70,9 @@ pub struct Session {
 impl Session {
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Enc::new();
-        e.u8(V1)
+        // A server from before maps would pass a mapped session's ids as
+        // they are, its root's too: it reads no such record (D592).
+        e.u8(if self.map.is_some() { V2 } else { V1 })
             .u64(self.client)
             .str(&self.host)
             .bool(self.readonly)
@@ -72,12 +81,16 @@ impl Session {
             .bool(self.ended)
             .bool(self.expired)
             .bool(self.checked);
+        if let Some(m) = &self.map {
+            m.encode(&mut e);
+        }
         e.into_vec()
     }
 
     pub fn decode(id: u64, b: &[u8]) -> Result<Session> {
         let mut d = Dec::new(b);
-        if d.u8()? != V1 {
+        let v = d.u8()?;
+        if v != V1 && v != V2 {
             return Err(corrupt("a session of an unknown version"));
         }
         Ok(Session {
@@ -91,6 +104,10 @@ impl Session {
             expired: d.bool()?,
             // Absent in sessions written before D490.
             checked: d.remaining() > 0 && d.bool()?,
+            map: match v {
+                V2 => Some(Rc::new(IdMap::decode(&mut d)?)),
+                _ => None,
+            },
         })
     }
 
@@ -156,7 +173,9 @@ impl<'s> Fs<'s> {
         }
     }
 
-    /// Begins a session for `client` on `host`, live for `ttl`.
+    /// Begins a session for `client` on `host`, live for `ttl`; its ids
+    /// mapped by `map`, if one is given.
+    #[allow(clippy::too_many_arguments)]
     pub async fn begin_session(
         &self,
         id: u64,
@@ -164,6 +183,7 @@ impl<'s> Fs<'s> {
         host: &str,
         readonly: bool,
         checked: bool,
+        map: Option<Rc<IdMap>>,
         ttl: Duration,
     ) -> Result<Session> {
         let now = now_ms();
@@ -173,6 +193,7 @@ impl<'s> Fs<'s> {
             host: host.to_string(),
             readonly,
             checked,
+            map,
             made_ms: now,
             expires_ms: now + ttl.as_millis() as u64,
             ended: false,
@@ -543,6 +564,7 @@ mod tests {
             host: "host-a".into(),
             readonly: true,
             checked: false,
+            map: None,
             made_ms: 1,
             expires_ms: 30_001,
             ended: false,
@@ -557,6 +579,22 @@ mod tests {
         assert_eq!(Session::decode(9, &vm.encode()).unwrap(), vm);
         let old = vm.encode();
         assert_eq!(Session::decode(9, &old[..old.len() - 1]).unwrap(), s);
+        // A mapped one, which a build from before maps refuses to read.
+        let mapped = Session {
+            checked: true,
+            map: Some(Rc::new(IdMap {
+                owner: "alice".into(),
+                extents: vec![crate::idmap::Extent {
+                    guest: 0,
+                    stored: 1_000_000,
+                    len: 65536,
+                }],
+                groups: Vec::new(),
+            })),
+            ..s.clone()
+        };
+        assert_eq!(Session::decode(9, &mapped.encode()).unwrap(), mapped);
+        assert_ne!(mapped.encode()[0], V1);
         let gone = Session {
             ended: true,
             expired: true,

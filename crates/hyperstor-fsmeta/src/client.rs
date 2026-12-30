@@ -22,6 +22,7 @@
 
 use crate::attr::Attr;
 use crate::errno::Errno;
+use crate::idmap::SharedGroup;
 use crate::info::FsInfo;
 use crate::perm::Creds;
 use crate::wire::{Answer, Op, Request, decode_answer};
@@ -231,16 +232,50 @@ impl Mount {
         checked: bool,
         resume: u64,
     ) -> Result<Mount, MountError> {
+        let op = Op::Mount {
+            readonly,
+            checked,
+            resume,
+        };
+        Mount::begin(client, fs, readonly, op).await
+    }
+
+    /// As [`Mount::mount_with`], for a VM that `owner` owns (D590): its
+    /// ids are mapped into the owner's ranges, and `groups` are shared
+    /// with it. Refused (`EACCES`) for no such owner, and (`EINVAL`) by a
+    /// server from before maps.
+    pub async fn mount_mapped(
+        client: Rc<Client>,
+        fs: u128,
+        readonly: bool,
+        checked: bool,
+        resume: u64,
+        owner: &str,
+        groups: &[SharedGroup],
+    ) -> Result<Mount, MountError> {
+        let op = Op::MountMapped {
+            readonly,
+            checked,
+            resume,
+            owner: owner.to_string(),
+            groups: groups.to_vec(),
+        };
+        Mount::begin(client, fs, readonly, op).await
+    }
+
+    /// Mounts with `op`, one of the two that do.
+    async fn begin(
+        client: Rc<Client>,
+        fs: u128,
+        readonly: bool,
+        op: Op,
+    ) -> Result<Mount, MountError> {
         let req = Request {
             fs,
             snapshot: None,
             session: 0,
             creds: Creds::root(),
-            op: Op::Mount {
-                readonly,
-                checked,
-                resume,
-            },
+            op,
         }
         .encode();
         let mut wait = BUSY_FIRST;

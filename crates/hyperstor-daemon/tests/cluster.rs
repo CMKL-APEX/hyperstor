@@ -101,6 +101,8 @@ enum MetaCmd {
     /// How long a metadata server may be silent before the map drops it
     /// (D475).
     FsmetaSilent(std::time::Duration),
+    /// The replicated store that owners of ids are read from (D591).
+    Owners(Arc<hyperstor_meta::store::Db>),
     /// The filesystems over a quota and their rooms, as the API's upkeep
     /// would sync them (D558, D561).
     Quotas(
@@ -596,6 +598,7 @@ impl Cluster {
                         }
                         MetaCmd::ForgetSpace => meta.forget_space_reports(),
                         MetaCmd::FsmetaSilent(d) => meta.set_fsmeta_silent(d),
+                        MetaCmd::Owners(db) => meta.keep_sweeps(db),
                         MetaCmd::Quotas(over, rooms) => {
                             meta.sync_quotas(over, rooms);
                         }
@@ -14566,6 +14569,7 @@ fn hsfs_metadata_follows_posix_rules() {
                 gid: 1001,
                 groups: vec![50],
                 checked: false,
+                map: None,
             };
             fs.setattr(
                 &root,
@@ -15020,16 +15024,17 @@ fn hsfs_sessions_keep_open_files_and_end() {
             hsfs_split(s.client(), STORE, fs.table()).await;
             let long = Duration::from_secs(60);
             let a = fs
-                .begin_session(1, 101, "host-a", false, false, long)
+                .begin_session(1, 101, "host-a", false, false, None, long)
                 .await
                 .unwrap();
             assert_eq!((a.client, a.host.as_str(), a.ended), (101, "host-a", false));
             assert_eq!(
-                fs.begin_session(1, 102, "host-b", false, false, long).await,
+                fs.begin_session(1, 102, "host-b", false, false, None, long)
+                    .await,
                 e(Errno::Exist)
             );
             let ro = fs
-                .begin_session(3, 103, "host-c", true, false, long)
+                .begin_session(3, 103, "host-c", true, false, None, long)
                 .await
                 .unwrap();
 
@@ -15056,7 +15061,7 @@ fn hsfs_sessions_keep_open_files_and_end() {
             fs.open_file(&user, a.id, f, true, true).await.unwrap();
             fs.open_file(&user, a.id, f, true, false).await.unwrap();
             let b = fs
-                .begin_session(2, 102, "host-b", false, false, long)
+                .begin_session(2, 102, "host-b", false, false, None, long)
                 .await
                 .unwrap();
             fs.open_file(&other, b.id, f, true, false).await.unwrap();
@@ -16420,6 +16425,392 @@ fn hsfs_metadata_servers_serve_mounts_and_move_on() {
     })
     .join()
     .unwrap();
+}
+
+/// Two users' VMs share a filesystem, each with its ids mapped into its
+/// owner's ranges (D590, D591, D592): each sees its own files as its own
+/// and the other's as nobody's, and its root gets from the other's only
+/// what their mode gives others or a shared group. What it may not plant
+/// is refused, an owner's change counts from the next mount, and a
+/// deleted owner mounts nothing more.
+#[test]
+fn hsfs_mapped_mounts_keep_their_owners_apart() {
+    use hyperstor_fsmeta::client::{Mount, MountError};
+    use hyperstor_fsmeta::idmap::{NOBODY, SharedGroup};
+    use hyperstor_fsmeta::lock::{Owner as Holder, Request as LockRequest, Want};
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::wire::{Answer, Op};
+    use hyperstor_fsmeta::{Attr, Creds, Errno, Fs, Kind, ROOT, SetAttr, XattrSet};
+    use hyperstor_kv::Store;
+    use hyperstor_meta::idowners::{self, Ask};
+    use hyperstor_reactor::time::sleep;
+    use std::time::{Duration, Instant};
+    const STORE: u64 = 20;
+    const FS: u128 = 5;
+    const ALICE: u32 = 1_000_000;
+    const BOB: u32 = 2_000_000;
+    const TEAM: u32 = 500;
+    let c = Cluster::start(4, 1);
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(hyperstor_meta::store::Db::create(dir.path().join("map.redb")).unwrap());
+    let ask = |guest, stored| Ask {
+        guest,
+        stored: Some(stored),
+        len: 65536,
+    };
+    idowners::create(&db, "alice", &[ask(0, ALICE)], 1, "test").unwrap();
+    idowners::create(&db, "bob", &[ask(0, BOB)], 1, "test").unwrap();
+    let _ = c.meta_tx.send(MetaCmd::Owners(db.clone()));
+    let meta = c.meta_addr;
+    spawn_big(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            let root = Creds::root();
+            let fs = Fs::make(&s, &hsfs_info(FS, "shared"), POOL, &root, 0o755)
+                .await
+                .unwrap();
+            hsfs_split(s.client(), STORE, fs.table()).await;
+            // The administrator's part: a directory each, and one for both.
+            let give = async |name: &[u8], uid: u32, gid: u32, perm: u16| {
+                let (ino, _) = fs.mkdir(&root, ROOT, name, perm).await.unwrap();
+                let set = SetAttr {
+                    mode: Some(perm),
+                    uid: Some(uid),
+                    gid: Some(gid),
+                    ..Default::default()
+                };
+                fs.setattr(&root, ino, &set).await.unwrap();
+                ino
+            };
+            let home_a = give(b"alice", ALICE, ALICE, 0o755).await;
+            let home_b = give(b"bob", BOB, BOB, 0o700).await;
+            let team = give(b"team", 0, TEAM, 0o3775).await;
+
+            let mut o = Options::new("fs-a", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+            o.store = STORE;
+            o.ttl = Duration::from_secs(30);
+            o.heartbeat = Duration::from_millis(200);
+            let server = Server::start(o).unwrap();
+            let host = async |name: &str| {
+                let cl = Client::connect(meta, 6).await.unwrap();
+                cl.set_host(name);
+                let until = Instant::now() + Duration::from_secs(20);
+                while cl.map().fsmeta.is_empty() {
+                    assert!(Instant::now() < until, "no metadata server listed");
+                    sleep(Duration::from_millis(100)).await;
+                    cl.refresh_map().await.unwrap();
+                }
+                cl
+            };
+            let shared = [SharedGroup {
+                guest: 70_000,
+                stored: TEAM,
+            }];
+            let one = host("host-1").await;
+            let two = host("host-2").await;
+            let a = Mount::mount_mapped(one.clone(), FS, false, true, 0, "alice", &shared)
+                .await
+                .unwrap();
+            let b = Mount::mount_mapped(two.clone(), FS, false, true, 0, "bob", &shared)
+                .await
+                .unwrap();
+            assert_eq!((a.root().uid, a.root().gid), (NOBODY, NOBODY));
+
+            // Refused: no such owner, and groups that are root's or an
+            // owner's.
+            let group = |stored| SharedGroup {
+                guest: 70_001,
+                stored,
+            };
+            for (who, g) in [
+                ("carol", vec![]),
+                ("alice", vec![group(0)]),
+                ("alice", vec![group(BOB + 3)]),
+            ] {
+                let r =
+                    Mount::mount_mapped(host("host-3").await, FS, false, true, 0, who, &g).await;
+                assert!(
+                    matches!(r, Err(MountError::Refused(Errno::Acces))),
+                    "{who} {g:?}: {:?}",
+                    r.err()
+                );
+            }
+
+            let entry = |r: Result<Answer, Errno>| -> (u64, Attr) {
+                match r {
+                    Ok(Answer::Entry(ino, a)) => (ino, a),
+                    r => panic!("{r:?}"),
+                }
+            };
+            let attr = |r: Result<Answer, Errno>| -> Attr {
+                match r {
+                    Ok(Answer::Attr(a)) => a,
+                    r => panic!("{r:?}"),
+                }
+            };
+            let create = |parent: u64, name: &[u8], perm: u16| Op::Create {
+                parent,
+                name: name.to_vec(),
+                perm,
+            };
+            let lookup = |parent: u64, name: &[u8]| Op::Lookup {
+                parent,
+                name: name.to_vec(),
+            };
+            let chmod = |ino: u64, mode: u16| Op::Setattr {
+                ino,
+                set: SetAttr {
+                    mode: Some(mode),
+                    ..Default::default()
+                },
+            };
+            let chown = |ino: u64, uid: Option<u32>, gid: Option<u32>| Op::Setattr {
+                ino,
+                set: SetAttr {
+                    uid,
+                    gid,
+                    ..Default::default()
+                },
+            };
+            let open = |ino: u64, write: bool| Op::Open {
+                ino,
+                read: true,
+                write,
+            };
+            let user = Creds::user(1000, 1000);
+
+            // Its ids go in and come back; stored, they are the owner's.
+            let (f, at) = entry(a.call(&user, create(home_a, b"f", 0o600)).await);
+            assert_eq!((at.uid, at.gid), (1000, 1000));
+            let stored = fs.getattr(f).await.unwrap();
+            assert_eq!((stored.uid, stored.gid), (ALICE + 1000, ALICE + 1000));
+            // The other owner's VM sees nobody's.
+            let at = attr(b.call(&root, Op::Getattr { ino: f }).await);
+            assert_eq!((at.uid, at.gid), (NOBODY, NOBODY));
+            // A service of its own: its root gives the file away and back.
+            let at = attr(a.call(&root, chown(f, Some(33), Some(33))).await);
+            assert_eq!((at.uid, at.gid), (33, 33));
+            assert_eq!(fs.getattr(f).await.unwrap().uid, ALICE + 33);
+            // Not to an id it hasn't: rootless containers need a range.
+            for set in [
+                chown(f, Some(100_000), None),
+                chown(f, None, Some(100_000)),
+                chown(f, Some(70_000), None),
+                chown(f, Some(NOBODY + 2), None),
+            ] {
+                assert_eq!(a.call(&root, set).await, Err(Errno::Inval));
+            }
+            let far = Creds::user(100_000, 100_000);
+            assert_eq!(
+                a.call(&far, create(home_a, b"far", 0o600)).await,
+                Err(Errno::Inval)
+            );
+
+            // The other's root, whatever it claims to be: only what the
+            // mode gives others.
+            for who in [&root, &user, &Creds::user(33, 33)] {
+                assert_eq!(b.call(who, open(f, false)).await, Err(Errno::Acces));
+                assert_eq!(b.call(who, chmod(f, 0o777)).await, Err(Errno::Perm));
+                assert_eq!(b.call(who, chown(f, Some(0), None)).await, Err(Errno::Perm));
+                assert_eq!(
+                    b.call(who, create(home_a, b"x", 0o600)).await,
+                    Err(Errno::Acces)
+                );
+                assert_eq!(
+                    b.call(
+                        who,
+                        Op::Unlink {
+                            parent: home_a,
+                            name: b"f".to_vec()
+                        }
+                    )
+                    .await,
+                    Err(Errno::Acces)
+                );
+                assert_eq!(a.call(who, lookup(home_b, b"any")).await, Err(Errno::Acces));
+                // Nor in the filesystem's own root.
+                assert_eq!(
+                    a.call(who, create(ROOT, b"x", 0o600)).await,
+                    Err(Errno::Acces)
+                );
+            }
+            // Nor a name or a lock of its own on what it can't open.
+            let link = |ino: u64, parent: u64, name: &[u8]| Op::Link {
+                ino,
+                parent,
+                name: name.to_vec(),
+            };
+            assert_eq!(b.call(&root, link(f, home_b, b"l")).await, Err(Errno::Perm));
+            let lock = |ino: u64| Op::SetLock {
+                ino,
+                lock: LockRequest {
+                    owner: Holder {
+                        session: 0,
+                        owner: 7,
+                    },
+                    flock: false,
+                    want: Want::Write,
+                    start: 0,
+                    end: u64::MAX,
+                    pid: 1,
+                },
+            };
+            assert_eq!(b.call(&root, lock(f)).await, Err(Errno::Acces));
+            assert_eq!(a.call(&user, lock(f)).await, Ok(Answer::Done));
+            // A snapshot keeps the owner's ids and modes: mapped and
+            // checked as the live files are.
+            fs.take_snapshot(&one, b"before").await.unwrap();
+            // What the owner opens to others is theirs to read, no more.
+            attr(a.call(&root, chmod(f, 0o604)).await);
+            attr(b.call(&user, open(f, false)).await);
+            assert_eq!(b.call(&user, open(f, true)).await, Err(Errno::Acces));
+
+            for (who, uid, opens) in [("alice", 33, true), ("bob", NOBODY, false)] {
+                let v = Mount::mount_mapped(host("host-7").await, FS, true, true, 0, who, &shared)
+                    .await
+                    .unwrap()
+                    .into_snapshot(b"before")
+                    .await
+                    .unwrap();
+                let at = attr(v.call(&user, Op::Getattr { ino: f }).await);
+                assert_eq!((at.uid, at.gid, at.perm), (uid, uid, 0o600));
+                let r = v.call(&user, open(f, false)).await;
+                assert_eq!(r.is_ok(), opens, "{who}: {r:?}");
+                assert_eq!(v.unmount().await, Ok(()));
+            }
+
+            // The shared group: both make files there, each reads and
+            // writes the other's by its group bits, and the sticky bit
+            // keeps each one's names.
+            let member = Creds::user(1000, 70_000);
+            let (t, at) = entry(a.call(&member, create(team, b"t", 0o660)).await);
+            assert_eq!((at.uid, at.gid), (1000, 70_000));
+            assert_eq!(fs.getattr(t).await.unwrap().gid, TEAM);
+            let at = attr(b.call(&user, open(t, true)).await);
+            assert_eq!((at.uid, at.gid), (NOBODY, 70_000));
+            assert_eq!(
+                b.call(
+                    &root,
+                    Op::Unlink {
+                        parent: team,
+                        name: b"t".to_vec()
+                    }
+                )
+                .await,
+                Err(Errno::Perm)
+            );
+            assert_eq!(b.call(&root, chmod(t, 0o666)).await, Err(Errno::Perm));
+            // Its owner's still, though the group isn't one of its own.
+            attr(a.call(&member, chmod(t, 0o640)).await);
+
+            // What another mount would honour isn't planted.
+            let node = |name: &[u8], kind, rdev| Op::Mknod {
+                parent: home_a,
+                name: name.to_vec(),
+                kind,
+                perm: 0o666,
+                rdev,
+            };
+            for (kind, rdev) in [(Kind::Char, 0x103), (Kind::Block, 0x800), (Kind::Block, 0)] {
+                assert_eq!(
+                    a.call(&root, node(b"dev", kind, rdev)).await,
+                    Err(Errno::Perm)
+                );
+            }
+            entry(a.call(&root, node(b"whiteout", Kind::Char, 0)).await);
+            entry(a.call(&root, node(b"fifo", Kind::Fifo, 0)).await);
+            let xattr = |name: &[u8]| Op::Setxattr {
+                ino: f,
+                name: name.to_vec(),
+                value: b"v".to_vec(),
+                how: XattrSet::Either,
+            };
+            fs.setxattr(&root, f, b"trusted.x", b"admin", XattrSet::Either)
+                .await
+                .unwrap();
+            for name in [&b"security.capability"[..], b"trusted.overlay.opaque"] {
+                assert_eq!(a.call(&root, xattr(name)).await, Err(Errno::NotSup));
+            }
+            assert_eq!(
+                a.call(
+                    &root,
+                    Op::Getxattr {
+                        ino: f,
+                        name: b"trusted.x".to_vec()
+                    }
+                )
+                .await,
+                Err(Errno::NotSup)
+            );
+            assert_eq!(a.call(&root, xattr(b"user.x")).await, Ok(Answer::Done));
+            match a.call(&root, Op::Listxattr { ino: f }).await {
+                Ok(Answer::Names(n)) => assert_eq!(n, [b"user.x".to_vec()]),
+                r => panic!("{r:?}"),
+            }
+
+            // A host's own mount as it is today: every id as stored.
+            let plain = Mount::mount(host("host-4").await, FS, false).await.unwrap();
+            let at = attr(plain.call(&root, Op::Getattr { ino: f }).await);
+            assert_eq!((at.uid, at.gid), (ALICE + 33, ALICE + 33));
+            assert_eq!(plain.unmount().await, Ok(()));
+
+            // A range added counts from the next mount, not in a session,
+            // resumed or not; and a session is resumed for its owner alone.
+            idowners::extend(&db, "alice", &[ask(100_000, ALICE + 65_536)]).unwrap();
+            let sid = a.session();
+            assert_eq!(
+                a.call(&far, create(home_a, b"far", 0o600)).await,
+                Err(Errno::Inval)
+            );
+            let r = Mount::mount_mapped(host("host-1").await, FS, false, true, sid, "bob", &shared)
+                .await;
+            assert!(matches!(r, Err(MountError::Refused(Errno::Stale))));
+            let r =
+                Mount::mount_mapped(host("host-1").await, FS, false, true, sid, "alice", &[]).await;
+            assert!(matches!(r, Err(MountError::Refused(Errno::Stale))));
+            let r = Mount::mount_with(host("host-1").await, FS, false, true, sid).await;
+            assert!(matches!(r, Err(MountError::Refused(Errno::Stale))));
+            let a =
+                Mount::mount_mapped(host("host-1").await, FS, false, true, sid, "alice", &shared)
+                    .await
+                    .unwrap();
+            assert_eq!(a.session(), sid);
+            assert_eq!(
+                a.call(&far, create(home_a, b"far", 0o600)).await,
+                Err(Errno::Inval)
+            );
+            assert_eq!(a.unmount().await, Ok(()));
+            let a = Mount::mount_mapped(host("host-1").await, FS, false, true, 0, "alice", &shared)
+                .await
+                .unwrap();
+            let (g, at) = entry(a.call(&far, create(home_a, b"far", 0o600)).await);
+            assert_eq!((at.uid, at.gid), (100_000, 100_000));
+            assert_eq!(fs.getattr(g).await.unwrap().uid, ALICE + 65_536);
+
+            // A FUSE host's mount: its users are told apart by the server.
+            let h =
+                Mount::mount_mapped(host("host-5").await, FS, false, false, 0, "alice", &shared)
+                    .await
+                    .unwrap();
+            attr(h.call(&root, chmod(f, 0o600)).await);
+            assert_eq!(h.call(&user, open(f, false)).await, Err(Errno::Acces));
+            attr(h.call(&Creds::user(33, 33), open(f, false)).await);
+            assert_eq!(h.unmount().await, Ok(()));
+
+            // Deleted: its mounts stay, and it makes no more.
+            idowners::delete(&db, "alice", 2).unwrap();
+            attr(a.call(&root, Op::Getattr { ino: f }).await);
+            let r =
+                Mount::mount_mapped(host("host-6").await, FS, false, true, 0, "alice", &[]).await;
+            assert!(matches!(r, Err(MountError::Refused(Errno::Acces))));
+            assert_eq!(a.unmount().await, Ok(()));
+            assert_eq!(b.unmount().await, Ok(()));
+            server.stop();
+        })
+    })
+    .join()
+    .unwrap();
+    drop(dir);
 }
 
 /// H2c (D130, D365, D482): a file's data in chunks named by its lineage,
