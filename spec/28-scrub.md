@@ -109,7 +109,8 @@ not, damage, or holes), kept after later scrubs find nothing (#546, I511).
 A finding that goes away then still shows when it was made and what it
 was; without it, the next scrub overwrote the only record of it.
 These summaries are **replicated through Raft**, batched at most once a
-minute. They are not part of the published map.
+minute. They are not part of the published map. A batch the store refuses
+is written again at the next minute while the same leader leads (I661).
 
 - **Size:** about 100 bytes per PG. A pool of 4,096 PGs scrubbed daily
   adds one batched entry a minute, under 300 KiB a day of Raft log.
