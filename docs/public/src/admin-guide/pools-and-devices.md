@@ -471,6 +471,12 @@ hsctl pool dedup undo --pool 1 --wait 3600 # give the blocks back (optional)
   both become references. Change them on a pool with dedup on with
   `hsctl pool set --pool 1 --dedup on --dedup-rate 32`: the settings not
   given stay.
+- **A restart starts the cold-after wait again.** A storage node keeps
+  the wait in memory, so after it restarts, a volume's current data is
+  deduplicated only once it has gone unwritten for `--cold-after` from
+  then, however old it is. An upgrade restarts every node. Where nodes
+  restart about daily, set `--cold-after` well below that. Data already
+  deduplicated stays so.
 - **In the web UI**, the **Pools** page's *Dedup* column shows each
   pool's dedup (on or off; while on, its cold-after, round and rate;
   while off, the rate its sweeps keep, if not the default) and what it

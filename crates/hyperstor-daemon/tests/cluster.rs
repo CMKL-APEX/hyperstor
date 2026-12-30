@@ -10528,6 +10528,91 @@ fn writes_of_zeros_drop_blocks() {
     c.stop();
 }
 
+/// Zeros dropped while a node is away leave its copy holding blocks of
+/// zeros where the others have holes: their digests agree, so backfill
+/// sends it nothing, and only scrub's check of holes (D223) evens them
+/// out. A drop is made only where no other version or branch holds the
+/// block, so the volume and a clone made after read the same from either
+/// copy.
+#[test]
+fn zeros_dropped_while_a_node_is_away_read_the_same_from_its_copy() {
+    let mut c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    const CHUNKS: u64 = 8;
+    let at = |i: u64, b: u64| i * CHUNK as u64 + b * 4096;
+    let (lineage, id) = with_client(meta, 5, move |cl| async move {
+        let v = cl
+            .create_volume(POOL, CHUNKS * CHUNK as u64, None, "v")
+            .await
+            .unwrap();
+        let a = cl.attach(v.id).await.unwrap();
+        for i in 0..CHUNKS {
+            a.write(at(i, 0), vec![1; 3 * 4096]).await.unwrap();
+        }
+        a.detach().await.unwrap();
+        // The snapshot holds block 1, so its zeros are written; then it
+        // goes, and nothing but the head holds the block.
+        let s = cl.snapshot(v.id, "s").await.unwrap();
+        let a = cl.attach(v.id).await.unwrap();
+        for i in 0..CHUNKS {
+            a.write(at(i, 1), vec![0; 4096]).await.unwrap();
+        }
+        a.detach().await.unwrap();
+        cl.delete_snapshot(v.id, s.epoch).await.unwrap();
+        wait_backfilled(&cl).await;
+        (v.lineage, v.id)
+    });
+    c.kill(3);
+    with_client(meta, 6, move |cl| async move {
+        let a = cl.attach(id).await.unwrap();
+        for i in 0..CHUNKS {
+            a.write(at(i, 1), vec![0; 4096]).await.unwrap();
+        }
+        a.detach().await.unwrap();
+        wait_backfilled(&cl).await;
+    });
+    c.restart(3);
+    with_client(meta, 7, move |cl| async move {
+        wait_all_up(&cl).await;
+        wait_backfilled(&cl).await;
+        let s = cl.snapshot(id, "after").await.unwrap();
+        let k = cl.clone_snapshot(id, s.epoch, "k", None).await.unwrap();
+        for v in [id, k.id] {
+            let a = cl.attach(v).await.unwrap();
+            for i in 0..CHUNKS {
+                let got = a.read(at(i, 0), 3 * 4096).await.unwrap();
+                let want = [vec![1u8; 4096], vec![0; 4096], vec![1; 4096]].concat();
+                assert!(got[..] == want[..], "chunk {i} of {v:x}");
+            }
+            a.detach().await.unwrap();
+        }
+    });
+    let (map, devs) = c.stop();
+    let shards: std::collections::HashMap<u32, hyperstor_engine::Shard> = devs
+        .into_iter()
+        .map(|(id, d)| {
+            let sh = hyperstor_engine::open(&copy(&d)).unwrap().1.pop().unwrap();
+            (id, sh)
+        })
+        .collect();
+    let mut uneven = 0;
+    for i in 0..CHUNKS {
+        let pg = pg_of(lineage, i, map.pools[&POOL].pg_count);
+        let acting = &map.pg(POOL, pg).unwrap().acting;
+        let lo = ObjKey::new(POOL, pg, Namespace::Vol, chunk_name(lineage, i), 0);
+        let hi = ObjKey::new(POOL, pg, Namespace::Vol, chunk_name(lineage, i), u64::MAX);
+        for key in shards[&acting[0]].list(&lo, &hi) {
+            let digests: std::collections::BTreeSet<_> =
+                acting.iter().map(|d| shards[d].digest(&key)).collect();
+            assert_eq!(digests.len(), 1, "chunk {i}: the copies' data differs");
+            let zeros: Vec<bool> = acting.iter().map(|d| shards[d].holds(&key, 1)).collect();
+            println!("chunk {i} {key:?}: {acting:?} hold block 1: {zeros:?}");
+            uneven += u32::from(zeros.contains(&true) && zeros.contains(&false));
+        }
+    }
+    assert!(uneven > 0, "no copy kept its zeros: the test shows nothing");
+}
+
 /// Writes of zeros that reach a primary while a commit is in flight are
 /// written as data, not dropped: the chunk isn't looked at then (I610).
 /// Before, the primary panicked ("shard used while a commit is in

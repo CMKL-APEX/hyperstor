@@ -335,83 +335,121 @@ pub struct NewTenant {
 /// buckets and keys) and in a realm.
 pub fn create_tenant(db: &Db, n: &NewTenant, in_use: &[u32]) -> Result<(u32, u32), Error> {
     let realms = crate::realms::load(db)?;
+    write(db, |t, now| make_tenant(t, now, &realms, n, in_use))
+}
+
+/// The tenant linked to glidex tenant `n.glidex_id` of directory
+/// `n.directory`, else one made, in one write (#586): a directory's feed
+/// and an admission decided may both make it, and the one that finds it
+/// made takes it rather than failing on its name. Made, it is named
+/// `n.name`, or with `free_name` the first of `n.name` and its suffixes
+/// no tenant holds (20-tenants.md §24.9). Its id, and whether it was made.
+pub fn linked_tenant(
+    db: &Db,
+    n: &NewTenant,
+    free_name: bool,
+    in_use: &[u32],
+) -> Result<(u32, bool), Error> {
+    let realms = crate::realms::load(db)?;
     write(db, |t, now| {
-        if now.tenant_named(&n.name).is_some() {
-            return Err(refused(
-                "tenant_exists",
-                format!("a tenant is named {}", n.name),
-            ));
-        }
-        if !n.glidex_id.is_empty()
-            && now
-                .tenants
-                .iter()
-                .any(|x| x.directory == n.directory && x.glidex_id == n.glidex_id)
-        {
-            return Err(refused(
-                "tenant_exists",
-                format!("glidex tenant {} has a tenant already", n.glidex_id),
-            ));
-        }
-        let past = now
+        if let Some(x) = now
             .tenants
             .iter()
-            .map(|x| x.id)
-            .chain(in_use.iter().copied())
-            .chain(realms.tenants.keys().copied())
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1)
-            .max(now.next_tenant)
-            .max(1);
-        let id = match n.id {
-            Some(0) => return Err(refused("invalid_argument", "a tenant is 1 or more".into())),
-            Some(id) if now.tenant(id).is_some() => {
-                return Err(refused(
-                    "tenant_exists",
-                    format!("tenant {id} has a record"),
-                ));
-            }
-            Some(id) => id,
-            None => past,
-        };
-        if id == u32::MAX {
-            return Err(refused("exhausted", "no tenant ids are left".into()));
+            .find(|x| x.directory == n.directory && x.glidex_id == n.glidex_id)
+        {
+            return Ok((x.id, false));
         }
-        let project = now
-            .projects
-            .iter()
-            .map(|p| p.id)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1)
-            .max(now.next_project)
-            .max(1);
-        let tenant = Tenant {
-            id,
-            name: n.name.clone(),
-            directory: n.directory.clone(),
-            glidex_id: n.glidex_id.clone(),
-            default_project: project,
-            created_unix: n.created_unix,
-            created_by: n.created_by.clone(),
-        };
-        let p = Project {
-            id: project,
-            tenant: id,
-            name: DEFAULT_PROJECT.into(),
-            state: ProjectState::Active,
-            glidex_id: String::new(),
-            created_unix: n.created_unix,
-            created_by: n.created_by.clone(),
-            made_in: id,
-        };
-        put(t, &format!("{TENANT}{id}"), &tenant.encode())?;
-        put(t, &format!("{PROJECT}{project}"), &p.encode())?;
-        put_next(t, NEXT_TENANT, (id.saturating_add(1)).max(past))?;
-        put_next(t, NEXT_PROJECT, project + 1)?;
-        Ok((id, project))
+        let mut n = n.clone();
+        if free_name {
+            n.name = crate::trust::free_name(&n.name, |x| now.tenant_named(x).is_some());
+        }
+        make_tenant(t, now, &realms, &n, in_use).map(|(id, _)| (id, true))
     })
+}
+
+/// [`create_tenant`]'s write.
+fn make_tenant(
+    t: &mut RecTable<'_, store::MapSchema>,
+    now: &Tenancy,
+    realms: &crate::realms::Realms,
+    n: &NewTenant,
+    in_use: &[u32],
+) -> Result<(u32, u32), Error> {
+    if now.tenant_named(&n.name).is_some() {
+        return Err(refused(
+            "tenant_exists",
+            format!("a tenant is named {}", n.name),
+        ));
+    }
+    if !n.glidex_id.is_empty()
+        && now
+            .tenants
+            .iter()
+            .any(|x| x.directory == n.directory && x.glidex_id == n.glidex_id)
+    {
+        return Err(refused(
+            "tenant_exists",
+            format!("glidex tenant {} has a tenant already", n.glidex_id),
+        ));
+    }
+    let past = now
+        .tenants
+        .iter()
+        .map(|x| x.id)
+        .chain(in_use.iter().copied())
+        .chain(realms.tenants.keys().copied())
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+        .max(now.next_tenant)
+        .max(1);
+    let id = match n.id {
+        Some(0) => return Err(refused("invalid_argument", "a tenant is 1 or more".into())),
+        Some(id) if now.tenant(id).is_some() => {
+            return Err(refused(
+                "tenant_exists",
+                format!("tenant {id} has a record"),
+            ));
+        }
+        Some(id) => id,
+        None => past,
+    };
+    if id == u32::MAX {
+        return Err(refused("exhausted", "no tenant ids are left".into()));
+    }
+    let project = now
+        .projects
+        .iter()
+        .map(|p| p.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+        .max(now.next_project)
+        .max(1);
+    let tenant = Tenant {
+        id,
+        name: n.name.clone(),
+        directory: n.directory.clone(),
+        glidex_id: n.glidex_id.clone(),
+        default_project: project,
+        created_unix: n.created_unix,
+        created_by: n.created_by.clone(),
+    };
+    let p = Project {
+        id: project,
+        tenant: id,
+        name: DEFAULT_PROJECT.into(),
+        state: ProjectState::Active,
+        glidex_id: String::new(),
+        created_unix: n.created_unix,
+        created_by: n.created_by.clone(),
+        made_in: id,
+    };
+    put(t, &format!("{TENANT}{id}"), &tenant.encode())?;
+    put(t, &format!("{PROJECT}{project}"), &p.encode())?;
+    put_next(t, NEXT_TENANT, (id.saturating_add(1)).max(past))?;
+    put_next(t, NEXT_PROJECT, project + 1)?;
+    Ok((id, project))
 }
 
 /// Renames tenant `id`.
@@ -756,6 +794,51 @@ mod tests {
             Err(Error::Refused { reason, .. }) => reason,
             r => panic!("{r:?}"),
         }
+    }
+
+    /// #586: a directory's feed made the tenant of an opt-in while its
+    /// admission was being decided; the decision, which had looked before
+    /// the feed made it, takes it rather than failing on its name. A name
+    /// a local tenant holds gets a suffix, picked in the write.
+    #[test]
+    fn a_linked_tenant_made_meanwhile_is_taken_not_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::create(dir.path().join("map.redb")).unwrap();
+        let linked = |name: &str, gid: &str| NewTenant {
+            directory: "https://id.example/d/school".into(),
+            glidex_id: gid.into(),
+            ..new(name)
+        };
+        // The feed's reconcile makes art, linked to glidex tenant g1.
+        let (art, _) = create_tenant(&db, &linked("art", "g1"), &[]).unwrap();
+        // The decision, as before: refused on art's name.
+        assert_eq!(
+            refusal(create_tenant(&db, &linked("art", "g1"), &[])),
+            "tenant_exists"
+        );
+        // Now: the tenant made meanwhile is the one, made or not.
+        assert_eq!(
+            linked_tenant(&db, &linked("art", "g1"), true, &[]).unwrap(),
+            (art, false)
+        );
+        assert_eq!(
+            linked_tenant(&db, &linked("art", "g1"), false, &[]).unwrap(),
+            (art, false)
+        );
+        // A local tenant named music: the opt-in's tenant gets a suffix,
+        // or, with its name given, is refused, as an offer's is.
+        create_tenant(&db, &new("music"), &[]).unwrap();
+        assert_eq!(
+            refusal(linked_tenant(&db, &linked("music", "g2"), false, &[])),
+            "tenant_exists"
+        );
+        let (m, made) = linked_tenant(&db, &linked("music", "g2"), true, &[]).unwrap();
+        assert!(made);
+        let t = load(&db).unwrap();
+        let m = t.tenant(m).unwrap();
+        assert_ne!(m.name, "music");
+        assert!(m.name.starts_with("music"));
+        assert_eq!((m.glidex_id.as_str(), t.tenants.len()), ("g2", 3));
     }
 
     #[test]

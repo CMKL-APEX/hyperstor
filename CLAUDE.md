@@ -56,7 +56,7 @@ design is split by topic, with section numbers kept across files.
   what was built, the decisions taken while building it (I1…), what to
   discuss with the owner, and bugs the tests found;
   `spec/02-benchmarks.md` has the measurements.
-- **Settled with the project owner:** D1–D19, D38–D55, D61–D68, D69–D126, D127–D144, D147–D149, D150–D153, D154–D202, D214, D218–D230, D234, D235, D243–D275, D283, D286, D359–D404, D420, D421, D423, D424, D425–D432, D446, D465, D466, D467–D476, D478–D490, D498–D511, D512–D518, D519–D522, D524–D526, D527, D528, D532, D536, D547–D554, D556–D559, D565, D577–D585 and D27 in 04-decisions.md, and the
+- **Settled with the project owner:** D1–D19, D38–D55, D61–D68, D69–D126, D127–D144, D147–D149, D150–D153, D154–D202, D214, D218–D230, D234, D235, D243–D275, D283, D286, D359–D404, D420, D421, D423, D424, D425–D432, D446, D465, D466, D467–D476, D478–D490, D498–D511, D512–D518, D519–D522, D524–D526, D527, D528, D532, D536, D547–D554, D556–D559, D565, D577–D585, D590–D594 and D27 in 04-decisions.md, and the
   choices behind D28–D31 and D34–D37; I427, I430, I596 and I603 (I425 retired by
   D355) and host checks G60 and G61.
 - **Open for the owner's review:** D20–D26, D28–D37, D56–D60 and D66's merge
@@ -111,7 +111,8 @@ design is split by topic, with section numbers kept across files.
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo fmt --check`, `cargo build --workspace --release`, then
   `cargo test --workspace --release` (the end-to-end suite runs the built
-  binaries and refuses stale ones), and `scripts/spec-check.py`. CI
+  binaries and refuses stale ones), `scripts/spec-check.py` and
+  `scripts/skills-check.py`. CI
   (`.github/workflows/ci.yml`) runs them all.
 - **Track what is built** in `spec/tracking.toml`: each milestone's items,
   their status (`done`, `partial`, `planned`) and the tests that show them
@@ -143,6 +144,9 @@ design is split by topic, with section numbers kept across files.
   [glidex-commons](https://github.com/CMKL-APEX/glidex-commons) at one
   release tag (D356); changes to them are glidex-commons pull requests and
   a release, then a repin here (the kit with `scripts/ui-kit-sync.sh TAG`).
+- **Skills** for agents are in `.claude/skills/`: `hyperstor-dev` for work
+  here, `hyperstor-admin` and `hyperstor-user` for people who run or build
+  on Hyperstor. Keep them short and let them point at `docs/public/`.
 - License: MIT OR Apache-2.0. Vendored third-party code keeps its own
   license, noted where it lives.
 

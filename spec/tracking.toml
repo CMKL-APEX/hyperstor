@@ -603,6 +603,7 @@ tests = [
     "cluster::scrub_reports_zeros_where_a_copy_has_holes",
     "cluster::scrub_counts_pgs_whose_holes_it_cannot_check",
     "cluster::scrub_repairs_zeros_where_a_copy_has_holes",
+    "cluster::zeros_dropped_while_a_node_is_away_read_the_same_from_its_copy",
     "cluster::scrub_repairs_an_outvoted_primary_and_reports_what_it_cant",
     "cluster::deep_scrub_finds_a_damaged_block_and_repairs_it",
     "cluster::deep_scrub_repairs_a_damaged_block_in_a_pool_of_two_copies",
@@ -1237,7 +1238,7 @@ tests = [
 
 [[milestone.item]]
 what = "Transports per network in the map (`tcp`, `roce`, `ib`), RDMA to a peer when both have it on a common network, TCP otherwise"
-spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "26-networks.md §29.16", "I525", "I575", "I599", "D577", "I650", "D581", "D582", "I657"]
+spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "26-networks.md §29.16", "I525", "I575", "I599", "D577", "I650", "D580", "I654", "D581", "D582", "I657"]
 status = "done"
 tests = [
     "hyperstor_map::network_tests::a_networks_transports_say_which_sessions_may_move_to_rdma",
@@ -1248,6 +1249,9 @@ tests = [
     "hyperstor_proto::tests::a_start_rdma_without_an_mtu_is_what_version_14_sent",
     "hyperstor_rpc::verbs::tests::both_ends_of_a_session_use_the_smaller_path_mtu",
     "cluster::a_network_lists_rdma_only_once_every_node_reads_it",
+    "hyperstor_fabric::readiness::tests::a_port_carries_the_roce_networks_its_gid_table_has",
+    "hyperstor_fabric::tests::an_address_off_the_ports_is_an_endpoint_where_no_port_has_one",
+    "hyperstor_install::tests::endpoints_may_take_the_address_of_any_interface_that_is_up",
     "hyperstor_rpc::transport::tests::a_queue_pair_reaches_its_peer_as_its_fabric_has_it",
     "hyperstor_map::network_tests::a_networks_transports_and_service_level_are_checked",
     "hyperstor_meta::tests::a_network_change_keeps_what_it_doesnt_name_of_its_transports",
@@ -1871,6 +1875,11 @@ tests = [
     "hyperstor_map::port_tests::filesystems_over_a_quota_travel_only_while_any",
     "hyperstor_fuse::fs::statfs_tests::df_shows_referenced_and_the_room_left",
 ]
+
+[[milestone.item]]
+what = "hsfs ids for VMs that users own: a registry of owners and id ranges, mapped and enforced by the metadata servers, and mounts granted per filesystem to hosts whose root is a user's"
+spec = ["29-hsfs.md §32.13", "D590", "D591", "D592", "D593", "D594"]
+status = "planned"
 
 [[milestone]]
 id = "HS15"

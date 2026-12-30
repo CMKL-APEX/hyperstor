@@ -606,7 +606,7 @@ fn the_installer_proposes_the_nearest_ports_of_each_device() {
             addr: addr("192.0.2.10:9102"),
         },
     ];
-    let p = propose(&host, &devices, &networks(), 2);
+    let p = propose(&host, &[], &devices, &networks(), 2);
     // Each drive's two InfiniBand ports, at its own port number; the
     // bonded Ethernet port on its data network too; never the
     // management network (control).
@@ -628,6 +628,65 @@ fn the_installer_proposes_the_nearest_ports_of_each_device() {
     // A device already listening on one of the ports doesn't get it again.
     assert!(p[&2].iter().all(|(_, a)| a.ip() != devices[2].addr.ip()));
     assert_eq!(p[&2].iter().filter(|(n, _)| n == "ib").count(), 2);
+}
+
+/// D580: a network none of whose addresses is on a port (a VLAN, an Open
+/// vSwitch internal interface) still gives endpoints; one a port or the
+/// device's own address is on gets nothing more.
+#[test]
+fn an_address_off_the_ports_is_an_endpoint_where_no_port_has_one() {
+    use crate::endpoints::{Device, propose};
+    use std::net::IpAddr;
+    let mut host = hgx();
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    let addr = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+    let eth = |host: &Host, others: &[(String, IpAddr)], own: &str| {
+        let device = Device {
+            id: 0,
+            pci: Some("0000:03:00.0".into()),
+            addr: addr(own),
+        };
+        let p = propose(host, others, &[device], &networks(), 2);
+        let eps = p.get(&0).cloned().unwrap_or_default();
+        eps.into_iter()
+            .filter(|(n, _)| n == "eth100")
+            .map(|(_, a)| a)
+            .collect::<Vec<_>>()
+    };
+    let others: Vec<(String, IpAddr)> = [
+        ("ovs-up", "198.51.100.30"),
+        ("ovs-up", "198.51.100.31"),
+        ("bond0.7", "198.51.100.40"),
+        ("docker0", "203.0.113.200"),
+        ("zz0", "198.51.100.50"),
+    ]
+    .map(|(n, a)| (n.to_string(), ip(a)))
+    .into();
+    // The bonded port has an address there: that one only.
+    assert_eq!(
+        eth(&host, &others, "203.0.113.10:9100"),
+        [addr("198.51.100.10:9100")]
+    );
+    // Its address moved to a virtual interface: the first of each netdev,
+    // two at most, by name.
+    let port_addr = ip("198.51.100.10");
+    for p in &mut host.ports {
+        p.addresses.retain(|a| a.addr != port_addr);
+    }
+    assert_eq!(
+        eth(&host, &others, "203.0.113.10:9100"),
+        [addr("198.51.100.40:9100"), addr("198.51.100.30:9100")]
+    );
+    // The device listens on that network already.
+    assert!(eth(&host, &others, "198.51.100.30:9100").is_empty());
+    assert!(eth(&host, &[], "203.0.113.10:9100").is_empty());
+    // A port that is down keeps its address to itself.
+    let mut host = hgx();
+    for p in &mut host.ports {
+        p.state = "down".into();
+    }
+    let own = [("ens1".to_string(), port_addr)];
+    assert!(eth(&host, &own, "203.0.113.10:9100").is_empty());
 }
 
 #[test]

@@ -128,7 +128,9 @@ fast ones and keep the rest on the management network:
 - Install as usual. Each storage node then also listens on its devices'
   endpoints, and reaches the other nodes at their endpoints on the data
   networks it has endpoints on. A host that joined with a token proposes
-  its devices' endpoints from its ports on every installer run. On a map
+  its devices' endpoints from its ports on every installer run, or, on a
+  network that no port has an address on, from its other interfaces (a
+  VLAN, an Open vSwitch internal interface). On a map
   service host, and on a joined host installed with `--endpoints off`,
   set them with `hsctl device endpoints` and run the installer
   again there: its nodes take the endpoints the map has for their
