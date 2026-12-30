@@ -924,6 +924,7 @@ tests = [
     "hyperstor_meta::sweeps::tests::a_sweep_started_now_waits_for_nothing_but_one_running",
     "cluster::a_dedup_sweep_started_now_completes_without_waiting_for_its_day",
     "cluster::a_dedup_sweep_completes_after_a_new_lead_lost_its_reports",
+    "cluster::a_long_pass_holds_no_pools_sweep_back",
 ]
 
 [[milestone.item]]

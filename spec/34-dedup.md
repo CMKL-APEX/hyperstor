@@ -551,6 +551,10 @@ waits for every PG again; since I655 (#779), a PG's primary sends its
 reports for the running sweep again, with what each measured, at most
 once a minute, or a PG reported to the old leader would wait for its
 next PG epoch and the sweep would not complete.
+Since I659 (#792), a device does its part in every pool's sweeps before
+its passes, and again every 10 seconds between two chunk versions of a
+pass: a pass lasts as long as there is cold data to read, and before, a
+pool behind a busy one waited hours for its sweep, and so for its space.
 
 A content object has no count. A **sweep** per pool (D536), run by the
 map service's leader, frees those nothing refers to.

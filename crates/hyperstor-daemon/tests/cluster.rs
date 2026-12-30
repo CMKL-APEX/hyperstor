@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 const POOL: u32 = 1;
 const CACHE_POOL: u32 = 2;
+/// A second replicated pool, with [`TWO_POOLS`].
+const SECOND_POOL: u32 = 3;
 const CHUNK: u32 = 1 << 20;
 /// Short leases and detection, to keep the tests quick.
 const LEASE: std::time::Duration = std::time::Duration::from_millis(400);
@@ -151,6 +153,9 @@ thread_local! {
     /// [`Cluster::start`] formats its devices with the on-device index's
     /// final layout (format 6, D452).
     static TREE_FORMAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether [`Cluster::start`] adds a second replicated pool,
+    /// [`SECOND_POOL`].
+    static TWO_POOLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Devices formatted in format 7: the tree, able to hold dedup's
     /// references (34-dedup.md §37.10.2).
     static REFS_FORMAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -548,6 +553,12 @@ impl Cluster {
             dedup: None,
             dedup_off_rate: None,
         });
+        if TWO_POOLS.with(|t| t.get()) {
+            let mut pool = replicated_pool(SECOND_POOL, "vol2", 3, 16);
+            pool.chunk_size = CHUNK;
+            pool.autoscale = false;
+            map.add_pool(pool);
+        }
         map.ensure_meta_pool();
         map.recompute();
         let (meta_tx, mut meta_rx) = channel::<MetaCmd>();
@@ -22997,6 +23008,83 @@ fn sweep_round(seed: u64) {
         left.len()
     );
     assert!(!named.is_empty(), "seed {seed}: nothing was deduplicated");
+}
+
+/// #792 (I659): a pass over one pool's cold data lasts as long as there is
+/// some, and neither another pool's sweep nor its own waits for its end.
+/// At 1 MiB/s a device the pass over 160 chunks takes some 40 s; the sweeps
+/// started once it began complete while it still reads.
+#[test]
+fn a_long_pass_holds_no_pools_sweep_back() {
+    use std::time::{Duration, Instant};
+    const CHUNKS: u64 = 160;
+    TREE_FORMAT.with(|f| f.set(true));
+    TWO_POOLS.with(|t| t.set(true));
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    for pool in [POOL, SECOND_POOL] {
+        let t = Instant::now();
+        while let Err(e) = c.dedup_change(
+            pool,
+            hyperstor_meta::DedupChange::On {
+                cold_after: Some(0),
+                every_hours: None,
+                rate_mib: Some(1),
+            },
+        ) {
+            assert!(t.elapsed().as_secs() < 30, "dedup on, pool {pool}: {e}");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    let read = || -> u64 {
+        c.nodes
+            .iter()
+            .flatten()
+            .flat_map(|n| n.metrics.iter())
+            .map(|(_, m)| {
+                m.dedup_chunks_read
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            })
+            .sum()
+    };
+    with_client(meta, 5, move |cl| async move {
+        let len = CHUNKS * u64::from(CHUNK);
+        let v = cl.create_volume(POOL, len, None, "slow").await.unwrap();
+        let a = cl.attach(v.id).await.unwrap();
+        for i in 0..CHUNKS {
+            a.write(i * u64::from(CHUNK), pattern(792 + i, CHUNK as usize))
+                .await
+                .unwrap();
+        }
+        a.detach().await.unwrap();
+    });
+    let t = Instant::now();
+    while read() == 0 {
+        assert!(t.elapsed().as_secs() < 60, "no pass began");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for pool in [SECOND_POOL, POOL] {
+        assert_eq!(c.sweep_now(pool), Ok((1, true)), "pool {pool}");
+    }
+    let t = Instant::now();
+    loop {
+        let s = c.sweeps();
+        let done = |p| s.get(&p).is_some_and(|s| !s.runs() && s.complete >= 1);
+        // Read before the check: the pass was still going at it.
+        let at = read();
+        assert!(
+            at < CHUNKS,
+            "the pass read all {CHUNKS} chunks in {:?} before the sweeps completed: {s:?}",
+            t.elapsed()
+        );
+        if done(SECOND_POOL) && done(POOL) {
+            eprintln!("swept in {:?}, {at} chunks read", t.elapsed());
+            break;
+        }
+        assert!(t.elapsed().as_secs() < 180, "not complete: {s:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    c.stop();
 }
 
 /// Dedup's pass stops once dedup is off (#736, D566): at 1 MiB/s a
