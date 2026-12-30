@@ -171,8 +171,17 @@ pub struct Device {
 /// isn't a bond's member taken as storage's), at the device's own port
 /// number, leaving out its own address. A bond's members share its
 /// address, so the bond counts once.
+///
+/// `others`: the host's addresses by netdev, wherever they are. On a
+/// network matched by a subnet where no port gives a device an endpoint
+/// and its own address isn't on it either, the device gets the first of
+/// each of up to `per_network` netdevs, by name (D580): an address on a
+/// VLAN or an Open vSwitch internal interface takes TCP as well as a
+/// port's. Not besides a port's, since such an address may be a virtual
+/// one that moves between hosts.
 pub fn propose(
     host: &Host,
+    others: &[(String, IpAddr)],
     devices: &[Device],
     networks: &[Network],
     per_network: usize,
@@ -204,6 +213,31 @@ pub fn propose(
                 eps.push((net.name.clone(), a));
                 taken += 1;
             }
+            let NetMatch::Subnet {
+                net: subnet,
+                prefix,
+            } = &net.matches
+            else {
+                continue;
+            };
+            if taken > 0 || in_subnet(d.addr.ip(), *subnet, *prefix) {
+                continue;
+            }
+            // A port's own is left out: it is down, or not storage's.
+            let mut elsewhere: BTreeMap<&str, IpAddr> = BTreeMap::new();
+            for (netdev, a) in others {
+                let on_port = host
+                    .ports
+                    .iter()
+                    .any(|p| p.addresses.iter().any(|x| x.addr == *a));
+                if in_subnet(*a, *subnet, *prefix) && !on_port {
+                    elsewhere.entry(netdev).or_insert(*a);
+                }
+            }
+            eps.extend(elsewhere.into_values().take(per_network).map(|a| {
+                let a = std::net::SocketAddr::new(a, d.addr.port());
+                (net.name.clone(), a)
+            }));
         }
         if !eps.is_empty() {
             out.insert(d.id, eps);

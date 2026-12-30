@@ -73,6 +73,25 @@ the storage node, the map service member, `hyperstor-mgmt`,
   again. VMs see a pause, not an error.
 - **The web UI** names the installed build in its footer.
 
+## From v0.0.9 to the next release
+
+Not released yet: this lists what `main` changes since v0.0.9.
+
+- **The installer can give devices endpoints on more interfaces.** On a
+  host that joined with a token, a data network matched by a subnet
+  where no port has an address may now be reached through another
+  interface that is up, such as a VLAN or an Open vSwitch internal
+  interface. The next installer run adds such endpoints by itself;
+  devices whose own address is on that network, or that have an endpoint
+  there from a port, keep what they have. If the address is a virtual one
+  that moves between hosts, install with `--endpoints off` and set the
+  endpoints with `hsctl device endpoints`.
+- **RoCE checks go by the port's GID table.** The host check counts a
+  RoCE port as carrying a network only when the port has a RoCE v2 GID
+  in its subnet, as the data path does. An address on an Open vSwitch
+  internal interface has none, so such a port is no longer listed for
+  the network.
+
 ## From v0.0.8 to v0.0.9
 
 Follow [the order of hosts](#the-order-of-hosts) and
