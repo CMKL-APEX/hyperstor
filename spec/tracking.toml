@@ -3125,6 +3125,7 @@ tests = [
     "manage::scrub_status_and_pgs_are_shown",
     "cluster::scrub_reports_are_kept_per_pg",
     "meta_group::scrub_records_survive_the_group_restarting",
+    "hyperstor_meta::tests::scrub_records_refused_are_written_again",
     "hyperstor_meta::scrubs::tests::records_round_trip_and_survive_in_the_store",
     "hyperstor_meta::scrubs::tests::the_last_finding_is_kept_after_clean_scrubs",
     "manage::recovery_logs_the_copies_it_changes",
