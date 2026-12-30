@@ -2015,6 +2015,23 @@ async fn wait_backfilled(cl: &std::rc::Rc<Client>) {
     }
 }
 
+/// Waits until the map has no more changes of the start to come: every
+/// node up, every device at its capacity's weight (D158) and no PG
+/// backfilling, all in one map. A node whose first heartbeat is late, or
+/// its device's weight after it, gives PGs a new epoch. At its first
+/// request in an epoch a PG peers, which copies its primary's objects over
+/// the members'. So a test that plants a bad copy on a primary waits for
+/// this and then writes through the primary first, or the bad copy is
+/// spread to every member and none is left to repair it from.
+async fn wait_settled(cl: &std::rc::Rc<Client>) {
+    wait_map(cl, "the start's map changes", |m| {
+        m.nodes.values().all(|n| n.up)
+            && m.devices.values().all(|d| d.weight < 0.5)
+            && m.pgs.values().all(|p| p.acting == p.up)
+    })
+    .await;
+}
+
 #[test]
 fn a_node_returns_with_stale_data_and_is_refilled() {
     let mut c = Cluster::start(4, 1);
@@ -6201,7 +6218,10 @@ fn an_outvoted_primary_fetches_a_large_table_in_parts() {
                 .collect();
             cl.exec(POOL, NS_META, &n, &ops).await.unwrap();
         }
-        wait_backfilled(&cl).await;
+        wait_settled(&cl).await;
+        // Peered in this epoch before the bad copy is planted.
+        let same = W::KvPut(b"k00000000".to_vec(), vec![0; 200]);
+        cl.exec(POOL, NS_META, &n, &[same]).await.unwrap();
         let m = cl.map();
         let pg = object_pg(&n, m.pools[&POOL].pg_count);
         let info = m.pg(POOL, pg).unwrap().clone();
@@ -6247,15 +6267,18 @@ fn an_outvoted_primary_fetches_a_large_table_in_parts() {
             .load(std::sync::atomic::Ordering::Relaxed)
     };
     // Until the primary's own copy (a lookup reads it) is no longer the
-    // stray one. Not just until `scrub_repaired` rises: it counts every
+    // stray one, and holds the last part: a lookup sees a copy that is
+    // still being fetched. Not just until `scrub_repaired` rises: it counts every
     // repair on that node, and scrub may have counted one while the table
     // was being written, a replica behind on its last batch (I343, #288).
     let n = name.clone();
     with_client(meta, 6, move |cl| async move {
         let t = std::time::Instant::now();
         loop {
-            let l = cl.lookup(POOL, NS_META, &n, b"stray", None, 1).await;
-            if l.is_ok_and(|l| l.is_some_and(|l| l.kv.is_empty())) {
+            // From the table's last key on: that one alone, once the last
+            // part is in and the stray is gone.
+            let l = cl.lookup(POOL, NS_META, &n, b"k00001999", None, 2).await;
+            if l.is_ok_and(|l| l.is_some_and(|l| l.kv.len() == 1 && l.kv[0].0 == b"k00001999")) {
                 return;
             }
             assert!(t.elapsed().as_secs() < 20, "not repaired");
@@ -9084,8 +9107,10 @@ fn scrub_repairs_an_outvoted_primary_and_reports_what_it_cant() {
         }
     }
     let (primary, pg2) = with_client(meta, 5, move |cl| async move {
+        cl.write(POOL, 1, 0, v1c.clone()).await.unwrap();
+        wait_settled(&cl).await;
+        // Peered in this epoch before the bad copies are planted.
         cl.write(POOL, 1, 0, v1c).await.unwrap();
-        wait_backfilled(&cl).await;
         let m = cl.map();
         let pgc = m.pools[&POOL].pg_count;
         let pg0 = m.pg(POOL, pg_of(1, 0, pgc)).unwrap().clone();
