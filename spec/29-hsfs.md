@@ -7,7 +7,7 @@ hyperstor design; sections keep their numbers across documents, so `§N`
 in one document is the same section everywhere (see
 [README.md](README.md)).
 
-Status: **H0 and H2 built; H1 and H3 mostly built; usage and quotas (§32.12) built** (01-implementation-notes.md I439,
+Status: **H0 and H2 built; H1 and H3 mostly built; usage and quotas (§32.12) built; ids of users' own VMs (§32.13, D590–D594) settled 2026-12-28, not built** (01-implementation-notes.md I439,
 I440, I442: the sealing keys, the capability's format, storage nodes
 holding the keys, and reactors checking capabilities in pools that
 require them; metadata servers issue capabilities since H2b (I567), and peers aren't told
@@ -781,3 +781,143 @@ it, with the same meanings as ZFS's and the same counting as volumes'
   operation.
 - The walk's cost with file chunks added: measured as D338's was
   (02-benchmarks.md, 2026-11-15).
+
+### 32.13 Ids of VMs that users own (D590–D594; settled, not built)
+
+**The gap.** A guest's uids reach the metadata server as they are
+(D489), and the server refuses a VM's mount nothing for permissions
+(D490). That is right while a VM is its tenant's. When each user owns a
+VM and several share one filesystem, each guest's root can act as every
+other user. The capability (§32.6) is no help: it is the wall between
+filesystems, not between users of one.
+
+A filesystem per user needs none of this. A map is for filesystems
+that several owners share.
+
+**Which mounts are mapped (D590).**
+
+| Mount | Ids |
+|---|---|
+| A VM one user owns | `map`: the attach names the owner |
+| A VM or host the tenant controls | `passthrough`: as today |
+| A host whose root is a user's | Not mapped: see "Bare metal" below |
+
+- `idmap=required` on a filesystem refuses a mount that names neither.
+  Why: a caller that forgets the owner must not get every user's files.
+- `hyperstor-vhost` names the owner to the metadata server, which can't
+  check it: it sees the host's certificate. So the hosts that run VMs
+  are the operator's.
+- `--for USER` (D355) is not the owner: it says which local user may
+  open the socket, and local uids differ between hosts.
+
+**The registry (D591).**
+
+- An owner has a name and a list of extents. An example with room for
+  rootless containers:
+
+| Guest ids | Stored ids |
+|---|---|
+| 0–65535 | 1000000–1065535 |
+| 100000–165535 | 1065536–1131071 |
+
+- The same extents serve uids and gids.
+- The map service keeps the registry. A metadata server asks for an
+  owner's extents at mount and keeps them with the session, so a change
+  counts from the next mount.
+- **Standalone:** an administrator makes owners with `hsctl` and names
+  one when attaching. With glidex, glidex does both over the same API.
+- **Several clusters:** a filesystem sent to another cluster (§32.7)
+  keeps its stored ids, so its owners need the same starts there.
+- Stored starts must stay clear of ids in use on `passthrough` mounts,
+  such as a directory's. The registry's bounds are settable.
+
+**Rootless containers.** They take ids from the guest's `/etc/subuid`,
+often 100000–165535. The container's ids become guest ids in the guest's
+kernel, then stored ids in the server. Without the second extent, a
+`chown` to one is refused (`EINVAL`). Each further user of the guest who
+runs them needs another extent, or a guest whose `/etc/subuid` fits in
+the first.
+
+**What the server does (D592).**
+
+- **In:** the request's uid and gid, and those of a `chown`, are mapped
+  through the extents. One in no extent is refused (`EINVAL`).
+- **Out:** every attribute answered is mapped back. A stored id in no
+  extent shows as 65534.
+- **An inode whose uid and gid are both the owner's:** the guest's
+  kernel has decided, as today (D490).
+- **Any other inode:** the server checks the mode bits, sticky
+  directories included. The guest is "other", or in the inode's group if
+  that group is shared with the mount. It may not `chmod` or `chown` it.
+- **Shared groups:** a mount's grant lists them, each with the gid the
+  guest sees. The whole VM is a member: its root can claim any group.
+- **Refused:** device nodes but overlayfs's 0:0 whiteout, `security.*`
+  and `trusted.*` attributes. Why: another VM, mounting without
+  `nosuid` and `nodev`, would honour what this guest's root planted.
+  POSIX ACLs hold ids; hsfs refuses them everywhere today, and they are
+  mapped when they are built.
+- **The filesystem's root directory** is stored root's, so an owner
+  can't create there. An administrator makes each owner a directory and
+  gives it to the owner's stored start.
+
+**What a guest can name (D594).** Today a node id is the inode number
+under its slot (D551), and a handle from before a restart is opened
+again as root, in the mode it carries (D488). A hostile guest can make
+up both. In a mapped mount:
+
+- **Node ids are encrypted**, all 64 bits (slot and inode number), under
+  a key made for the mount. The device's root stays 1, as FUSE asks.
+  - The key is in `hyperstor-vhost`'s state file, so ids outlive a
+    restart or a crash, with no table.
+  - A made-up id almost always decrypts to a slot that isn't there. In
+    64 bits a lucky guess is unlikely, not impossible, so a mount that
+    keeps sending such ids is detached, and the server's check of the
+    inode's own mode still applies to a lucky one.
+  - The cipher is a vetted 64-bit construction, not one of ours; which,
+    and its cost, are settled when building.
+- **A handle is opened again by the server's record.** The metadata
+  keeps each session's opens (F11), and a restarted service resumes the
+  session (D499).
+  - If the record has the file open in the handle's mode, it is opened
+    without a check: its opener was checked then.
+  - If not, as when the session expired, it is a fresh open by the
+    request's caller, checked. An open whose file's mode changed since
+    may then fail.
+  - The record counts opens and those that write; it must count those
+    that read too.
+- **What stays:** a guest keeps the ids it was given. Closing a parent
+  directory later doesn't take away files it already looked up: change
+  the file's own mode, or detach the mount. Files already open stay
+  open, as in POSIX.
+- `passthrough` mounts keep plain ids, so nothing changes under a
+  running guest.
+
+**Bare metal (D593).** A FUSE host holds the capability itself, for the
+whole filesystem. Its root can read and write any chunk without asking
+the metadata server, so a map there would protect names and not data. A
+user with a host gets a filesystem of their own. That isn't enough
+today:
+
+- a mount checks only the host's realms (D251), so the host may mount
+  every filesystem in them, and an unbound host every filesystem;
+- pools require capabilities only when flagged (D371), and a capability
+  stops a hostile host only with the data path's TLS in `require`
+  (30-data-path-tls.md §33).
+
+D593 closes the first with a `hosts` property for hosts marked
+`untrusted`, and makes the other two conditions of their mounts. Until
+it is built, such users get VMs. Volumes have the same gap, as a host
+attaches any volume of its realms; it is not covered here.
+
+**Open, to check when building.**
+
+- **G82. A hostile guest gets nothing by making ids up** (D594). A FUSE
+  client of our own, on a mapped mount's rings, sends made-up node ids,
+  slots, handles and modes, and ids of another mount, also across a
+  restart, a crash and an expired session. It must get only what the
+  server gives it by path, or by an id it was given. Must pass before
+  `map` ships. Also the cipher's cost per request.
+- That overlayfs works with its upper directory on a mapped mount
+  (whiteouts, `userxattr`), as rootless containers may ask for.
+- That a guest's page and attribute caches never show it another
+  owner's data that the server would refuse.
