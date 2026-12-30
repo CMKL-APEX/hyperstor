@@ -7,7 +7,7 @@ hyperstor design; sections keep their numbers across documents, so `§N`
 in one document is the same section everywhere (see
 [README.md](README.md)).
 
-Status: **H0 and H2 built; H1 and H3 mostly built; usage and quotas (§32.12) built; ids of users' own VMs (§32.13, D590–D594) settled 2026-12-28, not built** (01-implementation-notes.md I439,
+Status: **H0 and H2 built; H1 and H3 mostly built; usage and quotas (§32.12) built; ids of users' own VMs (§32.13, D590–D594) settled 2026-12-28, the owners and the metadata servers' maps built (I660)** (01-implementation-notes.md I439,
 I440, I442: the sealing keys, the capability's format, storage nodes
 holding the keys, and reactors checking capabilities in pools that
 require them; metadata servers issue capabilities since H2b (I567), and peers aren't told
@@ -782,7 +782,13 @@ it, with the same meanings as ZFS's and the same counting as volumes'
 - The walk's cost with file chunks added: measured as D338's was
   (02-benchmarks.md, 2026-11-15).
 
-### 32.13 Ids of VMs that users own (D590–D594; settled, not built)
+### 32.13 Ids of VMs that users own (D590–D594; settled, partly built)
+
+**Built (I660):** the registry with `hsctl fs-owner` (D591), and mapped
+sessions in the metadata servers (D592). **Not built:** `owner` on
+`fs_attach`, `idmap=required`, encrypted node ids and handles by the
+server's record (D590, D594), and grants to hosts (D593). No command
+mounts with a map until D594 is built and G82 passes.
 
 **The gap.** A guest's uids reach the metadata server as they are
 (D489), and the server refuses a VM's mount nothing for permissions
@@ -829,7 +835,9 @@ that several owners share.
 - **Several clusters:** a filesystem sent to another cluster (§32.7)
   keeps its stored ids, so its owners need the same starts there.
 - Stored starts must stay clear of ids in use on `passthrough` mounts,
-  such as a directory's. The registry's bounds are settable.
+  such as a directory's. Hyperstor picks from 2147483648 (2^31) up, above
+  the default ranges of common directories and of systemd's containers.
+  Where those ids are in use, an administrator gives the start.
 
 **Rootless containers.** They take ids from the guest's `/etc/subuid`,
 often 100000–165535. The container's ids become guest ids in the guest's
@@ -841,24 +849,42 @@ the first.
 **What the server does (D592).**
 
 - **In:** the request's uid and gid, and those of a `chown`, are mapped
-  through the extents. One in no extent is refused (`EINVAL`).
+  through the extents. A `chown` to one in no extent is refused
+  (`EINVAL`), and so is making anything as such a caller; it may still
+  read what others may.
 - **Out:** every attribute answered is mapped back. A stored id in no
   extent shows as 65534.
-- **An inode whose uid and gid are both the owner's:** the guest's
-  kernel has decided, as today (D490).
+- **An inode whose uid is the owner's, and whose gid is the owner's or
+  shared:** the guest's kernel has decided, as today (D490). A shared
+  gid counts, or an owner could not `chmod` their own file in a shared
+  directory.
 - **Any other inode:** the server checks the mode bits, sticky
   directories included. The guest is "other", or in the inode's group if
   that group is shared with the mount. It may not `chmod` or `chown` it.
+  - It may hard-link only a regular file it can read and write, as
+    Linux's `fs.protected_hardlinks`: that is a setting the guest's root
+    can turn off, and a link would keep another owner's file and its
+    quota.
+  - It may lock only what it can read or write, or it would hold up
+    another owner's programs.
 - **Shared groups:** a mount's grant lists them, each with the gid the
   guest sees. The whole VM is a member: its root can claim any group.
-- **Refused:** device nodes but overlayfs's 0:0 whiteout, `security.*`
-  and `trusted.*` attributes. Why: another VM, mounting without
+- **Refused:** device nodes but overlayfs's 0:0 whiteout (`EPERM`),
+  `security.*` and `trusted.*` attributes (`EOPNOTSUPP`, which the
+  kernel's `exec` takes as "none"). Why: another VM, mounting without
   `nosuid` and `nodev`, would honour what this guest's root planted.
   POSIX ACLs hold ids; hsfs refuses them everywhere today, and they are
   mapped when they are built.
 - **The filesystem's root directory** is stored root's, so an owner
   can't create there. An administrator makes each owner a directory and
   gives it to the owner's stored start.
+
+- **Mixed versions.** A mapped mount is an operation of its own, and its
+  session a record of a new version. A metadata server from before maps
+  refuses both, rather than serve ids as they are.
+- **A mount whose kernel checks nothing for it** (not virtio-fs) has its
+  users told apart by the server, and only the map's root is over the
+  owner's inodes.
 
 **What a guest can name (D594).** Today a node id is the inode number
 under its slot (D551), and a handle from before a restart is opened

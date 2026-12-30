@@ -15,6 +15,7 @@ pub mod datasets;
 pub mod fabric;
 pub mod fullness;
 pub mod health;
+pub mod idowners;
 pub mod member_maps;
 pub mod mgmt_store;
 pub mod operations;
@@ -1294,6 +1295,7 @@ async fn run_fs_op(
                 gid,
                 groups: Vec::new(),
                 checked: false,
+                map: None,
             };
             let fs = Fs::make(&store, &info, index_pool, &owner, mode)
                 .await
@@ -2484,6 +2486,7 @@ impl Meta {
 
     /// Keeps dedup's sweep numbers in `db`, the replicated store: read
     /// when this member takes the lead, written as sweeps start and end.
+    /// Owners of ids are read from it too (D591).
     pub fn keep_sweeps(&self, db: std::sync::Arc<store::Db>) {
         *self.sweep_store.borrow_mut() = Some(db);
     }
@@ -7114,6 +7117,28 @@ impl Meta {
         Msg::Noted { map_epoch: epoch }
     }
 
+    /// Owner `name`'s ids for a mount (D591), as this leader's store has
+    /// them; `Denied` for no such owner or a group it can't share.
+    fn fs_owner(&self, name: &str, groups: &[u32]) -> hyperstor_proto::Msg {
+        use hyperstor_proto::{Code, Msg};
+        let refuse = |code, detail| Msg::Error {
+            code,
+            map_epoch: self.published.borrow().epoch,
+            detail,
+        };
+        let store = self.sweep_store.borrow();
+        let Some(db) = &*store else {
+            return refuse(Code::Denied, "this map service keeps no owners".into());
+        };
+        match idowners::mount(db, name, groups) {
+            Ok(x) => Msg::FsOwnerOk {
+                extents: x.iter().map(|e| (e.guest, e.stored, e.len)).collect(),
+            },
+            Err(tokens::TokenError::Refused { why, .. }) => refuse(Code::Denied, why),
+            Err(e) => refuse(Code::Unavailable, format!("{e:?}")),
+        }
+    }
+
     /// Puts the filesystems over a quota in the map (D558) and keeps what
     /// `df` shows (D561), a new version of it if it changed: the map's
     /// epoch. Filesystems go in the map only once every storage node that
@@ -7698,6 +7723,7 @@ impl Meta {
                     | Msg::PortReport { .. }
                     | Msg::Unauthenticated { .. }
                     | Msg::FsHeartbeat { .. }
+                    | Msg::FsOwner { .. }
                     | Msg::FsBeat { .. }
                     | Msg::NodeHost { .. })
             )
@@ -7867,6 +7893,7 @@ impl Meta {
                 }
                 m => m,
             },
+            Ok(Msg::FsOwner { name, groups }) => self.fs_owner(&name, &groups),
             Ok(Msg::PerfReport { report }) => {
                 self.perf.borrow_mut().note(report);
                 Msg::Noted {

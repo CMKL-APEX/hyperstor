@@ -19,6 +19,7 @@
 
 use crate::attr::{Attr, Kind, Time};
 use crate::errno::{Errno, Result as FsResult};
+use crate::idmap::SharedGroup;
 use crate::info::FsInfo;
 use crate::lock::{Lock, Owner, Want};
 use crate::perm::Creds;
@@ -47,6 +48,17 @@ pub enum Op {
         /// A session of this host's to resume, 0 for a new one: its locks
         /// and opens carry on, its old client blocklisted first (D499).
         resume: u64,
+    },
+    /// [`Op::Mount`] with the VM's ids mapped into owner `owner`'s ranges
+    /// (D590), and `groups` shared with it. An operation of its own, so
+    /// that a server from before maps refuses it rather than mount with
+    /// ids as they are.
+    MountMapped {
+        readonly: bool,
+        checked: bool,
+        resume: u64,
+        owner: String,
+        groups: Vec<SharedGroup>,
     },
     /// Keeps the session live for another time-to-live.
     Renew,
@@ -244,6 +256,7 @@ impl Op {
     pub fn name(&self) -> &'static str {
         match self {
             Op::Mount { .. } => "mount",
+            Op::MountMapped { .. } => "mount_mapped",
             Op::Renew => "renew",
             Op::Unmount => "unmount",
             Op::Getattr { .. } => "getattr",
@@ -621,6 +634,21 @@ impl Request {
             Op::Info => e.u16(34),
             Op::Children => e.u16(35),
             Op::Statfs => e.u16(36),
+            Op::MountMapped {
+                readonly,
+                checked,
+                resume,
+                owner,
+                groups,
+            } => e
+                .u16(37)
+                .bool(*readonly)
+                .bool(*checked)
+                .u64(*resume)
+                .str(owner)
+                .seq(groups, |e, g| {
+                    e.u32(g.guest).u32(g.stored);
+                }),
             Op::Close {
                 ino,
                 writing,
@@ -668,6 +696,7 @@ impl Request {
             gid,
             groups,
             checked: false,
+            map: None,
         };
         let name = |d: &mut Dec| d.bytes().map(<[u8]>::to_vec);
         let op = match d.u16()? {
@@ -833,6 +862,18 @@ impl Request {
             34 => Op::Info,
             35 => Op::Children,
             36 => Op::Statfs,
+            37 => Op::MountMapped {
+                readonly: d.bool()?,
+                checked: d.bool()?,
+                resume: d.u64()?,
+                owner: d.str()?.to_string(),
+                groups: d.seq(8, |d| {
+                    Ok(SharedGroup {
+                        guest: d.u32()?,
+                        stored: d.u32()?,
+                    })
+                })?,
+            },
             v => {
                 return Err(DecodeError::Invalid {
                     field: "metadata operation",
@@ -1087,6 +1128,16 @@ mod tests {
                 checked: true,
                 resume: 0x5e55,
             },
+            Op::MountMapped {
+                readonly: false,
+                checked: true,
+                resume: 0x5e55,
+                owner: "alice".into(),
+                groups: vec![SharedGroup {
+                    guest: 70_000,
+                    stored: 500,
+                }],
+            },
             Op::Renew,
             Op::Unmount,
             Op::Getattr { ino: 7 },
@@ -1259,6 +1310,7 @@ mod tests {
                     gid: 100,
                     groups: vec![4, 27],
                     checked: false,
+                    map: None,
                 },
                 op,
             };

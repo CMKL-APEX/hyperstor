@@ -25,6 +25,7 @@
 use crate::attr::{self, Attr};
 use crate::data::FileData;
 use crate::errno;
+use crate::idmap::{Extent, IdMap, SharedGroup};
 use crate::lock::Owner;
 use crate::wire::{Answer, Op, READDIR_MAX, Request, encode_answer};
 use crate::{Creds, Errno, Fs, FsError, ROOT, Result, Session, now_ms, snapdel};
@@ -286,6 +287,7 @@ struct Seen {
     host: String,
     readonly: bool,
     checked: bool,
+    map: Option<Rc<IdMap>>,
     expires_ms: u64,
 }
 
@@ -477,6 +479,7 @@ impl Local {
                         host: s.host,
                         readonly: s.readonly,
                         checked: s.checked,
+                        map: s.map,
                         expires_ms: s.expires_ms,
                     };
                     self.sessions
@@ -556,13 +559,18 @@ impl Local {
         who: &Caller,
         readonly: bool,
         checked: bool,
+        map: Option<&IdMap>,
     ) -> Result<Session> {
+        // The same owner and groups; its extents stay those it was
+        // mounted with (D591).
+        let whose = |m: &IdMap| (m.owner.clone(), m.groups.clone());
         let s = match fs.session(id).await? {
             Some(s)
                 if !s.ended
                     && s.host == who.host
                     && s.readonly == readonly
-                    && s.checked == checked =>
+                    && s.checked == checked
+                    && s.map.as_deref().map(whose) == map.map(whose) =>
             {
                 s
             }
@@ -614,38 +622,106 @@ impl Local {
         Ok(f)
     }
 
+    /// Owner `name`'s map with `groups` shared, from the map service
+    /// (D591): `EACCES` for an owner it doesn't have or a group it won't
+    /// share, `EIO` while it doesn't answer.
+    async fn owner(&self, name: &str, groups: &[SharedGroup]) -> Result<IdMap> {
+        let refused = |why: String, e: Errno| {
+            eprintln!(
+                "hyperstor-fsmeta: {}: a mount for owner {name:?}: {why}",
+                self.o.id
+            );
+            Err(e.into())
+        };
+        let ask = Msg::FsOwner {
+            name: name.to_string(),
+            groups: groups.iter().map(|g| g.stored).collect(),
+        };
+        let extents = match self.client().call_meta(&ask).await {
+            Ok((Msg::FsOwnerOk { extents }, _)) => extents,
+            Ok((
+                Msg::Error {
+                    code: Code::Denied,
+                    detail,
+                    ..
+                },
+                _,
+            )) => {
+                return refused(detail, Errno::Acces);
+            }
+            Ok((Msg::Error { detail, .. }, _)) => return refused(detail, Errno::Io),
+            Ok((m, _)) => return refused(format!("{m:?}"), Errno::Io),
+            Err(e) => return refused(e.to_string(), Errno::Io),
+        };
+        let map = IdMap {
+            owner: name.to_string(),
+            extents: extents
+                .iter()
+                .map(|&(guest, stored, len)| Extent { guest, stored, len })
+                .collect(),
+            groups: groups.to_vec(),
+        };
+        match map.check() {
+            Ok(()) => Ok(map),
+            Err(why) => refused(why.into(), Errno::Inval),
+        }
+    }
+
     /// Answers one call.
     async fn call(&self, r: Request, who: &Caller) -> Result<Answer> {
         let fs = match r.op {
-            Op::Mount { .. } | Op::Info => self.fresh(r.fs).await?,
+            Op::Mount { .. } | Op::MountMapped { .. } | Op::Info => self.fresh(r.fs).await?,
             _ => self.fs(r.fs).await?,
         };
-        if let Op::Mount {
-            readonly,
-            checked,
-            resume,
-        } = r.op
-        {
+        let mount = match &r.op {
+            Op::Mount {
+                readonly,
+                checked,
+                resume,
+            } => Some((*readonly, *checked, *resume, None)),
+            Op::MountMapped {
+                readonly,
+                checked,
+                resume,
+                owner,
+                groups,
+            } => Some((*readonly, *checked, *resume, Some((owner, groups)))),
+            _ => None,
+        };
+        if let Some((readonly, checked, resume, owner)) = mount {
             let map = self.map();
             let info = fs.info();
             // F12: the host's realms (D251, D259).
             if !map.host_may_attach(&who.host, map.volume_tenant(info.tenant, info.project)) {
                 return Err(Errno::Acces.into());
             }
+            let ids = match owner {
+                Some((o, g)) => Some(Rc::new(self.owner(o, g).await?)),
+                None => None,
+            };
             // A clone mounts once its copy is done (D509).
             if fs.copying().await? {
                 return Err(Errno::Again.into());
             }
             // Before a session is made: `EBUSY` while a rollback holds the
             // root (D523), and the mount asks again.
-            let root = fs.getattr(ROOT).await?;
+            let mut root = fs.getattr(ROOT).await?;
             let s = if resume != 0 {
-                self.resume(&fs, resume, who, readonly, checked).await?
+                self.resume(&fs, resume, who, readonly, checked, ids.as_deref())
+                    .await?
             } else {
                 loop {
                     let sid = hyperstor_client::random_u64().max(1);
                     match fs
-                        .begin_session(sid, who.instance, &who.host, readonly, checked, self.o.ttl)
+                        .begin_session(
+                            sid,
+                            who.instance,
+                            &who.host,
+                            readonly,
+                            checked,
+                            ids.clone(),
+                            self.o.ttl,
+                        )
                         .await
                     {
                         Err(FsError::Errno(Errno::Exist)) => continue,
@@ -660,9 +736,13 @@ impl Local {
                     host: s.host.clone(),
                     readonly,
                     checked,
+                    map: s.map.clone(),
                     expires_ms: s.expires_ms,
                 },
             );
+            if let Some(m) = &s.map {
+                m.show(&mut root);
+            }
             return Ok(Answer::Mounted {
                 session: s.id,
                 expires_ms: s.expires_ms,
@@ -674,6 +754,32 @@ impl Local {
             });
         }
         let seen = self.session(&fs, r.fs, r.session, who).await?;
+        let map = seen.map.clone();
+        let mut a = self.serve(fs, r, who, seen).await?;
+        // A mapped VM sees its own ids, whatever is answered (D592).
+        if let (Some(m), Answer::Attr(a) | Answer::Entry(_, a)) = (map, &mut a) {
+            m.show(a);
+        }
+        Ok(a)
+    }
+
+    /// Answers one call of live session `seen`, which mounted `fs`; ids in
+    /// the answer as stored.
+    async fn serve(
+        &self,
+        fs: Rc<Fs<'static>>,
+        mut r: Request,
+        who: &Caller,
+        seen: Seen,
+    ) -> Result<Answer> {
+        // The session's, never the request's (D490, D592).
+        r.creds.checked = seen.checked;
+        if let Some(m) = &seen.map {
+            r.creds = r.creds.mapped(m, seen.checked);
+            if let Op::Setattr { set, .. } = &mut r.op {
+                m.take(set)?;
+            }
+        }
         if seen.readonly && r.op.changes() {
             return Err(Errno::RoFs.into());
         }
@@ -699,14 +805,16 @@ impl Local {
                 }
                 Err(e) => return Err(e),
             };
-            let mut c = r.creds.clone();
-            c.checked = seen.checked;
             // Deleted while read: its versions may be gone (D519, D514).
             let gone = |e: FsError| match e {
                 FsError::Kv(hyperstor_kv::KvError::TooOld) => Errno::Stale.into(),
                 e => e,
             };
-            if let Some(a) = self.snapshot_call(&v, &c, &r.op).await.map_err(gone)? {
+            if let Some(a) = self
+                .snapshot_call(&v, &r.creds, &r.op)
+                .await
+                .map_err(gone)?
+            {
                 return Ok(a);
             }
         }
@@ -714,13 +822,10 @@ impl Local {
         if self.map().fs_over_quota.contains(&r.fs) && self.grows(&fs, &r.op).await? {
             return Err(Errno::DQuot.into());
         }
-        // The session's, never the request's (D490).
-        let mut r = r;
-        r.creds.checked = seen.checked;
         let c = &r.creds;
         let sid = r.session;
         Ok(match r.op {
-            Op::Mount { .. } => unreachable!("answered above"),
+            Op::Mount { .. } | Op::MountMapped { .. } => unreachable!("answered above"),
             Op::Renew => {
                 let s = fs.renew_session(sid, self.o.ttl).await?;
                 if let Some(seen) = self.sessions.borrow_mut().get_mut(&(r.fs, sid)) {
@@ -861,6 +966,14 @@ impl Local {
             }
             Op::TestLock { ino, lock } => Answer::Lock(fs.test_lock(sid, ino, &lock).await?),
             Op::SetLock { ino, lock } => {
+                // A kernel locks what it has open; a mapped VM may name
+                // any inode, and would hold up another owner's (D592).
+                if c.map.is_some() && lock.want != crate::lock::Want::Unlock {
+                    let a = fs.getattr(ino).await?;
+                    if !crate::perm::allowed(c, &a, 4) && !crate::perm::allowed(c, &a, 2) {
+                        return Err(Errno::Acces.into());
+                    }
+                }
                 fs.set_lock(sid, ino, &lock).await?;
                 Answer::Done
             }
