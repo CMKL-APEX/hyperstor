@@ -908,10 +908,6 @@ mod tests {
         assert_eq!(levels_of(&found, "neighbour"), [Level::Warn]);
     }
 
-    /// Ports are matched to the networks whose sessions may move to
-    /// them, and each RDMA port is reported: one that carries a network
-    /// warns when it is down, has no subnet manager, is a limited
-    /// member of its partition, or has no partition key at index 0.
     /// D580: the GID table says which RoCE networks a port carries, not
     /// the addresses found on the port and what it is enslaved to.
     #[test]
@@ -951,6 +947,10 @@ mod tests {
         );
     }
 
+    /// Ports are matched to the networks whose sessions may move to
+    /// them, and each RDMA port is reported: one that carries a network
+    /// warns when it is down, has no subnet manager, is a limited
+    /// member of its partition, or has no partition key at index 0.
     #[test]
     fn rdma_ports_are_reported_with_the_networks_they_carry() {
         let tcp = Network::from_parts("slow", "data", true, "subnet 198.51.100.0/24").unwrap();

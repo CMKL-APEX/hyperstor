@@ -7688,11 +7688,6 @@ mod tests {
         );
     }
 
-    /// D577, D578: the installer's endpoints leave out the addresses
-    /// glidex keeps for RoCE, which carry RDMA only. They are those
-    /// `ip -j addr show` gives glidex's protocol: 77, as a number, in
-    /// hex where iproute2 has no name for it, or by its name. Where `ip`
-    /// can't be asked, none is left out.
     /// D580: any interface's address may be an endpoint, but glidex's
     /// RoCE ones and those of an interface that is down.
     #[test]
@@ -7726,6 +7721,11 @@ mod tests {
         );
     }
 
+    /// D577, D578: the installer's endpoints leave out the addresses
+    /// glidex keeps for RoCE, which carry RDMA only. They are those
+    /// `ip -j addr show` gives glidex's protocol: 77, as a number, in
+    /// hex where iproute2 has no name for it, or by its name. Where `ip`
+    /// can't be asked, none is left out.
     #[test]
     fn endpoints_leave_out_the_addresses_glidex_keeps_for_roce() {
         use std::time::Duration;
