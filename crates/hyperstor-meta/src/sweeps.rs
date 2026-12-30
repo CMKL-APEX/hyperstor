@@ -160,6 +160,18 @@ pub fn start_now(s: Sweep, on: bool) -> Result<Option<Sweep>, String> {
     }))
 }
 
+/// `s` with its running sweep `sweep` abandoned (D587): none runs, and the
+/// next takes the same number. So complete sweeps are numbered one after
+/// another, and what [`free_at_most`] frees was still missed by two of
+/// them (D504); a mark the abandoned one made only keeps its object a
+/// sweep longer. `None` if `sweep` isn't the one running.
+pub fn abandon(s: Sweep, sweep: u64) -> Option<Sweep> {
+    (s.runs() && s.running == sweep).then_some(Sweep {
+        running: s.complete,
+        ..s
+    })
+}
+
 /// The highest mark a content object may carry and still be freed once
 /// sweep `complete` is: neither it nor the one before marked it (D504).
 /// None before two sweeps have completed.
@@ -378,6 +390,28 @@ mod tests {
             ..s
         };
         assert_eq!(more_held.saved(), Some(0));
+    }
+
+    /// D587: an abandoned sweep doesn't complete, however many PGs report
+    /// it; the next takes its number, so complete ones stay consecutive
+    /// and freeing waits for two of them (D504).
+    #[test]
+    fn an_abandoned_sweep_never_completes_and_the_next_takes_its_number() {
+        let every = Duration::from_secs(10);
+        let s4 = Sweep {
+            running: 4,
+            complete: 3,
+            measured: Some((8, 2)),
+        };
+        assert_eq!(abandon(s4, 3), None, "not the one running");
+        let a = abandon(s4, 4).unwrap();
+        assert!(!a.runs());
+        assert_eq!((a.running, a.complete, a.measured), (3, 3, s4.measured));
+        assert_eq!(abandon(a, 4), None, "once");
+        assert_eq!(step(a, true, Duration::ZERO, every), None);
+        assert_eq!(step(a, false, every, every), Some(s4), "at its time");
+        assert_eq!(start_now(a, true), Ok(Some(s4)), "or now");
+        assert_eq!(free_at_most(a.complete), free_at_most(s4.complete));
     }
 
     #[test]

@@ -1146,6 +1146,14 @@ impl ShardState {
         }
         let mut s = (running, complete);
         self.dedup.sweeps.borrow_mut().insert(pool, s);
+        if running == complete {
+            // A sweep reported for that isn't running nor complete was
+            // abandoned (D587): the next takes its number, and scans anew.
+            self.dedup
+                .reported
+                .borrow_mut()
+                .retain(|(p, _), (_, _, n)| *p != pool || *n <= complete);
+        }
         if running > complete {
             let mut done = Vec::new();
             let mut bytes = Vec::new();

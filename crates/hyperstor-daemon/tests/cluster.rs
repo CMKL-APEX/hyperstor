@@ -57,6 +57,14 @@ enum MetaCmd {
     Sweeps(std::sync::mpsc::Sender<std::collections::BTreeMap<u32, hyperstor_meta::sweeps::Sweep>>),
     /// `StartDedupSweep` on a pool (D571).
     SweepNow(u32, std::sync::mpsc::Sender<Result<(u64, bool), String>>),
+    /// A pool's sweep's progress (D586), abandoning it first if asked
+    /// (D587): pool, sweep, whether to abandon it.
+    SweepProgress(
+        u32,
+        u64,
+        bool,
+        std::sync::mpsc::Sender<Result<hyperstor_meta::SweepProgress, String>>,
+    ),
     /// Holds every sweep back from completing, or lets them (#779).
     HoldSweeps(bool),
     /// The PGs of a pool reported for its running sweep.
@@ -634,6 +642,13 @@ impl Cluster {
                                 let _ = tx.send(meta.dedup_sweep_now(pool).await);
                             });
                         }
+                        MetaCmd::SweepProgress(pool, sweep, abandon, tx) => {
+                            let meta = meta.clone();
+                            spawn(async move {
+                                let r = meta.dedup_sweep_progress(pool, sweep, abandon).await;
+                                let _ = tx.send(r);
+                            });
+                        }
                         MetaCmd::HoldSweeps(held) => meta.hold_sweeps(held),
                         MetaCmd::SweepReports(pool, tx) => {
                             let _ = tx.send(meta.sweep_reports(pool));
@@ -1054,6 +1069,20 @@ impl Cluster {
         let (tx, rx) = std::sync::mpsc::channel();
         assert!(self.meta_tx.send(MetaCmd::SweepNow(pool, tx)).is_ok());
         rx.recv().unwrap()
+    }
+
+    /// `pool`'s sweep `sweep`'s progress (D586), abandoned first if
+    /// `abandon` and it runs (D587).
+    fn sweep_progress(
+        &self,
+        pool: u32,
+        sweep: u64,
+        abandon: bool,
+    ) -> hyperstor_meta::SweepProgress {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ask = MetaCmd::SweepProgress(pool, sweep, abandon, tx);
+        assert!(self.meta_tx.send(ask).is_ok());
+        rx.recv().unwrap().unwrap()
     }
 
     /// Holds every dedup sweep back from completing, or lets them (#779).
@@ -23103,6 +23132,60 @@ fn a_dedup_sweep_completes_after_a_new_lead_lost_its_reports() {
     assert_eq!(epochs(&c), before, "no PG epoch changed");
 }
 
+/// D586, D587: a sweep's progress is the PGs that reported it; abandoned,
+/// it never completes though every PG had, and the next takes its number,
+/// is scanned for anew and completes.
+#[test]
+fn an_abandoned_dedup_sweep_never_completes_and_the_next_does() {
+    use std::time::{Duration, Instant};
+    TREE_FORMAT.with(|f| f.set(true));
+    let c = Cluster::start(4, 1);
+    let t = Instant::now();
+    while let Err(e) = c.dedup(POOL, Some(0)) {
+        assert!(t.elapsed().as_secs() < 30, "dedup on: {e}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    c.hold_sweeps(true);
+    let t = Instant::now();
+    while let Err(e) = c.sweep_now(POOL) {
+        assert!(t.elapsed().as_secs() < 30, "{e}");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let all_reported = || {
+        let t = Instant::now();
+        loop {
+            let p = c.sweep_progress(POOL, 1, false);
+            assert!(p.sweep.runs() && p.pgs == c.published().pools[&POOL].pg_count);
+            if p.reported == p.pgs {
+                break;
+            }
+            assert!(t.elapsed().as_secs() < 60, "{p:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    all_reported();
+    let p = c.sweep_progress(POOL, 1, true);
+    assert_eq!((p.sweep.running, p.sweep.complete, p.reported), (0, 0, 0));
+    c.hold_sweeps(false);
+    // Longer than a pass's wait: every node asked, and none completed it.
+    std::thread::sleep(Duration::from_secs(4));
+    let p = c.sweep_progress(POOL, 1, false);
+    assert_eq!((p.sweep.running, p.sweep.complete, p.reported), (0, 0, 0));
+    // The nodes forgot their reports, so they scan for it again at once,
+    // not when they would send them again (a minute).
+    c.hold_sweeps(true);
+    assert_eq!(c.sweep_now(POOL), Ok((1, true)));
+    all_reported();
+    c.hold_sweeps(false);
+    let t = Instant::now();
+    while c.sweep_progress(POOL, 1, false).sweep.complete < 1 {
+        assert!(t.elapsed().as_secs() < 30, "not complete");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Complete: nothing left to abandon.
+    assert_eq!(c.sweep_progress(POOL, 1, true).sweep.complete, 1);
+}
+
 #[test]
 fn sweeps_free_unreferenced_content_and_never_referenced_content() {
     let seeds: u64 = std::env::var("HS_SWEEP_SEEDS")
@@ -23274,7 +23357,25 @@ fn sweep_round(seed: u64) {
         })
     };
     let mut split = false;
+    let mut abandoned = 0;
     for _ in 0..12 {
+        // Every other step, the running sweep is abandoned (D587), and
+        // sometimes the next started at once.
+        if rng.random_bool(0.5) {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(3) {
+                let s = c.sweeps().get(&POOL).copied().unwrap_or_default();
+                if s.runs() && !c.sweep_progress(POOL, s.running, true).sweep.runs() {
+                    abandoned += 1;
+                    log.push(format!("abandon sweep {}", s.running));
+                    if rng.random_bool(0.5) {
+                        let _ = c.sweep_now(POOL);
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         let ids: Vec<u128> = heads.keys().copied().collect();
         let id = ids[rng.random_range(0..ids.len())];
         match rng.random_range(0..10) {
@@ -23337,6 +23438,7 @@ fn sweep_round(seed: u64) {
         std::thread::sleep(Duration::from_millis(1500));
         check(heads.clone(), snaps.clone(), log.clone());
     }
+    eprintln!("seed {seed}: {abandoned} sweeps abandoned");
     // Nothing changes now: two sweeps after the last reference goes, its
     // content is freed, and the passes have long converted what they can.
     sweeps(4);

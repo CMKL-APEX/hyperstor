@@ -437,6 +437,9 @@ impl Runner {
                     }
                     me.follow_undo(&op, pool, rate_mib).await;
                 }
+                Work::DedupSweep { pool, sweep } => {
+                    me.follow_sweep(&op, pool, sweep).await;
+                }
                 Work::DeletePool { pool } => {
                     let r = me.delete_pool(&op, pool).await;
                     me.finish(&op, r, format!("pool {pool} deleted")).await;
@@ -735,6 +738,141 @@ impl Runner {
     }
 }
 
+impl Runner {
+    /// A `dedup-sweep` operation for each pool's running sweep that has
+    /// none (D586): sweeps the leader starts at their time, and any a
+    /// `StartDedupSweep` started before its operation was recorded. A
+    /// cancelled one doesn't count: the next sweep takes its number (D587).
+    async fn sweep_ops(&self, all: &[Op]) {
+        let (reply, rx) = oneshot();
+        if self.tx.send(Admin::DedupSweeps(reply)).is_err() {
+            return;
+        }
+        let Some(sweeps) = rx.recv().await else {
+            return;
+        };
+        let have: HashSet<(u32, u64)> = all
+            .iter()
+            .filter(|o| o.status.state != State::Cancelled)
+            .filter_map(|o| match o.spec.work {
+                Work::DedupSweep { pool, sweep } => Some((pool, sweep)),
+                _ => None,
+            })
+            .collect();
+        for (pool, s) in sweeps {
+            if !s.runs() || have.contains(&(pool, s.running)) {
+                continue;
+            }
+            let _ = self
+                .create(
+                    Work::DedupSweep {
+                        pool,
+                        sweep: s.running,
+                    },
+                    sweep_target(pool),
+                    0,
+                    format!("sweep {} started at its time", s.running),
+                    "map-service/sweeps".into(),
+                    None,
+                )
+                .await;
+        }
+    }
+
+    /// Follows pool `pool`'s dedup sweep `sweep` (D586): its PGs reported
+    /// as progress, done when it completes with what it measured. A cancel
+    /// abandons it (D587): it never completes, and the next starts at its
+    /// time or with Sweep now. A new leader resumes it, counting the PGs
+    /// again as they send their reports (I655).
+    async fn follow_sweep(&self, op: &Op, pool: u32, sweep: u64) {
+        loop {
+            let id = op.meta.id.clone();
+            let cancelling = match self.store(move |s| s.get(&id)).await {
+                Ok(Some(o)) if o.cancelling() => true,
+                Ok(Some(o)) if o.running() => false,
+                // Ended elsewhere, or no longer this member's to follow.
+                _ => return,
+            };
+            let (reply, rx) = oneshot();
+            let ask = Admin::DedupSweepProgress {
+                pool,
+                sweep,
+                abandon: cancelling,
+                reply,
+            };
+            if self.tx.send(ask).is_err() {
+                return;
+            }
+            let p = match rx.recv().await {
+                Some(Ok(p)) => p,
+                Some(Err(_)) | None if !self.leads().await => return,
+                Some(Err(e)) if e.starts_with("no pool") => {
+                    let e = format!("{e}: the pool was deleted");
+                    self.finish(op, Some(Err((crate::VolumeFault::InUse, e))), String::new())
+                        .await;
+                    return;
+                }
+                // The store didn't take it: asked again.
+                Some(Err(_)) | None => {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+            };
+            let s = p.sweep;
+            if s.complete >= sweep {
+                let done = match s.measured.filter(|_| s.complete == sweep) {
+                    Some((r, c)) => format!(
+                        "pool {pool}: sweep {sweep} complete; {r} byte(s) referenced in {c} \
+                         byte(s) of content objects, {} saved",
+                        r.saturating_sub(c)
+                    ),
+                    None => format!("pool {pool}: sweep {sweep} complete"),
+                };
+                self.finish(op, Some(Ok(())), done).await;
+                return;
+            }
+            // Abandoned, by this cancel or before a new leader resumed it.
+            if cancelling || s.running < sweep {
+                let m = format!(
+                    "cancelled; sweep {sweep} abandoned with {} of {} PG(s) reported: the \
+                     next starts at its time or with Sweep now",
+                    p.reported, p.pgs
+                );
+                self.end_cancelled(op, m).await;
+                return;
+            }
+            let id = op.meta.id.clone();
+            let message = format!("sweep {sweep}: {} of {} PG(s) reported", p.reported, p.pgs);
+            let _ = self
+                .store(move |s| {
+                    s.update(&id, |o| {
+                        if o.running() {
+                            o.status.done = p.reported.into();
+                            o.status.total = p.pgs.into();
+                            o.status.message = message;
+                        }
+                    })
+                })
+                .await;
+            // Progress every 2 s; a cancel is looked for sooner, or a sweep
+            // of a small pool would complete before it was seen.
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let id = op.meta.id.clone();
+                match self.store(move |s| s.get(&id)).await {
+                    Ok(Some(o)) if o.running() && !o.cancelling() => {}
+                    _ => break,
+                }
+            }
+        }
+    }
+}
+
+/// A pool's sweep operations' target (D586), as `StartDedupSweep` audits.
+pub(super) fn sweep_target(pool: u32) -> String {
+    format!("pool {pool} dedup sweep")
+}
+
 /// How long a new leader leads before it resumes a running undo (D567):
 /// leaders that change every few seconds (a map service on slow disks,
 /// as in the DD3 rerun, #744) ask no node to rewrite meanwhile.
@@ -842,6 +980,7 @@ impl Runner {
             Work::CloneFilesystem { .. } => "CloneFilesystem",
             Work::FlattenFilesystem { .. } => "FlattenFilesystem",
             Work::DedupUndo { .. } => "UndoDedup",
+            Work::DedupSweep { .. } => "StartDedupSweep",
         };
         let (id, m) = (&o.meta.id, &o.status.message);
         audit(
@@ -1147,6 +1286,7 @@ impl Runner {
                 continue;
             }
             if let Ok(all) = self.store(|s| s.list()).await {
+                self.sweep_ops(&all).await;
                 for o in all.into_iter().filter(Op::running) {
                     self.start(o, true);
                 }

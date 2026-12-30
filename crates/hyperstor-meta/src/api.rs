@@ -1848,19 +1848,49 @@ impl ClusterService for Api {
             .unwrap_or_else(|| Err("map service stopped".into()));
         match r {
             Ok((sweep, started)) => {
+                // Its operation (D586): this one, or the running sweep's.
+                let op = self
+                    .admin
+                    .runner
+                    .create(
+                        crate::operations::Work::DedupSweep {
+                            pool: req.pool,
+                            sweep,
+                        },
+                        ops::sweep_target(req.pool),
+                        map.pools[&req.pool].pg_count,
+                        format!("sweep {sweep} started on request"),
+                        who.clone(),
+                        None,
+                    )
+                    .await;
+                let op = match op {
+                    Ok((o, _)) => Some(o),
+                    // The sweep runs: its operation comes at the leader's
+                    // next upkeep, and the answer goes without it.
+                    Err(_) => None,
+                };
                 audit(
                     &who,
                     "StartDedupSweep",
                     &target,
-                    &if started {
-                        format!("ok, sweep {sweep} started")
-                    } else {
-                        format!("ok, sweep {sweep} already running")
+                    &match (&op, started) {
+                        (Some(o), true) => {
+                            format!("ok, sweep {sweep} started, operation {}", o.meta.id)
+                        }
+                        (Some(o), false) => {
+                            format!("ok, sweep {sweep} already running, operation {}", o.meta.id)
+                        }
+                        (None, true) => format!("ok, sweep {sweep} started"),
+                        (None, false) => format!("ok, sweep {sweep} already running"),
                     },
                 );
                 Ok(pb::StartDedupSweepResponse {
                     sweep,
                     started,
+                    operation: op
+                        .map(|o| buffa::MessageField::some(ops::op_pb(&o)))
+                        .unwrap_or_default(),
                     ..Default::default()
                 }
                 .into())

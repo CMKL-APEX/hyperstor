@@ -2502,13 +2502,13 @@ pub fn ops_text(ops: &[pb::Operation]) -> String {
     let mut o = String::new();
     let _ = writeln!(
         o,
-        "{:<16}  {:<7} {:<10} {:<9} {:>9}  {:<16}  {:<12}  MESSAGE",
+        "{:<16}  {:<11} {:<10} {:<9} {:>9}  {:<16}  {:<12}  MESSAGE",
         "OPERATION", "KIND", "TARGET", "STATE", "PROGRESS", "STARTED (UTC)", "REALM"
     );
     for op in ops {
         let _ = writeln!(
             o,
-            "{:<16}  {:<7} {:<10} {:<9} {:>9}  {:<16}  {:<12}  {}",
+            "{:<16}  {:<11} {:<10} {:<9} {:>9}  {:<16}  {:<12}  {}",
             op.id,
             op.kind,
             op.target,

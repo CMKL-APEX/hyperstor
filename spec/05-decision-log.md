@@ -2574,6 +2574,10 @@ recommendations:
 | 525 | #678 point 3: NCCL counts as used when `/etc/nccl.conf` exists or an `NCCL_` variable is set, then an unset level is 0 (recommended); say nothing | Yes | D584 |
 | 526 | #682 point 1: no `bulk` class in HS6, designed only if bare metal shows backfill slowing client I/O (recommended); a second session for backfill now | Leave it out | D585 |
 | 527 | #682 point 3: a transport per endpoint and the rest of §29.6 to HS19 | Already done in #683 | I599 |
+| 528 | #778 question 2: daily sweeps and those an operator starts are operations | Both | D586 |
+| 529 | #778: what cancelling a sweep does: abandon it, so it never completes and the next starts at its time or with Sweep now (recommended); pause it until started again | Abandon | D587 |
+| 530 | #778 question 3: freeing after a sweep completes is an operation too, `dedup-free` | Yes | D588 |
+| 531 | #778 question 4: passes as a backlog per pool (bytes left this round, time to finish, round start) in status, the Pools page and `hsctl pools`, with a catch-up line on the Operations page, not as operations (recommended) | Backlog, not operations | D589 |
 
 ## hsfs ids for VMs that users own (2026-12-28)
 
