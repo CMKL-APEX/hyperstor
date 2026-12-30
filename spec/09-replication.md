@@ -171,7 +171,8 @@ members, as long as there are at least `min_size` of them. Below
 - **Scrub checks held blocks** (D223, I249). For objects whose digests
   agree, scrub also compares which blocks each copy holds. Copies that
   differ there hold zeros where another has holes, from a dense copy made
-  before I243; the copy with the fewest blocks replaces them, whatever the
+  before I243, or because the copy's node was away while the others
+  dropped the zeros (I658); the copy with the fewest blocks replaces them, whatever the
   majority, unless the pool's hole repair is `report` (D225). Then scrub
   only logs and counts them. A PG whose check is skipped (a member doesn't answer
   or is from before `Holds`, or the PG changes while checking) is logged

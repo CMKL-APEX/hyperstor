@@ -73,6 +73,25 @@ the storage node, the map service member, `hyperstor-mgmt`,
   again. VMs see a pause, not an error.
 - **The web UI** names the installed build in its footer.
 
+## From v0.0.9 to the next release
+
+Not released yet: this lists what `main` changes since v0.0.9.
+
+- **The installer can give devices endpoints on more interfaces.** On a
+  host that joined with a token, a data network matched by a subnet
+  where no port has an address may now be reached through another
+  interface that is up, such as a VLAN or an Open vSwitch internal
+  interface. The next installer run adds such endpoints by itself;
+  devices whose own address is on that network, or that have an endpoint
+  there from a port, keep what they have. If the address is a virtual one
+  that moves between hosts, install with `--endpoints off` and set the
+  endpoints with `hsctl device endpoints`.
+- **RoCE checks go by the port's GID table.** The host check counts a
+  RoCE port as carrying a network only when the port has a RoCE v2 GID
+  in its subnet, as the data path does. An address on an Open vSwitch
+  internal interface has none, so such a port is no longer listed for
+  the network.
+
 ## From v0.0.8 to v0.0.9
 
 Follow [the order of hosts](#the-order-of-hosts) and
@@ -182,6 +201,30 @@ leader last. What changed since rc2:
 - **VM disks after a live migration:** requests a guest queued on the
   target before the switch are served at once, rather than waiting for
   its next kick (#738). Upgrade `hyperstor-vhost` on both hosts.
+
+#### Since v0.0.9-rc3
+
+No storage protocol or map format changed since rc3 (protocol 30), so
+nodes of both builds work together while hosts are upgraded.
+
+- **Background work backs off when a device is slow.** Each device
+  scales dedup's passes, sweeps and undo, and deep scrub's reads, by
+  one factor, from full speed down to a 64th, after the latency its
+  small reads and commits see. The configured rates are ceilings. A
+  storage node logs when that work falls below half its rates and when
+  it is back; the metrics are `hyperstor_background_scale_permille`,
+  `hyperstor_background_backoffs_total` and
+  `hyperstor_background_latency_microseconds`. Backfill and recovery
+  aren't slowed. Expect deep scrub and dedup to take longer on a busy
+  or slow device.
+- **`hsctl pool dedup sweep --pool P`** starts a pool's next sweep now
+  rather than at its daily time. Only the map service's leader serves
+  it: it needs the leader on this release.
+- **Dedup no longer holds a device's client I/O for long.** On rc3, its
+  passes, sweeps and lookups could each hold a device's reactor for
+  hundreds of milliseconds or more on large pools, enough for the device
+  to be reported slow. They now read the index through the reactor's
+  ring and work in slices.
 
 ### While members are still on v0.0.8
 

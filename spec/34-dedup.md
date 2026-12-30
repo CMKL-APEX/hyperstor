@@ -557,6 +557,10 @@ measured. Cancelled, the sweep is abandoned (D587): the leader puts
 `running` back to `complete` and drops its reports, nodes forget theirs,
 and the next sweep takes the same number, so that "marked at most
 `complete` − 2" still means missed by two complete sweeps.
+Since I659 (#792), a device does its part in every pool's sweeps before
+its passes, and again every 10 seconds between two chunk versions of a
+pass: a pass lasts as long as there is cold data to read, and before, a
+pool behind a busy one waited hours for its sweep, and so for its space.
 
 A content object has no count. A **sweep** per pool (D536), run by the
 map service's leader, frees those nothing refers to.

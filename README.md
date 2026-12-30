@@ -67,6 +67,18 @@ in [`spec/`](spec/README.md); what was built, how it deviates, and what
 to review is in [`spec/01-implementation-notes.md`](spec/01-implementation-notes.md),
 with measurements in [`spec/02-benchmarks.md`](spec/02-benchmarks.md).
 
+## Skills for Claude Code
+
+`.claude/skills/` has skills for people who run Hyperstor
+(`hyperstor-admin`), build on it (`hyperstor-user`) and work on it
+(`hyperstor-dev`). Claude Code finds them in a checkout of this
+repository. To use one elsewhere, copy its directory:
+
+```sh
+mkdir -p ~/.claude/skills
+cp -r .claude/skills/hyperstor-admin ~/.claude/skills/
+```
+
 ## Trying it (development)
 
 ```sh

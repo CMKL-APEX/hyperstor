@@ -384,7 +384,8 @@ pub fn health(map: &ClusterMap, records: &Records, now: u64) -> Vec<Concern> {
 
 /// What the leader writes for `map` next, given its records and which of
 /// them changed: the changed ones, a new record (counted from `now`) for
-/// each PG without one, and a removal for each record whose PG is gone.
+/// each PG without one, and a removal for each record whose PG is gone
+/// (also for a changed one already dropped here: its removal was refused).
 /// Adds the new records to `records`.
 pub fn changes(
     map: &ClusterMap,
@@ -401,8 +402,9 @@ pub fn changes(
             out.push((*at, records.get(at).cloned()));
         }
     }
-    let gone: Vec<(u32, u32)> = records
+    let gone: std::collections::BTreeSet<(u32, u32)> = records
         .keys()
+        .chain(changed)
         .filter(|at| !map.pgs.contains_key(at))
         .copied()
         .collect();
@@ -606,5 +608,9 @@ mod tests {
         assert_eq!(c[0].0, (1, 4));
         assert_eq!(c[1], ((1, 15), None));
         assert!(!records.contains_key(&(1, 15)));
+        // A removal the store refused is made again (#796).
+        let refused = [(1, 15)].into_iter().collect();
+        let c = changes(&map, &mut records, &refused, 6);
+        assert_eq!(c, [((1, 15), None)]);
     }
 }
