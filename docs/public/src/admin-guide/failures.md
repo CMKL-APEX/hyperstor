@@ -211,11 +211,22 @@ administrators only, and each listing goes in the audit log, since
 object names include S3 keys and file names. In the web UI, pick the PG
 in the pool's PG grid and press **List objects**.
 
-Scrub also checks that copies hold the same blocks. Before the fix for
-issue #158 (November 2026), recovery copied an object with zeros in its unwritten blocks.
-For a clone or a snapshotted volume, those zeros hide the parent's or
-the older version's data, which the unwritten blocks should read. Such a
-copy has the same data digest as a good one. Scrub logs each object
+Scrub also checks that copies hold the same blocks. A copy may hold
+blocks of zeros where another holds nothing (a hole), with the same
+data digest, in two ways:
+
+- **A node was away while blocks of zeros were dropped,** by a discard
+  or a write of zeros. The other copies let the blocks go, and its copy
+  still has them. A write of zeros drops a block only where no snapshot
+  or clone's parent holds it, so both copies read as zeros. What a
+  discarded block reads isn't promised. A few of these after a restart
+  are expected.
+- **Recovery before the fix for issue #158** (November 2026) copied an
+  object with zeros in its unwritten blocks. For a clone or a
+  snapshotted volume, those zeros hide the parent's or the older
+  version's data, which the unwritten blocks should read.
+
+Scrub logs each object
 whose copies differ only this way, with the device whose copy keeps its
 holes, and counts it under `kind="holes"`, and by default replaces the other
 copies with that one, whatever the majority (`kind="holes_repaired"`).
