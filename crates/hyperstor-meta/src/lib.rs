@@ -7554,6 +7554,7 @@ impl Meta {
                     | Msg::PortReport { .. }
                     | Msg::Unauthenticated { .. }
                     | Msg::FsHeartbeat { .. }
+                    | Msg::FsBeat { .. }
                     | Msg::NodeHost { .. })
             )
         {
@@ -10436,6 +10437,29 @@ mod tests {
                 }
             ));
             assert!(m.space.borrow().is_empty());
+            // A metadata server's heartbeats, both kinds: one this member
+            // kept to itself would never count with the leader.
+            let (id, addr) = ("fsmeta-1".to_string(), "127.0.0.1:7450".to_string());
+            for beat in [
+                Msg::FsHeartbeat {
+                    id: id.clone(),
+                    addr: addr.clone(),
+                },
+                Msg::FsBeat { id, addr, rooms: 0 },
+            ] {
+                let r = m.handle(Ok(beat));
+                assert!(
+                    matches!(
+                        r,
+                        Msg::Error {
+                            code: Code::NotLeader,
+                            ..
+                        }
+                    ),
+                    "{r:?}"
+                );
+            }
+            assert!(m.fs_beats.borrow().is_empty());
             assert!(matches!(
                 m.handle(Ok(Msg::GetMap { have_epoch: 0 })),
                 Msg::Map { .. }
