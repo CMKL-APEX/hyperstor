@@ -96,7 +96,7 @@ usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt U
 | `io-test` | Writes random data to a new volume, reads it back and compares |
 | `drain` | Takes every device of `--node` out and follows its PGs as an operation, until none lives on the node; prints each PG that moves. With `--dry-run`, only prints what would move |
 | `token create` | Makes a single-use join token for `--role node` (a storage host), `--role meta` (a map service member), `--role mgmt --name N` (a management client such as glidex, named N: 1–32 of a–z, 0–9 and -) `--role s3 --name N` (an S3 gateway named N) or `--role metrics --name N` (a scraper such as Prometheus, which may read only the map service's `/metrics`), valid `--ttl` seconds. Prints the token alone on standard output, and how to use it on standard error. Storage tokens are made on the map service's leader |
-| `token list` | The tokens this map service member made: id, role, expiry, and whether used, revoked or expired. Never the tokens themselves |
+| `token list` | The tokens this map service member made: id, role, expiry, and whether used, revoked or expired. Never the tokens themselves. A management client bound to realms sees only the tokens it made |
 | `token revoke` | Makes token `--id` unusable |
 | `s3 key create` | Makes an S3 access key for tenant `--tenant N` (1 or more), with an optional `--description TEXT` (up to 200 characters) and `--project N`, one of the tenant's projects, where the buckets it creates go (default: the tenant's default project). Prints the key's id and secret on standard output, separated by a space: the secret is never shown again. The map service keeps it encrypted with the cluster key |
 | `s3 key list` | The access keys: id, tenant, its tenant's realm, when and by whom each was made, and its description. Never the secrets |
@@ -164,7 +164,7 @@ usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt U
 | `sealing-key list` | The cluster's sealing keys, which seal NFS stateids and dataset capabilities: each key's id, when and by whom it was made, and whether it seals new statements or only opens older ones. Never a key's bytes |
 | `sealing-key rotate` | Makes a new sealing key. It seals from now; the key before it still opens what it sealed, and any older key is dropped. Rotate twice, an expiry apart, to retire a key that may have leaked |
 | `cert list` | Certificates the API issued (joins and renewals): serial, identity, expiry, revoked or not; and every revoked serial |
-| `cert revoke` | Revokes certificate `--serial`: every map service member refuses it, on the API and between members, until it would have expired. Storage nodes, the map service's data port and clients refuse it too once they hold the cluster map that lists it, which the command waits for; its second line says whether they do, or why not (the data path's TLS mode is `off`, or a storage node runs a release from before revocation lists) |
+| `cert revoke` | Revokes certificate `--serial`: every map service member refuses it, on the API and between members, until it would have expired. Storage nodes, the map service's data port and clients refuse it too once they hold the cluster map that lists it, which the command waits for; its second line says whether they do, or why not (the data path's TLS mode is `off`, or a storage node runs a release from before revocation lists). With `--host H` instead, revokes every certificate of host `H`'s identity issued until now, renewals included, and marks the tokens it joined with revoked; a certificate from a new token is good. An administrator may name any host; a management client bound to realms only one it joined with its own token, once let make host tokens (`realm client-tokens`) |
 | `cert show` | Prints the identity, serial and expiry of the certificate in `--file`, without the API: how to find the serial of a certificate the installer made |
 | `cert renew` | Renews the certificate in `--tls` (or the `tls` line of `hsctl.conf`) through the API, with itself, once it is past two thirds of its 30 days; `--force` renews it now. Writes `admin.key` and `admin.crt` in place. For a client the installer doesn't renew, such as an enrolled scraper or management client: run it from a daily timer |
 | `op cancel` | Stops drain or device removal `--id`, bringing the devices back in; or a copy, whose new volume is deleted, or a move, unless it has switched pools already. A flatten or a purge can't be cancelled |
@@ -273,7 +273,7 @@ usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt U
 | `--directory-pin SHA256` | the host's CAs | `auth login`: the SHA-256 of the directory's certificate, 64 hex digits, when it has its own |
 | `--ttl SECS` | 3600 | `token create`: how long the token is valid, at most a week. `claim port`, `claim renew`: how long the claim lives, 10 to 3600 |
 | `--holder H` | | `claim ...`: who holds the claim, as the orchestrator names it |
-| `--host H` | | `realm host`: the host, by the name it gives (`hyperstor-vhost` and `hyperstor-ublk` `--host`, default its hostname), or an S3 gateway by its certificate's name |
+| `--host H` | | `realm host`: the host, by the name it gives (`hyperstor-vhost` and `hyperstor-ublk` `--host`, default its hostname), or an S3 gateway by its certificate's name; `cert revoke`: the host whose certificates to revoke |
 | `--client C` | | `realm client`, `realm client-tokens`: the management client, by the name in its `mgmt` certificate (`token create --role mgmt --name`) |
 | `--all` | off | `device upgrade`: every device. `fs-owner list`: deleted owners too |
 | `--index runs\|tree` | `runs` | `device upgrade`: what to convert to: v0.0.8's shard format (`runs`) or the on-device index (`tree`, format 6) |
@@ -281,7 +281,7 @@ usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt U
 | `--lending L` | | `port lending`: `off`, `idle`, `always` or `default` |
 | `--mode M` | | `data-tls set`: `off`, `allow` or `require` |
 | `--encrypt on\|off` | | `data-tls set`: whether authenticated sessions stay encrypted on networks not marked trusted |
-| `--serial S` | | `cert revoke`: the certificate's serial, hex, as `cert list` and `cert show` print it |
+| `--serial S` | | `cert revoke`: the certificate's serial, hex, as `cert list` and `cert show` print it (or `--host H`) |
 | `--raft ADDR` | | `member add`: where the new member talks Raft, `IP:PORT` |
 | `--map ADDR[,ADDR...]` | | `member add`: where the new member serves the map, one `IP:PORT`. `write-volume`, `read-volume`: the map service's members, any of which answers; the volume is reached without the API |
 | `--out FILE` | | `map backup`: the file to write (mode 0600; never over an existing file) |

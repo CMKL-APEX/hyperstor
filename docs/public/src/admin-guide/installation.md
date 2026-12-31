@@ -739,6 +739,12 @@ for one that joined before and is bound to no realm: bind that host
 yourself, or make its token yourself. An administrator's own tokens bind
 nothing.
 
+Such a client also lists the tokens it made (`hsctl token list` shows it
+no others), and revokes a host it joined, every certificate issued to
+that host until then, with `hsctl cert revoke --host H`. A host it
+didn't join is refused. The CSI driver's controller does both for
+Kubernetes nodes.
+
 A realm a client is bound to can't be deleted. No client acts for a person or reads mgmt's own records: only
 hyperstor-mgmt itself, so a `mgmt` token can't be named `dashboard` or
 `web`.

@@ -1277,6 +1277,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     ("CaService.ListCertificates", "cert list"),
     ("CaService.RevokeCertificate", "cert revoke"),
+    ("CaService.RevokeHost", "cert revoke --host"),
     // A member without the cluster key asks another (D162).
     ("CaService.GetClusterKey", "hyperstor-install install"),
     ("CaService.ListSealingKeys", "sealing-key list"),

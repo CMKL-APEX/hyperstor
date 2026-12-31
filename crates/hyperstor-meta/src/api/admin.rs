@@ -590,8 +590,30 @@ impl TokenService for Api {
         ctx: RequestContext,
         _req: ServiceRequest<'_, pb::ListTokensRequest>,
     ) -> ServiceResult<pb::ListTokensResponse> {
-        self.authorize(&ctx, "ListTokens", "tokens", false)?;
-        let tokens = self.tokens(|t| t.list()).await?;
+        let (who, reach) = self.authorize_reach(&ctx, "ListTokens", "tokens", Need::Read)?;
+        // A management client bound to realms sees the tokens it made
+        // itself (D598): the CSI controller learns its nodes joined.
+        // Anyone else limited to realms sees none, as the list reaches the
+        // cluster as a whole.
+        let mine = match reach {
+            None => false,
+            Some(_) if Identity::parse(&who).is_some_and(|i| i.is_mgmt_client()) => true,
+            Some(realms) => {
+                let e = with_reason(
+                    ConnectError::permission_denied(format!(
+                        "ListTokens reaches the cluster as a whole, and {who} acts only in realms {}",
+                        realms.join(", ")
+                    )),
+                    "outside_realm",
+                );
+                refused(&who, "ListTokens", "tokens", &e);
+                return Err(e);
+            }
+        };
+        let mut tokens = self.tokens(|t| t.list()).await?;
+        if mine {
+            tokens.retain(|t| t.created_by == who);
+        }
         // Named only when a token binds any; "default" for all if the
         // realms can't be read, rather than no list.
         let realms = if tokens.iter().any(|t| !t.realms.is_empty()) {
@@ -1306,6 +1328,112 @@ impl CaService for Api {
         Ok(pb::RevokeCertificateResponse {
             revoked: buffa::MessageField::some(revoked_pb(&r?)),
             data_path: on,
+            ..Default::default()
+        }
+        .into())
+    }
+
+    async fn revoke_host(
+        &self,
+        ctx: RequestContext,
+        req: ServiceRequest<'_, pb::RevokeHostRequest>,
+    ) -> ServiceResult<pb::RevokeHostResponse> {
+        let host = req.host.to_string();
+        let target = format!("host {host}");
+        let (who, reach) = self.authorize_reach(&ctx, "RevokeHost", &target, Need::Write)?;
+        if !crate::realms::valid_host(&host) {
+            return Err(invalid(
+                format!("{host:?}: a host's name is 1-64 of letters, digits, '.', '-' and '_'"),
+                "invalid_argument",
+            ));
+        }
+        let tokens = self.tokens(|t| t.list()).await?;
+        let joined_with = |t: &Record| t.role == "host" && t.name == host && t.used;
+        // A client bound to realms reaches only a host it joined, and only
+        // while it may make host tokens (D597, D382). A retry after the
+        // tokens were marked is answered as the first call.
+        if let Some(realms) = reach {
+            let client = Identity::parse(&who).filter(|i| i.is_mgmt_client());
+            let granted = client
+                .as_ref()
+                .is_some_and(|i| self.client_may_token(&i.id, "host"));
+            let its_own = tokens.iter().any(|t| joined_with(t) && t.created_by == who);
+            if !(granted && its_own) {
+                let e = with_reason(
+                    ConnectError::permission_denied(if granted {
+                        format!(
+                            "{who} acts only in realms {}, and {host} didn't join with a token it made",
+                            realms.join(", ")
+                        )
+                    } else {
+                        format!(
+                            "RevokeHost reaches the cluster as a whole, and {who} acts only in realms {}: a management client revokes the hosts it joined once an administrator lets it make host tokens (hsctl realm client-tokens)",
+                            realms.join(", ")
+                        )
+                    }),
+                    "outside_realm",
+                );
+                refused(&who, "RevokeHost", &target, &e);
+                return Err(e);
+            }
+        }
+        let (signing, _) = self.signing()?;
+        let uri = Identity {
+            cluster: self.cluster.clone().unwrap_or_default(),
+            role: Role::Host,
+            id: host.clone(),
+        }
+        .uri();
+        let (certs, by, now) = (signing.certs.clone(), who.clone(), now_unix());
+        let r = tokio::task::spawn_blocking(move || certs.revoke_identity(&uri, &by, now))
+            .await
+            .map_err(|e| ConnectError::internal(e.to_string()))?;
+        let r = match r {
+            Ok(r) => r,
+            Err(e) => {
+                let e = self.token_error(e).await;
+                audit(
+                    &who,
+                    "RevokeHost",
+                    &target,
+                    &format!("failed: {}", e.message.as_deref().unwrap_or("")),
+                );
+                return Err(e);
+            }
+        };
+        // Its tokens, so whoever made them sees the host is gone (D598).
+        let ids: Vec<String> = tokens
+            .iter()
+            .filter(|t| joined_with(t) && !t.revoked)
+            .map(|t| t.id.clone())
+            .collect();
+        let marked = ids.clone();
+        self.tokens(move |t| {
+            for id in &marked {
+                t.revoke(id, now)?;
+            }
+            Ok(())
+        })
+        .await?;
+        let on = self.sync_revoked().await;
+        audit(
+            &who,
+            "RevokeHost",
+            &target,
+            &format!(
+                "ok, refused until {}, on the data path: {on}; tokens revoked: {}",
+                r.until_unix,
+                if ids.is_empty() {
+                    "none".into()
+                } else {
+                    ids.join(",")
+                }
+            ),
+        );
+        Ok(pb::RevokeHostResponse {
+            revoked: buffa::MessageField::some(revoked_pb(&r)),
+            data_path: on,
+            tokens: ids,
             ..Default::default()
         }
         .into())

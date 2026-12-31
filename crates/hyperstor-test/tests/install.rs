@@ -1205,6 +1205,161 @@ fn a_host_a_bound_client_joins_is_bound_to_its_realms() {
     assert!(!hosts_of("acme").contains(&name) && !hosts_of("other").contains(&name));
 }
 
+/// D597, D598: a management client allowed host tokens lists the tokens
+/// it made, and no others, and revokes the hosts it joined, every
+/// certificate of the name, and no other host; a retry answers as the
+/// first call, and the name joins again with a new token. Without the
+/// grant it revokes nothing. What the CSI controller does for Kubernetes
+/// nodes (D402).
+#[test]
+fn a_bound_client_lists_its_tokens_and_revokes_the_hosts_it_joined() {
+    let c = Cluster::all_in_one("hostrevoke", 1);
+    c.ctl(&["status", "--wait", "60"]).ok();
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .unwrap()
+        .trim()
+        .to_string();
+    c.ctl(&["realm", "create", "--name", "acme"]).ok();
+    let gx = c.identity(hyperstor_pki::Role::Mgmt, "csi", false);
+    let other = c.identity(hyperstor_pki::Role::Mgmt, "other", false);
+    for client in ["csi", "other"] {
+        c.ctl(&["realm", "client", "--client", client, "--realm", "acme"])
+            .ok();
+        c.ctl(&[
+            "realm",
+            "client-tokens",
+            "--client",
+            client,
+            "--role",
+            "host",
+        ])
+        .ok();
+    }
+    let json = |b: &str| -> serde_json::Value {
+        serde_json::from_str(b).unwrap_or_else(|e| panic!("{e}:\n{b}"))
+    };
+    let tokens_of = |dir: &std::path::Path| -> Vec<serde_json::Value> {
+        let l = json(
+            &c.ctl_via(Via::Tls(dir), &["token", "list", "--json"])
+                .ok()
+                .out,
+        );
+        l["tokens"].as_array().cloned().unwrap_or_default()
+    };
+    let join = |root: &str, token: &str| {
+        let root = c.scratch.path(root);
+        link_binaries(&root);
+        let f = c.scratch.path(&format!("{}.token", root.display()));
+        std::fs::write(&f, token.lines().next().unwrap()).unwrap();
+        install_cmd(
+            &root,
+            "install",
+            &[
+                "--role",
+                "vhost",
+                "--join",
+                c.api.as_str(),
+                "--token-file",
+                f.to_str().unwrap(),
+            ],
+        )
+    };
+    let revoke =
+        |dir: &std::path::Path| c.ctl_via(Via::Tls(dir), &["cert", "revoke", "--host", &name]);
+
+    // Each client sees its own tokens, and none of an administrator's.
+    c.ctl(&["token", "create", "--role", "node"]).ok();
+    let t = c
+        .ctl_via(
+            Via::Tls(&gx),
+            &["token", "create", "--role", "host", "--name", &name],
+        )
+        .ok();
+    let mine = tokens_of(&gx);
+    assert_eq!(mine.len(), 1, "{mine:?}");
+    assert_eq!(mine[0]["name"], name.as_str());
+    assert_eq!(mine[0]["used"], serde_json::json!(false), "{mine:?}");
+    assert!(tokens_of(&other).is_empty());
+    assert!(
+        json(&c.ctl(&["token", "list", "--json"]).ok().out)["tokens"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 2
+    );
+    // Not joined yet: not the client's to revoke.
+    let r = revoke(&gx);
+    assert_ne!(r.code, 0, "{}", r.out);
+    assert!(r.has("didn't join with a token it made"), "{}", r.out);
+
+    join("vm-a", &t.out).ok();
+    let mine = tokens_of(&gx);
+    assert_eq!(mine[0]["used"], serde_json::json!(true), "{mine:?}");
+    // Another client didn't join it.
+    let r = revoke(&other);
+    assert_ne!(r.code, 0, "{}", r.out);
+    assert!(r.has("didn't join with a token it made"), "{}", r.out);
+
+    let r = revoke(&gx).ok();
+    let id = mine[0]["id"].as_str().unwrap();
+    assert!(r.has(&format!("tokens revoked: {id}")), "{}", r.out);
+    assert_eq!(tokens_of(&gx)[0]["revoked"], serde_json::json!(true));
+    let certs = json(&c.ctl(&["cert", "list", "--json"]).ok().out);
+    assert!(
+        certs["revoked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["serial"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("/host/{name}"))),
+        "{certs}"
+    );
+    assert!(
+        c.audit().iter().any(|l| l.contains("\"op\":\"RevokeHost\"")
+            && l.contains(&format!("host {name}"))
+            && l.contains("hyperstor://")),
+        "{:?}",
+        c.audit()
+    );
+    // A retry answers as the first call did.
+    let r = revoke(&gx).ok();
+    assert!(r.has("tokens revoked: none"), "{}", r.out);
+
+    // The name joins again with a new token.
+    let t = c
+        .ctl_via(
+            Via::Tls(&gx),
+            &["token", "create", "--role", "host", "--name", &name],
+        )
+        .ok();
+    join("vm-b", &t.out).ok();
+    let mine = tokens_of(&gx);
+    assert!(
+        mine.iter()
+            .any(|t| t["used"] == serde_json::json!(true)
+                && t["revoked"] == serde_json::json!(false)),
+        "{mine:?}"
+    );
+
+    // Without the grant, nothing.
+    c.ctl(&[
+        "realm",
+        "client-tokens",
+        "--client",
+        "csi",
+        "--role",
+        "none",
+    ])
+    .ok();
+    let r = revoke(&gx);
+    assert_ne!(r.code, 0, "{}", r.out);
+    assert!(r.has("realm client-tokens"), "{}", r.out);
+    // An administrator revokes any host.
+    c.ctl(&["cert", "revoke", "--host", &name]).ok();
+}
+
 /// `hsctl --identity DIR` (D385, I454): the commands that move data
 /// show storage nodes the host's own certificate, and the nodes hold them
 /// to the host's realms though the tool names no host: a volume of its

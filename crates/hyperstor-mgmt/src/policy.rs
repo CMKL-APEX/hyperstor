@@ -216,6 +216,8 @@ pub const ACTIONS: &[(&str, Group, bool)] = &[
     ("RealmService.SetClientTokenRoles", Group::Secure, true),
     ("CaService.ListCertificates", Group::Secure, false),
     ("CaService.RevokeCertificate", Group::Secure, true),
+    // A host's every certificate (D597).
+    ("CaService.RevokeHost", Group::Secure, true),
     // The keys that seal NFS stateids and dataset capabilities (D133,
     // D363): listed without their bytes; a rotation is a step-up.
     ("CaService.ListSealingKeys", Group::Secure, false),

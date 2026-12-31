@@ -218,7 +218,8 @@
 //!   mount filesystems with their ids mapped into ranges of their own
 //!   (D591; 29-hsfs.md §32.13);
 //! - `cert list`, `cert revoke --serial S`: certificates the API issued
-//!   and the revocation list (D56); `cert show --file F` prints a
+//!   and the revocation list (D56); `cert revoke --host H` revokes every
+//!   certificate of a `host` identity issued until now (D597); `cert show --file F` prints a
 //!   certificate file's identity, serial and expiry, without the API;
 //!   `cert renew [--force]` renews the certificate of `--tls DIR` with
 //!   itself once past two thirds of its life (now with `--force`), for a
@@ -1573,7 +1574,8 @@ fn main() {
             cmd.as_str(),
             "realm tenant" | "realm pool" | "realm host" | "realm client"
         ) && a.realm.is_none())
-        || ((cmd == "realm host") != a.host.is_some())
+        || (cmd == "realm host" && a.host.is_none())
+        || (a.host.is_some() && !matches!(cmd.as_str(), "realm host" | "cert revoke"))
         || (matches!(cmd.as_str(), "realm client" | "realm client-tokens") != a.client.is_some())
         || (!realm_given && a.realm.is_some())
         || (matches!(cmd.as_str(), "realm create" | "realm delete") && a.name.is_empty())
@@ -1657,7 +1659,9 @@ fn main() {
     {
         usage();
     }
-    if (cmd == "cert revoke") != a.serial.is_some()
+    // `cert revoke` names a serial or a host (D597), not both.
+    if (cmd == "cert revoke") != (a.serial.is_some() || a.host.is_some())
+        || (a.serial.is_some() && a.host.is_some())
         || matches!(cmd.as_str(), "cert show" | "write-volume" | "enroll") != a.file.is_some()
         || matches!(cmd.as_str(), "map backup" | "read-volume" | "enroll") != a.out.is_some()
         || (cmd == "member add" && !(a.raft.is_some() && a.map.is_some()))
@@ -5758,6 +5762,29 @@ where
             .await?
             .into_owned();
         show(a, &r, || certs_text(&r));
+        return Ok(Next::Exit(0));
+    }
+    if let Some(host) = a.host.clone() {
+        let r = client
+            .revoke_host(pb::RevokeHostRequest {
+                host: host.clone(),
+                ..Default::default()
+            })
+            .await?
+            .into_owned();
+        show(a, &r, || {
+            let x = r.revoked.as_option().cloned().unwrap_or_default();
+            format!(
+                "host {host}: every certificate issued until now revoked, refused by every map service member until {} (UTC); tokens revoked: {}\n{}\n",
+                utc(x.until_unix),
+                if r.tokens.is_empty() {
+                    "none".to_string()
+                } else {
+                    r.tokens.join(", ")
+                },
+                revoked_data_path_text(&r.data_path)
+            )
+        });
         return Ok(Next::Exit(0));
     }
     let serial = a.serial.clone().expect("checked with the arguments");
