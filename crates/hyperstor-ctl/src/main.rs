@@ -1660,8 +1660,8 @@ fn main() {
         usage();
     }
     // `cert revoke` names a serial or a host (D597), not both.
-    if (cmd == "cert revoke") != (a.serial.is_some() || a.host.is_some())
-        || (a.serial.is_some() && a.host.is_some())
+    if (a.serial.is_some() && cmd != "cert revoke")
+        || (cmd == "cert revoke" && a.serial.is_some() == a.host.is_some())
         || matches!(cmd.as_str(), "cert show" | "write-volume" | "enroll") != a.file.is_some()
         || matches!(cmd.as_str(), "map backup" | "read-volume" | "enroll") != a.out.is_some()
         || (cmd == "member add" && !(a.raft.is_some() && a.map.is_some()))
