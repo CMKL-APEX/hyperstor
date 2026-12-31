@@ -189,7 +189,8 @@ fn the_controller_makes_finds_expands_and_deletes_volumes() {
         assert!(
             c.ctl(&["volumes", "--json"])
                 .ok()
-                .has(&format!("\"size\":{}", 128u64 << 20))
+                .has(&format!("\"size\":\"{}\"", 128u64 << 20)),
+            "64-bit sizes are strings in the API's JSON"
         );
 
         // Published: the node attaches it when it stages it.
