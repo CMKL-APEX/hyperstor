@@ -420,6 +420,8 @@ pub struct Listed {
     pub taking_back: bool,
     /// Its guest's requests held now, and what they wait on (#419).
     pub held: Option<Held>,
+    /// The I/O errors its guest was answered since it was attached (#805).
+    pub errors: crate::errors::Errors,
 }
 
 /// A disk's requests held now (D183, D354; #419).
@@ -455,11 +457,26 @@ pub fn list(disks: Vec<Listed>, filesystems: Vec<ListedFs>) -> Value {
                 "held_for": d.held.as_ref().map(|h| h.kind),
                 "held_secs": d.held.as_ref().map(|h| h.secs),
                 "held_cause": d.held.as_ref().map(|h| h.cause.clone()),
+                // Answered to the guest since the volume was attached here
+                // (#805): in all, by operation and cause, and the last.
+                "io_errors": d.errors.total(),
+                "io_errors_by": io_errors_by(&d.errors),
+                "last_io_error": d.errors.last.as_ref().map(|(_, what)| what.clone()),
+                "last_io_error_at": d.errors.last.as_ref().map(|(at, _)| *at),
             })
         })
         .collect();
     let filesystems: Vec<Value> = filesystems.into_iter().map(listed_fs).collect();
     json!({ "disks": disks, "filesystems": filesystems })
+}
+
+/// `{"read": {"checksum": 2}, ...}`.
+fn io_errors_by(e: &crate::errors::Errors) -> Value {
+    let mut by = serde_json::Map::new();
+    for ((op, cause), n) in &e.by {
+        by.entry(*op).or_insert_with(|| json!({}))[*cause] = json!(n);
+    }
+    Value::Object(by)
 }
 
 /// The code a failed attach answers with.

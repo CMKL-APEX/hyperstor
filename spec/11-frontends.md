@@ -29,7 +29,9 @@ vhost-user-blk for VMs, the NVMe-oF target, the host read cache, and later front
   until the VM restarts. The first request held logs the error it met, and
   `ctl list` shows each disk's requests held, for what, since when and
   the latest error (I527, #419): a VM stuck at boot behind a hold looked,
-  in #419, like one whose disk wasn't answering. `hyperstor-ublk` holds
+  in #419, like one whose disk wasn't answering. Every `IOERR` answered is
+  logged, at most 10 lines a minute for each volume, and counted by
+  operation and cause in `ctl list` (I664, #805). `hyperstor-ublk` holds
   its reads, writes and zeroings the same way, for up to 300 s by default
   (`--hold-outage`, D542): a process waiting on a host block device
   sleeps uninterruptibly meanwhile, and a full cluster still answers

@@ -3132,6 +3132,16 @@ status = "done"
 tests = ["vhost::requests_are_held_through_an_outage"]
 
 [[milestone.item]]
+what = "Every I/O error hyperstor-vhost answers to a guest is logged, up to a rate per volume, and counted by operation and cause in ctl list"
+spec = ["I664", "11-frontends.md §11.1"]
+status = "done"
+tests = [
+    "vhost::a_volume_is_served_over_vhost_user_blk",
+    "hyperstor_vhost::errors::tests::every_error_is_counted_and_the_log_is_limited",
+    "hyperstor_vhost::errors::tests::causes_name_what_failed",
+]
+
+[[milestone.item]]
 what = "A pool's usable space under its failure-domain rule: no domain counts for more than one copy, or one EC shard, of each PG, so the smallest of as many hosts as copies bounds the pool"
 spec = ["16-glidex.md §17", "D159", "I202"]
 status = "done"

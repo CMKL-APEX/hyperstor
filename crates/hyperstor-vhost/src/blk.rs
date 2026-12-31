@@ -232,6 +232,24 @@ pub fn id(serial: &str) -> [u8; VIRTIO_BLK_ID_BYTES as usize] {
     b
 }
 
+/// The operation a request's header names and the byte it starts at, for
+/// the log of one refused ([`Bad`]).
+pub fn asked(header: &[u8]) -> (&'static str, u64) {
+    let Some(h) = header.first_chunk::<16>() else {
+        return ("other", 0);
+    };
+    let kind = u32::from_le_bytes(h[0..4].try_into().unwrap());
+    let sector = u64::from_le_bytes(h[8..16].try_into().unwrap());
+    let op = match kind {
+        VIRTIO_BLK_T_IN => "read",
+        VIRTIO_BLK_T_OUT => "write",
+        VIRTIO_BLK_T_WRITE_ZEROES => "write_zeroes",
+        VIRTIO_BLK_T_DISCARD => "discard",
+        _ => "other",
+    };
+    (op, sector.saturating_mul(SECTOR))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

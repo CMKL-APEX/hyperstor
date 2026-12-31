@@ -16,7 +16,7 @@ usage: hyperstor-vhost serve --meta ADDR[,ADDR...] [--dir DIR] [--allow-uid UID]
 |---|---|
 | `serve` | Runs the service until SIGINT or SIGTERM. Its volumes stay attached for its next start (see [Restarts](#restarts)) |
 | `ctl hello` | Checks the service answers, and its protocol version |
-| `ctl list` | The filesystems attached here (`filesystems`: name, filesystem, socket, `readonly`, `connected`, the reactor, the files and directories its guest holds open, and `mounting` while a restart mounts it again), and the volumes (`disks`): socket, size, whether a hypervisor is connected, whether the volume was taken elsewhere (`lost`), the reactor serving it with that reactor's NUMA node (`reactor`, `node`), whether it is polled (`poll`), and the guest's requests held now (`held`, 0 for none) with what they wait for (`held_for`: `outage` or `space`), for how long (`held_secs`) and the error the latest try met (`held_cause`) |
+| `ctl list` | The filesystems attached here (`filesystems`: name, filesystem, socket, `readonly`, `connected`, the reactor, the files and directories its guest holds open, and `mounting` while a restart mounts it again), and the volumes (`disks`): socket, size, whether a hypervisor is connected, whether the volume was taken elsewhere (`lost`), the reactor serving it with that reactor's NUMA node (`reactor`, `node`), whether it is polled (`poll`), and the guest's requests held now (`held`, 0 for none) with what they wait for (`held_for`: `outage` or `space`), for how long (`held_secs`) and the error the latest try met (`held_cause`), and the I/O errors answered to the guest since the volume was attached (`io_errors`, `io_errors_by`, `last_io_error`, `last_io_error_at`; see [I/O errors](#io-errors)) |
 | `ctl attach ID` | Takes the volume's read-write lease and opens its socket; prints the socket's path |
 | `ctl detach ID` | Removes the socket and gives the lease up; refused (`busy`) while a hypervisor stays connected for 2 s, unless `--force` |
 | `ctl delegate ID` | On a live migration's source: adds a delegate to the lease of the volume attached here, and prints its identity (see [Live migration](#live-migration)) |
@@ -307,6 +307,32 @@ held requests finish in order and the guest goes on.
   past that, a held request's answer is dropped, as for a write held for
   space. Don't migrate a VM through an outage: the source's held writes
   are fenced once the target is promoted.
+
+## I/O errors
+
+Every request answered with an I/O error (`IOERR`) is logged and counted,
+so a report of I/O errors in a VM can be checked on its host:
+
+```text
+hyperstor-vhost: volume …: an I/O error to the guest: read of 4096 bytes at 0: data checksum mismatch
+```
+
+- At most 10 lines a minute are logged for each volume. The next line
+  after that says how many errors were left out.
+- `ctl list` counts every one of a volume since it was attached here or
+  the service started: `io_errors` in all, and `io_errors_by` for each
+  operation (`read`, `write`, `write_zeroes`, `discard`) and cause.
+  `last_io_error` is the last one, and `last_io_error_at` its time in
+  Unix seconds.
+- Causes: `checksum`, `lease_lost`, `fenced`, `blocklisted`, `denied`,
+  `io`, `invalid`, `space` and `outage` (past the time they are held),
+  `range` (past the volume's end, or not whole sectors), `too_large`,
+  `guest_memory` (the guest's buffers can't be reached) and `other`.
+- With `io_errors` at 0, the service has answered the guest no `IOERR`
+  since then: look inside the VM. A restart of the service or a detach
+  starts the counts again, so check the log for errors before it.
+- A request too short to hold an answer is given back empty and isn't
+  counted.
 
 ## Restarts
 
