@@ -1,4 +1,5 @@
-//! The ublk uAPI (`include/uapi/linux/ublk_cmd.h`, Linux 6.8): the
+//! The ublk uAPI (`include/uapi/linux/ublk_cmd.h`, Linux 6.8, and
+//! 6.17 for resizing): the
 //! structures shared with the driver and its command numbers. The FFI of
 //! this crate is here and in `ctrl` and `queue`, each `unsafe` with its
 //! reason.
@@ -10,6 +11,10 @@ pub const CMD_DEL_DEV: u32 = iowr(0x05, size_of::<CtrlCmd>());
 pub const CMD_START_DEV: u32 = iowr(0x06, size_of::<CtrlCmd>());
 pub const CMD_STOP_DEV: u32 = iowr(0x07, size_of::<CtrlCmd>());
 pub const CMD_SET_PARAMS: u32 = iowr(0x08, size_of::<CtrlCmd>());
+/// The driver's features, a `u64` (Linux 6.5).
+pub const CMD_GET_FEATURES: u32 = ior(0x13, size_of::<CtrlCmd>());
+/// A started device's new size, in sectors in `data` (Linux 6.16).
+pub const CMD_UPDATE_SIZE: u32 = iowr(0x15, size_of::<CtrlCmd>());
 
 /// Queue commands (`UBLK_U_IO_*`).
 pub const IO_FETCH_REQ: u32 = iowr(0x20, size_of::<IoCmd>());
@@ -20,6 +25,8 @@ pub const IO_RES_OK: i32 = 0;
 
 /// Device flags.
 pub const F_CMD_IOCTL_ENCODE: u64 = 1 << 6;
+/// The device may be resized while started (`UBLK_F_UPDATE_SIZE`).
+pub const F_UPDATE_SIZE: u64 = 1 << 10;
 
 /// Request operations (`UBLK_IO_OP_*`), the low byte of `op_flags`.
 pub const IO_OP_READ: u8 = 0;
@@ -219,6 +226,8 @@ mod tests {
         assert_eq!(size_of::<Params>(), 112);
         assert_eq!(CMD_ADD_DEV, 0xc020_7504);
         assert_eq!(CMD_GET_DEV_INFO, 0x8020_7502);
+        assert_eq!(CMD_GET_FEATURES, 0x8020_7513);
+        assert_eq!(CMD_UPDATE_SIZE, 0xc020_7515);
         assert_eq!(IO_FETCH_REQ, 0xc010_7520);
         assert_eq!(IO_COMMIT_AND_FETCH_REQ, 0xc010_7521);
     }

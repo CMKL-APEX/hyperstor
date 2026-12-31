@@ -40,6 +40,6 @@ sudo mkfs.ext4 /dev/ublkb0 && sudo mount /dev/ublkb0 /mnt
 ```
 
 The device has 4 KiB blocks and no volatile write cache: a write is
-answered once every copy has it. Its size is the volume's when it was
-attached; a volume expanded meanwhile shows its new size after the next
-`attach`.
+answered once every copy has it. It grows when the volume is expanded,
+within a second, on Linux 6.16 and later; on older kernels it keeps the
+size the volume had when it was attached until the next `attach`.

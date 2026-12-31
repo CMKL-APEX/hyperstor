@@ -8,7 +8,8 @@
 //! A request the cluster can't serve now (no primary, nodes or the map
 //! service unreachable) is held and tried again every second, for up to
 //! `--hold-outage` seconds (300 by default, 0–86400), then fails with
-//! `EIO` (#701).
+//! `EIO` (#701). The device grows when the volume does, where the
+//! kernel can resize it (Linux 6.16).
 //! `delete` removes device N left behind by a server that died. Both need
 //! root and the `ublk_drv` module.
 
@@ -90,6 +91,8 @@ fn main() {
                     depth,
                     host: get("--host").unwrap_or_else(hyperstor_client::Client::this_host),
                     hold_outage: std::time::Duration::from_secs(hold_outage),
+                    label: "ublk".into(),
+                    preempt_only: None,
                 },
                 |s| {
                     println!(
