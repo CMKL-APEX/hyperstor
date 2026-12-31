@@ -4658,7 +4658,7 @@ where
             if slug.is_empty() {
                 show(a, &r, || {
                     format!(
-                        "offer {} made for directory {} as a whole (realm {}), until {}\nIts tenants' opt-ins: {}; each admitted one's caps: {}\nIts token, shown once: the directory's owner redeems it at the directory\n(gxctl directory trust-cluster --offer TOKEN):\n{}\n",
+                        "offer {} made for directory {} as a whole (realm {}), until {}\nIts tenants' opt-ins: {}; each admitted one's caps: {}\nIts token, shown once: the directory's owner redeems it at the directory\n(gxctl directory trust-cluster):\n{}\n",
                         o.id,
                         o.directory,
                         o.realm,
