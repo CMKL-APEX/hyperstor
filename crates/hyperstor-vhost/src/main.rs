@@ -1,5 +1,5 @@
 //! `hyperstor-vhost serve --meta ADDR[,ADDR...] [--dir DIR] [--allow-uid UID]... [--group GID] [--queues N] [--hold-full SECS] [--hold-outage SECS] [--hold-standby SECS] [--networks NAME[,NAME...]] [--host NAME] [--identity DIR] [--cpus LIST] [--poll-us N]`
-//! `hyperstor-vhost ctl [--dir DIR] hello | list | attach ID [--serial S] [--take-over | --preempt | --delegate D] [--holder NAME] [--poll] [--for USER] | detach ID [--force] | delegate ID | undelegate ID D | promote ID | fs-attach FILESYSTEM NAME [--readonly] [--for USER] | fs-detach NAME [--force]`
+//! `hyperstor-vhost ctl [--dir DIR] hello | list | attach ID [--serial S] [--take-over | --preempt | --delegate D] [--holder NAME] [--poll] [--for USER] | detach ID [--force] | delegate ID | undelegate ID D | promote ID | fs-attach FILESYSTEM NAME [--readonly] [--owner OWNER [--group GUEST:STORED]... | --passthrough] [--for USER] | fs-detach NAME [--force]`
 //!
 //! `serve` runs the service (11-frontends.md §11.1) until SIGINT or SIGTERM,
 //! then detaches every volume. `ctl` sends one request to a running
@@ -12,7 +12,7 @@ use serde_json::json;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: hyperstor-vhost serve --meta ADDR[,ADDR...] [--dir DIR] [--allow-uid UID]... [--group GID] [--queues N] [--hold-full SECS] [--hold-outage SECS] [--hold-standby SECS] [--networks NAME[,NAME...]] [--host NAME] [--identity DIR] [--cpus LIST] [--poll-us N] | ctl [--dir DIR] hello | list | attach ID [--serial S] [--take-over | --preempt | --delegate D] [--holder NAME] [--poll] [--for USER] | detach ID [--force] | delegate ID | undelegate ID D | promote ID | fs-attach FILESYSTEM NAME [--readonly] [--for USER] | fs-detach NAME [--force]";
+const USAGE: &str = "usage: hyperstor-vhost serve --meta ADDR[,ADDR...] [--dir DIR] [--allow-uid UID]... [--group GID] [--queues N] [--hold-full SECS] [--hold-outage SECS] [--hold-standby SECS] [--networks NAME[,NAME...]] [--host NAME] [--identity DIR] [--cpus LIST] [--poll-us N] | ctl [--dir DIR] hello | list | attach ID [--serial S] [--take-over | --preempt | --delegate D] [--holder NAME] [--poll] [--for USER] | detach ID [--force] | delegate ID | undelegate ID D | promote ID | fs-attach FILESYSTEM NAME [--readonly] [--owner OWNER [--group GUEST:STORED]... | --passthrough] [--for USER] | fs-detach NAME [--force]";
 const DIR: &str = "/run/hyperstor/vhost";
 
 fn usage() -> ! {
@@ -156,7 +156,15 @@ fn main() {
                     !a.starts_with("--")
                         && !matches!(
                             prev,
-                            Some("--dir" | "--serial" | "--delegate" | "--holder" | "--for")
+                            Some(
+                                "--dir"
+                                    | "--serial"
+                                    | "--delegate"
+                                    | "--holder"
+                                    | "--for"
+                                    | "--owner"
+                                    | "--group"
+                            )
                         )
                 })
                 .map(|(_, a)| a.as_str())
@@ -178,6 +186,7 @@ fn main() {
                     "filesystem": fs,
                     "name": name,
                     "readonly": has("--readonly"),
+                    "ids": fs_ids(&args),
                     "for": for_user(get("--for")),
                 }}),
                 ["fs-detach", name] => json!({"id": 1, "op": "fs_detach", "args": {
@@ -206,12 +215,30 @@ fn main() {
                 _ => usage(),
             };
             let path = control_path(&dir);
-            let reply = std::os::unix::net::UnixStream::connect(&path).and_then(|mut s| {
-                writeln!(s, "{req}")?;
-                let mut line = String::new();
-                BufReader::new(s).read_line(&mut line)?;
-                Ok(line)
-            });
+            let ask = |req: &serde_json::Value| {
+                std::os::unix::net::UnixStream::connect(&path).and_then(|mut s| {
+                    writeln!(s, "{req}")?;
+                    let mut line = String::new();
+                    BufReader::new(s).read_line(&mut line)?;
+                    Ok(line)
+                })
+            };
+            // A service from before `ids` ignores it, and would mount with
+            // every id as it is (D590).
+            if !req["args"]["ids"].is_null()
+                && let Ok(line) = ask(&json!({"id": 0, "op": "hello"}))
+                && !serde_json::from_str::<serde_json::Value>(&line).is_ok_and(|v| {
+                    v["ok"]["features"]
+                        .as_array()
+                        .is_some_and(|f| f.iter().any(|f| f == "fs_ids"))
+                })
+            {
+                eprintln!(
+                    "hyperstor-vhost: the service running is older and knows no --owner or --passthrough: restart it first"
+                );
+                std::process::exit(1);
+            }
+            let reply = ask(&req);
             match reply {
                 Ok(line) => {
                     print!("{line}");
@@ -226,6 +253,39 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+        }
+        _ => usage(),
+    }
+}
+
+/// Whose a VM's ids are (D590), as `fs_attach` takes it.
+fn fs_ids(args: &[String]) -> serde_json::Value {
+    let of = |flag: &str| -> Vec<&str> {
+        args.windows(2)
+            .filter(|w| w[0] == flag)
+            .map(|w| w[1].as_str())
+            .collect()
+    };
+    let (owner, groups) = (of("--owner"), of("--group"));
+    let named = |f: &str| args.iter().filter(|a| *a == f).count();
+    let passthrough = named("--passthrough") > 0;
+    // A flag without its value names nothing.
+    if named("--owner") != owner.len() || named("--group") != groups.len() {
+        usage();
+    }
+    match owner.as_slice() {
+        [] if groups.is_empty() && passthrough => json!("passthrough"),
+        [] if groups.is_empty() => serde_json::Value::Null,
+        [o] if !passthrough => {
+            let groups: Vec<_> = groups
+                .iter()
+                .map(|g| {
+                    let (guest, stored) = g.split_once(':').unwrap_or_else(|| usage());
+                    let id = |s: &str| s.parse::<u32>().unwrap_or_else(|_| usage());
+                    json!({"guest": id(guest), "stored": id(stored)})
+                })
+                .collect();
+            json!({"owner": o, "groups": groups})
         }
         _ => usage(),
     }

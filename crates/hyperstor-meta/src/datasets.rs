@@ -254,6 +254,14 @@ pub const PROPERTIES: &[Property] = &[
         check: Check::Words(&["hidden", "visible"]),
     },
     Property {
+        name: "idmap",
+        applies: Applies::Filesystem,
+        default: "optional",
+        // By their metadata servers, at a mount (D590).
+        enforced: &[Kind::Filesystem],
+        check: Check::Words(&["optional", "required"]),
+    },
+    Property {
         name: "nfs",
         applies: Applies::Filesystem,
         default: "-",

@@ -7182,6 +7182,30 @@ impl Meta {
         }
     }
 
+    /// Whether filesystem `fs[0]`, below the others, has
+    /// `idmap=required` (D590), as this leader's store has it.
+    fn fs_idmap(&self, tenant: u32, project: u32, fs: &[u128]) -> hyperstor_proto::Msg {
+        use datasets::Level;
+        use hyperstor_proto::{Code, Msg};
+        let store = self.sweep_store.borrow();
+        // Without a store no property is set.
+        let Some(db) = &*store else {
+            return Msg::FsIdmapOk { required: false };
+        };
+        let mut at: Vec<Level> = fs.iter().map(|f| Level::Filesystem(*f)).collect();
+        at.extend(datasets::chain(None, tenant, project));
+        match datasets::load(db) {
+            Ok(p) => Msg::FsIdmapOk {
+                required: p.get(&at, "idmap") == Some("required"),
+            },
+            Err(e) => Msg::Error {
+                code: Code::Unavailable,
+                map_epoch: self.published.borrow().epoch,
+                detail: format!("{e:?}"),
+            },
+        }
+    }
+
     /// Puts the filesystems over a quota in the map (D558) and keeps what
     /// `df` shows (D561), a new version of it if it changed: the map's
     /// epoch. Filesystems go in the map only once every storage node that
@@ -7767,6 +7791,7 @@ impl Meta {
                     | Msg::Unauthenticated { .. }
                     | Msg::FsHeartbeat { .. }
                     | Msg::FsOwner { .. }
+                    | Msg::FsIdmap { .. }
                     | Msg::FsBeat { .. }
                     | Msg::NodeHost { .. })
             )
@@ -7937,6 +7962,11 @@ impl Meta {
                 m => m,
             },
             Ok(Msg::FsOwner { name, groups }) => self.fs_owner(&name, &groups),
+            Ok(Msg::FsIdmap {
+                tenant,
+                project,
+                fs,
+            }) => self.fs_idmap(tenant, project, &fs),
             Ok(Msg::PerfReport { report }) => {
                 self.perf.borrow_mut().note(report);
                 Msg::Noted {

@@ -261,7 +261,8 @@ measurement, by a recorded run.
 | hsfs usage, part 2: each filesystem's files (inodes, directories and orphans included), counted exactly by the transactions that make and free them as deltas in the committing operation (kv transactions count, Txn::count), by rollbacks and by clones' copies; read by the leader with its catalog; in ListDatasets, hsctl dataset list, hsfs list and the Filesystems page | Done |
 | hsfs usage, part 3: refquota and quota enforced by the metadata servers from the latest counts (EDQUOT on growth, the set in the map); df shows the nearest limit, sent with heartbeats' answers | Done |
 | hsfs ids for VMs that users own, part 1: a registry of owners and id ranges that no two ever share, through the API and hsctl, and mounts whose ids the metadata servers map into an owner's ranges and check; no command mounts so yet | Done |
-| hsfs ids for VMs that users own, parts 2 and 3: attaching for an owner, filesystems that require it, node ids a guest can't make up and handles opened by the server's record, and mounts granted per filesystem to hosts whose root is a user's | Planned |
+| hsfs ids for VMs that users own, part 2: hyperstor-vhost attaches a filesystem for an owner, idmap=required refuses mounts that don't say whose their ids are, node ids are encrypted and handles opened again by the server's record, so a hostile guest gets nothing by making them up | Done |
+| hsfs ids for VMs that users own, part 3: mounts granted per filesystem to hosts whose root is a user's | Planned |
 
 ## HS15: Tenancy: quotas and fair share between tenants
 

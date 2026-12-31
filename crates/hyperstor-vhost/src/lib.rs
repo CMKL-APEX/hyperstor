@@ -35,6 +35,8 @@ pub mod vfs;
 use control::{Reply, Request, Take};
 use device::Disk;
 use hyperstor_client::{Client, ClientError};
+use hyperstor_fsmeta::client::Ids;
+use hyperstor_fuse::nodeid::{Key, NodeIds};
 use hyperstor_reactor::fd;
 use reactors::Reactors;
 use std::cell::{Cell, RefCell};
@@ -139,6 +141,11 @@ pub struct FsState {
     pub filesystem: u128,
     pub readonly: bool,
     pub owner: Owner,
+    /// Whose its VM's uids and gids are (D590).
+    pub ids: Ids,
+    /// What its node ids are encrypted under (D594), for a mapped mount:
+    /// they outlive this process in the guest.
+    pub key: Option<Key>,
     /// The number the process serving it put in its file handles: the
     /// next takes the one after.
     pub epoch: u16,
@@ -186,10 +193,14 @@ impl State {
                 d
             })
             .collect();
-        let filesystems: Vec<serde_json::Value> = self
-            .filesystems
-            .iter()
-            .map(|f| {
+        // Mapped mounts under a name of their own (D594): a service from
+        // before them would mount one with every id as it is.
+        let list = |mapped: bool| -> Vec<serde_json::Value> {
+            let of = self
+                .filesystems
+                .iter()
+                .filter(|f| f.key.is_some() == mapped);
+            of.map(|f| {
                 let mut j = serde_json::json!({
                     "name": f.name,
                     "filesystem": format!("{:032x}", f.filesystem),
@@ -199,6 +210,13 @@ impl State {
                     "epoch": f.epoch,
                     "session": format!("{:016x}", f.session),
                 });
+                if f.ids != Ids::Unsaid {
+                    j["ids"] = control::ids_json(&f.ids);
+                }
+                if let Some(k) = &f.key {
+                    let hex: String = k.0.iter().map(|b| format!("{b:02x}")).collect();
+                    j["node_key"] = format!("{NODE_CIPHER}:{hex}").into();
+                }
                 // Left out when none, as in a file from before D551.
                 if !f.children.is_empty() {
                     j["children"] = f
@@ -215,11 +233,13 @@ impl State {
                 }
                 j
             })
-            .collect();
+            .collect()
+        };
         serde_json::json!({
             "instance": format!("{:016x}", self.instance),
             "disks": disks,
-            "filesystems": filesystems,
+            "filesystems": list(false),
+            "mapped_filesystems": list(true),
         })
         .to_string()
     }
@@ -266,7 +286,8 @@ impl State {
         }
         let mut filesystems = Vec::new();
         // None in a file from before H2e.
-        for f in v["filesystems"].as_array().into_iter().flatten() {
+        let both = [&v["filesystems"], &v["mapped_filesystems"]];
+        for f in both.into_iter().filter_map(|l| l.as_array()).flatten() {
             let name = hex(&f["name"], "name")?;
             if !control::fs_name_ok(&name) {
                 return Err(format!("filesystem mount name {name:?}"));
@@ -307,8 +328,27 @@ impl State {
                     session: u64::from_str_radix(&id(&c["session"])?, 16).map_err(|_| bad())?,
                 });
             }
+            let ids =
+                control::ids(f.get("ids")).map_err(|e| format!("filesystem mount {name}: {e}"))?;
+            let key = match &f["node_key"] {
+                serde_json::Value::Null => None,
+                k => Some(
+                    k.as_str()
+                        .and_then(node_key)
+                        .ok_or_else(|| format!("filesystem mount {name}: node_key"))?,
+                ),
+            };
+            // One without the other would serve plain ids to a guest that
+            // may make them up.
+            if matches!(ids, Ids::Owner { .. }) != key.is_some() {
+                return Err(format!(
+                    "filesystem mount {name}: an owner and a node_key go together"
+                ));
+            }
             filesystems.push(FsState {
                 name,
+                ids,
+                key,
                 filesystem,
                 readonly: f["readonly"].as_bool().unwrap_or(false),
                 owner: Owner { uid, gid },
@@ -323,6 +363,23 @@ impl State {
             filesystems,
         })
     }
+}
+
+/// The cipher of a mapped mount's node ids (D594), named with its key so
+/// that another may follow.
+const NODE_CIPHER: &str = "ff1";
+
+/// The key a state file has as `ff1:<64 hex digits>`.
+fn node_key(s: &str) -> Option<Key> {
+    let hex = s.strip_prefix(NODE_CIPHER)?.strip_prefix(':')?;
+    if hex.len() != 64 || !hex.is_ascii() {
+        return None;
+    }
+    let mut k = [0; 32];
+    for (i, b) in k.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(Key(k))
 }
 
 /// A disk socket's path in `dir`.
@@ -340,6 +397,8 @@ struct ServedFs {
     filesystem: u128,
     readonly: bool,
     owner: Owner,
+    ids: Ids,
+    key: Option<Key>,
     /// The number in its file handles (D488).
     epoch: u16,
     /// Its session (D499), once mounted.
@@ -361,6 +420,7 @@ struct ServedFs {
 /// The code and message a failed mount answers with.
 fn mount_refused(
     filesystem: u128,
+    ids: &Ids,
     e: &hyperstor_fsmeta::client::MountError,
 ) -> (&'static str, String) {
     use hyperstor_fsmeta::Errno;
@@ -368,10 +428,20 @@ fn mount_refused(
     let code = match e {
         MountError::Refused(Errno::NoEnt) => "not_found",
         MountError::Refused(Errno::Acces | Errno::Perm) => "denied",
+        // What the metadata server couldn't ask or read now: an election,
+        // say, mustn't drop a VM's mount after a restart.
+        MountError::Refused(Errno::Io | Errno::Again) => "unavailable",
         MountError::Refused(_) => "invalid",
         MountError::Unreachable(_) => "unavailable",
     };
-    (code, format!("filesystem {filesystem:032x}: {e}"))
+    let hint = match (code, ids) {
+        ("denied", Ids::Unsaid) => {
+            " (if it has idmap=required, the attach must name its VM's owner or passthrough)"
+        }
+        ("denied", Ids::Owner { .. }) => " (an owner or a shared group it can't mount with?)",
+        _ => "",
+    };
+    (code, format!("filesystem {filesystem:032x}: {e}{hint}"))
 }
 
 struct Served {
@@ -862,6 +932,7 @@ impl Service {
                 filesystem,
                 name,
                 readonly,
+                ids,
                 user,
             } => {
                 // SAFETY: getuid has no preconditions.
@@ -870,7 +941,7 @@ impl Service {
                     Ok(o) => o,
                     Err((code, msg)) => return Reply::error(id, code, &msg),
                 };
-                match self.fs_attach(filesystem, name, readonly, owner).await {
+                match self.fs_attach(filesystem, name, readonly, ids, owner).await {
                     Ok(v) => Reply::ok(id, v),
                     Err((code, msg)) => Reply::error(id, code, &msg),
                 }
@@ -1210,6 +1281,8 @@ impl Service {
                     filesystem: f.filesystem,
                     readonly: f.readonly,
                     owner: f.owner,
+                    ids: f.ids.clone(),
+                    key: f.key.clone(),
                     epoch: f.epoch,
                     session: f.session.get(),
                     children: f.children.borrow().clone(),
@@ -1701,6 +1774,20 @@ impl Service {
 /// cluster can't serve it yet (D488, D486).
 const REMOUNT_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How a device is served: whose its ids are, and its node ids' cipher if
+/// they are an
+/// owner's (D590, D594).
+struct Whose {
+    /// The number in its file handles (D488).
+    epoch: u16,
+    ids: Ids,
+    nodes: Option<Rc<NodeIds>>,
+}
+
+/// How often a mapped mount is looked at for a guest that makes node ids
+/// up (D594). Its requests fail at once meanwhile.
+const CUT_OFF_LOOK: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Mounts `filesystem` for mount `name` as slot `slot` of its device
 /// (D551), resuming session `resume` if not 0 (D499) or, once it ended,
 /// with a new one: served, its session kept alive. Its server and its
@@ -1710,17 +1797,26 @@ async fn mount_one(
     name: &str,
     filesystem: u128,
     readonly: bool,
-    epoch: u16,
     resume: u64,
     slot: u16,
+    whose: &Whose,
 ) -> Result<(Rc<hyperstor_fuse::FuseFs>, u64), hyperstor_fsmeta::client::MountError> {
     use hyperstor_fsmeta::client::{Mount, MountError};
-    let m = match Mount::mount_with(client.clone(), filesystem, readonly, true, resume).await {
+    let m = match Mount::mount_as(
+        client.clone(),
+        filesystem,
+        readonly,
+        true,
+        resume,
+        &whose.ids,
+    )
+    .await
+    {
         Err(MountError::Refused(hyperstor_fsmeta::Errno::Stale)) if resume != 0 => {
             eprintln!(
                 "hyperstor-vhost: filesystem mount {name}: session {resume:x} of {filesystem:032x} ended; mounted with a new one, without the guest's locks"
             );
-            Mount::mount_with(client.clone(), filesystem, readonly, true, 0).await
+            Mount::mount_as(client.clone(), filesystem, readonly, true, 0, &whose.ids).await
         }
         m => m,
     }?;
@@ -1732,8 +1828,9 @@ async fn mount_one(
         // The guest's processes aren't this host's.
         proc_groups: false,
         notify: false,
-        fh_epoch: epoch,
+        fh_epoch: whose.epoch,
         slot: Some(slot),
+        ids: whose.nodes.clone(),
         ..Default::default()
     };
     let ffs = Rc::new(hyperstor_fuse::FuseFs::new(m, opts));
@@ -1756,6 +1853,7 @@ impl Service {
         filesystem: u128,
         name: String,
         readonly: bool,
+        ids: Ids,
         owner: Owner,
     ) -> Result<control::Value, (&'static str, String)> {
         let socket = fs_path(&self.opts.dir, &name);
@@ -1776,6 +1874,18 @@ impl Service {
                     ),
                 ));
             }
+            if f.ids != ids {
+                return Err((
+                    "invalid",
+                    format!(
+                        "{name} is attached here already, its ids {}",
+                        match &f.ids {
+                            Ids::Unsaid => "as they are".to_string(),
+                            i => control::ids_json(i).to_string(),
+                        }
+                    ),
+                ));
+            }
             return Ok(control::fs_attached(&f.socket, &name));
         }
         if socket.as_os_str().len() > 107 {
@@ -1789,8 +1899,18 @@ impl Service {
         }
         let home = self.least_loaded();
         let epoch = 1;
+        let key = matches!(ids, Ids::Owner { .. }).then(Key::random);
         let (session, children) = self
-            .mount_fs(home, &name, filesystem, readonly, epoch, 0, None)
+            .mount_fs(
+                home,
+                &name,
+                filesystem,
+                readonly,
+                (ids.clone(), key.clone()),
+                epoch,
+                0,
+                None,
+            )
             .await?;
         let listener = match bind_shared(&socket, 0o660, owner.gid) {
             Ok(l) => l,
@@ -1804,6 +1924,8 @@ impl Service {
             filesystem,
             readonly,
             owner,
+            ids,
+            key,
             epoch,
             session,
             children,
@@ -1837,6 +1959,7 @@ impl Service {
         name: &str,
         filesystem: u128,
         readonly: bool,
+        (ids, key): (Ids, Option<Key>),
         epoch: u16,
         resume: u64,
         known: Option<Vec<FsChild>>,
@@ -1848,10 +1971,16 @@ impl Service {
                 let client = reactors::client(&spec)
                     .await
                     .map_err(|e| ("unavailable", e))?;
-                let (ffs, top_session) =
-                    mount_one(&client, &name, filesystem, readonly, epoch, resume, 0)
-                        .await
-                        .map_err(|e| mount_refused(filesystem, &e))?;
+                let whose = Whose {
+                    epoch,
+                    nodes: key.map(|k| Rc::new(NodeIds::new(&k))),
+                    ids,
+                };
+                let (ffs, top_session) = mount_one(
+                    &client, &name, filesystem, readonly,  resume, 0, &whose,
+                )
+                .await
+                .map_err(|e| mount_refused(filesystem, &whose.ids, &e))?;
                 let kids = match known {
                     Some(k) => k,
                     None => match ffs.mount().children().await {
@@ -1880,9 +2009,9 @@ impl Service {
                         &name,
                         k.filesystem,
                         readonly,
-                        epoch,
                         k.session,
                         slot,
+                        &whose,
                     )
                     .await;
                     let (fs, session) = match m {
@@ -1965,12 +2094,21 @@ impl Service {
             stopping.clone(),
         ));
         self.load.borrow_mut()[home] += 1;
+        if f.key.is_some() {
+            hyperstor_reactor::spawn(self.clone().watch_guest(
+                f.name.clone(),
+                home,
+                Rc::downgrade(&mounted),
+            ));
+        }
         self.filesystems.borrow_mut().insert(
             f.name,
             ServedFs {
                 filesystem: f.filesystem,
                 readonly: f.readonly,
                 owner: f.owner,
+                ids: f.ids,
+                key: f.key,
                 epoch: f.epoch,
                 // The last process's until this one's mount says (D499),
                 // so a restart meanwhile still resumes it.
@@ -1986,6 +2124,47 @@ impl Service {
             },
         );
         Ok(())
+    }
+
+    /// Detaches mapped mount `name` on reactor `home` once its guest was
+    /// cut off for the node ids it made up (D594); ends with the mount,
+    /// whose `mounted` it holds weakly.
+    async fn watch_guest(
+        self: Rc<Self>,
+        name: String,
+        home: usize,
+        mounted: std::rc::Weak<Cell<bool>>,
+    ) {
+        loop {
+            hyperstor_reactor::time::sleep(CUT_OFF_LOOK).await;
+            let Some(m) = mounted.upgrade() else {
+                return;
+            };
+            if !m.get() {
+                continue;
+            }
+            let n = name.clone();
+            let cut = self
+                .reactors
+                .run_on(home, move || async move {
+                    vfs::local_fs(&n).is_some_and(|f| f.tree.cut_off())
+                })
+                .await;
+            // Still this mount, not one attached since under its name.
+            let same = self
+                .filesystems
+                .borrow()
+                .get(&name)
+                .is_some_and(|f| Rc::ptr_eq(&f.mounted, &m));
+            if cut == Some(true) && same {
+                eprintln!(
+                    "hyperstor-vhost: filesystem mount {name}: detached: its VM sent {} node ids it was never given (D594)",
+                    hyperstor_fuse::nodeid::STRAYS_MAX
+                );
+                let _ = self.fs_detach(&name, true).await;
+                return;
+            }
+        }
     }
 
     /// After a restart: mounts `f` again in the background (D488), its
@@ -2008,6 +2187,7 @@ impl Service {
         // The same children in the same slots (D551), whatever was made
         // since: the guest holds their node ids.
         let known = f.children.clone();
+        let whose = (f.ids.clone(), f.key.clone());
         if let Err(e) = self.serve_fs(f, home, listener, false) {
             eprintln!("hyperstor-vhost: filesystem mount {name}: dropped: {e}");
             return;
@@ -2023,6 +2203,7 @@ impl Service {
                         &name,
                         filesystem,
                         readonly,
+                        whose.clone(),
                         epoch,
                         resume,
                         Some(known.clone()),
@@ -2120,7 +2301,17 @@ impl Service {
 
     async fn list_filesystems(&self) -> Vec<control::ListedFs> {
         #[allow(clippy::type_complexity)]
-        let served: Vec<(String, u128, PathBuf, bool, bool, usize, bool, Vec<FsChild>)> = self
+        let served: Vec<(
+            String,
+            u128,
+            PathBuf,
+            bool,
+            Ids,
+            bool,
+            usize,
+            bool,
+            Vec<FsChild>,
+        )> = self
             .filesystems
             .borrow()
             .iter()
@@ -2130,6 +2321,7 @@ impl Service {
                     f.filesystem,
                     f.socket.clone(),
                     f.readonly,
+                    f.ids.clone(),
                     f.conn.borrow().is_some(),
                     f.home,
                     f.mounted.get(),
@@ -2138,7 +2330,8 @@ impl Service {
             })
             .collect();
         let mut out = Vec::new();
-        for (name, filesystem, socket, readonly, connected, home, mounted, children) in served {
+        for (name, filesystem, socket, readonly, ids, connected, home, mounted, children) in served
+        {
             let opens = if mounted {
                 let n = name.clone();
                 let ask = self.reactors.run_on(home, move || async move {
@@ -2158,6 +2351,7 @@ impl Service {
                 filesystem,
                 socket,
                 readonly,
+                ids,
                 connected,
                 reactor: home,
                 opens,
@@ -2310,6 +2504,14 @@ mod tests {
                         uid: 994,
                         gid: Some(984),
                     },
+                    ids: Ids::Owner {
+                        owner: "alice".into(),
+                        groups: vec![hyperstor_fsmeta::idmap::SharedGroup {
+                            guest: 5000,
+                            stored: 500,
+                        }],
+                    },
+                    key: Some(Key([0xa5; 32])),
                     epoch: 7,
                     session: u64::MAX,
                     children: vec![
@@ -2330,13 +2532,30 @@ mod tests {
                     filesystem: 3,
                     readonly: true,
                     owner: Owner { uid: 0, gid: None },
+                    ids: Ids::Passthrough,
+                    key: None,
                     epoch: u16::MAX,
                     session: 0,
                     children: Vec::new(),
                 },
             ],
         };
-        assert_eq!(State::parse(&s.to_json()), Ok(s));
+        let text = s.to_json();
+        let mut back = State::parse(&text).unwrap();
+        // Mapped mounts are listed apart, after the others (D594).
+        back.filesystems.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(back, s);
+        // An owner's mount without its key, or with a bad one, isn't
+        // served with plain node ids.
+        assert!(text.contains("\"ff1:a5a5"));
+        for bad in ["node_kex", "\"node_key\":null,\"x"] {
+            let bad = match bad {
+                "node_kex" => text.replace("node_key", bad),
+                b => text.replace("\"node_key", b),
+            };
+            assert!(State::parse(&bad).is_err(), "{bad}");
+        }
+        assert!(State::parse(&text.replace("ff1:a5", "ff1:zz")).is_err());
         // A file from before H2e has no filesystems; a bad name is refused.
         assert!(
             State::parse(r#"{"instance": "1", "disks": []}"#)

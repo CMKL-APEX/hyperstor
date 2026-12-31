@@ -383,6 +383,31 @@ impl FsGuest {
         Ok(abi::FuseAttr::decode(&mut r))
     }
 
+    /// Sets `ino`'s mode, uid and gid, those given.
+    pub fn setattr(
+        &mut self,
+        ino: u64,
+        mode: Option<u32>,
+        ids: Option<(u32, u32)>,
+    ) -> Result<(), i32> {
+        // FATTR_MODE, FATTR_UID and FATTR_GID.
+        let valid = u32::from(mode.is_some()) | if ids.is_some() { 6 } else { 0 };
+        let (uid, gid) = ids.unwrap_or_default();
+        let mut w = abi::Writer::default();
+        w.u32(valid)
+            .zeros(4 + 6 * 8 + 3 * 4)
+            .u32(mode.unwrap_or(0))
+            .zeros(4)
+            .u32(uid)
+            .u32(gid)
+            .zeros(4);
+        assert_eq!(w.0.len(), 88, "struct fuse_setattr_in");
+        match self.call(op::SETATTR, ino, &w.0, &[], 104) {
+            (0, _) => Ok(()),
+            (e, _) => Err(e),
+        }
+    }
+
     /// fallocate(2) of `[offset, offset + length)` through handle `fh`,
     /// with `mode` (`abi::falloc`).
     pub fn fallocate(

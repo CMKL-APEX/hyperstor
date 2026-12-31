@@ -16,6 +16,9 @@ hyperstor-fsmeta = { path = "../hyperstor-fsmeta" }
 hyperstor-proto = { path = "../hyperstor-proto" }
 hyperstor-reactor = { path = "../hyperstor-reactor" }
 io-uring.workspace = true
+# FF1 (NIST SP 800-38G) with AES, for mapped mounts' node ids (D594).
+aes = "0.9"
+fpe = "0.7"
 libc.workspace = true
 
 [lints]

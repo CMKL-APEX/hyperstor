@@ -117,17 +117,20 @@ impl Session {
     }
 }
 
-/// A session's opens of one file: how many, and how many of them write.
+/// A session's opens of one file: how many, and how many of them write,
+/// and read. Those that read are counted for mapped mounts (D594), whose
+/// closes say it; others' only drop with the last open.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Opens {
     all: u32,
     writing: u32,
+    reading: u32,
 }
 
 impl Opens {
     fn encode(&self) -> Vec<u8> {
         let mut e = Enc::new();
-        e.u8(V1).u32(self.all).u32(self.writing);
+        e.u8(V1).u32(self.all).u32(self.writing).u32(self.reading);
         e.into_vec()
     }
 
@@ -139,6 +142,8 @@ impl Opens {
         Ok(Opens {
             all: d.u32()?,
             writing: d.u32()?,
+            // Absent in records from before D594: none known.
+            reading: if d.remaining() > 0 { d.u32()? } else { 0 },
         })
     }
 }
@@ -403,6 +408,34 @@ impl<'s> Fs<'s> {
         read: bool,
         write: bool,
     ) -> Result<Attr> {
+        self.open_as(c, sid, ino, read, write, false).await
+    }
+
+    /// Takes up an open of `ino` an earlier process of session `sid`'s
+    /// mount answered (D594). If the session's record has the file open
+    /// so, its opener was checked then: it is that open, not counted
+    /// again, whose close is still to come. Else it is a fresh one,
+    /// checked for `c`.
+    pub async fn reopen_file(
+        &self,
+        c: &Creds,
+        sid: u64,
+        ino: u64,
+        read: bool,
+        write: bool,
+    ) -> Result<Attr> {
+        self.open_as(c, sid, ino, read, write, true).await
+    }
+
+    async fn open_as(
+        &self,
+        c: &Creds,
+        sid: u64,
+        ino: u64,
+        read: bool,
+        write: bool,
+        again: bool,
+    ) -> Result<Attr> {
         self.run(async |x| {
             let s = self.live_session(x, sid, now_ms()).await?;
             if write && s.readonly {
@@ -414,17 +447,26 @@ impl<'s> Fs<'s> {
                 Kind::Dir => return Err(Errno::IsDir.into()),
                 _ => return Err(Errno::Inval.into()),
             }
-            let want = if read { R } else { 0 } | if write { W } else { 0 };
-            if want != 0 {
-                check(c, &a, want)?;
-            }
             let row = open(ino, sid);
             let mut o = match x.get(&self.table, &row, OPEN).await? {
                 Some(v) => Opens::decode(&v)?,
                 None => Opens::default(),
             };
+            if again
+                && (read || write)
+                && o.all > 0
+                && (!read || o.reading > 0)
+                && (!write || o.writing > 0)
+            {
+                return Ok(a);
+            }
+            let want = if read { R } else { 0 } | if write { W } else { 0 };
+            if want != 0 {
+                check(c, &a, want)?;
+            }
             o.all = o.all.checked_add(1).ok_or(Errno::MFile)?;
             o.writing += u32::from(write);
+            o.reading = o.reading.saturating_add(u32::from(read));
             x.put(&self.table, &row, OPEN, &o.encode())?;
             x.put(&self.table, &opened(sid, ino), OPEN, &[])?;
             // A reclaim that removes it now conflicts with this open.
@@ -497,19 +539,27 @@ impl<'s> Fs<'s> {
         ino: u64,
         writing: bool,
         written: Option<&Written>,
+        reads: Option<bool>,
     ) -> Result<Attr> {
         self.run(async |x| {
-            self.live_session(x, sid, now_ms()).await?;
+            let s = self.live_session(x, sid, now_ms()).await?;
             let row = open(ino, sid);
             let mut o = match x.get(&self.table, &row, OPEN).await? {
                 Some(v) => Opens::decode(&v)?,
                 None => return Err(Errno::Stale.into()),
             };
             if o.all == 0 || (writing && o.writing == 0) {
+                // A hostile guest closes one open twice, by handles it
+                // made up (D594): its own loss.
+                if s.map.is_some() {
+                    return Err(Errno::Stale.into());
+                }
                 return Err(corrupt("an open record without opens"));
             }
             o.all -= 1;
             o.writing -= u32::from(writing);
+            o.reading -= u32::from(reads == Some(true) && o.reading > 0);
+            o.reading = o.reading.min(o.all);
             if o.all == 0 {
                 x.delete(&self.table, &row, OPEN)?;
                 x.delete(&self.table, &opened(sid, ino), OPEN)?;
@@ -609,8 +659,16 @@ mod tests {
             }
             .live(0)
         );
-        let o = Opens { all: 3, writing: 1 };
+        let o = Opens {
+            all: 3,
+            writing: 1,
+            reading: 2,
+        };
         assert_eq!(Opens::decode(&o.encode()).unwrap(), o);
+        // One from before reads were counted (D594): none known.
+        let b = o.encode();
+        let old = Opens::decode(&b[..b.len() - 4]).unwrap();
+        assert_eq!((old.all, old.writing, old.reading), (3, 1, 0));
     }
 
     #[test]

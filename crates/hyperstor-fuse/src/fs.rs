@@ -88,6 +88,9 @@ pub struct Options {
     /// another number is refused (`EXDEV`). None: its node ids are its
     /// inode numbers, as a mount of its own.
     pub slot: Option<u16>,
+    /// Its node ids encrypted (D594): a mapped mount's, whose guest could
+    /// make plain ones up. Shared by its device's slots.
+    pub ids: Option<Rc<crate::nodeid::NodeIds>>,
 }
 
 impl Default for Options {
@@ -101,6 +104,7 @@ impl Default for Options {
             notify: true,
             fh_epoch: 0,
             slot: None,
+            ids: None,
         }
     }
 }
@@ -589,7 +593,11 @@ impl FuseFs {
     /// opener was checked then; it is opened as root, so a mode changed
     /// since doesn't take it away. Writes the earlier process hadn't
     /// committed when it died are lost, as at any client's crash (F5).
-    async fn open_file(&self, fh: u64, ino: u64) -> Result<Rc<OpenFile>, Errno> {
+    ///
+    /// A mapped mount's guest may have made the handle up: the session's
+    /// record says whether the file was open so, and if not it is opened
+    /// for the caller `h`, checked (D594).
+    async fn open_file(&self, h: &abi::InHeader, fh: u64, ino: u64) -> Result<Rc<OpenFile>, Errno> {
         if let Ok(f) = self.file(fh) {
             return Ok(f);
         }
@@ -599,7 +607,12 @@ impl FuseFs {
         }
         let acc = u32::from(mode) & O_ACCMODE;
         let (read, write) = (acc != O_WRONLY, acc != O_RDONLY);
-        let f = Rc::new(self.mount.open(&Creds::root(), ino, read, write).await?);
+        let f = if self.mount.mapped() {
+            self.mount.reopen(&self.creds(h), ino, read, write).await?
+        } else {
+            self.mount.open(&Creds::root(), ino, read, write).await?
+        };
+        let f = Rc::new(f);
         // Two requests on the handle may have opened it together: the
         // first kept is the one.
         let kept = self
@@ -608,7 +621,9 @@ impl FuseFs {
             .entry(fh)
             .or_insert(f.clone())
             .clone();
-        if !Rc::ptr_eq(&kept, &f) {
+        // Not closed in a mapped mount: both took up the one open its
+        // record has.
+        if !Rc::ptr_eq(&kept, &f) && !self.mount.mapped() {
             let _ = f.close().await;
         }
         Ok(kept)
@@ -750,9 +765,18 @@ impl FuseFs {
         self.mount.call(creds, o).await
     }
 
+    /// Its node ids' cipher, if they are encrypted (D594).
+    pub fn ids(&self) -> Option<&Rc<crate::nodeid::NodeIds>> {
+        self.opts.ids.as_ref()
+    }
+
     /// The inode node id `nodeid` names (D551): `EXDEV` for another
     /// slot's.
     pub fn node(&self, nodeid: u64) -> Result<u64, Errno> {
+        let nodeid = match &self.opts.ids {
+            Some(ids) => ids.open(nodeid),
+            None => nodeid,
+        };
         match self.opts.slot {
             None => Ok(nodeid),
             Some(s) if nodeid >> NODE_BITS == u64::from(s) => Ok(nodeid & NODE_MASK),
@@ -765,7 +789,13 @@ impl FuseFs {
     pub fn nodeid(&self, ino: u64) -> Result<u64, Errno> {
         match self.opts.slot {
             None => Ok(ino),
-            Some(s) if ino >> NODE_BITS == 0 => Ok(u64::from(s) << NODE_BITS | ino),
+            Some(s) if ino >> NODE_BITS == 0 => {
+                let node = u64::from(s) << NODE_BITS | ino;
+                Ok(match &self.opts.ids {
+                    Some(ids) => ids.seal(node),
+                    None => node,
+                })
+            }
             Some(_) => Err(Errno::Io),
         }
     }
@@ -991,7 +1021,12 @@ impl FuseFs {
             }
             op::READ => {
                 let r = abi::IoIn::decode(arg).ok_or_else(bad)?;
-                let f = self.open_file(r.fh, ino).await?;
+                let f = self.open_file(h, r.fh, ino).await?;
+                // A guest's kernel refuses this itself; a hostile one
+                // would read what it may only write (D594).
+                if self.mount.mapped() && !f.reading() {
+                    return Err(Errno::BadF);
+                }
                 let size = self.opens(f.ino()).iter().map(|o| o.size()).max();
                 let size = size.unwrap_or(0);
                 Reply::Data(f.read_within(r.offset, u64::from(r.size), size).await?)
@@ -999,7 +1034,7 @@ impl FuseFs {
             op::WRITE => {
                 let r = abi::IoIn::decode(arg).ok_or_else(bad)?;
                 let data = payload.get(..r.size as usize).ok_or_else(bad)?;
-                let f = self.open_file(r.fh, ino).await?;
+                let f = self.open_file(h, r.fh, ino).await?;
                 f.write(r.offset, data).await?;
                 self.commit_later(r.fh, &f);
                 let mut w = abi::Writer::default();
@@ -1008,7 +1043,7 @@ impl FuseFs {
             }
             op::FLUSH => {
                 let fl = abi::ReleaseIn::decode(arg).ok_or_else(bad)?;
-                let f = self.open_file(fl.fh, ino).await?;
+                let f = self.open_file(h, fl.fh, ino).await?;
                 // Close-to-open (F6): what this open wrote is seen by
                 // opens that follow its close.
                 if f.pending() {
@@ -1020,7 +1055,9 @@ impl FuseFs {
                 Reply::Data(Vec::new())
             }
             op::FSYNC => {
-                let f = self.open_file(abi::fh(arg).ok_or_else(bad)?, ino).await?;
+                let f = self
+                    .open_file(h, abi::fh(arg).ok_or_else(bad)?, ino)
+                    .await?;
                 f.sync().await?;
                 Reply::Data(Vec::new())
             }
@@ -1039,6 +1076,20 @@ impl FuseFs {
                     if let Err(e) = f.close().await {
                         eprintln!("hyperstor-fuse: close of inode {}: {e:?}", f.ino());
                     }
+                } else if self.mount.mapped()
+                    && self.answered_before(fh)
+                    && fh_parts(fh).1 & FH_DIR == 0
+                {
+                    // An earlier process's, not used since: its record
+                    // goes, or the handle would still open the file.
+                    let acc = u32::from(fh_parts(fh).1) & O_ACCMODE;
+                    let o = Op::Close {
+                        ino,
+                        writing: acc != O_RDONLY,
+                        written: None,
+                        reads: Some(acc != O_WRONLY),
+                    };
+                    let _ = self.call(&self.creds(h), o).await;
                 }
                 Reply::Data(Vec::new())
             }
@@ -1128,7 +1179,7 @@ impl FuseFs {
             }
             op::READDIR => {
                 let r = abi::IoIn::decode(arg).ok_or_else(bad)?;
-                self.reopen_dir(r.fh, ino).await?;
+                self.reopen_dir(h, r.fh, ino).await?;
                 Reply::Data(self.readdir(r).await?)
             }
             op::RELEASEDIR => {
@@ -1139,7 +1190,7 @@ impl FuseFs {
             op::FSYNCDIR => Reply::Data(Vec::new()),
             op::FALLOCATE => {
                 let r = abi::FallocateIn::decode(arg).ok_or_else(bad)?;
-                self.open_file(r.fh, ino).await?;
+                self.open_file(h, r.fh, ino).await?;
                 self.fallocate(h, ino, r).await?;
                 Reply::Data(Vec::new())
             }
@@ -1282,15 +1333,22 @@ impl FuseFs {
 
     /// A directory's open an earlier process answered (D488), opened again
     /// as root: its cursors are gone, so it reads from the start again to
-    /// an offset it is asked for.
-    async fn reopen_dir(&self, fh: u64, ino: u64) -> Result<(), Errno> {
+    /// an offset it is asked for. No record is kept of directories' opens:
+    /// a mapped mount's is a fresh one by the caller, checked (D594).
+    async fn reopen_dir(&self, h: &abi::InHeader, fh: u64, ino: u64) -> Result<(), Errno> {
         if self.dirs.borrow().contains_key(&fh) || !self.answered_before(fh) {
             return Ok(());
         }
         if fh_parts(fh).1 & FH_DIR == 0 {
             return Err(Errno::BadF);
         }
-        let creds = Creds::root();
+        let creds = if self.mount.mapped() {
+            let c = self.creds(h);
+            self.call(&c, Op::Access { ino, mask: R_OK }).await?;
+            c
+        } else {
+            Creds::root()
+        };
         let a = attr_of(self.call(&creds, Op::Getattr { ino }).await)?;
         if a.kind != Kind::Dir {
             return Err(Errno::NotDir);

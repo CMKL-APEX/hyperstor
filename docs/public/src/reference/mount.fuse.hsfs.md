@@ -46,6 +46,7 @@ service's addresses and the host's certificates:
 | `meta=ADDR[+ADDR...]` | `hsfs.conf`'s | The map service's members |
 | `identity=DIR` | `hsfs.conf`'s | The host's certificate there, for clusters whose data path authenticates |
 | `host=NAME` | the hostname | The host's name, as realms bind hosts |
+| `idmap=passthrough` | | The host is the tenant's own, and its users' ids are kept as they are: for a filesystem with `idmap=required`, which refuses a mount that doesn't say. A host whose root is a user's shouldn't mount one |
 | `ro`, `rw` | `rw` | Read-only: writes are refused (`EROFS`) |
 | `depth=N` | 2 | Requests each CPU's queue holds at once (1–64) |
 | `retry=SECONDS` | 60 | How long to keep trying while the map service or a metadata server can't be reached, as at boot, while they start (0–3600; `0` tries once). A refusal, such as no such filesystem, fails at once |
