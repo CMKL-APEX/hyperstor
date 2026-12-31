@@ -1084,8 +1084,9 @@ mod tests {
     }
 
     /// A RoCE session's queue pairs send in its network's traffic class
-    /// (D31): the device says so of both ends, the DSCP value in the
-    /// upper six bits of the traffic class, and frames small and of
+    /// (D31): the device says so of both ends, where it says it, the
+    /// DSCP value in the upper six bits of the traffic class, and
+    /// frames small and of
     /// many chunks, and a payload moved by RDMA reads, get through in
     /// it. A DSCP value or a priority a packet can't carry leaves the
     /// session on TCP.
@@ -1099,9 +1100,13 @@ mod tests {
             if verbs::any_class().fabric() != verbs::Fabric::Roce {
                 return eprintln!("skipped: the port that is up on this host is not RoCE's");
             }
-            // The kernel's RoCE in software keeps no priority of a
-            // queue pair: it has no queues by priority to send in.
-            let keeps_priority = !name.starts_with("rxe");
+            // What a device says of a queue pair's class. The kernel's
+            // RoCE in software says the DSCP value and keeps no
+            // priority: it has no queues by priority to send in. mlx5
+            // sends with both and may say 0 of either: its driver sets
+            // `dscp` and `eth_prio` in the queue pair's address path, and
+            // a query reads `tclass` and `sl` there (MLNX_OFED 26.10).
+            let soft = name.starts_with("rxe");
             for (dscp, priority) in [(0, 0), (26, 3), (verbs::MAX_DSCP, verbs::MAX_PRIORITY)] {
                 let before = probe::faults(&name);
                 let class = verbs::Class::Roce {
@@ -1111,10 +1116,11 @@ mod tests {
                 };
                 let (a, b) = verbs_pair_in(class).await.expect("a queue pair");
                 for end in [&a, &b] {
-                    assert_eq!(verbs_of(end).traffic_class(), dscp << 2, "DSCP {dscp}");
-                    if keeps_priority {
-                        assert_eq!(verbs_of(end).service_level(), priority);
-                    }
+                    let (class, level) =
+                        (verbs_of(end).traffic_class(), verbs_of(end).service_level());
+                    let unsaid = !soft && class == 0;
+                    assert!(class == dscp << 2 || unsaid, "DSCP {dscp}: {class}");
+                    assert!(level == priority || level == 0, "{priority}: {level}");
                 }
                 let (tx, rx) = channel::<Frame>();
                 let w = a.clone();

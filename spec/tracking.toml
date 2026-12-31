@@ -1252,7 +1252,7 @@ tests = [
 
 [[milestone.item]]
 what = "Transports per network in the map (`tcp`, `roce`, `ib`), RDMA to a peer when both have it on a common network, TCP otherwise"
-spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "26-networks.md §29.16", "I525", "I575", "I599", "D577", "I650", "D580", "I654", "D581", "D582", "I657"]
+spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "26-networks.md §29.16", "I525", "I575", "I599", "D577", "I650", "D580", "I654", "D581", "D582", "I657", "I668"]
 status = "done"
 tests = [
     "hyperstor_map::network_tests::a_networks_transports_say_which_sessions_may_move_to_rdma",
