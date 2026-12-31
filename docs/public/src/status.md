@@ -449,6 +449,7 @@ measurement, by a recorded run.
 | glidex's driver, a management client, bound to realms (realm client) and naming a disk's project by glidex's id; only hyperstor-mgmt's own identity acts for people (D311) | Done |
 | A bound management client makes VM hosts' join tokens once an administrator lets it (realm client-tokens), so that glidex's servers can join their nodes (D382) | Done |
 | A host that joins with a bound management client's token is bound to that client's realms, so its certificate opens no other realm's volumes (D383) | Done |
+| A bound management client allowed host tokens lists the tokens it made and revokes the hosts it joined, every certificate of the name (hsctl cert revoke --host), and no other host (D597, D598) | Done |
 
 ## AD4: A tenant's storage in glidex's UI
 

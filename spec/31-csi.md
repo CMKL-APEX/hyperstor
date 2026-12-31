@@ -7,10 +7,11 @@ sections keep their numbers across documents, so `§N` in one document is
 the same section everywhere (see [README.md](README.md)).
 
 Status: **C1 under way.** D390–D404 are settled with the owner (05-decision-log.md
-points 354–364, 2026-11-27). Host checks G70–G72 are to run. Built: the
+points 354–364, 2026-11-27), and D597–D598 (points 537–538, 2027-01-01). Host checks G70–G72 are to run. Built: the
 controller (§34.1–§34.3; 01-implementation-notes.md I670) and the node
-plugin on ublk devices (§34.4, without restarts: C3; I672). Next: node
-identities (§34.6), csi-sanity. Milestone HS21
+plugin on ublk devices (§34.4, without restarts: C3; I672), and the
+cluster API's half of node identities (D597, D598; I674). Next: the
+controller's and plugin's half of node identities (§34.6), csi-sanity. Milestone HS21
 (17-milestones.md §21; #454, #469).
 
 ## 34. Kubernetes CSI driver
@@ -143,10 +144,18 @@ Join tokens are single-use (D57), so a DaemonSet can't share one.
   controller deletes the Secret once the join is done. A plugin with an
   identity never reads a Secret again; its certificate renews over the
   API as every host's does.
+- **The controller knows a join from its own tokens** (D598): a node has
+  an identity when a token the controller made for its name is used and
+  not revoked. It then deletes the node's Secret. A Secret whose token
+  expired or was revoked unused is made again.
 - **A node removed from Kubernetes** has its host's identity revoked by
-  the controller (D384), so a node name reused later gets a new one.
+  the controller (`RevokeHost`, D597, D384), which also marks the
+  token it joined with revoked, so a node name reused later gets a new
+  one.
 - **What it needs:** a `mgmt` client may make `host` tokens and bind the
-  hosts they make to realms it is bound to, and no others. The
+  hosts they make to realms it is bound to, and no others (an
+  administrator's `hsctl realm client-tokens --role host`, D382); it
+  lists its own tokens and revokes the hosts it joined (D597, D598). The
   DaemonSet's service account can read every node's Secret while it
   exists; a token is single-use and short-lived (1 h), and the Secret
   goes once used.

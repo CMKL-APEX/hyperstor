@@ -2592,3 +2592,14 @@ up as proposals, then accepted them as written (2026-12-28).
 | 534 | Where ids are mapped and checked: the metadata server (recommended); `hyperstor-vhost`. POSIX ACLs under a map: refused until ACLs are built, then mapped (recommended); mapped now | The metadata server; ACLs refused for now | D592 |
 | 535 | Bare-metal hosts whose root is a user's: grants per filesystem, capabilities and TLS required, no map (recommended); a realm per user; VMs only | Grants, no map | D593 |
 | 536 | How a hostile guest is kept from files it names by a made-up node id or handle: ids encrypted per mount, handles opened again by the server's record (recommended); a table of ids given out; the server checks the parents; files' own modes alone | Encrypted ids, the server's record | D594 |
+
+## The CSI driver's node identities (31-csi.md §34.6, 2027-01-01)
+
+Building D402, two of its steps met D382's rule that a bound management
+client lists and revokes no token or certificate. The owner chose as
+recommended:
+
+| # | Point | Answer | Result |
+|---|---|---|---|
+| 537 | How the CSI controller revokes a removed node's `host` identity: a client allowed `host` tokens revokes the hosts it joined with its own tokens, and only those (recommended); an administrator revokes, the controller only reports | Revokes its own hosts | D597 |
+| 538 | How a node's token Secret goes once the plugin joined: the client lists the tokens it made, and the controller deletes the Secret once its token is used (recommended); the plugin deletes its own Secret, so the DaemonSet may delete Secrets | The controller, from its own tokens | D598 |

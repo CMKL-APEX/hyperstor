@@ -3351,6 +3351,14 @@ tests = [
     "install::a_host_a_bound_client_joins_is_bound_to_its_realms",
 ]
 
+[[milestone.item]]
+what = "A bound management client allowed host tokens lists the tokens it made and revokes the hosts it joined, every certificate of the name (hsctl cert revoke --host), and no other host (D597, D598)"
+spec = ["30-data-path-tls.md §33.6", "D597", "D598", "I674"]
+status = "done"
+tests = [
+    "install::a_bound_client_lists_its_tokens_and_revokes_the_hosts_it_joined",
+]
+
 [[milestone]]
 id = "AD4"
 title = "A tenant's storage in glidex's UI"
