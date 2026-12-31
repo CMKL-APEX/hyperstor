@@ -26,6 +26,7 @@ pub mod blk;
 pub mod budget;
 pub mod control;
 pub mod device;
+pub mod errors;
 pub mod inflight;
 pub mod numa;
 pub mod reactors;
@@ -471,7 +472,9 @@ fn new_disk(
     (hold, hold_outage): (std::time::Duration, std::time::Duration),
     poll: bool,
 ) -> Rc<Disk> {
+    let errors = errors::of(volume.volume().id);
     Rc::new(Disk {
+        errors,
         volume,
         serial,
         queues,
@@ -1100,6 +1103,7 @@ impl Service {
                 delegate: false,
                 taking_back: true,
                 held: None,
+                errors: Default::default(),
             });
         }
         for (volume, socket, connected, home, poll, delegate) in disks {
@@ -1133,6 +1137,10 @@ impl Service {
                 delegate,
                 taking_back: false,
                 held,
+                errors: errors::of(volume)
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
             });
         }
         out
@@ -1500,7 +1508,8 @@ impl Service {
         d.task.await;
         let _ = std::fs::remove_file(&d.socket);
         self.save_state();
-        self.reactors
+        let let_go = self
+            .reactors
             .run_on(d.home.get(), move || async move {
                 match device::drop_disk(volume) {
                     Some(disk) => disk.volume.detach().await.map_err(|e| e.to_string()),
@@ -1508,8 +1517,9 @@ impl Service {
                 }
             })
             .await
-            .unwrap_or(Ok(()))
-            .map_err(|e| ("internal", e))
+            .unwrap_or(Ok(()));
+        errors::forget(volume);
+        let_go.map_err(|e| ("internal", e))
     }
 
     /// Whether a frontend stays connected to `volume`'s disk through

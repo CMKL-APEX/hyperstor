@@ -34,6 +34,7 @@ pub mod dirty;
 
 use crate::blk::{self, Bad, Request};
 use crate::budget::Budget;
+use crate::errors::{Errors, Failed};
 use crate::inflight::Inflight;
 use dirty::DirtyLog;
 use hyperstor_client::ClientError;
@@ -93,6 +94,18 @@ pub struct Disk {
     /// What its held requests wait on, while any are held (#419): for
     /// `ctl list`, so a hold is seen without reading the log.
     pub hold_now: RefCell<Option<Hold>>,
+    /// The I/O errors its guest was answered (#805).
+    pub errors: Arc<Mutex<Errors>>,
+}
+
+impl Disk {
+    /// Answers `IOERR` for `op` of `len` bytes at `off`, logged and counted
+    /// (#805): the only way a disk's request fails.
+    fn failed(&self, op: &'static str, off: u64, len: u64, f: Failed) -> (u8, u32) {
+        let id = self.volume.volume().id;
+        crate::errors::note(id, &self.errors, op, (off, len), &f);
+        (blk::S_IOERR, 1)
+    }
 }
 
 /// What a connection's rings serve: a disk, or a filesystem's mount
@@ -235,26 +248,26 @@ fn why(e: &ClientError) -> Option<Why> {
 /// space" or "try later". `attempt` answers `Err(None)` when the guest's
 /// buffers can't be read; it reads the data from guest memory each time,
 /// which stays the guest's until the request completes.
-async fn held<T, F, Fut>(disk: &Disk, what: &str, mut attempt: F) -> Result<T, ()>
+async fn held<T, F, Fut>(disk: &Disk, mut attempt: F) -> Result<T, Failed>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, Option<ClientError>>>,
 {
-    let id = disk.volume.volume().id;
     let mut space: Option<Instant> = None;
     let mut outage: Option<Instant> = None;
     let mut holding: Option<Holding> = None;
     loop {
         let e = match attempt().await {
             Ok(t) => return Ok(t),
-            Err(None) => return Err(()),
+            Err(None) => return Err(Failed::guest_memory()),
             Err(Some(e)) => e,
         };
         let Some(w) = why(&e) else {
+            let mut f = Failed::from(&e);
             if holding.is_some() {
-                eprintln!("hyperstor-vhost: volume {id:032x}: a held {what} failed otherwise: {e}");
+                f.text = format!("held, then failed otherwise: {e}");
             }
-            return Err(());
+            return Err(f);
         };
         let (since, limit) = match w {
             Why::Space => (*space.get_or_insert_with(Instant::now), disk.hold),
@@ -262,11 +275,9 @@ where
         };
         let left = (since + limit).saturating_duration_since(Instant::now());
         if left.is_zero() {
-            eprintln!(
-                "hyperstor-vhost: volume {id:032x}: a {what} held {} s failed: an I/O error to the guest ({e})",
-                limit.as_secs()
-            );
-            return Err(());
+            let mut f = Failed::from(&e);
+            f.text = format!("held {} s: {e}", limit.as_secs());
+            return Err(f);
         }
         if holding.as_ref().is_none_or(|h| h.1 != w) {
             // The other kind let go first, so the logs pair up.
@@ -1175,6 +1186,7 @@ async fn serve(
     let size = disk.volume.volume().size;
     let descriptors = segs.readable.len() + segs.writable.len();
     let first = read_stream(mem, &segs.readable, 0, readable_len.min(16));
+    let asked = first.as_deref().map(blk::asked);
     let req = match first {
         Some(h)
             if h.len() == 16
@@ -1201,7 +1213,18 @@ async fn serve(
         }
         // Past the volume or the limits it advertises: refused before a
         // buffer is allocated or guest memory read.
-        Some(Err(Bad::Range | Bad::TooLarge)) => (blk::S_IOERR, 1),
+        Some(Err(bad @ (Bad::Range | Bad::TooLarge))) => {
+            let (op, off) = asked.unwrap_or(("other", 0));
+            let len = readable_len.saturating_sub(16).max(writable_len - 1);
+            let f = match bad {
+                Bad::Range => Failed::new(
+                    "range",
+                    format!("past the volume's {size} bytes, or not whole sectors"),
+                ),
+                _ => Failed::new("too_large", "more than one request may carry"),
+            };
+            disk.failed(op, off, len, f)
+        }
         Some(Ok(r)) => {
             let budget = lock(&shared).budget.clone();
             run_request(&shared, &disk, &budget, mem, &segs, r, writable_len).await
@@ -1246,11 +1269,12 @@ async fn run_request(
                     let _taken = budget.take(buffer_bytes(at, n)).await;
                     read_at(&disk.volume, at, n).await.map_err(Some)
                 };
-                let Ok(data) = held(disk, "read", read).await else {
-                    return (blk::S_IOERR, 1);
+                let data = match held(disk, read).await {
+                    Ok(data) => data,
+                    Err(f) => return disk.failed("read", at, n, f),
                 };
                 if write_stream(shared, mem, &segs.writable, at - off, &data).is_none() {
-                    return (blk::S_IOERR, 1);
+                    return disk.failed("read", at, n, Failed::guest_memory());
                 }
                 at += n;
             }
@@ -1265,8 +1289,8 @@ async fn run_request(
                     let data = read_stream(mem, &segs.readable, 16 + (at - off), n).ok_or(None)?;
                     write_at(disk, at, data).await.map_err(Some)
                 };
-                if held(disk, "write", write).await.is_err() {
-                    return (blk::S_IOERR, 1);
+                if let Err(f) = held(disk, write).await {
+                    return disk.failed("write", at, n, f);
                 }
                 at += n;
             }
@@ -1278,7 +1302,7 @@ async fn run_request(
         Request::GetId => {
             match write_stream(shared, mem, &segs.writable, 0, &blk::id(&disk.serial)) {
                 Some(()) => (blk::S_OK, writable_len as u32),
-                None => (blk::S_IOERR, 1),
+                None => disk.failed("get_id", 0, 0, Failed::guest_memory()),
             }
         }
         Request::WriteZeroes(ranges) => zero_ranges(disk, budget, ranges, true).await,
@@ -1298,6 +1322,7 @@ async fn zero_ranges(
     ranges: Vec<(u64, u64)>,
     fill: bool,
 ) -> (u8, u32) {
+    let op = if fill { "write_zeroes" } else { "discard" };
     for (off, len) in ranges {
         let end = off + len;
         let (a, b) = (
@@ -1317,8 +1342,8 @@ async fn zero_ranges(
                         .await
                         .map_err(Some)
                 };
-                if held(disk, "write", zero).await.is_err() {
-                    return (blk::S_IOERR, 1);
+                if let Err(f) = held(disk, zero).await {
+                    return disk.failed(op, from, to - from, f);
                 }
             }
         }
@@ -1328,8 +1353,8 @@ async fn zero_ranges(
                 let _held = disk.locks.lock(a, b).await;
                 disk.volume.zero(a, b - a, fill).await.map_err(Some)
             };
-            if held(disk, "write", drop).await.is_err() {
-                return (blk::S_IOERR, 1);
+            if let Err(f) = held(disk, drop).await {
+                return disk.failed(op, a, b - a, f);
             }
         }
     }
