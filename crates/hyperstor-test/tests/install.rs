@@ -1316,7 +1316,7 @@ fn a_bound_client_lists_its_tokens_and_revokes_the_hosts_it_joined() {
                 .as_str()
                 .unwrap()
                 .ends_with(&format!("/host/{name}"))),
-        "{certs}"
+        "host {name} isn't on the revocation list"
     );
     assert!(
         c.audit().iter().any(|l| l.contains("\"op\":\"RevokeHost\"")
