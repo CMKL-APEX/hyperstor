@@ -16,9 +16,16 @@ use std::rc::Rc;
 /// faster (02-benchmarks.md, 2026-11-10).
 pub const DSYNC_MAX: usize = 4096;
 
-/// Writes every buffer at its byte offset of `fd`, all submitted at once,
-/// then, once each has completed in full, makes them durable
-/// (`fdatasync`). The first error wins; a short write is one.
+/// Writes [`write_then_sync`] has in flight at once. An index checkpoint
+/// writes 8,192 pages and more: queued all at once they filled the ring
+/// (1,024 entries) eight times over, each time issued by a system call
+/// inside the same poll, 50 to 60 ms in all (#793).
+const WRITES_AT_ONCE: usize = 256;
+
+/// Writes every buffer at its byte offset of `fd`, up to
+/// [`WRITES_AT_ONCE`] at a time and in no set order, then, once each has
+/// completed in full, makes them durable (`fdatasync`). The first error
+/// wins; a short write is one. After an error no more are started.
 ///
 /// A round of one write of at most [`DSYNC_MAX`] bytes is one write with
 /// `RWF_DSYNC` instead (D295): a drive with a volatile write cache gets a
@@ -43,20 +50,25 @@ pub async unsafe fn write_then_sync<B: AsRef<[u8]> + 'static>(
     let dsync = writes.len() == 1 && writes[0].1.as_ref().len() <= DSYNC_MAX;
     let bufs = Rc::new(writes);
     let keep: Rc<dyn std::any::Any> = bufs.clone();
-    let ops: Vec<_> = bufs
-        .iter()
-        .map(|(off, b)| {
+    let mut err = None;
+    let mut ops = std::collections::VecDeque::new();
+    let mut left = bufs.iter();
+    loop {
+        // Not past [`WRITES_AT_ONCE`] (#793), and none after an error.
+        while ops.len() < WRITES_AT_ONCE
+            && err.is_none()
+            && let Some((off, b)) = left.next()
+        {
             let b = b.as_ref();
             let sqe = opcode::Write::new(types::Fd(fd), b.as_ptr(), b.len() as u32)
                 .offset(*off)
                 .rw_flags(if dsync { libc::RWF_DSYNC } else { 0 })
                 .build();
-            (r.submit(sqe, Resource::Keep(keep.clone())), b.len())
-        })
-        .collect();
-    drop((bufs, keep));
-    let mut err = None;
-    for (op, want) in ops {
+            ops.push_back((r.submit(sqe, Resource::Keep(keep.clone())), b.len()));
+        }
+        let Some((op, want)) = ops.pop_front() else {
+            break;
+        };
         let (n, _) = op.await;
         match check(n) {
             Ok(n) if n as usize == want => {}
@@ -194,6 +206,57 @@ mod tests {
         assert!(b[8192..12288].iter().all(|&x| x == 3));
         assert!(b[4096..8192].iter().all(|&x| x == 1));
         drop(f);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// #793: an index checkpoint's thousands of writes are never all in
+    /// the ring, so no poll issues them all; every one lands, and an error
+    /// (here writes to a file opened for reading) ends the round.
+    #[test]
+    fn a_large_round_is_written_a_part_at_a_time() {
+        const PAGES: usize = 4 * WRITES_AT_ONCE + 7;
+        let dir = std::env::temp_dir().join(format!("hs-round-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dev");
+        let f = std::fs::File::create_new(&path).unwrap();
+        let ro = std::fs::File::open(&path).unwrap();
+        let round = || -> Vec<(u64, Vec<u8>)> {
+            (0..PAGES)
+                .map(|i| ((i * 512) as u64, vec![(i % 251) as u8 + 1; 512]))
+                .collect()
+        };
+        // The outcome, and the most writes in flight after any poll.
+        let run = |fd| {
+            crate::block_on(async move {
+                let r = current();
+                let was = r.in_flight.get();
+                // SAFETY: the files stay open until after block_on returns.
+                let mut w = std::pin::pin!(unsafe { write_then_sync(fd, round()) });
+                let mut most = 0;
+                let out = std::future::poll_fn(|cx| {
+                    let p = w.as_mut().poll(cx);
+                    most = most.max(r.in_flight.get() - was);
+                    p
+                })
+                .await;
+                (out, most)
+            })
+        };
+        let (out, most) = run(f.as_raw_fd());
+        out.unwrap();
+        assert_eq!(most, WRITES_AT_ONCE);
+        let mut b = vec![0u8; PAGES * 512];
+        std::fs::File::open(&path)
+            .unwrap()
+            .read_exact_at(&mut b, 0)
+            .unwrap();
+        for (i, p) in b.chunks(512).enumerate() {
+            assert!(p.iter().all(|&x| x == (i % 251) as u8 + 1), "page {i}");
+        }
+        let (out, most) = run(ro.as_raw_fd());
+        assert_eq!(out.unwrap_err().raw_os_error(), Some(libc::EBADF));
+        assert_eq!(most, WRITES_AT_ONCE);
+        drop((f, ro));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
