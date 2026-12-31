@@ -97,7 +97,13 @@ impl Service {
         assert!(st.success(), "hyperstor-vhost exited with {st}");
     }
 
-    /// Starts it again after [`Service::pause`].
+    /// Kills it, as a crash would, keeping its directory.
+    pub fn kill(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+
+    /// Starts it again after [`Service::pause`] or [`Service::kill`].
     pub fn resume(&mut self) {
         self.child = Self::spawn(&self.args);
     }

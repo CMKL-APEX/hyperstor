@@ -60,6 +60,13 @@ pub enum Op {
         owner: String,
         groups: Vec<SharedGroup>,
     },
+    /// [`Op::Mount`] that says its ids pass as they are (D590), which a
+    /// filesystem with `idmap=required` wants said.
+    MountPassthrough {
+        readonly: bool,
+        checked: bool,
+        resume: u64,
+    },
     /// Keeps the session live for another time-to-live.
     Renew,
     /// Ends the session at once.
@@ -152,6 +159,14 @@ pub enum Op {
         read: bool,
         write: bool,
     },
+    /// Takes up again an open an earlier process of a mapped mount's
+    /// answered (D594): unchecked if the session's record has the file
+    /// open so, else a fresh open by the caller.
+    Reopen {
+        ino: u64,
+        read: bool,
+        write: bool,
+    },
     /// Commits what was written through a writing open (F5): `fsync`, or
     /// the time limit.
     Commit {
@@ -163,6 +178,9 @@ pub enum Op {
         ino: u64,
         writing: bool,
         written: Option<Written>,
+        /// Whether it read, in a mapped mount, whose record counts those
+        /// too (D594); None in any other, as servers from before take it.
+        reads: Option<bool>,
     },
     /// Raises a file's high-water mark to cover byte `end`, through a
     /// writing open, before the first write past it (D483).
@@ -257,6 +275,8 @@ impl Op {
         match self {
             Op::Mount { .. } => "mount",
             Op::MountMapped { .. } => "mount_mapped",
+            Op::MountPassthrough { .. } => "mount_passthrough",
+            Op::Reopen { .. } => "reopen",
             Op::Renew => "renew",
             Op::Unmount => "unmount",
             Op::Getattr { .. } => "getattr",
@@ -649,12 +669,23 @@ impl Request {
                 .seq(groups, |e, g| {
                     e.u32(g.guest).u32(g.stored);
                 }),
+            Op::Reopen { ino, read, write } => e.u16(38).u64(*ino).bool(*read).bool(*write),
+            Op::MountPassthrough {
+                readonly,
+                checked,
+                resume,
+            } => e.u16(40).bool(*readonly).bool(*checked).u64(*resume),
             Op::Close {
                 ino,
                 writing,
                 written: w,
+                reads,
             } => {
-                e.u16(24).u64(*ino).bool(*writing);
+                match reads {
+                    None => e.u16(24),
+                    Some(r) => e.u16(39).bool(*r),
+                };
+                e.u64(*ino).bool(*writing);
                 match w {
                     Some(w) => {
                         e.bool(true);
@@ -822,14 +853,28 @@ impl Request {
                 ino: d.u64()?,
                 written: get_written(&mut d)?,
             },
-            24 => Op::Close {
+            op @ (24 | 39) => {
+                let reads = if op == 39 { Some(d.bool()?) } else { None };
+                Op::Close {
+                    ino: d.u64()?,
+                    writing: d.bool()?,
+                    written: if d.bool()? {
+                        Some(get_written(&mut d)?)
+                    } else {
+                        None
+                    },
+                    reads,
+                }
+            }
+            38 => Op::Reopen {
                 ino: d.u64()?,
-                writing: d.bool()?,
-                written: if d.bool()? {
-                    Some(get_written(&mut d)?)
-                } else {
-                    None
-                },
+                read: d.bool()?,
+                write: d.bool()?,
+            },
+            40 => Op::MountPassthrough {
+                readonly: d.bool()?,
+                checked: d.bool()?,
+                resume: d.u64()?,
             },
             25 => Op::Mark {
                 ino: d.u64()?,
@@ -1238,11 +1283,29 @@ mod tests {
                 ino: 4,
                 writing: true,
                 written: Some(w),
+                reads: None,
+            },
+            Op::Close {
+                ino: 4,
+                writing: true,
+                written: None,
+                reads: Some(true),
+            },
+            Op::Reopen {
+                ino: 4,
+                read: true,
+                write: false,
+            },
+            Op::MountPassthrough {
+                readonly: true,
+                checked: true,
+                resume: 9,
             },
             Op::Close {
                 ino: 4,
                 writing: false,
                 written: None,
+                reads: None,
             },
             Op::Mark {
                 ino: 4,

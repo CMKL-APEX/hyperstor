@@ -83,6 +83,8 @@ pub struct Mount {
     fs: u128,
     readonly: bool,
     session: u64,
+    /// Its ids mapped into an owner's (D590).
+    mapped: bool,
     info: FsInfo,
     root: Attr,
     ttl: Duration,
@@ -211,6 +213,22 @@ async fn call_any(
     }
 }
 
+/// Whose ids a mount's callers have (D590).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Ids {
+    /// Not said: as they are, unless the filesystem wants it said
+    /// (`idmap=required`).
+    #[default]
+    Unsaid,
+    /// As they are, said so.
+    Passthrough,
+    /// Mapped into `owner`'s ranges (D591), with `groups` shared.
+    Owner {
+        owner: String,
+        groups: Vec<SharedGroup>,
+    },
+}
+
 impl Mount {
     /// Mounts filesystem `fs` through `client`, whose instance and host
     /// the session is bound to.
@@ -263,13 +281,39 @@ impl Mount {
         Mount::begin(client, fs, readonly, op).await
     }
 
-    /// Mounts with `op`, one of the two that do.
+    /// As [`Mount::mount_with`], its ids as `ids` says.
+    pub async fn mount_as(
+        client: Rc<Client>,
+        fs: u128,
+        readonly: bool,
+        checked: bool,
+        resume: u64,
+        ids: &Ids,
+    ) -> Result<Mount, MountError> {
+        match ids {
+            Ids::Unsaid => Mount::mount_with(client, fs, readonly, checked, resume).await,
+            Ids::Passthrough => {
+                let op = Op::MountPassthrough {
+                    readonly,
+                    checked,
+                    resume,
+                };
+                Mount::begin(client, fs, readonly, op).await
+            }
+            Ids::Owner { owner, groups } => {
+                Mount::mount_mapped(client, fs, readonly, checked, resume, owner, groups).await
+            }
+        }
+    }
+
+    /// Mounts with `op`, one of those that do.
     async fn begin(
         client: Rc<Client>,
         fs: u128,
         readonly: bool,
         op: Op,
     ) -> Result<Mount, MountError> {
+        let mapped = matches!(op, Op::MountMapped { .. });
         let req = Request {
             fs,
             snapshot: None,
@@ -306,6 +350,7 @@ impl Mount {
                     fs,
                     readonly,
                     session,
+                    mapped,
                     info,
                     root,
                     ttl: Duration::from_millis(ttl_ms),
@@ -334,6 +379,11 @@ impl Mount {
 
     pub fn session(&self) -> u64 {
         self.session
+    }
+
+    /// Whether its ids are mapped into an owner's (D590).
+    pub fn mapped(&self) -> bool {
+        self.mapped
     }
 
     /// The filesystem's children, every depth, each with its name below

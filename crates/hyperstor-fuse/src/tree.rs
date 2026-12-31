@@ -18,6 +18,7 @@
 
 use crate::abi::{self, op};
 use crate::fs::{FuseFs, NODE_BITS, Reply};
+use crate::nodeid::NodeIds;
 use std::collections::HashMap;
 use std::future::Future;
 use std::rc::Rc;
@@ -55,6 +56,9 @@ pub struct Tree {
     /// The directory each child is mounted over, by its node id: the
     /// child's slot.
     covers: HashMap<u64, u16>,
+    /// Its node ids' cipher, if they are encrypted (D594): the slots'
+    /// own, all the same.
+    ids: Option<Rc<NodeIds>>,
 }
 
 /// The most slots: node ids have 16 bits for them.
@@ -65,6 +69,7 @@ impl Tree {
     /// `Some(0)`.
     pub fn new(top: Rc<FuseFs>) -> Tree {
         Tree {
+            ids: top.ids().cloned(),
             slots: vec![Slot {
                 fs: Some(top),
                 path: String::new(),
@@ -103,7 +108,16 @@ impl Tree {
             fs: if r.is_ok() { fs } else { None },
             path: path.to_string(),
         });
+        if let Some(ids) = &self.ids {
+            ids.set_slots(self.slots.len());
+        }
         r
+    }
+
+    /// Whether its guest made up so many node ids that it is served no
+    /// more (D594).
+    pub fn cut_off(&self) -> bool {
+        self.ids.as_ref().is_some_and(|i| i.spent())
     }
 
     /// Finds or makes `path`'s directory in its nearest served ancestor,
@@ -137,6 +151,7 @@ impl Tree {
 
     /// The mount serving node id `nodeid`'s slot.
     fn slot_of(&self, nodeid: u64) -> Option<&Rc<FuseFs>> {
+        let nodeid = self.ids.as_ref().map_or(nodeid, |i| i.open(nodeid));
         self.slots.get((nodeid >> NODE_BITS) as usize)?.fs.as_ref()
     }
 
@@ -152,6 +167,12 @@ impl Tree {
 
     /// Serves one request.
     pub async fn handle(&self, h: &abi::InHeader, arg: &[u8], payload: &[u8]) -> Reply {
+        if self.cut_off() {
+            return match h.opcode {
+                op::FORGET | op::BATCH_FORGET | op::INTERRUPT => Reply::None,
+                _ => Reply::Error(libc::EIO),
+            };
+        }
         match h.opcode {
             // Each mount takes what is its own and ignores the rest.
             op::INTERRUPT | op::BATCH_FORGET => {

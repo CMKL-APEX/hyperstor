@@ -1909,8 +1909,18 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "hsfs ids for VMs that users own, parts 2 and 3: attaching for an owner, filesystems that require it, node ids a guest can't make up and handles opened by the server's record, and mounts granted per filesystem to hosts whose root is a user's"
-spec = ["29-hsfs.md §32.13", "D590", "D593", "D594", "G82"]
+what = "hsfs ids for VMs that users own, part 2: hyperstor-vhost attaches a filesystem for an owner, idmap=required refuses mounts that don't say whose their ids are, node ids are encrypted and handles opened again by the server's record, so a hostile guest gets nothing by making them up"
+spec = ["29-hsfs.md §32.13", "D590", "D594", "G82", "I666"]
+status = "done"
+tests = [
+    "virtiofs::a_hostile_guest_gets_nothing_by_making_ids_up",
+    "hyperstor_fuse::nodeid::tests::ids_come_back_and_the_root_stays",
+    "hyperstor_fuse::nodeid::tests::a_guest_that_makes_ids_up_is_soon_cut_off",
+]
+
+[[milestone.item]]
+what = "hsfs ids for VMs that users own, part 3: mounts granted per filesystem to hosts whose root is a user's"
+spec = ["29-hsfs.md §32.13", "D593"]
 status = "planned"
 
 [[milestone]]

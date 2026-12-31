@@ -14,6 +14,7 @@
 //! {"id": 8, "op": "undelegate", "args": {"volume": "…", "delegate": "…"}}
 //! {"id": 9, "op": "attach", "args": {"volume": "…", "for": {"uid": 994, "gid": 984}}}
 //! {"id": 10, "op": "fs_attach", "args": {"filesystem": "<32 hex digits>", "name": "vm1-data", "readonly": false, "for": {…}}}
+//! {"id": 10, "op": "fs_attach", "args": {"filesystem": "…", "name": "…", "ids": {"owner": "alice", "groups": [{"guest": 5000, "stored": 500}]}}}
 //! {"id": 11, "op": "fs_detach", "args": {"name": "vm1-data", "force": false}}
 //! ```
 //!
@@ -22,6 +23,13 @@
 //! `<dir>/fs-<name>.sock`, its virtio-fs tag the name. Two VMs that mount
 //! one filesystem are two attaches under two names. `list` gives them in
 //! `filesystems`.
+//!
+//! `ids` says whose the VM's uids and gids are (D590; 29-hsfs.md §32.13):
+//! an owner's (`hsctl fs-owner`), for a VM a user owns, mapped into their
+//! ranges with the groups shared with it, or `"passthrough"`, as they are,
+//! for a VM the tenant controls. Left out, they pass as they are too, but
+//! a filesystem with `idmap=required` refuses it. A service without the
+//! feature `fs_ids` ignores `ids`: check `hello` before naming an owner.
 //!
 //! A volume's socket is for the user who attached it (D355): its group is
 //! theirs, and only they, root and the service connect. Root attaching
@@ -46,6 +54,8 @@
 //! `internal`.
 
 use hyperstor_client::ClientError;
+use hyperstor_fsmeta::client::Ids;
+use hyperstor_fsmeta::idmap::SharedGroup;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -56,15 +66,17 @@ pub use serde_json::Value;
 /// `undelegate`, `promote` and `attach` as a delegate, for live
 /// migration (D352); 4 gives each socket to the user who attached it and
 /// adds `for` to `attach` (D355); 5 adds `fs_attach` and `fs_detach`, and
-/// `filesystems` to `list` (H2e, D487).
-pub const PROTOCOL: u64 = 5;
+/// `filesystems` to `list` (H2e, D487); 6 adds `ids` to `fs_attach` and
+/// `list` (D590).
+pub const PROTOCOL: u64 = 6;
 
 /// What `hello` lists besides the version: `live_migration`, dirty-page
 /// logging (#397) and delegate handover (D350–D352); `standby_hold`, a
 /// standby delegate holds the guest's writes until its promotion instead
 /// of failing them (D381), so that glidex can refuse a target too old to;
-/// `virtio_fs`, filesystems attached to VMs (H2e).
-pub const FEATURES: &[&str] = &["live_migration", "standby_hold", "virtio_fs"];
+/// `virtio_fs`, filesystems attached to VMs (H2e); `fs_ids`, whose a
+/// VM's ids are (D590), which a service without it ignores.
+pub const FEATURES: &[&str] = &["live_migration", "standby_hold", "virtio_fs", "fs_ids"];
 
 /// How to take a volume's lease (06-metadata.md §9; D79 for glidex's use of
 /// `preempt`).
@@ -126,6 +138,8 @@ pub enum Request {
         filesystem: u128,
         name: String,
         readonly: bool,
+        /// Whose its VM's uids and gids are (D590).
+        ids: Ids,
         /// As for `Attach` (D355).
         user: Option<(u32, u32)>,
     },
@@ -134,6 +148,63 @@ pub enum Request {
         /// Detach even while a hypervisor is connected (D256).
         force: bool,
     },
+}
+
+/// `ids` as a request and the state file give them (D590).
+pub fn ids(v: Option<&Value>) -> Result<Ids, String> {
+    let v = match v {
+        None | Some(Value::Null) => return Ok(Ids::Unsaid),
+        Some(Value::String(s)) if s == "passthrough" => return Ok(Ids::Passthrough),
+        Some(v) => v,
+    };
+    let bad = || format!("ids {v}: \"passthrough\", or an \"owner\" and its shared \"groups\"");
+    let o = v.as_object().ok_or_else(bad)?;
+    // A word misspelt mustn't mount with less than was asked.
+    if o.keys().any(|k| k != "owner" && k != "groups") {
+        return Err(bad());
+    }
+    let owner = o.get("owner").and_then(Value::as_str).ok_or_else(bad)?;
+    if owner.is_empty() {
+        return Err(bad());
+    }
+    let mut groups = Vec::new();
+    match o.get("groups") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(a)) => {
+            for g in a {
+                let id = |what: &str| {
+                    g.get(what)
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| format!("ids: group {g}: a \"guest\" and a \"stored\" gid"))
+                };
+                groups.push(SharedGroup {
+                    guest: id("guest")?,
+                    stored: id("stored")?,
+                });
+            }
+        }
+        Some(_) => return Err(bad()),
+    }
+    Ok(Ids::Owner {
+        owner: owner.to_string(),
+        groups,
+    })
+}
+
+/// [`ids`]' own form.
+pub fn ids_json(i: &Ids) -> Value {
+    match i {
+        Ids::Unsaid => Value::Null,
+        Ids::Passthrough => json!("passthrough"),
+        Ids::Owner { owner, groups } => json!({
+            "owner": owner,
+            "groups": groups.iter().map(|g| json!({
+                "guest": g.guest,
+                "stored": g.stored,
+            })).collect::<Vec<_>>(),
+        }),
+    }
 }
 
 /// The longest name of a filesystem's mount: its virtio-fs tag.
@@ -234,6 +305,7 @@ pub fn parse(line: &[u8]) -> Result<(u64, Request), String> {
                 filesystem,
                 name: fs_name()?,
                 readonly,
+                ids: ids(args.get("ids"))?,
                 user: user()?,
             }
         }
@@ -365,6 +437,8 @@ pub struct ListedFs {
     pub filesystem: u128,
     pub socket: PathBuf,
     pub readonly: bool,
+    /// Whose its ids are (D590).
+    pub ids: Ids,
     pub connected: bool,
     /// The reactor that serves it.
     pub reactor: usize,
@@ -382,6 +456,7 @@ fn listed_fs(f: ListedFs) -> Value {
         "filesystem": format!("{:032x}", f.filesystem),
         "socket": f.socket.display().to_string(),
         "readonly": f.readonly,
+        "ids": ids_json(&f.ids),
         "connected": f.connected,
         "reactor": f.reactor,
         "opens": f.opens,
@@ -588,7 +663,8 @@ mod tests {
         );
         let h = hello(None).to_string();
         assert!(
-            h.contains(r#""protocol":5"#)
+            h.contains(r#""protocol":6"#)
+                && h.contains("fs_ids")
                 && h.contains("virtio_fs")
                 && h.contains("live_migration")
                 && h.contains("standby_hold"),
@@ -648,9 +724,56 @@ mod tests {
                 filesystem: 0x0123456789abcdef0123456789abcdef,
                 name: "vm1_data-2.x".into(),
                 readonly: true,
+                ids: Ids::Unsaid,
                 user: Some((994, 984)),
             }
         );
+        // Whose its ids are (D590).
+        let group = |guest, stored| SharedGroup { guest, stored };
+        for (given, want) in [
+            ("null", Ids::Unsaid),
+            (r#""passthrough""#, Ids::Passthrough),
+            (
+                r#"{"owner": "alice"}"#,
+                Ids::Owner {
+                    owner: "alice".into(),
+                    groups: vec![],
+                },
+            ),
+            (
+                r#"{"owner": "alice", "groups": [{"guest": 5000, "stored": 500}, {"guest": 1, "stored": 2}]}"#,
+                Ids::Owner {
+                    owner: "alice".into(),
+                    groups: vec![group(5000, 500), group(1, 2)],
+                },
+            ),
+        ] {
+            let line = format!(
+                r#"{{"op": "fs_attach", "args": {{"filesystem": "{fs}", "name": "a", "ids": {given}}}}}"#
+            );
+            match parse(line.as_bytes()).unwrap().1 {
+                Request::FsAttach { ids: got, .. } => {
+                    assert_eq!(got, want);
+                    assert_eq!(ids(Some(&ids_json(&got))).unwrap(), want);
+                }
+                r => panic!("{r:?}"),
+            }
+        }
+        for bad in [
+            r#""alice""#,
+            "true",
+            "{}",
+            r#"{"owner": ""}"#,
+            r#"{"groups": []}"#,
+            r#"{"owner": "alice", "group": []}"#,
+            r#"{"owner": "alice", "groups": [500]}"#,
+            r#"{"owner": "alice", "groups": [{"guest": -1, "stored": 2}]}"#,
+        ] {
+            let line = format!(
+                r#"{{"op": "fs_attach", "args": {{"filesystem": "{fs}", "name": "a", "ids": {bad}}}}}"#
+            );
+            assert!(parse(line.as_bytes()).is_err(), "{bad}");
+        }
         assert_eq!(
             parse(br#"{"op": "fs_detach", "args": {"name": "a", "force": true}}"#)
                 .unwrap()

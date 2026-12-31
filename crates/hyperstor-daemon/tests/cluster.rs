@@ -15463,7 +15463,7 @@ fn hsfs_sessions_keep_open_files_and_end() {
                 20
             );
             let closed = fs
-                .close_file(a.id, f, true, Some(&w(8192, 0)))
+                .close_file(a.id, f, true, Some(&w(8192, 0)), None)
                 .await
                 .unwrap();
             assert_eq!(closed.size, 20);
@@ -15474,9 +15474,12 @@ fn hsfs_sessions_keep_open_files_and_end() {
             fs.unlink(&user, d, b"f").await.unwrap();
             assert_eq!(fs.orphans(10).await.unwrap(), [f]);
             assert!(!fs.reclaim(f).await.unwrap());
-            fs.close_file(a.id, f, false, None).await.unwrap();
-            assert_eq!(fs.close_file(a.id, f, false, None).await, e(Errno::Stale));
-            fs.close_file(ro.id, f, false, None).await.unwrap();
+            fs.close_file(a.id, f, false, None, None).await.unwrap();
+            assert_eq!(
+                fs.close_file(a.id, f, false, None, None).await,
+                e(Errno::Stale)
+            );
+            fs.close_file(ro.id, f, false, None, None).await.unwrap();
             assert!(!fs.reclaim(f).await.unwrap(), "b has it open");
             assert_eq!(fs.getattr(f).await.unwrap().size, 20);
 
@@ -15508,7 +15511,10 @@ fn hsfs_sessions_keep_open_files_and_end() {
                 fs.open_file(&other, b.id, f, true, false).await,
                 e(Errno::Stale)
             );
-            assert_eq!(fs.close_file(b.id, f, false, None).await, e(Errno::Stale));
+            assert_eq!(
+                fs.close_file(b.id, f, false, None, None).await,
+                e(Errno::Stale)
+            );
             hsfs_consistent(&s, fs.table()).await;
             assert_eq!(fs.drop_session(b.id).await.unwrap(), [f]);
             assert!(fs.session(b.id).await.unwrap().is_none());
@@ -15543,7 +15549,7 @@ fn hsfs_sessions_keep_open_files_and_end() {
                 assert!(!(won[0] && won[1]), "round {round}: opened and reclaimed");
                 if won[0] {
                     assert_eq!(fs.getattr(g).await.unwrap().nlink, 0);
-                    fs.close_file(a.id, g, false, None).await.unwrap();
+                    fs.close_file(a.id, g, false, None, None).await.unwrap();
                 }
                 fs.reclaim(g).await.unwrap();
                 assert_eq!(fs.getattr(g).await, e(Errno::NoEnt));
