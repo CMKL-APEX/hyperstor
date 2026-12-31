@@ -34,7 +34,9 @@ management service and UI (§23.7), and people's access (§23.9).
   - IOPS, bandwidth and latency histograms per reactor, per pool and
     per volume;
   - recovery and backfill progress;
-  - device wear and capacity.
+  - device wear and capacity;
+  - for each VM disk, its requests held and the I/O errors its guest was
+    answered, from `hyperstor-vhost` on each VM host (`--metrics`, D596).
 
 ## 18. Deployment
 
