@@ -1604,6 +1604,32 @@ fn checkpoint_scrub_period(map: &ClusterMap, every: Duration) -> Option<Duration
         .min()
 }
 
+/// When a scrubber's PGs are due: each a step after the one before was
+/// due, not after its scrub ended, so the scrubs' own time counts inside
+/// the interval (#804).
+struct ScrubPace {
+    /// When the last PG was due.
+    due: std::time::Instant,
+}
+
+impl ScrubPace {
+    fn new(now: std::time::Instant) -> ScrubPace {
+        ScrubPace { due: now }
+    }
+
+    /// How long from `now` until the next PG is due, `step` after the
+    /// last: none while scrubs run late, until they have caught up. At
+    /// most `every`, the interval, is caught up on: past that the device
+    /// can't keep to it, and there is nothing to gain from a longer debt.
+    fn wait(&mut self, now: std::time::Instant, step: Duration, every: Duration) -> Duration {
+        self.due += step;
+        if let Some(oldest) = now.checked_sub(every) {
+            self.due = self.due.max(oldest);
+        }
+        self.due.saturating_duration_since(now)
+    }
+}
+
 fn deep_due(deep_at: u64, now: u64, every: Duration, deep_every: u8) -> bool {
     let deep = every * deep_every.max(1) as u32;
     deep_at == 0 || Duration::from_secs(now.saturating_sub(deep_at)) + every / 2 >= deep
@@ -8520,7 +8546,8 @@ impl ShardState {
 
     /// Scrubs every PG of `pool` this device is primary of, once per the
     /// pool's interval (09-replication.md §8.5; D224), spread evenly over
-    /// it rather than back to back. The settings are read again before
+    /// it rather than back to back, unless scrubs run late: each is due by
+    /// the clock ([`ScrubPace`]). The settings are read again before
     /// each PG, so a change applies from the next one. Only clean PGs are
     /// scrubbed: backfill already compares a filling member's copy. Ends
     /// when the pool leaves the map.
@@ -8543,9 +8570,11 @@ impl ShardState {
             }
         };
         let mut pass = 0u64;
+        let mut pace = ScrubPace::new(std::time::Instant::now());
         'passes: while let Some(s) = settings() {
             if interval(s).is_zero() {
                 sleep(SCRUB_RECHECK).await;
+                pace = ScrubPace::new(std::time::Instant::now());
                 continue;
             }
             let pass_deep = pass.is_multiple_of(s.deep_every.max(1) as u64);
@@ -8559,6 +8588,7 @@ impl ShardState {
                 .collect();
             if pgs.is_empty() {
                 sleep(interval(s)).await;
+                pace = ScrubPace::new(std::time::Instant::now());
                 continue;
             }
             let ages = self.scrub_ages(pool).await;
@@ -8572,7 +8602,8 @@ impl ShardState {
                 if every.is_zero() {
                     continue 'passes;
                 }
-                sleep(every / pgs.len() as u32).await;
+                let step = every / pgs.len() as u32;
+                sleep(pace.wait(std::time::Instant::now(), step, every)).await;
                 let deep = match &ages {
                     Some(a) => deep_due(
                         a.get(pg).map_or(0, |x| x.1),
@@ -10835,6 +10866,53 @@ mod tests {
             "every scrub deep"
         );
         assert!(!deep_due(now, now, day, 7));
+    }
+
+    /// #804: a pass takes the interval, not the interval and every scrub's
+    /// time, as long as the scrubs fit in it; and a device that fell
+    /// behind catches up, on one interval at most.
+    #[test]
+    fn scrubs_keep_to_the_interval_whatever_they_take() {
+        use super::ScrubPace;
+        use std::time::{Duration, Instant};
+        let hour = Duration::from_secs(3600);
+        let (every, pgs) = (24 * hour, 104u32);
+        let start = Instant::now() + 100 * hour;
+        let pass = |pace: &mut ScrubPace, now: &mut Instant, scrub: Duration| {
+            let mut most = Duration::ZERO;
+            for _ in 0..pgs {
+                let wait = pace.wait(*now, every / pgs, every);
+                most = most.max(wait);
+                *now += wait + scrub;
+            }
+            most
+        };
+        let near = |a: Instant, b: Instant| {
+            a.saturating_duration_since(b)
+                .max(b.saturating_duration_since(a))
+                < Duration::from_secs(1)
+        };
+        // 104 PGs of 10 minutes each: 17 hours of scrubs in 24.
+        let ten = Duration::from_secs(600);
+        let (mut pace, mut now) = (ScrubPace::new(start), start);
+        for n in 1..=3 {
+            let most = pass(&mut pace, &mut now, ten);
+            assert!(near(now, start + n * every + ten), "pass {n}");
+            assert!(most <= every / pgs, "spread out: {most:?}");
+        }
+        // Scrubs of 40 minutes don't fit: back to back, 69 hours.
+        let began = now;
+        assert!(pass(&mut pace, &mut now, 4 * ten) <= every / pgs);
+        assert!(now - began > 69 * hour);
+        // Short again: a day's worth is caught up on, not two.
+        let late = now;
+        assert_eq!(
+            pass(&mut pace, &mut now, Duration::from_secs(1)),
+            Duration::ZERO
+        );
+        assert!(now - late < hour, "one pass back to back");
+        assert!(pass(&mut pace, &mut now, Duration::from_secs(1)) > Duration::ZERO);
+        assert!(now - late > 23 * hour, "then spread out again");
     }
 
     #[test]
