@@ -3176,6 +3176,7 @@ tests = [
     "hyperstor_meta::scrubs::tests::health_names_pools_and_pgs_and_records_follow_the_map",
     "hyperstor_meta::api::tests::scrub_status_and_health_from_the_records",
     "hyperstor_daemon::tests::deep_scrub_is_due_by_the_records",
+    "hyperstor_daemon::tests::scrubs_keep_to_the_interval_whatever_they_take",
     "hyperstor_proto::tests::scrub_detail_rides_in_the_payload_and_may_grow",
     "hyperstor_ctl::tests::scrub_status_and_pgs_read_plainly",
 ]
