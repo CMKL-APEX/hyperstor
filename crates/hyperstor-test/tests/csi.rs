@@ -686,3 +686,163 @@ fn the_node_plugin_stages_publishes_grows_and_hands_over_volumes() {
     drop(n1);
     drop(n2);
 }
+
+type Data = std::collections::BTreeMap<String, String>;
+/// Nodes (name to uid), and Secrets (name to data).
+type KubeState = (Data, std::collections::BTreeMap<String, Data>);
+
+/// Kubernetes as the controller's node identities see it (D402): Nodes
+/// and one namespace's Secrets, in memory.
+#[derive(Clone, Default)]
+struct FakeKube(std::sync::Arc<std::sync::Mutex<KubeState>>);
+
+impl hyperstor_csi::identities::Kube for FakeKube {
+    async fn nodes(&self) -> Result<Vec<(String, String)>, String> {
+        Ok(self.0.lock().unwrap().0.clone().into_iter().collect())
+    }
+    async fn node_uid(&self, name: &str) -> Result<Option<String>, String> {
+        Ok(self.0.lock().unwrap().0.get(name).cloned())
+    }
+    async fn secrets(&self) -> Result<std::collections::BTreeMap<String, Data>, String> {
+        Ok(self.0.lock().unwrap().1.clone())
+    }
+    async fn secret(&self, name: &str) -> Result<Option<Data>, String> {
+        Ok(self.0.lock().unwrap().1.get(name).cloned())
+    }
+    async fn put_secret(&self, name: &str, data: Data) -> Result<(), String> {
+        self.0.lock().unwrap().1.insert(name.to_string(), data);
+        Ok(())
+    }
+    async fn delete_secret(&self, name: &str) -> Result<(), String> {
+        self.0.lock().unwrap().1.remove(name);
+        Ok(())
+    }
+}
+
+/// D402, D597, D598 (31-csi.md §34.6): the controller, as a management
+/// client bound to a realm and let make host tokens, gives each Node a
+/// token in its Secret; a node's plugin joins with it as a host bound to
+/// the controller's realm; the controller then takes the token out of
+/// the Secret, leaving the Node's uid. A Node gone has its host revoked
+/// and its Secret deleted; made again under the same name, it joins anew
+/// with a certificate issued after the revocation.
+#[test]
+fn the_controller_gives_each_node_its_own_host_identity() {
+    use hyperstor_csi::identities::{TOKEN_KEY, UID_KEY, reconcile, secret_name};
+    let c = Cluster::all_in_one("csiids", 1);
+    c.ctl(&["status", "--wait", "60"]).ok();
+    c.ctl(&["realm", "create", "--name", "acme"]).ok();
+    let ident = c.identity(hyperstor_pki::Role::Mgmt, "k8s-ids", false);
+    c.ctl(&["realm", "client", "--client", "k8s-ids", "--realm", "acme"])
+        .ok();
+    c.ctl(&[
+        "realm",
+        "client-tokens",
+        "--client",
+        "k8s-ids",
+        "--role",
+        "host",
+    ])
+    .ok();
+    let api = hyperstor_csi::api::ClusterApi::new(&c.api, &ident).unwrap();
+    let k = FakeKube::default();
+    let set_node = |n: &str, uid: Option<&str>| {
+        let mut g = k.0.lock().unwrap();
+        match uid {
+            Some(u) => g.0.insert(n.to_string(), u.to_string()),
+            None => g.0.remove(n),
+        };
+    };
+    let secret = |n: &str| k.0.lock().unwrap().1.get(&secret_name(n)).cloned();
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let hosts_of_acme = || {
+        let l: serde_json::Value =
+            serde_json::from_str(&c.ctl(&["realm", "list", "--json"]).ok().out).unwrap();
+        l["realms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "acme")
+            .map(|r| r["hosts"].to_string())
+            .unwrap_or_default()
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let apis = vec![c.api.clone()];
+    set_node("node-a", Some("uid-1"));
+    set_node("node-b", Some("uid-2"));
+    rt.block_on(async {
+        let p = reconcile(&k, &api, now()).await.unwrap();
+        assert_eq!(p.tokens, ["node-a", "node-b"], "{p:?}");
+        // A second pass leaves live tokens be.
+        let p = reconcile(&k, &api, now()).await.unwrap();
+        assert!(p.tokens.is_empty(), "{p:?}");
+        assert_eq!(secret("node-a").unwrap()[UID_KEY], "uid-1");
+
+        let dir = c.scratch.path("node-a/pki");
+        hyperstor_csi::join::ensure(&dir, "node-a", &apis, &k)
+            .await
+            .unwrap();
+        let cert = std::fs::read_to_string(dir.join("host.crt")).unwrap();
+        let who = hyperstor_pki::identity_in(&cert).unwrap();
+        assert_eq!(
+            (who.role, who.id.as_str()),
+            (hyperstor_pki::Role::Host, "node-a")
+        );
+        assert!(hosts_of_acme().contains("node-a"), "{}", hosts_of_acme());
+        // Not yet due.
+        assert!(!hyperstor_csi::join::renew(&dir, &apis).await.unwrap());
+
+        let p = reconcile(&k, &api, now()).await.unwrap();
+        assert_eq!(p.deleted, ["node-a"], "{p:?}");
+        assert_eq!(
+            secret("node-a").unwrap(),
+            std::collections::BTreeMap::from([(UID_KEY.to_string(), "uid-1".to_string())])
+        );
+        assert!(secret("node-b").unwrap().contains_key(TOKEN_KEY));
+
+        // node-a goes: its host is revoked and its Secret deleted.
+        set_node("node-a", None);
+        let p = reconcile(&k, &api, now()).await.unwrap();
+        assert_eq!(p.revoked, ["node-a"], "{p:?}");
+        assert!(secret("node-a").is_none());
+        let certs: serde_json::Value =
+            serde_json::from_str(&c.ctl(&["cert", "list", "--json"]).ok().out).unwrap();
+        let revoked_at = certs["revoked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["serial"].as_str().unwrap().ends_with("/host/node-a"))
+            .map(|x| x["revoked_unix"].as_str().unwrap().parse::<u64>().unwrap())
+            .expect("node-a's host isn't on the revocation list");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+
+        // Made again under the same name: a new machine joins anew.
+        set_node("node-a", Some("uid-3"));
+        let p = reconcile(&k, &api, now()).await.unwrap();
+        assert_eq!(p.tokens, ["node-a"], "{p:?}");
+        assert_eq!(secret("node-a").unwrap()[UID_KEY], "uid-3");
+        let dir = c.scratch.path("node-a2/pki");
+        hyperstor_csi::join::ensure(&dir, "node-a", &apis, &k)
+            .await
+            .unwrap();
+        let cert = std::fs::read_to_string(dir.join("host.crt")).unwrap();
+        let end = hyperstor_pki::not_after(&cert)
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let issued = end - u64::from(hyperstor_pki::LEAF_DAYS) * 86400;
+        assert!(issued > revoked_at, "issued {issued}, revoked {revoked_at}");
+        let p = reconcile(&k, &api, now()).await.unwrap();
+        assert_eq!(p.deleted, ["node-a"], "{p:?}");
+        assert!(p.revoked.is_empty(), "{p:?}");
+    });
+}

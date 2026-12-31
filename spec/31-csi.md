@@ -9,9 +9,8 @@ the same section everywhere (see [README.md](README.md)).
 Status: **C1 under way.** D390–D404 are settled with the owner (05-decision-log.md
 points 354–364, 2026-11-27), and D597–D598 (points 537–538, 2027-01-01). Host checks G70–G72 are to run. Built: the
 controller (§34.1–§34.3; 01-implementation-notes.md I670) and the node
-plugin on ublk devices (§34.4, without restarts: C3; I672), and the
-cluster API's half of node identities (D597, D598; I674). Next: the
-controller's and plugin's half of node identities (§34.6), csi-sanity. Milestone HS21
+plugin on ublk devices (§34.4, without restarts: C3; I672), and node
+identities (§34.6; D597, D598; I674, I675). Next: csi-sanity. Milestone HS21
 (17-milestones.md §21; #454, #469).
 
 ## 34. Kubernetes CSI driver
@@ -134,31 +133,41 @@ Each node plugin needs a `host` certificate: the storage nodes serve it by
 that role (D377) and check its realm binding on the name in it (D259).
 Join tokens are single-use (D57), so a DaemonSet can't share one.
 
-- **The controller makes one per node.** It watches Kubernetes Nodes; for
+- **The controller makes one per node.** Every 10 s it reads the Nodes
+  (name and uid), the Secrets it made and the tokens it made (D598); for
   a node with no identity yet it makes a single-use `host` token named
-  after the node and binds that host to its own realms (D327), then
-  writes the token to a Secret named for the node
-  (`hyperstor-csi-host-<node>`).
+  after the node, bound at the join to its own realms (D383), and writes
+  it with the Node's uid to a Secret named for the node
+  (`hyperstor-csi-host-<node>`). It keeps no state of its own, so a pass
+  cut short is finished by the next (01-implementation-notes.md I675).
 - **The node's plugin joins once** with its Secret's token, making its
-  key on the node (D57), and keeps the identity under its host path; the
-  controller deletes the Secret once the join is done. A plugin with an
-  identity never reads a Secret again; its certificate renews over the
-  API as every host's does.
+  key on the node (D57), and keeps the identity under its host path; its
+  certificate renews over the API as every host's does. It takes a token
+  only from a Secret naming its own Node's uid: one made for an earlier
+  Node of the same name is another machine's.
 - **The controller knows a join from its own tokens** (D598): a node has
   an identity when a token the controller made for its name is used and
-  not revoked. It then deletes the node's Secret. A Secret whose token
-  expired or was revoked unused is made again.
+  not revoked. It then takes the token out of the node's Secret, leaving
+  the Node's uid as the record of which Node the host joined as. A token
+  that expired, or was revoked unused, is replaced.
 - **A node removed from Kubernetes** has its host's identity revoked by
-  the controller (`RevokeHost`, D597, D384), which also marks the
-  token it joined with revoked, so a node name reused later gets a new
-  one.
+  the controller (`RevokeHost`, D597, D384), which also marks the token
+  it joined with revoked, and its Secret deleted, so a node name reused
+  later gets a new one. A Node made again under the same name before the
+  controller saw it go is known by its uid: the host that joined as the
+  old one is revoked the same way. A joined node whose Secret is gone
+  keeps its identity, and its uid is written again.
+- **A join whose answer was lost** leaves a used token and a plugin with
+  no certificate; an operator revokes the host (`hsctl cert revoke
+  --host`), and the controller makes a new token.
 - **What it needs:** a `mgmt` client may make `host` tokens and bind the
   hosts they make to realms it is bound to, and no others (an
   administrator's `hsctl realm client-tokens --role host`, D382); it
   lists its own tokens and revokes the hosts it joined (D597, D598). The
-  DaemonSet's service account can read every node's Secret while it
-  exists; a token is single-use and short-lived (1 h), and the Secret
-  goes once used.
+  controller's service account lists Nodes and reads, writes and deletes
+  Secrets in its namespace; the DaemonSet's reads Nodes and the Secrets
+  there, so it can read every node's token while it is there; a token is
+  single-use and short-lived (1 h), and leaves the Secret once used.
 
 ### 34.7 Packaging (D396)
 
