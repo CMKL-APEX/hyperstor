@@ -101,6 +101,7 @@ measurement, by a recorded run.
 | A device deletes its copies of PGs it no longer serves, once they are clean elsewhere | Done |
 | Objects too large for one frame are pushed in parts (backfill, peer sync, scrub repair) | Done |
 | A primary fetches a member's copy of a large object in parts (repair of its own copy) | Done |
+| A copy being replaced in parts is marked on the device until every part is in, and counts as damaged until then, also after a crash | Done |
 | Peer and map-service calls have deadlines; one connection per peer; TCP keepalive and connect timeouts | Done |
 | Map leases with fencing and pushes: a cut-off primary stops serving | Done |
 | Failure reports from peers, pinged over UDP with TCP as the fallback | Done |

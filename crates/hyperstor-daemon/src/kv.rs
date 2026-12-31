@@ -211,6 +211,10 @@ impl ShardState {
         let id = u128::from_be_bytes(k.name.as_slice().try_into().ok()?);
         // Once no commit is in flight: commits leave the reactor (I199).
         let sh = self.shard.get().await;
+        // Counts of part of a table mean nothing (D595).
+        if crate::replacing(&sh, k).is_some() {
+            return None;
+        }
         let bytes = sh.stat(k)?.kv_bytes;
         let attrs: Vec<_> = sh
             .attrs(k)?

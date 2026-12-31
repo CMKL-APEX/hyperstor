@@ -6293,6 +6293,230 @@ fn an_outvoted_primary_fetches_a_large_table_in_parts() {
     );
 }
 
+/// The attribute of a copy being replaced in parts (D595).
+const REPLACING: &[u8] = b"\0hyperstor.replacing";
+
+/// Writes `name` in `.meta`'s namespace of [`POOL`] with 2,000 entries of
+/// 200 bytes (some 26 parts), its PG clean and peered; its PG and the
+/// PG's devices, the primary first.
+async fn large_table(cl: &std::rc::Rc<Client>, name: &[u8]) -> (u32, Vec<u32>) {
+    use hyperstor_client::{NS_META, object_pg};
+    use hyperstor_proto::WireOp as W;
+    let entries = |b: u32| -> Vec<W> {
+        (b * 100..b * 100 + 100)
+            .map(|i| W::KvPut(format!("k{i:08}").into_bytes(), vec![(i % 251) as u8; 200]))
+            .collect()
+    };
+    for b in 0..20 {
+        cl.exec(POOL, NS_META, name, &entries(b)).await.unwrap();
+    }
+    wait_map(cl, "the start's map changes", |m| {
+        m.nodes.values().all(|n| n.up)
+            && m.devices.values().all(|d| d.weight < 0.5)
+            && m.pgs.values().all(|p| p.acting == p.up)
+    })
+    .await;
+    // Peered in this epoch, before the caller changes a copy.
+    cl.exec(POOL, NS_META, name, &entries(0)).await.unwrap();
+    let m = cl.map();
+    let pg = object_pg(name, m.pools[&POOL].pg_count);
+    (pg, m.pg(POOL, pg).unwrap().acting.clone())
+}
+
+/// Replaces the copy of `name` on the PG's primary with one of a single
+/// entry, `stray`, so that scrub finds it outvoted.
+async fn plant_stray(cl: &std::rc::Rc<Client>, name: &[u8], pg: u32) {
+    use hyperstor_proto::{Msg, Target, WireKey, WireObject, encode_object};
+    let m = cl.map();
+    let info = m.pg(POOL, pg).unwrap();
+    let conn = hyperstor_rpc::Conn::connect(m.device_addr(info.acting[0]).unwrap())
+        .await
+        .unwrap();
+    let bad = WireObject {
+        size: 0,
+        data: Vec::new(),
+        attrs: Vec::new(),
+        kv: vec![(b"stray".to_vec(), b"entry".to_vec())],
+        runs: None,
+        refs: Vec::new(),
+    };
+    let to = Target {
+        pool: POOL,
+        pg,
+        map_epoch: m.epoch,
+        pg_epoch: info.epoch,
+        lease: 0,
+    };
+    let key = WireKey {
+        ns: hyperstor_client::NS_META,
+        name: name.to_vec(),
+        version: 0,
+    };
+    let (reply, _) = conn
+        .call(&Msg::PushObject { to, key }, &encode_object(&bad))
+        .await
+        .unwrap();
+    assert_eq!(reply, Msg::PushOk);
+}
+
+/// How many entries `d`'s copy of `key` has, and whether it is marked as
+/// half replaced.
+fn table_on(d: &Arc<dyn BlockDev>, key: &ObjKey) -> (usize, bool) {
+    let sh = hyperstor_engine::open(&copy(d)).unwrap().1.pop().unwrap();
+    let marked = sh.attrs(key).is_some_and(|a| a.contains_key(REPLACING));
+    (sh.kv_scan(key, b"", None, usize::MAX).len(), marked)
+}
+
+/// Every copy of `key`'s 2,000 entries is whole, and none is marked.
+fn every_copy_whole(c: Cluster, pg: u32, key: &ObjKey) {
+    let (map, devs) = c.stop();
+    for d in &map.pg(POOL, pg).unwrap().acting {
+        let dev = &devs.iter().find(|(id, _)| id == d).unwrap().1;
+        assert_eq!(table_on(dev, key), (2000, false), "device {d}");
+    }
+}
+
+/// #800, D595: while a primary fetches a member's copy in parts, a lookup
+/// answers the old table or the new one, never a part.
+#[test]
+fn a_table_fetched_in_parts_is_never_seen_in_part() {
+    use hyperstor_client::NS_META;
+    use std::time::Duration;
+    let c = Cluster::start_with(
+        4,
+        1,
+        LEASE,
+        DOWN_AFTER,
+        Duration::ZERO,
+        Duration::from_millis(300),
+    );
+    let name = b"audit/day".to_vec();
+    let delays = c.commit_delays.clone();
+    let n = name.clone();
+    let pg = with_client(c.meta_addr, 5, move |cl| async move {
+        let (pg, acting) = large_table(&cl, &n).await;
+        plant_stray(&cl, &n, pg).await;
+        // Each part's commit takes this long: the fetch, over a second.
+        delays.set(acting[0], Duration::from_millis(50));
+        let t = std::time::Instant::now();
+        loop {
+            let l = cl.lookup(POOL, NS_META, &n, b"", None, 10_000).await;
+            let Ok(Some(l)) = l else { continue };
+            match l.kv.len() {
+                1 => assert_eq!(l.kv[0].0, b"stray"),
+                n => assert_eq!(n, 2000, "part of a table was read"),
+            }
+            if l.kv.len() == 2000 {
+                break;
+            }
+            assert!(t.elapsed().as_secs() < 30, "not repaired");
+        }
+        delays.set(acting[0], Duration::ZERO);
+        pg
+    });
+    let key = ObjKey::new(POOL, pg, Namespace::Meta, name, 0);
+    every_copy_whole(c, pg, &key);
+}
+
+/// #800, D595: a primary stopped between the parts of a copy it fetches,
+/// and back before it is marked down, is still its PG's primary, with part
+/// of a table under valid checksums. It takes a member's copy instead of
+/// pushing its own over them.
+#[test]
+fn a_primary_stopped_while_fetching_in_parts_spreads_no_part() {
+    use hyperstor_client::NS_META;
+    use std::time::Duration;
+    let mut c = Cluster::start_with(
+        4,
+        1,
+        LEASE,
+        Duration::from_secs(20),
+        Duration::ZERO,
+        Duration::from_millis(300),
+    );
+    let meta = c.meta_addr;
+    let name = b"audit/day".to_vec();
+    let mut stopped = None;
+    for _ in 0..5 {
+        let (n, delays) = (name.clone(), c.commit_delays.clone());
+        let (pg, primary) = with_client(meta, 5, move |cl| async move {
+            let (pg, acting) = large_table(&cl, &n).await;
+            plant_stray(&cl, &n, pg).await;
+            delays.set(acting[0], Duration::from_millis(200));
+            (pg, acting[0])
+        });
+        // Scrub finds it in half a second or so; the fetch takes five.
+        std::thread::sleep(Duration::from_secs(2));
+        let node = (primary / 1000) as usize;
+        c.kill(node);
+        c.commit_delays.set(primary, Duration::ZERO);
+        let key = ObjKey::new(POOL, pg, Namespace::Meta, name.clone(), 0);
+        let (held, marked) = table_on(&c.stopped[&node][0], &key);
+        c.restart(node);
+        if held > 1 && held < 2000 {
+            assert!(marked, "{held} entries of 2000, unmarked");
+            stopped = Some((pg, key));
+            break;
+        }
+    }
+    let (pg, key) = stopped.expect("stopped between two parts");
+    with_client(meta, 6, move |cl| async move {
+        let t = std::time::Instant::now();
+        loop {
+            if let Ok(Some(l)) = cl.lookup(POOL, NS_META, &name, b"", None, 10_000).await {
+                assert_eq!(l.kv.len(), 2000);
+                return;
+            }
+            assert!(t.elapsed().as_secs() < 30, "no lookup answered");
+        }
+    });
+    every_copy_whole(c, pg, &key);
+}
+
+/// #800, D595: a member stopped between the parts of a push has a marked
+/// copy, so it is refilled when it is back.
+#[test]
+fn a_member_stopped_while_pushed_to_in_parts_is_refilled() {
+    use hyperstor_client::NS_META;
+    use hyperstor_proto::WireOp as W;
+    use std::time::Duration;
+    let mut c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    let name = b"audit/day".to_vec();
+    let n = name.clone();
+    let (pg, acting) = with_client(meta, 5, move |cl| async move { large_table(&cl, &n).await });
+    let key = ObjKey::new(POOL, pg, Namespace::Meta, name.clone(), 0);
+    let (member, node) = (acting[1], (acting[1] / 1000) as usize);
+    c.kill(node);
+    let mut stopped = false;
+    for i in 0..5u8 {
+        // Changed while the member is away: it gets the object again.
+        let n = name.clone();
+        with_client(meta, 6, move |cl| async move {
+            let op = W::KvPut(b"k00000000".to_vec(), vec![100 + i; 200]);
+            cl.exec(POOL, NS_META, &n, &[op]).await.unwrap();
+        });
+        c.commit_delays.set(member, Duration::from_millis(200));
+        c.restart(node);
+        std::thread::sleep(Duration::from_millis(2500));
+        c.kill(node);
+        c.commit_delays.set(member, Duration::ZERO);
+        let (held, marked) = table_on(&c.stopped[&node][0], &key);
+        if held < 2000 {
+            assert!(marked, "{held} entries of 2000, unmarked");
+            stopped = true;
+            break;
+        }
+    }
+    assert!(stopped, "stopped between two parts");
+    c.restart(node);
+    with_client(meta, 7, move |cl| async move {
+        wait_all_up(&cl).await;
+        wait_backfilled(&cl).await;
+    });
+    every_copy_whole(c, pg, &key);
+}
+
 /// Volumes (06-metadata.md §4.2, D77): created with a header and a directory
 /// entry in `.meta`, listed per pool, grown but not shrunk, and deleted
 /// with their data.

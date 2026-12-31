@@ -2791,8 +2791,10 @@ impl ShardState {
     }
 
     /// Pushes this device's copy of every object whose digest differs to
-    /// the acting members that differ. Objects whose own copy is damaged
-    /// are left to scrub.
+    /// the acting members that differ. A copy of its own left half replaced
+    /// (D595) is first replaced by a sound member's: it has valid checksums,
+    /// but pushing it would lose the rest of the table everywhere. Objects
+    /// whose own copy is damaged otherwise are left to scrub.
     async fn sync_members(&self, pool: u32, pg: u32, info: &PgInfo) -> bool {
         let Some(table) = self.member_digests(pool, pg, info, false).await else {
             return false;
@@ -2813,12 +2815,29 @@ impl ShardState {
             .collect();
         let keys: BTreeSet<ObjKey> = table.iter().flat_map(|m| m.keys().cloned()).collect();
         for key in keys {
-            let mine = table[0].get(&key);
-            if mine == Some(&DAMAGED) {
-                continue;
+            let mut mine = table[0].get(&key).copied();
+            if mine == Some(DAMAGED) {
+                self.shard.idle().await;
+                if !self.half_replaced(&key) {
+                    continue;
+                }
+                for (i, m) in table.iter().enumerate().skip(1) {
+                    if m.get(&key).is_some_and(|d| *d != DAMAGED)
+                        && self
+                            .repair_own(to, &key, others[i - 1], "peering: left half replaced")
+                            .await
+                    {
+                        break;
+                    }
+                }
+                mine = self.digest(&key).await;
+                // No sound copy to be had: refused until there is one.
+                if mine == Some(DAMAGED) {
+                    continue;
+                }
             }
             for (i, m) in table.iter().enumerate().skip(1) {
-                if m.get(&key) == mine {
+                if m.get(&key).copied() == mine {
                     continue;
                 }
                 let Some(addr) = self.addr_of(&map, others[i - 1]) else {
@@ -2848,7 +2867,7 @@ impl ShardState {
                     info.epoch,
                     others[i - 1],
                     object_text(&key),
-                    digest(mine),
+                    digest(mine.as_ref()),
                     digest(m.get(&key))
                 );
             }
@@ -4864,16 +4883,26 @@ impl ShardState {
             Ok(c) => c,
             Err(m) => return fail(m),
         };
-        while self.exec_locks.borrow().contains(&okey) {
-            sleep(Duration::from_millis(1)).await;
-        }
-        self.exec_locks.borrow_mut().insert(okey.clone());
-        self.drained().await;
-        // From here to the queueing, only `decide` may wait, holding the
-        // key: nothing else reaches the object in between.
         let unlock = |me: &Self| {
             me.exec_locks.borrow_mut().remove(&okey);
         };
+        loop {
+            while self.exec_locks.borrow().contains(&okey) {
+                sleep(Duration::from_millis(1)).await;
+            }
+            self.exec_locks.borrow_mut().insert(okey.clone());
+            self.drained().await;
+            if !self.half_replaced(&okey) {
+                break;
+            }
+            // Never decided on part of a table (D595).
+            unlock(self);
+            if let Err(m) = self.heal(to, &okey).await {
+                return fail(m);
+            }
+        }
+        // From here to the queueing, only `decide` may wait, holding the
+        // key: nothing else reaches the object in between.
         if let Some(m) = fenced(&self.map(), instance, to.lease) {
             unlock(self);
             return fail(m);
@@ -6155,6 +6184,18 @@ impl ShardState {
         let Ok(okey) = engine_key(&to, &key) else {
             return send(err(Code::Invalid, &self.map(), "bad namespace"));
         };
+        // The end of an object pushed in several parts (D595).
+        if let Some(token) = replaced_token(&ops) {
+            return send(if self.replaced(&okey, &token).await {
+                Msg::ReplOk { revision: 0 }
+            } else {
+                err(
+                    Code::Conflict,
+                    &self.map(),
+                    "another replacement of the object has begun",
+                )
+            });
+        }
         let ops = ops
             .into_iter()
             .filter_map(|o| engine_op(&okey, o))
@@ -6196,7 +6237,15 @@ impl ShardState {
         if read_ts != 0 {
             self.read_marked(&to, &okey, read_ts).await;
         }
-        let sh = self.shard.get().await;
+        self.shard.idle().await;
+        while self.half_replaced(&okey) {
+            // Never part of a table (D595).
+            if let Err(m) = self.heal(to, &okey).await {
+                return (m, Vec::new());
+            }
+            self.shard.idle().await;
+        }
+        let sh = self.shard.borrow();
         let _n = self.noting(IndexPath::Client, &sh);
         let Some(st) = sh.stat(&okey) else {
             return (Msg::LookupOk { found: false }, Vec::new());
@@ -6260,13 +6309,16 @@ impl ShardState {
             return send(err(Code::Invalid, &self.map(), "bad namespace"));
         };
         self.shard.idle().await;
-        let lists = self.object_lists(&okey, obj);
+        let (lists, token) = self.object_lists(&okey, obj, None);
         let done: Vec<_> = lists.into_iter().map(|l| self.enqueue(l)).collect();
         let me = self.clone();
         spawn(async move {
             let mut ok = true;
             for d in done {
                 ok &= d.await.is_ok();
+            }
+            if let Some(token) = token.filter(|_| ok) {
+                ok = me.replaced(&okey, &token).await;
             }
             if ok {
                 me.damaged.borrow_mut().remove(&okey);
@@ -6358,9 +6410,37 @@ impl ShardState {
 
     /// The lists that replace an object with `obj`, in lists the engine
     /// accepts: the first replaces the data and attributes, the rest carry
-    /// the key–value table in batches. Reads come from the primary, so a
-    /// member between two lists serves no one the half-copied object.
-    fn object_lists(&self, okey: &ObjKey, obj: WireObject) -> Vec<OpList> {
+    /// the key–value table in batches (or it as well, if it is small). With
+    /// more than one, or as a part of
+    /// replacement `token`, the first also marks the copy as half replaced
+    /// (D595), and the caller ends that ([`Self::replaced`]) with the token
+    /// returned once every list is committed; none if the sender marked it
+    /// and will end it.
+    fn object_lists(
+        &self,
+        okey: &ObjKey,
+        obj: WireObject,
+        token: Option<Vec<u8>>,
+    ) -> (Vec<OpList>, Option<Vec<u8>>) {
+        let mut rest = self.kv_lists(okey, obj.kv);
+        let limit = self.shard.borrow().max_list_bytes() / 2;
+        let mut table = Vec::new();
+        if let [only] = &mut rest[..] {
+            let held: usize = only
+                .ops
+                .iter()
+                .map(|o| match o {
+                    Op::KvPut(k, v) => k.len() + v.len() + 32,
+                    _ => 0,
+                })
+                .sum();
+            if held + obj.data.len() <= limit {
+                table = std::mem::take(&mut only.ops);
+                rest.clear();
+            }
+        }
+        let senders = obj.attrs.iter().any(|(k, _)| k == REPLACING);
+        let token = token.or_else(|| (!rest.is_empty() && !senders).then(replacing_token));
         let mut first = vec![Op::Delete];
         match obj.runs {
             // Each run where it was: the holes stay holes (issue #158).
@@ -6397,12 +6477,18 @@ impl ShardState {
         }
         first.push(Op::Truncate(obj.size));
         first.extend(obj.attrs.into_iter().map(|(k, v)| Op::SetAttr(k, v)));
+        first.extend(
+            token
+                .iter()
+                .map(|t| Op::SetAttr(REPLACING.to_vec(), t.clone())),
+        );
+        first.extend(table);
         let mut lists = vec![OpList {
             key: okey.clone(),
             ops: first,
         }];
-        lists.extend(self.kv_lists(okey, obj.kv));
-        lists
+        lists.extend(rest);
+        (lists, token)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6713,14 +6799,101 @@ impl ShardState {
             let Some(d) = d else {
                 continue;
             };
-            let d = match d {
-                _ if self.damaged.borrow().contains(k) => DAMAGED,
-                DAMAGED => DAMAGED + 1,
-                d => d,
+            let d = if self.damaged.borrow().contains(k) {
+                DAMAGED
+            } else {
+                d
             };
             out.push((k.clone(), d));
         }
         out
+    }
+
+    /// An object's digest, [`DAMAGED`] for a copy left half replaced
+    /// (D595), and for no other.
+    async fn digest(&self, key: &ObjKey) -> Option<u64> {
+        let d = self.content_digest(key).await?;
+        // No wait since it was taken: of the same copy.
+        Some(if self.half_replaced(key) {
+            DAMAGED
+        } else if d == DAMAGED {
+            DAMAGED + 1
+        } else {
+            d
+        })
+    }
+
+    /// Whether this device's copy of `key` is being replaced in parts, or
+    /// was left so (D595). Only where the shard may be borrowed.
+    fn half_replaced(&self, key: &ObjKey) -> bool {
+        replacing(&self.shard.borrow(), key).is_some()
+    }
+
+    /// Ends the replacement `token` of `key` once every part of it is
+    /// committed, so the copy counts again. Nothing to do if the object was
+    /// deleted or replaced whole since; false if another replacement of it
+    /// has begun.
+    async fn replaced(&self, key: &ObjKey, token: &[u8]) -> bool {
+        self.drained().await;
+        match replacing(&self.shard.borrow(), key) {
+            None => return true,
+            Some(t) if t != token => return false,
+            Some(_) => {}
+        }
+        self.enqueue(OpList {
+            key: key.clone(),
+            ops: vec![Op::RmAttr(REPLACING.to_vec())],
+        })
+        .await
+        .is_ok()
+    }
+
+    /// Makes sure this primary's copy of `key` isn't a half replaced one
+    /// (D595): waits for a repair under way, then fetches a member's copy
+    /// if it still is. The answer for the caller if that can't be done now.
+    async fn heal(&self, to: Target, key: &ObjKey) -> Result<(), Msg> {
+        let t = std::time::Instant::now();
+        let mut tried = false;
+        loop {
+            while self.exec_locks.borrow().contains(key) {
+                if t.elapsed() > REPL_TIMEOUT {
+                    return Err(err(
+                        Code::Unavailable,
+                        &self.map(),
+                        "the object is being repaired",
+                    ));
+                }
+                sleep(Duration::from_millis(1)).await;
+            }
+            self.shard.idle().await;
+            if self.exec_locks.borrow().contains(key) {
+                continue;
+            }
+            if !self.half_replaced(key) {
+                return Ok(());
+            }
+            if tried {
+                return Err(err(
+                    Code::Unavailable,
+                    &self.map(),
+                    "this copy was left half replaced, and no member's could be fetched",
+                ));
+            }
+            tried = true;
+            let members: Vec<u32> = self
+                .map()
+                .pg(to.pool, to.pg)
+                .map(|p| p.acting.clone())
+                .unwrap_or_default();
+            for m in members {
+                if m != self.me
+                    && m != NO_DEVICE
+                    && self.repair_own(to, key, m, "left half replaced").await
+                {
+                    break;
+                }
+            }
+        }
     }
 
     /// An object's digest ([`Shard::digest`](hyperstor_engine::Shard::digest)); a large one a part of
@@ -6729,7 +6902,7 @@ impl ShardState {
     /// 290 ms, near the peer timeout. If the object changes between parts,
     /// the digest begins again; after two such restarts it is taken at
     /// once.
-    async fn digest(&self, key: &ObjKey) -> Option<u64> {
+    async fn content_digest(&self, key: &ObjKey) -> Option<u64> {
         let mut restarts = 0;
         let mut step = {
             let sh = self.shard.get().await;
@@ -7950,7 +8123,12 @@ impl ShardState {
         let deletes = keys.len();
         let mut pacer = Pacer::new();
         for k in &ours {
-            if theirs.get(k).copied() != self.digest(k).await {
+            let d = self.digest(k).await;
+            // This copy itself half replaced: a sound member's first.
+            if d == Some(DAMAGED) && self.heal(to, k).await.is_err() {
+                return false;
+            }
+            if d == Some(DAMAGED) || theirs.get(k).copied() != d {
                 keys.insert(k.clone());
             }
             pacer.pace().await;
@@ -7958,6 +8136,8 @@ impl ShardState {
         crate::diag!("keys {}.{} {}", pool, pg, target; "backfill of PG {pool}.{pg} to device {target}: {} objects differ (compared in {:?})", keys.len(), listed.elapsed());
         let sent = keys.len();
         let mut inflight = Vec::new();
+        // The ends of objects sent in several parts: once those are answered.
+        let mut ends: Vec<(Msg, Vec<u8>)> = Vec::new();
         let held = Held {
             st: self,
             target,
@@ -7982,6 +8162,13 @@ impl ShardState {
                     }
                 }
                 held.release();
+                let ends = Parts {
+                    parts: std::mem::take(&mut ends),
+                    end: None,
+                };
+                if !push_all(&conn, ends).await {
+                    return false;
+                }
             }
             while self.backfill_bytes(target) >= BACKFILL_BUDGET {
                 sleep(Duration::from_millis(1)).await;
@@ -7992,7 +8179,8 @@ impl ShardState {
             };
             // An object's parts in order on this connection, which the
             // target handles in order, sent before the next `.await`.
-            for (m, data) in parts {
+            ends.extend(parts.end);
+            for (m, data) in parts.parts {
                 held.add(data.len());
                 inflight.push(conn.start_within(&m, &data, CALL_TIMEOUT));
             }
@@ -8003,6 +8191,13 @@ impl ShardState {
                 crate::diag!("push {}.{} {}", pool, pg, target; "backfill of PG {pool}.{pg} to device {target}: a push answered {:?}", r.as_ref().map(|(m, _)| m));
                 return false;
             }
+        }
+        let ends = Parts {
+            parts: ends,
+            end: None,
+        };
+        if !push_all(&conn, ends).await {
+            return false;
         }
         // One line per pass that changed the target's copy (#546): a
         // backfill may send millions of objects, too many to log each.
@@ -8072,6 +8267,10 @@ impl ShardState {
         }
         .await;
         self.shard.idle().await;
+        // Half replaced: not a copy to give anyone (D595).
+        if self.half_replaced(key) {
+            return None;
+        }
         match (r, held) {
             (Ok((buf, found, _)), Some((size, runs))) if refs || found.is_empty() => {
                 let wire = found
@@ -8155,23 +8354,23 @@ impl ShardState {
         key: &ObjKey,
         legacy: bool,
         refs: bool,
-    ) -> Option<Vec<(Msg, Vec<u8>)>> {
+    ) -> Option<Parts> {
+        let whole = |push| Parts {
+            parts: vec![push],
+            end: None,
+        };
         let read = self.read_for_push(key, refs && !legacy).await?;
         let PushRead::Held(size, (data, runs), wire) = read else {
-            return Some(vec![self.push_from(to, key, legacy, read)?]);
+            return self.push_from(to, key, legacy, read).map(whole);
         };
         if legacy {
-            return Some(vec![self.push_from(
-                to,
-                key,
-                legacy,
-                PushRead::Held(size, (data, runs), wire),
-            )?]);
+            let read = PushRead::Held(size, (data, runs), wire);
+            return self.push_from(to, key, legacy, read).map(whole);
         }
         let limit = self.push_part_bytes.get();
         let sh = self.shard.borrow();
         let _n = self.noting(IndexPath::Background, &sh);
-        let attrs = sh
+        let mut attrs: Vec<(Vec<u8>, Vec<u8>)> = sh
             .attrs(key)
             .map(|a| a.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
             .unwrap_or_default();
@@ -8199,6 +8398,19 @@ impl ShardState {
                 break;
             }
         }
+        // In several: marked from the first until all have landed (D595).
+        let end = (parts.len() > 1).then(|| {
+            let token = replacing_token();
+            attrs.push((REPLACING.to_vec(), token.clone()));
+            (
+                Msg::ReplExec {
+                    to,
+                    seq: 0,
+                    key: wire_key(key),
+                },
+                encode_ops(&replaced_ops(token)),
+            )
+        });
         let mut rest = parts.into_iter();
         let obj = WireObject {
             size,
@@ -8224,7 +8436,7 @@ impl ShardState {
                 hyperstor_proto::encode_pairs(&kv),
             )
         }));
-        Some(out)
+        Some(Parts { parts: out, end })
     }
 
     /// The push of this node's copy of `key` (a delete if it has none), in
@@ -9176,6 +9388,7 @@ impl ShardState {
                             key: key.clone(),
                             ops: vec![Op::Delete],
                         }],
+                        None,
                     )
                     .await;
             }
@@ -9184,11 +9397,9 @@ impl ShardState {
                     return false;
                 };
                 self.shard.idle().await;
-                let mut done: Vec<_> = self
-                    .object_lists(key, obj)
-                    .into_iter()
-                    .map(|l| self.enqueue(l))
-                    .collect();
+                let token = next.is_some().then(replacing_token);
+                let (lists, token) = self.object_lists(key, obj, token);
+                let mut done: Vec<_> = lists.into_iter().map(|l| self.enqueue(l)).collect();
                 let mut next = next;
                 let mut ok = true;
                 while let Some(from) = next.take() {
@@ -9219,6 +9430,9 @@ impl ShardState {
                 for d in done {
                     ok &= d.await.is_ok();
                 }
+                if let Some(token) = token.filter(|_| ok) {
+                    ok = self.replaced(key, &token).await;
+                }
                 if ok {
                     self.damaged.borrow_mut().remove(key);
                 } else {
@@ -9229,7 +9443,7 @@ impl ShardState {
             }
             _ => return false,
         }
-        let lists = match conn
+        let (lists, token) = match conn
             .call_within(
                 &Msg::Fetch {
                     to,
@@ -9243,26 +9457,37 @@ impl ShardState {
             Ok((Msg::FetchOk { found: true }, payload)) => match decode_object(&payload) {
                 Ok(obj) => {
                     self.shard.idle().await;
-                    self.object_lists(key, obj)
+                    self.object_lists(key, obj, None)
                 }
                 Err(_) => return false,
             },
-            Ok((Msg::FetchOk { found: false }, _)) => vec![OpList {
-                key: key.clone(),
-                ops: vec![Op::Delete],
-            }],
+            Ok((Msg::FetchOk { found: false }, _)) => (
+                vec![OpList {
+                    key: key.clone(),
+                    ops: vec![Op::Delete],
+                }],
+                None,
+            ),
             _ => return false,
         };
-        self.apply_fetched(key, lists).await
+        self.apply_fetched(key, lists, token).await
     }
 
-    /// Applies a fetched copy's lists; the key is no longer damaged once
-    /// they all are.
-    async fn apply_fetched(&self, key: &ObjKey, lists: Vec<OpList>) -> bool {
+    /// Applies a fetched copy's lists, ending replacement `token` if they
+    /// are one's; the key is no longer damaged once they all are.
+    async fn apply_fetched(
+        &self,
+        key: &ObjKey,
+        lists: Vec<OpList>,
+        token: Option<Vec<u8>>,
+    ) -> bool {
         let done: Vec<_> = lists.into_iter().map(|l| self.enqueue(l)).collect();
         let mut ok = true;
         for d in done {
             ok &= d.await.is_ok();
+        }
+        if let Some(token) = token.filter(|_| ok) {
+            ok = self.replaced(key, &token).await;
         }
         if ok {
             self.damaged.borrow_mut().remove(key);
@@ -9336,6 +9561,12 @@ impl ShardState {
             let _n = self.noting(IndexPath::Background, &sh);
             if sh.stat(&okey).is_none() {
                 return absent;
+            }
+            if replacing(&sh, &okey).is_some() {
+                return (
+                    err(Code::Checksum, &self.map(), "this copy is half replaced"),
+                    Vec::new(),
+                );
             }
             let (kv, next) = kv_part(&sh, &okey, &kv_from, self.push_part_bytes.get());
             return (
@@ -10063,6 +10294,59 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// The attribute of a copy that is being replaced in parts (D595): set by
+/// the list that starts the replacement, to a token of its own, and taken
+/// off once every part is committed. Until then its key–value table may be
+/// short, also after a crash, so the copy counts as damaged. A build from
+/// before it sees one more attribute, so a digest that differs.
+const REPLACING: &[u8] = b"\0hyperstor.replacing";
+
+/// The token of `key`'s replacement in parts, if one is unfinished here.
+fn replacing<'a>(sh: &'a hyperstor_engine::Shard, key: &ObjKey) -> Option<&'a Vec<u8>> {
+    sh.attrs(key)?.get(REPLACING)
+}
+
+/// A new replacement's token.
+fn replacing_token() -> Vec<u8> {
+    hyperstor_client::random_u64().to_be_bytes().to_vec()
+}
+
+/// The effects that end a replacement in parts at a member. One from
+/// before [`REPLACING`] skips the assertion, as it does every one that
+/// reaches a replica.
+fn replaced_ops(token: Vec<u8>) -> [WireOp; 2] {
+    [
+        WireOp::AssertAttr {
+            name: REPLACING.to_vec(),
+            value: Some(token),
+        },
+        WireOp::RmAttr(REPLACING.to_vec()),
+    ]
+}
+
+/// The token of [`replaced_ops`], if `ops` are those.
+fn replaced_token(ops: &[WireOp]) -> Option<Vec<u8>> {
+    match ops {
+        [
+            WireOp::AssertAttr {
+                name,
+                value: Some(token),
+            },
+            WireOp::RmAttr(gone),
+        ] if name == REPLACING && gone == REPLACING => Some(token.clone()),
+        _ => None,
+    }
+}
+
+/// The pushes of one object ([`ShardState::push_parts`]).
+struct Parts {
+    /// In order on one connection.
+    parts: Vec<(Msg, Vec<u8>)>,
+    /// For an object in several parts: ends its replacement ([`REPLACING`]),
+    /// sent once every part is answered.
+    end: Option<(Msg, Vec<u8>)>,
+}
+
 /// An object's data to send and, if it has holes, the runs it holds.
 type HeldData = (Vec<u8>, Option<Vec<(u64, u64)>>);
 
@@ -10175,11 +10459,11 @@ fn kv_part(
 
 /// Sends an object's pushes ([`ShardState::push_parts`]) in order on
 /// `conn`, each answered before the next.
-async fn push_all(conn: &Conn, parts: Vec<(Msg, Vec<u8>)>) -> bool {
-    for (m, data) in parts {
+async fn push_all(conn: &Conn, p: Parts) -> bool {
+    for (m, data) in p.parts.into_iter().chain(p.end) {
         if !matches!(
             conn.call_within(&m, &data, CALL_TIMEOUT).await,
-            Ok((Msg::PushOk, _))
+            Ok((Msg::PushOk | Msg::ReplOk { .. }, _))
         ) {
             return false;
         }
