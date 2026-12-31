@@ -13,6 +13,16 @@ scrape_configs:
       - files: [/etc/hyperstor/prometheus-targets.json]
         refresh_interval: 1m
 
+  # Hosts that run VMs (hyperstor-vhost, D596): requests held and I/O errors
+  # answered to guests, by volume. `hyperstor-install --vhost-metrics
+  # IP:PORT` on each writes /etc/hyperstor/prometheus-vhost-targets.json
+  # there: copy each here, named for its host.
+  - job_name: hyperstor-vhost
+    scrape_interval: 10s
+    file_sd_configs:
+      - files: [/etc/hyperstor/prometheus-vhost-targets*.json]
+        refresh_interval: 1m
+
   # The map service's scrub metrics (28-scrub.md §31.8, D234, D235): GET
   # /metrics on each member's cluster API (port 8850), over mutual TLS with
   # a certificate of role `metrics`. Make it on the Prometheus host:

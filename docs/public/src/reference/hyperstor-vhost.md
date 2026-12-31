@@ -9,7 +9,7 @@ volumes and filesystems through its control socket; operators can do
 the same with `ctl`.
 
 ```text
-usage: hyperstor-vhost serve --meta ADDR[,ADDR...] [--dir DIR] [--allow-uid UID]... [--group GID] [--queues N] [--hold-full SECS] [--hold-outage SECS] [--hold-standby SECS] [--networks NAME[,NAME...]] [--host NAME] [--identity DIR] [--cpus LIST] [--poll-us N] | ctl [--dir DIR] hello | list | attach ID [--serial S] [--take-over | --preempt | --delegate D] [--holder NAME] [--poll] [--for USER] | detach ID [--force] | delegate ID | undelegate ID D | promote ID | fs-attach FILESYSTEM NAME [--readonly] [--owner OWNER [--group GUEST:STORED]... | --passthrough] [--for USER] | fs-detach NAME [--force]
+usage: hyperstor-vhost serve --meta ADDR[,ADDR...] [--dir DIR] [--allow-uid UID]... [--group GID] [--queues N] [--hold-full SECS] [--hold-outage SECS] [--hold-standby SECS] [--networks NAME[,NAME...]] [--host NAME] [--identity DIR] [--cpus LIST] [--poll-us N] [--metrics IP:PORT] | ctl [--dir DIR] hello | list | attach ID [--serial S] [--take-over | --preempt | --delegate D] [--holder NAME] [--poll] [--for USER] | detach ID [--force] | delegate ID | undelegate ID D | promote ID | fs-attach FILESYSTEM NAME [--readonly] [--owner OWNER [--group GUEST:STORED]... | --passthrough] [--for USER] | fs-detach NAME [--force]
 ```
 
 | Command | Does |
@@ -41,6 +41,7 @@ usage: hyperstor-vhost serve --meta ADDR[,ADDR...] [--dir DIR] [--allow-uid UID]
 | `--networks NAME[,NAME...]` | none | `serve`: the data networks this host reaches storage nodes on, in order: a device's endpoint on the first network it has one on (see the [cluster file](cluster-file.md#endpoint)), else its address |
 | `--cpus LIST` | the first CPU of each NUMA node | `serve`: the CPUs its reactors run on, one reactor pinned to each (`0,64` or `0-1`). See [NUMA nodes](#numa-nodes) |
 | `--poll-us N` | 50 | `serve`: how long a polled disk's queues stay polled after they were last busy, in microseconds (1–10000). See [Polling](#polling) |
+| `--metrics IP:PORT` | off | `serve`: serve metrics (`GET /metrics`, Prometheus format) and `GET /health` there; plain HTTP, read-only: keep it on the management network. See [Metrics](#metrics) |
 | `--serial S` | empty | `attach`: the disk's serial number as the guest sees it, up to 20 characters |
 | `--take-over` | off | `attach`: the volume's holder died or is cut off: wait until its lease runs out (up to 4 s), then take it |
 | `--preempt` | off | `attach`: take the volume from a holder that is still running; that holder's lease on this volume is blocklisted, and its other volumes go on |
@@ -383,6 +384,25 @@ hyperstor-vhost: volume …: an I/O error to the guest: read of 4096 bytes at 0:
   starts the counts again, so check the log for errors before it.
 - A request too short to hold an answer is given back empty and isn't
   counted.
+
+## Metrics
+
+With `--metrics IP:PORT` (`hyperstor-install --vhost-metrics IP:PORT`),
+the service serves these for Prometheus. All but the last are labelled
+with the volume's id (`volume`), and count from when it was attached here
+or the service started; a detached volume's are gone.
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `hyperstor_vhost_held_requests` | gauge | The guest's requests held now, by `kind`: `outage` (the cluster can't serve them) or `space` (a device is full) |
+| `hyperstor_vhost_held_seconds` | gauge | Seconds since the first of the requests held now was held; 0 without any |
+| `hyperstor_vhost_holds_total` | counter | Holds begun, by `kind`: from no request held to one |
+| `hyperstor_vhost_held_seconds_total` | counter | Seconds with at least one request held, by `kind`: a hold that began and ended between two scrapes shows here |
+| `hyperstor_vhost_io_errors_total` | counter | I/O errors answered to the guest, by `op` and `cause` (see [I/O errors](#io-errors)); a pair appears with its first error |
+| `hyperstor_vhost_volumes` | gauge | Volumes attached here |
+
+If the address can't be listened on, the service says so in its log,
+serves its disks all the same, and tries again every 10 s.
 
 ## Restarts
 

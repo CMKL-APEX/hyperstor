@@ -108,6 +108,7 @@ tests = [
     "hyperstor_daemon::shard_cell::tests::readers_wait_for_a_commit_in_flight",
     "hyperstor_daemon::shard_cell::tests::using_the_shard_without_waiting_panics_during_a_commit",
     "hyperstor_reactor::file::tests::writes_land_at_their_offsets",
+    "hyperstor_reactor::file::tests::a_large_round_is_written_a_part_at_a_time",
     "hyperstor_reactor::file::tests::errors_are_returned",
 ]
 
@@ -1254,7 +1255,7 @@ tests = [
 
 [[milestone.item]]
 what = "Transports per network in the map (`tcp`, `roce`, `ib`), RDMA to a peer when both have it on a common network, TCP otherwise"
-spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "26-networks.md §29.16", "I525", "I575", "I599", "D577", "I650", "D580", "I654", "D581", "D582", "I657"]
+spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "26-networks.md §29.16", "I525", "I575", "I599", "D577", "I650", "D580", "I654", "D581", "D582", "I657", "I668"]
 status = "done"
 tests = [
     "hyperstor_map::network_tests::a_networks_transports_say_which_sessions_may_move_to_rdma",
@@ -2448,15 +2449,20 @@ title = "Kubernetes CSI driver"
 
 [[milestone.item]]
 what = "C1: volumes on storage-network nodes: `hyperstor-csi` controller and node, filesystem and raw block, RWO and RWOP, expansion, stats, ids derived from CSI names, node identities, csi-sanity"
-spec = ["31-csi.md §34.3", "31-csi.md §34.4", "31-csi.md §34.6", "D390", "D391", "D392", "D393", "D397", "D399", "D400", "D401", "D402", "D403", "D404", "I670"]
-# Built: the controller (Identity and Controller over the cluster API).
-# To build: the node plugin, node identities, csi-sanity.
+spec = ["31-csi.md §34.3", "31-csi.md §34.4", "31-csi.md §34.6", "D390", "D391", "D392", "D393", "D397", "D399", "D400", "D401", "D402", "D403", "D404", "I670", "I672"]
+# Built: the controller (Identity and Controller over the cluster API) and
+# the node plugin on ublk devices.
+# To build: node identities, csi-sanity.
 status = "partial"
 tests = [
     "hyperstor_csi::id::tests::ids_are_stable_and_kept_apart_by_cluster",
     "hyperstor_csi::tests::endpoints_name_absolute_socket_paths",
     "idempotency::retries_with_lost_answers_keep_one_volume_per_name",
     "csi::the_controller_makes_finds_expands_and_deletes_volumes",
+    "hyperstor_csi::host::tests::mountinfo_lines_are_parsed_and_unescaped",
+    "node_model::stages_and_publishes_retried_through_failures_match_the_model",
+    "node_model::a_second_call_for_a_volume_in_flight_is_aborted",
+    "csi::the_node_plugin_stages_publishes_grows_and_hands_over_volumes",
 ]
 
 [[milestone.item]]
@@ -3151,6 +3157,12 @@ what = "Reads and writes held by hyperstor-vhost while the cluster can't serve t
 spec = ["D354", "I423", "11-frontends.md §11.1"]
 status = "done"
 tests = ["vhost::requests_are_held_through_an_outage"]
+
+[[milestone.item]]
+what = "hyperstor-vhost serves metrics on a port of its own: each volume's requests held, for how long, and the I/O errors its guest was answered; the installer writes the host's Prometheus targets"
+spec = ["D596", "I671", "15-operations.md §16"]
+status = "done"
+tests = ["hyperstor_vhost::metrics::tests::holds_are_timed_and_counted"]
 
 [[milestone.item]]
 what = "Every I/O error hyperstor-vhost answers to a guest is logged, up to a rate per volume, and counted by operation and cause in ctl list"

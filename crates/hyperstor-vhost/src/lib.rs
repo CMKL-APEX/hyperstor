@@ -28,6 +28,7 @@ pub mod control;
 pub mod device;
 pub mod errors;
 pub mod inflight;
+pub mod metrics;
 pub mod numa;
 pub mod reactors;
 pub mod vfs;
@@ -52,6 +53,8 @@ use std::rc::Rc;
 pub struct Options {
     /// The map service's members.
     pub meta: Vec<SocketAddr>,
+    /// Where the metrics are served (#809); None: nowhere.
+    pub metrics: Option<SocketAddr>,
     /// Where the control and disk sockets go.
     pub dir: PathBuf,
     /// Users allowed on the control socket and the disks' sockets besides
@@ -542,9 +545,10 @@ fn new_disk(
     (hold, hold_outage): (std::time::Duration, std::time::Duration),
     poll: bool,
 ) -> Rc<Disk> {
-    let errors = errors::of(volume.volume().id);
+    let id = volume.volume().id;
     Rc::new(Disk {
-        errors,
+        errors: errors::of(id),
+        holds: metrics::of(id),
         volume,
         serial,
         queues,
@@ -596,6 +600,9 @@ pub fn serve(
     // Every allowed user reaches it; they share no group, so its uid
     // check is the gate (D355).
     let listener = bind_shared(&path, 0o666, None)?;
+    if let Some(a) = opts.metrics {
+        metrics::serve(a);
+    }
     let (tx, mut rx) = hyperstor_reactor::chan::channel::<()>();
     std::thread::spawn(move || {
         let _ = stop.recv();
@@ -1591,6 +1598,7 @@ impl Service {
             })
             .await
             .unwrap_or(Ok(()));
+        metrics::forget(volume);
         errors::forget(volume);
         let_go.map_err(|e| ("internal", e))
     }

@@ -36,6 +36,7 @@ use crate::blk::{self, Bad, Request};
 use crate::budget::Budget;
 use crate::errors::{Errors, Failed};
 use crate::inflight::Inflight;
+use crate::metrics::Holds;
 use dirty::DirtyLog;
 use hyperstor_client::ClientError;
 use hyperstor_client::volume::Attached;
@@ -96,6 +97,8 @@ pub struct Disk {
     pub hold_now: RefCell<Option<Hold>>,
     /// The I/O errors its guest was answered (#805).
     pub errors: Arc<Mutex<Errors>>,
+    /// Its holds, for the metrics (#809).
+    pub holds: Arc<Mutex<Holds>>,
 }
 
 impl Disk {
@@ -154,6 +157,14 @@ impl Why {
             Why::Outage => "outage",
         }
     }
+
+    /// Its own of a volume's holds.
+    fn of(self, h: &mut Holds) -> &mut crate::metrics::Hold {
+        match self {
+            Why::Space => &mut h.space,
+            Why::Outage => &mut h.outage,
+        }
+    }
 }
 
 /// One request held: the first held, and the last let go, of each kind
@@ -184,6 +195,8 @@ impl<'a> Holding<'a> {
             );
         }
         count.set(count.get() + 1);
+        why.of(&mut disk.holds.lock().unwrap_or_else(|e| e.into_inner()))
+            .begin(Instant::now());
         Holding(disk, why)
     }
 
@@ -211,6 +224,9 @@ impl Drop for Holding<'_> {
             Why::Outage => (&d.stalled, "no request held for an outage now"),
         };
         count.set(count.get() - 1);
+        self.1
+            .of(&mut d.holds.lock().unwrap_or_else(|e| e.into_inner()))
+            .end(Instant::now());
         if count.get() == 0 {
             eprintln!(
                 "hyperstor-vhost: volume {:032x}: {what}",
