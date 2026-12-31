@@ -334,8 +334,20 @@ fn a_bound_client_makes_host_tokens_once_let() {
         assert_ne!(r.code, 0, "{role}: {}", r.out);
         assert!(r.has("acts only in realms acme"), "{role}: {}", r.out);
     }
-    // It still reads and revokes no token, and changes nothing else.
-    assert_ne!(c.ctl_via(Via::Tls(&gx), &["token", "list"]).code, 0);
+    // It lists the tokens it made, and only those (D598).
+    let own = json(
+        &c.ctl_via(Via::Tls(&gx), &["token", "list", "--json"])
+            .ok()
+            .out,
+    );
+    let own = own["tokens"].as_array().cloned().unwrap_or_default();
+    assert!(own.iter().any(|t| t["name"] == "vm-1"), "{own:?}");
+    assert!(
+        own.iter().all(|t| t["created_by"]
+            .as_str()
+            .is_some_and(|w| w.ends_with("/mgmt/glidex"))),
+        "{own:?}"
+    );
     // The token names the host and who made it.
     let tokens = json(&c.ctl(&["token", "list", "--json"]).ok().out);
     let mine = tokens["tokens"]
@@ -370,6 +382,18 @@ fn a_bound_client_makes_host_tokens_once_let() {
         &["token", "create", "--role", "host", "--name", "vm-2"],
     );
     assert_ne!(r.code, 0, "{}", r.out);
+    // Nor does it see glidex's tokens.
+    let theirs = json(
+        &c.ctl_via(Via::Tls(&other), &["token", "list", "--json"])
+            .ok()
+            .out,
+    );
+    assert!(
+        !theirs["tokens"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|t| t["name"] == "vm-1")),
+        "{theirs}"
+    );
     // Taken away: none again; the binding stays.
     let r = grant("none").ok();
     assert!(r.has("makes no join tokens"), "{}", r.out);

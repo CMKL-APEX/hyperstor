@@ -108,6 +108,7 @@ tests = [
     "hyperstor_daemon::shard_cell::tests::readers_wait_for_a_commit_in_flight",
     "hyperstor_daemon::shard_cell::tests::using_the_shard_without_waiting_panics_during_a_commit",
     "hyperstor_reactor::file::tests::writes_land_at_their_offsets",
+    "hyperstor_reactor::file::tests::a_large_round_is_written_a_part_at_a_time",
     "hyperstor_reactor::file::tests::errors_are_returned",
 ]
 
