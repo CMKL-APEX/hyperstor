@@ -23,7 +23,7 @@ pub const DSYNC_MAX: usize = 4096;
 const WRITES_AT_ONCE: usize = 256;
 
 /// Writes every buffer at its byte offset of `fd`, up to
-/// [`WRITES_AT_ONCE`] at a time and in no set order, then, once each has
+/// `WRITES_AT_ONCE` (256) at a time and in no set order, then, once each has
 /// completed in full, makes them durable (`fdatasync`). The first error
 /// wins; a short write is one. After an error no more are started.
 ///
