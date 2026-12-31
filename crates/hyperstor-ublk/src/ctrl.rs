@@ -63,13 +63,16 @@ impl Control {
 
     /// Adds a device of `queues` queues of `depth` requests of at most
     /// `buf_bytes` each; the driver picks its number.
+    /// The device can be resized while started ([`Self::update_size`]) when
+    /// the driver can.
     pub fn add(&mut self, queues: u16, depth: u16, buf_bytes: u32) -> io::Result<DevInfo> {
+        let resizable = self.features().is_ok_and(|f| f & F_UPDATE_SIZE != 0);
         let mut info = DevInfo {
             nr_hw_queues: queues,
             queue_depth: depth,
             max_io_buf_bytes: buf_bytes,
             dev_id: u32::MAX,
-            flags: F_CMD_IOCTL_ENCODE,
+            flags: F_CMD_IOCTL_ENCODE | if resizable { F_UPDATE_SIZE } else { 0 },
             ..Default::default()
         };
         self.cmd(
@@ -123,6 +126,39 @@ impl Control {
     /// Deletes the device. Waits until its character device is closed.
     pub fn delete(&mut self, dev: u32) -> io::Result<()> {
         self.simple(CMD_DEL_DEV, dev)
+    }
+
+    /// The driver's features (`UBLK_F_*`); an error from drivers older than
+    /// Linux 6.5.
+    pub fn features(&mut self) -> io::Result<u64> {
+        let mut f = 0u64;
+        self.cmd(
+            CMD_GET_FEATURES,
+            CtrlCmd {
+                dev_id: u32::MAX,
+                queue_id: u16::MAX,
+                len: 8,
+                addr: &mut f as *mut u64 as u64,
+                ..Default::default()
+            },
+        )?;
+        Ok(f)
+    }
+
+    /// Resizes a started device to `bytes`, which the kernel announces to
+    /// the block layer (Linux 6.16; the device added with
+    /// `UBLK_F_UPDATE_SIZE`).
+    pub fn update_size(&mut self, dev: u32, bytes: u64) -> io::Result<()> {
+        self.cmd(
+            CMD_UPDATE_SIZE,
+            CtrlCmd {
+                dev_id: dev,
+                queue_id: u16::MAX,
+                data: bytes >> 9,
+                ..Default::default()
+            },
+        )
+        .map(|_| ())
     }
 
     pub fn info(&mut self, dev: u32) -> io::Result<DevInfo> {
