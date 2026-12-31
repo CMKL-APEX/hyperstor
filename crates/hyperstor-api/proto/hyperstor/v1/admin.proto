@@ -1179,6 +1179,80 @@ service DatasetService {
   // metadata servers do; mounts stay. Refused for a filesystem that
   // isn't a clone, or one with clones of its own. Write.
   rpc FlattenFilesystem(FlattenFilesystemRequest) returns (FlattenFilesystemResponse);
+
+  // The owners of ids (D591, 29-hsfs.md §32.13): users whose VMs mount
+  // filesystems with their ids mapped into ranges of their own. Read.
+  rpc ListFsOwners(ListFsOwnersRequest) returns (ListFsOwnersResponse);
+
+  // Makes an owner and gives it its ranges, which no other owner ever
+  // has. Write.
+  rpc CreateFsOwner(CreateFsOwnerRequest) returns (CreateFsOwnerResponse);
+
+  // Gives an owner more ranges: its next mounts have them. Write.
+  rpc ExtendFsOwner(ExtendFsOwnerRequest) returns (ExtendFsOwnerResponse);
+
+  // Deletes an owner: it mounts nothing more, and its ranges are never
+  // given out again. Mounts it has stay. Write.
+  rpc DeleteFsOwner(DeleteFsOwnerRequest) returns (DeleteFsOwnerResponse);
+}
+
+// `len` ids of an owner's VMs from `guest`, stored from `stored`: uids and
+// gids alike.
+message FsOwnerExtent {
+  uint32 guest = 1;
+  // Asked for as 0, it is picked.
+  uint32 stored = 2;
+  // Asked for as 0, it is 65536.
+  uint32 len = 3;
+}
+
+message FsOwner {
+  string name = 1;
+  repeated FsOwnerExtent extents = 2;
+  uint64 created_unix = 3 [json_name = "created_unix"];
+  string created_by = 4 [json_name = "created_by"];
+  // When it was deleted; 0 while it isn't.
+  uint64 deleted_unix = 5 [json_name = "deleted_unix"];
+}
+
+message ListFsOwnersRequest {
+  // Those deleted too, whose ranges stay taken.
+  bool deleted = 1;
+}
+
+message ListFsOwnersResponse {
+  // In the order they were made.
+  repeated FsOwner owners = 1;
+}
+
+message CreateFsOwnerRequest {
+  // 1 to 64 letters, digits, `.`, `_`, `-` and `@`.
+  string name = 1;
+  // None: 65536 ids from the VM's 0.
+  repeated FsOwnerExtent extents = 2;
+}
+
+message CreateFsOwnerResponse {
+  FsOwner owner = 1;
+}
+
+message ExtendFsOwnerRequest {
+  string name = 1;
+  // At least one.
+  repeated FsOwnerExtent extents = 2;
+}
+
+message ExtendFsOwnerResponse {
+  FsOwner owner = 1;
+}
+
+message DeleteFsOwnerRequest {
+  string name = 1;
+}
+
+message DeleteFsOwnerResponse {
+  // As it was, with when it was deleted.
+  FsOwner owner = 1;
 }
 
 message Dataset {

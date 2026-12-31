@@ -319,6 +319,27 @@ fn dedup_is_turned_on_and_off_with_hsctl() {
     assert!(c.ctl(&["pools"]).ok().has(", saved "));
     let refused = c.ctl(&["pool", "dedup", "undo", "--pool", "1"]).expect(1);
     assert!(refused.has("has dedup on"), "{}", refused.out);
+    // Cancelled, a sweep's operation says it was abandoned (D587). It may
+    // complete first, a sweep of this small pool taking a second or two:
+    // then the next is tried.
+    let cancelled = (0..20).any(|_| {
+        let s = c.ctl(&["pool", "dedup", "sweep", "--pool", "1"]).ok();
+        let id = s
+            .out
+            .split(": operation ")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+            .expect("the sweep's operation")
+            .to_string();
+        c.ctl(&["op", "cancel", "--id", &id]);
+        let op = wait_for("the sweep's operation ended", 60, || {
+            // Exit status 1 for a cancelled one.
+            let o = c.ctl(&["op", "get", "--id", &id, "-o", "yaml"]);
+            (o.has("state: ") && !o.has("OPERATION_STATE_RUNNING")).then_some(o)
+        });
+        op.has("OPERATION_STATE_CANCELLED") && op.has("abandoned")
+    });
+    assert!(cancelled, "no sweep was cancelled in 20 tries");
     c.ctl(&["pool", "dedup", "undo"]).expect(2);
     // `--rate` goes with `undo` and `dedup-estimate` only (D566).
     c.ctl(&["pool", "set", "--pool", "1", "--rate", "4"])
@@ -426,12 +447,19 @@ fn dedup_is_turned_on_and_off_with_hsctl() {
     // usage needs a pool and a known word.
     c.ctl(&["pool", "dedup", "sweep"]).expect(2);
     c.ctl(&["pool", "dedup", "sweeps", "--pool", "1"]).expect(2);
-    let s = c.ctl(&["pool", "dedup", "sweep", "--pool", "1"]).ok();
+    // Followed as an operation until it completes (D586).
+    let s = c
+        .ctl(&["pool", "dedup", "sweep", "--pool", "1", "--wait", "120"])
+        .ok();
     assert!(
-        s.out.contains("pool 1: dedup sweep ") && (s.has("started") || s.has("already running")),
+        s.out.contains("pool 1: dedup sweep ")
+            && (s.has("started") || s.has("already running"))
+            && s.has(": operation ")
+            && s.has("complete"),
         "{}",
         s.out
     );
+    assert!(c.ctl(&["op", "list"]).ok().has("dedup-sweep"));
     let meta = c.ctl(&["pool", "dedup", "sweep", "--pool", "0"]).expect(1);
     assert!(meta.has(".meta has no dedup"), "{}", meta.out);
     wait_for("sweep in the audit log", 20, || {

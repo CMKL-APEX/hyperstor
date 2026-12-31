@@ -249,6 +249,8 @@ pub(crate) struct State {
     /// Pools with dedup off: when to ask the leader again whether they are
     /// swept (D555). Asked at every pass while they are, else hourly.
     off_asked: RefCell<HashMap<u32, Instant>>,
+    /// When this device last did its part in every pool's sweeps.
+    swept_at: Cell<Option<Instant>>,
     /// Bytes `undo` rewrote back into blocks of their own (D555).
     pub undone: Cell<u64>,
 }
@@ -259,6 +261,10 @@ type Contents = BTreeSet<(u64, [u8; 32])>;
 /// How long a pool with dedup off that isn't swept waits before the leader
 /// is asked again (D555): a new leader may find content left.
 const OFF_ASK_AGAIN: Duration = Duration::from_secs(3600);
+
+/// How often a pass stops between two chunk versions for the pools' sweeps
+/// (#792): as often as a device with nothing to pass over looks for them.
+const SWEEP_LOOK: Duration = Duration::from_secs(10);
 
 /// The `.meta` object that holds domain `domain`'s key (§37.10.1): read
 /// and written by the cluster's services alone.
@@ -319,51 +325,70 @@ impl ShardState {
     /// A pool with dedup off is still swept while the leader says it holds
     /// content objects (D555): asked at each pass while it does, hourly
     /// while it doesn't.
+    ///
+    /// Every pool's sweep comes before the passes, and again every
+    /// [`SWEEP_LOOK`] while one goes on (#792).
     pub(crate) async fn dedup_passes(self: Rc<Self>) {
         loop {
-            let map = self.map();
-            let pools: Vec<(u32, DedupSettings)> = map
-                .pools
-                .values()
-                .filter_map(|p| p.dedup.map(|d| (p.id, d)))
-                .collect();
-            let off: Vec<u32> = map
-                .pools
-                .values()
-                .filter(|p| p.dedup.is_none() && p.id != hyperstor_meta::META_POOL)
-                .map(|p| p.id)
-                .collect();
-            drop(map);
+            self.dedup_sweeps().await;
             // A pool turned on is noticed within this.
             let mut wait = Duration::from_secs(10);
-            for &(pool, d) in &pools {
-                self.dedup.off_asked.borrow_mut().remove(&pool);
-                self.allow_references().await;
-                self.dedup_sweep(pool).await;
+            for (pool, d) in self.dedup_pools() {
                 self.dedup_pool(pool, d).await;
                 wait = wait.min(Duration::from_secs((d.cold_after / 4).into()));
             }
-            let now = Instant::now();
-            self.dedup
-                .off_asked
-                .borrow_mut()
-                .retain(|p, _| off.contains(p));
-            for pool in off {
-                let due = self
-                    .dedup
-                    .off_asked
-                    .borrow()
-                    .get(&pool)
-                    .is_none_or(|t| *t <= now);
-                if !due {
-                    continue;
-                }
-                let swept = self.dedup_sweep(pool).await;
-                let next = if swept { now } else { now + OFF_ASK_AGAIN };
-                self.dedup.off_asked.borrow_mut().insert(pool, next);
-            }
             sleep(wait.max(Duration::from_secs(1))).await;
         }
+    }
+
+    /// The pools with dedup on, and their settings.
+    fn dedup_pools(&self) -> Vec<(u32, DedupSettings)> {
+        self.map()
+            .pools
+            .values()
+            .filter_map(|p| p.dedup.map(|d| (p.id, d)))
+            .collect()
+    }
+
+    /// This device's part in every pool's sweeps, those of pools with
+    /// dedup off included while the leader says they are swept.
+    ///
+    /// Run by the task that runs the passes, between two chunk versions
+    /// and never beside one: a sweep may report this device's PGs only
+    /// while no conversion of its own is under way (§37.10.6).
+    async fn dedup_sweeps(&self) {
+        for (pool, _) in self.dedup_pools() {
+            self.dedup.off_asked.borrow_mut().remove(&pool);
+            self.allow_references().await;
+            self.dedup_sweep(pool).await;
+        }
+        let off: Vec<u32> = self
+            .map()
+            .pools
+            .values()
+            .filter(|p| p.dedup.is_none() && p.id != hyperstor_meta::META_POOL)
+            .map(|p| p.id)
+            .collect();
+        let now = Instant::now();
+        self.dedup
+            .off_asked
+            .borrow_mut()
+            .retain(|p, _| off.contains(p));
+        for pool in off {
+            let due = self
+                .dedup
+                .off_asked
+                .borrow()
+                .get(&pool)
+                .is_none_or(|t| *t <= now);
+            if !due {
+                continue;
+            }
+            let swept = self.dedup_sweep(pool).await;
+            let next = if swept { now } else { now + OFF_ASK_AGAIN };
+            self.dedup.off_asked.borrow_mut().insert(pool, next);
+        }
+        self.dedup.swept_at.set(Some(Instant::now()));
     }
 
     /// Lets this device hold references (format 7), once a pool with
@@ -454,6 +479,12 @@ impl ShardState {
         let mut pacer = crate::Pacer::new();
         for i in 0..keys.len() {
             pacer.pace().await;
+            // A pass lasts as long as there is cold data to read, hours at
+            // a low rate: the pools' sweeps don't wait for its end (#792).
+            let swept = self.dedup.swept_at.get();
+            if swept.is_none_or(|t| t.elapsed() >= SWEEP_LOOK) {
+                self.dedup_sweeps().await;
+            }
             let k = &keys[i];
             // A batch's index pages read through the ring together, before
             // its revisions are read one at a time (D462, D464).
@@ -1115,6 +1146,14 @@ impl ShardState {
         }
         let mut s = (running, complete);
         self.dedup.sweeps.borrow_mut().insert(pool, s);
+        if running == complete {
+            // A sweep reported for that isn't running nor complete was
+            // abandoned (D587): the next takes its number, and scans anew.
+            self.dedup
+                .reported
+                .borrow_mut()
+                .retain(|(p, _), (_, _, n)| *p != pool || *n <= complete);
+        }
         if running > complete {
             let mut done = Vec::new();
             let mut bytes = Vec::new();

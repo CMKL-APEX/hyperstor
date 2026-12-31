@@ -531,6 +531,16 @@ status = "done"
 tests = ["cluster::an_outvoted_primary_fetches_a_large_table_in_parts"]
 
 [[milestone.item]]
+what = "A copy being replaced in parts is marked on the device until every part is in, and counts as damaged until then, also after a crash"
+spec = ["09-replication.md §8.5", "D595", "I663"]
+status = "done"
+tests = [
+    "cluster::a_table_fetched_in_parts_is_never_seen_in_part",
+    "cluster::a_primary_stopped_while_fetching_in_parts_spreads_no_part",
+    "cluster::a_member_stopped_while_pushed_to_in_parts_is_refilled",
+]
+
+[[milestone.item]]
 what = "Peer and map-service calls have deadlines; one connection per peer; TCP keepalive and connect timeouts"
 spec = ["09-replication.md §15", "I184"]
 status = "done"
@@ -924,6 +934,9 @@ tests = [
     "hyperstor_meta::sweeps::tests::a_sweep_started_now_waits_for_nothing_but_one_running",
     "cluster::a_dedup_sweep_started_now_completes_without_waiting_for_its_day",
     "cluster::a_dedup_sweep_completes_after_a_new_lead_lost_its_reports",
+    "cluster::an_abandoned_dedup_sweep_never_completes_and_the_next_does",
+    "hyperstor_meta::sweeps::tests::an_abandoned_sweep_never_completes_and_the_next_takes_its_number",
+    "cluster::a_long_pass_holds_no_pools_sweep_back",
 ]
 
 [[milestone.item]]
@@ -1877,8 +1890,27 @@ tests = [
 ]
 
 [[milestone.item]]
-what = "hsfs ids for VMs that users own: a registry of owners and id ranges, mapped and enforced by the metadata servers, and mounts granted per filesystem to hosts whose root is a user's"
-spec = ["29-hsfs.md §32.13", "D590", "D591", "D592", "D593", "D594"]
+what = "hsfs ids for VMs that users own, part 1: a registry of owners and id ranges that no two ever share, through the API and hsctl, and mounts whose ids the metadata servers map into an owner's ranges and check; no command mounts so yet"
+spec = ["29-hsfs.md §32.13", "D590", "D591", "D592", "I660"]
+status = "done"
+tests = [
+    "cluster::hsfs_mapped_mounts_keep_their_owners_apart",
+    "security::owners_of_ids_never_share_a_range",
+    "hyperstor_fsmeta::idmap::tests::ids_map_both_ways_and_others_have_none",
+    "hyperstor_fsmeta::idmap::tests::maps_with_two_meanings_or_none_are_refused",
+    "hyperstor_fsmeta::idmap::tests::maps_round_trip",
+    "hyperstor_meta::idowners::tests::ranges_are_picked_apart_and_never_given_out_again",
+    "hyperstor_meta::idowners::tests::owners_get_more_extents_and_no_two_overlap",
+    "hyperstor_meta::idowners::tests::owners_ids_are_not_shared_as_groups",
+    "hyperstor_meta::idowners::tests::names_are_checked",
+    "hyperstor_fsmeta::perm::tests::a_mapped_vm_decides_only_for_its_own",
+    "hyperstor_fsmeta::perm::tests::a_mapped_host_mount_is_checked_by_user",
+    "hyperstor_fsmeta::perm::tests::callers_without_a_stored_id_make_nothing",
+]
+
+[[milestone.item]]
+what = "hsfs ids for VMs that users own, parts 2 and 3: attaching for an owner, filesystems that require it, node ids a guest can't make up and handles opened by the server's record, and mounts granted per filesystem to hosts whose root is a user's"
+spec = ["29-hsfs.md §32.13", "D590", "D593", "D594", "G82"]
 status = "planned"
 
 [[milestone]]
@@ -3127,6 +3159,7 @@ tests = [
     "manage::scrub_status_and_pgs_are_shown",
     "cluster::scrub_reports_are_kept_per_pg",
     "meta_group::scrub_records_survive_the_group_restarting",
+    "hyperstor_meta::tests::scrub_records_refused_are_written_again",
     "hyperstor_meta::scrubs::tests::records_round_trip_and_survive_in_the_store",
     "hyperstor_meta::scrubs::tests::the_last_finding_is_kept_after_clean_scrubs",
     "manage::recovery_logs_the_copies_it_changes",

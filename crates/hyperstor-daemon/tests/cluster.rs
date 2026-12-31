@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 const POOL: u32 = 1;
 const CACHE_POOL: u32 = 2;
+/// A second replicated pool, with [`TWO_POOLS`].
+const SECOND_POOL: u32 = 3;
 const CHUNK: u32 = 1 << 20;
 /// Short leases and detection, to keep the tests quick.
 const LEASE: std::time::Duration = std::time::Duration::from_millis(400);
@@ -55,6 +57,14 @@ enum MetaCmd {
     Sweeps(std::sync::mpsc::Sender<std::collections::BTreeMap<u32, hyperstor_meta::sweeps::Sweep>>),
     /// `StartDedupSweep` on a pool (D571).
     SweepNow(u32, std::sync::mpsc::Sender<Result<(u64, bool), String>>),
+    /// A pool's sweep's progress (D586), abandoning it first if asked
+    /// (D587): pool, sweep, whether to abandon it.
+    SweepProgress(
+        u32,
+        u64,
+        bool,
+        std::sync::mpsc::Sender<Result<hyperstor_meta::SweepProgress, String>>,
+    ),
     /// Holds every sweep back from completing, or lets them (#779).
     HoldSweeps(bool),
     /// The PGs of a pool reported for its running sweep.
@@ -99,6 +109,8 @@ enum MetaCmd {
     /// How long a metadata server may be silent before the map drops it
     /// (D475).
     FsmetaSilent(std::time::Duration),
+    /// The replicated store that owners of ids are read from (D591).
+    Owners(Arc<hyperstor_meta::store::Db>),
     /// The filesystems over a quota and their rooms, as the API's upkeep
     /// would sync them (D558, D561).
     Quotas(
@@ -159,6 +171,9 @@ thread_local! {
     /// [`Cluster::start`] formats its devices with the on-device index's
     /// final layout (format 6, D452).
     static TREE_FORMAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether [`Cluster::start`] adds a second replicated pool,
+    /// [`SECOND_POOL`].
+    static TWO_POOLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Devices formatted in format 7: the tree, able to hold dedup's
     /// references (34-dedup.md §37.10.2).
     static REFS_FORMAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -556,6 +571,12 @@ impl Cluster {
             dedup: None,
             dedup_off_rate: None,
         });
+        if TWO_POOLS.with(|t| t.get()) {
+            let mut pool = replicated_pool(SECOND_POOL, "vol2", 3, 16);
+            pool.chunk_size = CHUNK;
+            pool.autoscale = false;
+            map.add_pool(pool);
+        }
         map.ensure_meta_pool();
         map.recompute();
         let (meta_tx, mut meta_rx) = channel::<MetaCmd>();
@@ -593,6 +614,7 @@ impl Cluster {
                         }
                         MetaCmd::ForgetSpace => meta.forget_space_reports(),
                         MetaCmd::FsmetaSilent(d) => meta.set_fsmeta_silent(d),
+                        MetaCmd::Owners(db) => meta.keep_sweeps(db),
                         MetaCmd::Quotas(over, rooms) => {
                             meta.sync_quotas(over, rooms);
                         }
@@ -626,6 +648,13 @@ impl Cluster {
                             let meta = meta.clone();
                             spawn(async move {
                                 let _ = tx.send(meta.dedup_sweep_now(pool).await);
+                            });
+                        }
+                        MetaCmd::SweepProgress(pool, sweep, abandon, tx) => {
+                            let meta = meta.clone();
+                            spawn(async move {
+                                let r = meta.dedup_sweep_progress(pool, sweep, abandon).await;
+                                let _ = tx.send(r);
                             });
                         }
                         MetaCmd::HoldSweeps(held) => meta.hold_sweeps(held),
@@ -1057,6 +1086,20 @@ impl Cluster {
         rx.recv().unwrap()
     }
 
+    /// `pool`'s sweep `sweep`'s progress (D586), abandoned first if
+    /// `abandon` and it runs (D587).
+    fn sweep_progress(
+        &self,
+        pool: u32,
+        sweep: u64,
+        abandon: bool,
+    ) -> hyperstor_meta::SweepProgress {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ask = MetaCmd::SweepProgress(pool, sweep, abandon, tx);
+        assert!(self.meta_tx.send(ask).is_ok());
+        rx.recv().unwrap().unwrap()
+    }
+
     /// Holds every dedup sweep back from completing, or lets them (#779).
     fn hold_sweeps(&self, held: bool) {
         assert!(self.meta_tx.send(MetaCmd::HoldSweeps(held)).is_ok());
@@ -1103,7 +1146,8 @@ impl Cluster {
         rx.recv().unwrap()
     }
 
-    /// Sets network `name`, or removes it (D284).
+    /// Adds or changes network `name` with its transports named, as
+    /// `SetNetwork` does (D582).
     fn carry(
         &self,
         name: &str,
@@ -1116,6 +1160,7 @@ impl Cluster {
         rx.recv().unwrap()
     }
 
+    /// Sets network `name`, or removes it (D284).
     fn network(&self, name: &str, def: Option<hyperstor_meta::NetworkDef>) {
         let (tx, rx) = std::sync::mpsc::channel();
         assert!(
@@ -6275,6 +6320,230 @@ fn an_outvoted_primary_fetches_a_large_table_in_parts() {
         "copies differ: {:?}",
         tables.iter().map(|t| t.len()).collect::<Vec<_>>()
     );
+}
+
+/// The attribute of a copy being replaced in parts (D595).
+const REPLACING: &[u8] = b"\0hyperstor.replacing";
+
+/// Writes `name` in `.meta`'s namespace of [`POOL`] with 2,000 entries of
+/// 200 bytes (some 26 parts), its PG clean and peered; its PG and the
+/// PG's devices, the primary first.
+async fn large_table(cl: &std::rc::Rc<Client>, name: &[u8]) -> (u32, Vec<u32>) {
+    use hyperstor_client::{NS_META, object_pg};
+    use hyperstor_proto::WireOp as W;
+    let entries = |b: u32| -> Vec<W> {
+        (b * 100..b * 100 + 100)
+            .map(|i| W::KvPut(format!("k{i:08}").into_bytes(), vec![(i % 251) as u8; 200]))
+            .collect()
+    };
+    for b in 0..20 {
+        cl.exec(POOL, NS_META, name, &entries(b)).await.unwrap();
+    }
+    wait_map(cl, "the start's map changes", |m| {
+        m.nodes.values().all(|n| n.up)
+            && m.devices.values().all(|d| d.weight < 0.5)
+            && m.pgs.values().all(|p| p.acting == p.up)
+    })
+    .await;
+    // Peered in this epoch, before the caller changes a copy.
+    cl.exec(POOL, NS_META, name, &entries(0)).await.unwrap();
+    let m = cl.map();
+    let pg = object_pg(name, m.pools[&POOL].pg_count);
+    (pg, m.pg(POOL, pg).unwrap().acting.clone())
+}
+
+/// Replaces the copy of `name` on the PG's primary with one of a single
+/// entry, `stray`, so that scrub finds it outvoted.
+async fn plant_stray(cl: &std::rc::Rc<Client>, name: &[u8], pg: u32) {
+    use hyperstor_proto::{Msg, Target, WireKey, WireObject, encode_object};
+    let m = cl.map();
+    let info = m.pg(POOL, pg).unwrap();
+    let conn = hyperstor_rpc::Conn::connect(m.device_addr(info.acting[0]).unwrap())
+        .await
+        .unwrap();
+    let bad = WireObject {
+        size: 0,
+        data: Vec::new(),
+        attrs: Vec::new(),
+        kv: vec![(b"stray".to_vec(), b"entry".to_vec())],
+        runs: None,
+        refs: Vec::new(),
+    };
+    let to = Target {
+        pool: POOL,
+        pg,
+        map_epoch: m.epoch,
+        pg_epoch: info.epoch,
+        lease: 0,
+    };
+    let key = WireKey {
+        ns: hyperstor_client::NS_META,
+        name: name.to_vec(),
+        version: 0,
+    };
+    let (reply, _) = conn
+        .call(&Msg::PushObject { to, key }, &encode_object(&bad))
+        .await
+        .unwrap();
+    assert_eq!(reply, Msg::PushOk);
+}
+
+/// How many entries `d`'s copy of `key` has, and whether it is marked as
+/// half replaced.
+fn table_on(d: &Arc<dyn BlockDev>, key: &ObjKey) -> (usize, bool) {
+    let sh = hyperstor_engine::open(&copy(d)).unwrap().1.pop().unwrap();
+    let marked = sh.attrs(key).is_some_and(|a| a.contains_key(REPLACING));
+    (sh.kv_scan(key, b"", None, usize::MAX).len(), marked)
+}
+
+/// Every copy of `key`'s 2,000 entries is whole, and none is marked.
+fn every_copy_whole(c: Cluster, pg: u32, key: &ObjKey) {
+    let (map, devs) = c.stop();
+    for d in &map.pg(POOL, pg).unwrap().acting {
+        let dev = &devs.iter().find(|(id, _)| id == d).unwrap().1;
+        assert_eq!(table_on(dev, key), (2000, false), "device {d}");
+    }
+}
+
+/// #800, D595: while a primary fetches a member's copy in parts, a lookup
+/// answers the old table or the new one, never a part.
+#[test]
+fn a_table_fetched_in_parts_is_never_seen_in_part() {
+    use hyperstor_client::NS_META;
+    use std::time::Duration;
+    let c = Cluster::start_with(
+        4,
+        1,
+        LEASE,
+        DOWN_AFTER,
+        Duration::ZERO,
+        Duration::from_millis(300),
+    );
+    let name = b"audit/day".to_vec();
+    let delays = c.commit_delays.clone();
+    let n = name.clone();
+    let pg = with_client(c.meta_addr, 5, move |cl| async move {
+        let (pg, acting) = large_table(&cl, &n).await;
+        plant_stray(&cl, &n, pg).await;
+        // Each part's commit takes this long: the fetch, over a second.
+        delays.set(acting[0], Duration::from_millis(50));
+        let t = std::time::Instant::now();
+        loop {
+            let l = cl.lookup(POOL, NS_META, &n, b"", None, 10_000).await;
+            let Ok(Some(l)) = l else { continue };
+            match l.kv.len() {
+                1 => assert_eq!(l.kv[0].0, b"stray"),
+                n => assert_eq!(n, 2000, "part of a table was read"),
+            }
+            if l.kv.len() == 2000 {
+                break;
+            }
+            assert!(t.elapsed().as_secs() < 30, "not repaired");
+        }
+        delays.set(acting[0], Duration::ZERO);
+        pg
+    });
+    let key = ObjKey::new(POOL, pg, Namespace::Meta, name, 0);
+    every_copy_whole(c, pg, &key);
+}
+
+/// #800, D595: a primary stopped between the parts of a copy it fetches,
+/// and back before it is marked down, is still its PG's primary, with part
+/// of a table under valid checksums. It takes a member's copy instead of
+/// pushing its own over them.
+#[test]
+fn a_primary_stopped_while_fetching_in_parts_spreads_no_part() {
+    use hyperstor_client::NS_META;
+    use std::time::Duration;
+    let mut c = Cluster::start_with(
+        4,
+        1,
+        LEASE,
+        Duration::from_secs(20),
+        Duration::ZERO,
+        Duration::from_millis(300),
+    );
+    let meta = c.meta_addr;
+    let name = b"audit/day".to_vec();
+    let mut stopped = None;
+    for _ in 0..5 {
+        let (n, delays) = (name.clone(), c.commit_delays.clone());
+        let (pg, primary) = with_client(meta, 5, move |cl| async move {
+            let (pg, acting) = large_table(&cl, &n).await;
+            plant_stray(&cl, &n, pg).await;
+            delays.set(acting[0], Duration::from_millis(200));
+            (pg, acting[0])
+        });
+        // Scrub finds it in half a second or so; the fetch takes five.
+        std::thread::sleep(Duration::from_secs(2));
+        let node = (primary / 1000) as usize;
+        c.kill(node);
+        c.commit_delays.set(primary, Duration::ZERO);
+        let key = ObjKey::new(POOL, pg, Namespace::Meta, name.clone(), 0);
+        let (held, marked) = table_on(&c.stopped[&node][0], &key);
+        c.restart(node);
+        if held > 1 && held < 2000 {
+            assert!(marked, "{held} entries of 2000, unmarked");
+            stopped = Some((pg, key));
+            break;
+        }
+    }
+    let (pg, key) = stopped.expect("stopped between two parts");
+    with_client(meta, 6, move |cl| async move {
+        let t = std::time::Instant::now();
+        loop {
+            if let Ok(Some(l)) = cl.lookup(POOL, NS_META, &name, b"", None, 10_000).await {
+                assert_eq!(l.kv.len(), 2000);
+                return;
+            }
+            assert!(t.elapsed().as_secs() < 30, "no lookup answered");
+        }
+    });
+    every_copy_whole(c, pg, &key);
+}
+
+/// #800, D595: a member stopped between the parts of a push has a marked
+/// copy, so it is refilled when it is back.
+#[test]
+fn a_member_stopped_while_pushed_to_in_parts_is_refilled() {
+    use hyperstor_client::NS_META;
+    use hyperstor_proto::WireOp as W;
+    use std::time::Duration;
+    let mut c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    let name = b"audit/day".to_vec();
+    let n = name.clone();
+    let (pg, acting) = with_client(meta, 5, move |cl| async move { large_table(&cl, &n).await });
+    let key = ObjKey::new(POOL, pg, Namespace::Meta, name.clone(), 0);
+    let (member, node) = (acting[1], (acting[1] / 1000) as usize);
+    c.kill(node);
+    let mut stopped = false;
+    for i in 0..5u8 {
+        // Changed while the member is away: it gets the object again.
+        let n = name.clone();
+        with_client(meta, 6, move |cl| async move {
+            let op = W::KvPut(b"k00000000".to_vec(), vec![100 + i; 200]);
+            cl.exec(POOL, NS_META, &n, &[op]).await.unwrap();
+        });
+        c.commit_delays.set(member, Duration::from_millis(200));
+        c.restart(node);
+        std::thread::sleep(Duration::from_millis(2500));
+        c.kill(node);
+        c.commit_delays.set(member, Duration::ZERO);
+        let (held, marked) = table_on(&c.stopped[&node][0], &key);
+        if held < 2000 {
+            assert!(marked, "{held} entries of 2000, unmarked");
+            stopped = true;
+            break;
+        }
+    }
+    assert!(stopped, "stopped between two parts");
+    c.restart(node);
+    with_client(meta, 7, move |cl| async move {
+        wait_all_up(&cl).await;
+        wait_backfilled(&cl).await;
+    });
+    every_copy_whole(c, pg, &key);
 }
 
 /// Volumes (06-metadata.md §4.2, D77): created with a header and a directory
@@ -14637,6 +14906,7 @@ fn hsfs_metadata_follows_posix_rules() {
                 gid: 1001,
                 groups: vec![50],
                 checked: false,
+                map: None,
             };
             fs.setattr(
                 &root,
@@ -15091,16 +15361,17 @@ fn hsfs_sessions_keep_open_files_and_end() {
             hsfs_split(s.client(), STORE, fs.table()).await;
             let long = Duration::from_secs(60);
             let a = fs
-                .begin_session(1, 101, "host-a", false, false, long)
+                .begin_session(1, 101, "host-a", false, false, None, long)
                 .await
                 .unwrap();
             assert_eq!((a.client, a.host.as_str(), a.ended), (101, "host-a", false));
             assert_eq!(
-                fs.begin_session(1, 102, "host-b", false, false, long).await,
+                fs.begin_session(1, 102, "host-b", false, false, None, long)
+                    .await,
                 e(Errno::Exist)
             );
             let ro = fs
-                .begin_session(3, 103, "host-c", true, false, long)
+                .begin_session(3, 103, "host-c", true, false, None, long)
                 .await
                 .unwrap();
 
@@ -15127,7 +15398,7 @@ fn hsfs_sessions_keep_open_files_and_end() {
             fs.open_file(&user, a.id, f, true, true).await.unwrap();
             fs.open_file(&user, a.id, f, true, false).await.unwrap();
             let b = fs
-                .begin_session(2, 102, "host-b", false, false, long)
+                .begin_session(2, 102, "host-b", false, false, None, long)
                 .await
                 .unwrap();
             fs.open_file(&other, b.id, f, true, false).await.unwrap();
@@ -16491,6 +16762,392 @@ fn hsfs_metadata_servers_serve_mounts_and_move_on() {
     })
     .join()
     .unwrap();
+}
+
+/// Two users' VMs share a filesystem, each with its ids mapped into its
+/// owner's ranges (D590, D591, D592): each sees its own files as its own
+/// and the other's as nobody's, and its root gets from the other's only
+/// what their mode gives others or a shared group. What it may not plant
+/// is refused, an owner's change counts from the next mount, and a
+/// deleted owner mounts nothing more.
+#[test]
+fn hsfs_mapped_mounts_keep_their_owners_apart() {
+    use hyperstor_fsmeta::client::{Mount, MountError};
+    use hyperstor_fsmeta::idmap::{NOBODY, SharedGroup};
+    use hyperstor_fsmeta::lock::{Owner as Holder, Request as LockRequest, Want};
+    use hyperstor_fsmeta::server::{Options, Server};
+    use hyperstor_fsmeta::wire::{Answer, Op};
+    use hyperstor_fsmeta::{Attr, Creds, Errno, Fs, Kind, ROOT, SetAttr, XattrSet};
+    use hyperstor_kv::Store;
+    use hyperstor_meta::idowners::{self, Ask};
+    use hyperstor_reactor::time::sleep;
+    use std::time::{Duration, Instant};
+    const STORE: u64 = 20;
+    const FS: u128 = 5;
+    const ALICE: u32 = 1_000_000;
+    const BOB: u32 = 2_000_000;
+    const TEAM: u32 = 500;
+    let c = Cluster::start(4, 1);
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(hyperstor_meta::store::Db::create(dir.path().join("map.redb")).unwrap());
+    let ask = |guest, stored| Ask {
+        guest,
+        stored: Some(stored),
+        len: 65536,
+    };
+    idowners::create(&db, "alice", &[ask(0, ALICE)], 1, "test").unwrap();
+    idowners::create(&db, "bob", &[ask(0, BOB)], 1, "test").unwrap();
+    let _ = c.meta_tx.send(MetaCmd::Owners(db.clone()));
+    let meta = c.meta_addr;
+    spawn_big(move || {
+        block_on(async move {
+            let s = Store::open(Client::connect(meta, 5).await.unwrap(), STORE);
+            let root = Creds::root();
+            let fs = Fs::make(&s, &hsfs_info(FS, "shared"), POOL, &root, 0o755)
+                .await
+                .unwrap();
+            hsfs_split(s.client(), STORE, fs.table()).await;
+            // The administrator's part: a directory each, and one for both.
+            let give = async |name: &[u8], uid: u32, gid: u32, perm: u16| {
+                let (ino, _) = fs.mkdir(&root, ROOT, name, perm).await.unwrap();
+                let set = SetAttr {
+                    mode: Some(perm),
+                    uid: Some(uid),
+                    gid: Some(gid),
+                    ..Default::default()
+                };
+                fs.setattr(&root, ino, &set).await.unwrap();
+                ino
+            };
+            let home_a = give(b"alice", ALICE, ALICE, 0o755).await;
+            let home_b = give(b"bob", BOB, BOB, 0o700).await;
+            let team = give(b"team", 0, TEAM, 0o3775).await;
+
+            let mut o = Options::new("fs-a", "127.0.0.1:0".parse().unwrap(), vec![meta]);
+            o.store = STORE;
+            o.ttl = Duration::from_secs(30);
+            o.heartbeat = Duration::from_millis(200);
+            let server = Server::start(o).unwrap();
+            let host = async |name: &str| {
+                let cl = Client::connect(meta, 6).await.unwrap();
+                cl.set_host(name);
+                let until = Instant::now() + Duration::from_secs(20);
+                while cl.map().fsmeta.is_empty() {
+                    assert!(Instant::now() < until, "no metadata server listed");
+                    sleep(Duration::from_millis(100)).await;
+                    cl.refresh_map().await.unwrap();
+                }
+                cl
+            };
+            let shared = [SharedGroup {
+                guest: 70_000,
+                stored: TEAM,
+            }];
+            let one = host("host-1").await;
+            let two = host("host-2").await;
+            let a = Mount::mount_mapped(one.clone(), FS, false, true, 0, "alice", &shared)
+                .await
+                .unwrap();
+            let b = Mount::mount_mapped(two.clone(), FS, false, true, 0, "bob", &shared)
+                .await
+                .unwrap();
+            assert_eq!((a.root().uid, a.root().gid), (NOBODY, NOBODY));
+
+            // Refused: no such owner, and groups that are root's or an
+            // owner's.
+            let group = |stored| SharedGroup {
+                guest: 70_001,
+                stored,
+            };
+            for (who, g) in [
+                ("carol", vec![]),
+                ("alice", vec![group(0)]),
+                ("alice", vec![group(BOB + 3)]),
+            ] {
+                let r =
+                    Mount::mount_mapped(host("host-3").await, FS, false, true, 0, who, &g).await;
+                assert!(
+                    matches!(r, Err(MountError::Refused(Errno::Acces))),
+                    "{who} {g:?}: {:?}",
+                    r.err()
+                );
+            }
+
+            let entry = |r: Result<Answer, Errno>| -> (u64, Attr) {
+                match r {
+                    Ok(Answer::Entry(ino, a)) => (ino, a),
+                    r => panic!("{r:?}"),
+                }
+            };
+            let attr = |r: Result<Answer, Errno>| -> Attr {
+                match r {
+                    Ok(Answer::Attr(a)) => a,
+                    r => panic!("{r:?}"),
+                }
+            };
+            let create = |parent: u64, name: &[u8], perm: u16| Op::Create {
+                parent,
+                name: name.to_vec(),
+                perm,
+            };
+            let lookup = |parent: u64, name: &[u8]| Op::Lookup {
+                parent,
+                name: name.to_vec(),
+            };
+            let chmod = |ino: u64, mode: u16| Op::Setattr {
+                ino,
+                set: SetAttr {
+                    mode: Some(mode),
+                    ..Default::default()
+                },
+            };
+            let chown = |ino: u64, uid: Option<u32>, gid: Option<u32>| Op::Setattr {
+                ino,
+                set: SetAttr {
+                    uid,
+                    gid,
+                    ..Default::default()
+                },
+            };
+            let open = |ino: u64, write: bool| Op::Open {
+                ino,
+                read: true,
+                write,
+            };
+            let user = Creds::user(1000, 1000);
+
+            // Its ids go in and come back; stored, they are the owner's.
+            let (f, at) = entry(a.call(&user, create(home_a, b"f", 0o600)).await);
+            assert_eq!((at.uid, at.gid), (1000, 1000));
+            let stored = fs.getattr(f).await.unwrap();
+            assert_eq!((stored.uid, stored.gid), (ALICE + 1000, ALICE + 1000));
+            // The other owner's VM sees nobody's.
+            let at = attr(b.call(&root, Op::Getattr { ino: f }).await);
+            assert_eq!((at.uid, at.gid), (NOBODY, NOBODY));
+            // A service of its own: its root gives the file away and back.
+            let at = attr(a.call(&root, chown(f, Some(33), Some(33))).await);
+            assert_eq!((at.uid, at.gid), (33, 33));
+            assert_eq!(fs.getattr(f).await.unwrap().uid, ALICE + 33);
+            // Not to an id it hasn't: rootless containers need a range.
+            for set in [
+                chown(f, Some(100_000), None),
+                chown(f, None, Some(100_000)),
+                chown(f, Some(70_000), None),
+                chown(f, Some(NOBODY + 2), None),
+            ] {
+                assert_eq!(a.call(&root, set).await, Err(Errno::Inval));
+            }
+            let far = Creds::user(100_000, 100_000);
+            assert_eq!(
+                a.call(&far, create(home_a, b"far", 0o600)).await,
+                Err(Errno::Inval)
+            );
+
+            // The other's root, whatever it claims to be: only what the
+            // mode gives others.
+            for who in [&root, &user, &Creds::user(33, 33)] {
+                assert_eq!(b.call(who, open(f, false)).await, Err(Errno::Acces));
+                assert_eq!(b.call(who, chmod(f, 0o777)).await, Err(Errno::Perm));
+                assert_eq!(b.call(who, chown(f, Some(0), None)).await, Err(Errno::Perm));
+                assert_eq!(
+                    b.call(who, create(home_a, b"x", 0o600)).await,
+                    Err(Errno::Acces)
+                );
+                assert_eq!(
+                    b.call(
+                        who,
+                        Op::Unlink {
+                            parent: home_a,
+                            name: b"f".to_vec()
+                        }
+                    )
+                    .await,
+                    Err(Errno::Acces)
+                );
+                assert_eq!(a.call(who, lookup(home_b, b"any")).await, Err(Errno::Acces));
+                // Nor in the filesystem's own root.
+                assert_eq!(
+                    a.call(who, create(ROOT, b"x", 0o600)).await,
+                    Err(Errno::Acces)
+                );
+            }
+            // Nor a name or a lock of its own on what it can't open.
+            let link = |ino: u64, parent: u64, name: &[u8]| Op::Link {
+                ino,
+                parent,
+                name: name.to_vec(),
+            };
+            assert_eq!(b.call(&root, link(f, home_b, b"l")).await, Err(Errno::Perm));
+            let lock = |ino: u64| Op::SetLock {
+                ino,
+                lock: LockRequest {
+                    owner: Holder {
+                        session: 0,
+                        owner: 7,
+                    },
+                    flock: false,
+                    want: Want::Write,
+                    start: 0,
+                    end: u64::MAX,
+                    pid: 1,
+                },
+            };
+            assert_eq!(b.call(&root, lock(f)).await, Err(Errno::Acces));
+            assert_eq!(a.call(&user, lock(f)).await, Ok(Answer::Done));
+            // A snapshot keeps the owner's ids and modes: mapped and
+            // checked as the live files are.
+            fs.take_snapshot(&one, b"before").await.unwrap();
+            // What the owner opens to others is theirs to read, no more.
+            attr(a.call(&root, chmod(f, 0o604)).await);
+            attr(b.call(&user, open(f, false)).await);
+            assert_eq!(b.call(&user, open(f, true)).await, Err(Errno::Acces));
+
+            for (who, uid, opens) in [("alice", 33, true), ("bob", NOBODY, false)] {
+                let v = Mount::mount_mapped(host("host-7").await, FS, true, true, 0, who, &shared)
+                    .await
+                    .unwrap()
+                    .into_snapshot(b"before")
+                    .await
+                    .unwrap();
+                let at = attr(v.call(&user, Op::Getattr { ino: f }).await);
+                assert_eq!((at.uid, at.gid, at.perm), (uid, uid, 0o600));
+                let r = v.call(&user, open(f, false)).await;
+                assert_eq!(r.is_ok(), opens, "{who}: {r:?}");
+                assert_eq!(v.unmount().await, Ok(()));
+            }
+
+            // The shared group: both make files there, each reads and
+            // writes the other's by its group bits, and the sticky bit
+            // keeps each one's names.
+            let member = Creds::user(1000, 70_000);
+            let (t, at) = entry(a.call(&member, create(team, b"t", 0o660)).await);
+            assert_eq!((at.uid, at.gid), (1000, 70_000));
+            assert_eq!(fs.getattr(t).await.unwrap().gid, TEAM);
+            let at = attr(b.call(&user, open(t, true)).await);
+            assert_eq!((at.uid, at.gid), (NOBODY, 70_000));
+            assert_eq!(
+                b.call(
+                    &root,
+                    Op::Unlink {
+                        parent: team,
+                        name: b"t".to_vec()
+                    }
+                )
+                .await,
+                Err(Errno::Perm)
+            );
+            assert_eq!(b.call(&root, chmod(t, 0o666)).await, Err(Errno::Perm));
+            // Its owner's still, though the group isn't one of its own.
+            attr(a.call(&member, chmod(t, 0o640)).await);
+
+            // What another mount would honour isn't planted.
+            let node = |name: &[u8], kind, rdev| Op::Mknod {
+                parent: home_a,
+                name: name.to_vec(),
+                kind,
+                perm: 0o666,
+                rdev,
+            };
+            for (kind, rdev) in [(Kind::Char, 0x103), (Kind::Block, 0x800), (Kind::Block, 0)] {
+                assert_eq!(
+                    a.call(&root, node(b"dev", kind, rdev)).await,
+                    Err(Errno::Perm)
+                );
+            }
+            entry(a.call(&root, node(b"whiteout", Kind::Char, 0)).await);
+            entry(a.call(&root, node(b"fifo", Kind::Fifo, 0)).await);
+            let xattr = |name: &[u8]| Op::Setxattr {
+                ino: f,
+                name: name.to_vec(),
+                value: b"v".to_vec(),
+                how: XattrSet::Either,
+            };
+            fs.setxattr(&root, f, b"trusted.x", b"admin", XattrSet::Either)
+                .await
+                .unwrap();
+            for name in [&b"security.capability"[..], b"trusted.overlay.opaque"] {
+                assert_eq!(a.call(&root, xattr(name)).await, Err(Errno::NotSup));
+            }
+            assert_eq!(
+                a.call(
+                    &root,
+                    Op::Getxattr {
+                        ino: f,
+                        name: b"trusted.x".to_vec()
+                    }
+                )
+                .await,
+                Err(Errno::NotSup)
+            );
+            assert_eq!(a.call(&root, xattr(b"user.x")).await, Ok(Answer::Done));
+            match a.call(&root, Op::Listxattr { ino: f }).await {
+                Ok(Answer::Names(n)) => assert_eq!(n, [b"user.x".to_vec()]),
+                r => panic!("{r:?}"),
+            }
+
+            // A host's own mount as it is today: every id as stored.
+            let plain = Mount::mount(host("host-4").await, FS, false).await.unwrap();
+            let at = attr(plain.call(&root, Op::Getattr { ino: f }).await);
+            assert_eq!((at.uid, at.gid), (ALICE + 33, ALICE + 33));
+            assert_eq!(plain.unmount().await, Ok(()));
+
+            // A range added counts from the next mount, not in a session,
+            // resumed or not; and a session is resumed for its owner alone.
+            idowners::extend(&db, "alice", &[ask(100_000, ALICE + 65_536)]).unwrap();
+            let sid = a.session();
+            assert_eq!(
+                a.call(&far, create(home_a, b"far", 0o600)).await,
+                Err(Errno::Inval)
+            );
+            let r = Mount::mount_mapped(host("host-1").await, FS, false, true, sid, "bob", &shared)
+                .await;
+            assert!(matches!(r, Err(MountError::Refused(Errno::Stale))));
+            let r =
+                Mount::mount_mapped(host("host-1").await, FS, false, true, sid, "alice", &[]).await;
+            assert!(matches!(r, Err(MountError::Refused(Errno::Stale))));
+            let r = Mount::mount_with(host("host-1").await, FS, false, true, sid).await;
+            assert!(matches!(r, Err(MountError::Refused(Errno::Stale))));
+            let a =
+                Mount::mount_mapped(host("host-1").await, FS, false, true, sid, "alice", &shared)
+                    .await
+                    .unwrap();
+            assert_eq!(a.session(), sid);
+            assert_eq!(
+                a.call(&far, create(home_a, b"far", 0o600)).await,
+                Err(Errno::Inval)
+            );
+            assert_eq!(a.unmount().await, Ok(()));
+            let a = Mount::mount_mapped(host("host-1").await, FS, false, true, 0, "alice", &shared)
+                .await
+                .unwrap();
+            let (g, at) = entry(a.call(&far, create(home_a, b"far", 0o600)).await);
+            assert_eq!((at.uid, at.gid), (100_000, 100_000));
+            assert_eq!(fs.getattr(g).await.unwrap().uid, ALICE + 65_536);
+
+            // A FUSE host's mount: its users are told apart by the server.
+            let h =
+                Mount::mount_mapped(host("host-5").await, FS, false, false, 0, "alice", &shared)
+                    .await
+                    .unwrap();
+            attr(h.call(&root, chmod(f, 0o600)).await);
+            assert_eq!(h.call(&user, open(f, false)).await, Err(Errno::Acces));
+            attr(h.call(&Creds::user(33, 33), open(f, false)).await);
+            assert_eq!(h.unmount().await, Ok(()));
+
+            // Deleted: its mounts stay, and it makes no more.
+            idowners::delete(&db, "alice", 2).unwrap();
+            attr(a.call(&root, Op::Getattr { ino: f }).await);
+            let r =
+                Mount::mount_mapped(host("host-6").await, FS, false, true, 0, "alice", &[]).await;
+            assert!(matches!(r, Err(MountError::Refused(Errno::Acces))));
+            assert_eq!(a.unmount().await, Ok(()));
+            assert_eq!(b.unmount().await, Ok(()));
+            server.stop();
+        })
+    })
+    .join()
+    .unwrap();
+    drop(dir);
 }
 
 /// H2c (D130, D365, D482): a file's data in chunks named by its lineage,
@@ -22783,6 +23440,60 @@ fn a_dedup_sweep_completes_after_a_new_lead_lost_its_reports() {
     assert_eq!(epochs(&c), before, "no PG epoch changed");
 }
 
+/// D586, D587: a sweep's progress is the PGs that reported it; abandoned,
+/// it never completes though every PG had, and the next takes its number,
+/// is scanned for anew and completes.
+#[test]
+fn an_abandoned_dedup_sweep_never_completes_and_the_next_does() {
+    use std::time::{Duration, Instant};
+    TREE_FORMAT.with(|f| f.set(true));
+    let c = Cluster::start(4, 1);
+    let t = Instant::now();
+    while let Err(e) = c.dedup(POOL, Some(0)) {
+        assert!(t.elapsed().as_secs() < 30, "dedup on: {e}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    c.hold_sweeps(true);
+    let t = Instant::now();
+    while let Err(e) = c.sweep_now(POOL) {
+        assert!(t.elapsed().as_secs() < 30, "{e}");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let all_reported = || {
+        let t = Instant::now();
+        loop {
+            let p = c.sweep_progress(POOL, 1, false);
+            assert!(p.sweep.runs() && p.pgs == c.published().pools[&POOL].pg_count);
+            if p.reported == p.pgs {
+                break;
+            }
+            assert!(t.elapsed().as_secs() < 60, "{p:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    all_reported();
+    let p = c.sweep_progress(POOL, 1, true);
+    assert_eq!((p.sweep.running, p.sweep.complete, p.reported), (0, 0, 0));
+    c.hold_sweeps(false);
+    // Longer than a pass's wait: every node asked, and none completed it.
+    std::thread::sleep(Duration::from_secs(4));
+    let p = c.sweep_progress(POOL, 1, false);
+    assert_eq!((p.sweep.running, p.sweep.complete, p.reported), (0, 0, 0));
+    // The nodes forgot their reports, so they scan for it again at once,
+    // not when they would send them again (a minute).
+    c.hold_sweeps(true);
+    assert_eq!(c.sweep_now(POOL), Ok((1, true)));
+    all_reported();
+    c.hold_sweeps(false);
+    let t = Instant::now();
+    while c.sweep_progress(POOL, 1, false).sweep.complete < 1 {
+        assert!(t.elapsed().as_secs() < 30, "not complete");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Complete: nothing left to abandon.
+    assert_eq!(c.sweep_progress(POOL, 1, true).sweep.complete, 1);
+}
+
 #[test]
 fn sweeps_free_unreferenced_content_and_never_referenced_content() {
     let seeds: u64 = std::env::var("HS_SWEEP_SEEDS")
@@ -22954,7 +23665,25 @@ fn sweep_round(seed: u64) {
         })
     };
     let mut split = false;
+    let mut abandoned = 0;
     for _ in 0..12 {
+        // Every other step, the running sweep is abandoned (D587), and
+        // sometimes the next started at once.
+        if rng.random_bool(0.5) {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(3) {
+                let s = c.sweeps().get(&POOL).copied().unwrap_or_default();
+                if s.runs() && !c.sweep_progress(POOL, s.running, true).sweep.runs() {
+                    abandoned += 1;
+                    log.push(format!("abandon sweep {}", s.running));
+                    if rng.random_bool(0.5) {
+                        let _ = c.sweep_now(POOL);
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         let ids: Vec<u128> = heads.keys().copied().collect();
         let id = ids[rng.random_range(0..ids.len())];
         match rng.random_range(0..10) {
@@ -23017,6 +23746,7 @@ fn sweep_round(seed: u64) {
         std::thread::sleep(Duration::from_millis(1500));
         check(heads.clone(), snaps.clone(), log.clone());
     }
+    eprintln!("seed {seed}: {abandoned} sweeps abandoned");
     // Nothing changes now: two sweeps after the last reference goes, its
     // content is freed, and the passes have long converted what they can.
     sweeps(4);
@@ -23079,6 +23809,83 @@ fn sweep_round(seed: u64) {
         left.len()
     );
     assert!(!named.is_empty(), "seed {seed}: nothing was deduplicated");
+}
+
+/// #792 (I659): a pass over one pool's cold data lasts as long as there is
+/// some, and neither another pool's sweep nor its own waits for its end.
+/// At 1 MiB/s a device the pass over 160 chunks takes some 40 s; the sweeps
+/// started once it began complete while it still reads.
+#[test]
+fn a_long_pass_holds_no_pools_sweep_back() {
+    use std::time::{Duration, Instant};
+    const CHUNKS: u64 = 160;
+    TREE_FORMAT.with(|f| f.set(true));
+    TWO_POOLS.with(|t| t.set(true));
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    for pool in [POOL, SECOND_POOL] {
+        let t = Instant::now();
+        while let Err(e) = c.dedup_change(
+            pool,
+            hyperstor_meta::DedupChange::On {
+                cold_after: Some(0),
+                every_hours: None,
+                rate_mib: Some(1),
+            },
+        ) {
+            assert!(t.elapsed().as_secs() < 30, "dedup on, pool {pool}: {e}");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    let read = || -> u64 {
+        c.nodes
+            .iter()
+            .flatten()
+            .flat_map(|n| n.metrics.iter())
+            .map(|(_, m)| {
+                m.dedup_chunks_read
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            })
+            .sum()
+    };
+    with_client(meta, 5, move |cl| async move {
+        let len = CHUNKS * u64::from(CHUNK);
+        let v = cl.create_volume(POOL, len, None, "slow").await.unwrap();
+        let a = cl.attach(v.id).await.unwrap();
+        for i in 0..CHUNKS {
+            a.write(i * u64::from(CHUNK), pattern(792 + i, CHUNK as usize))
+                .await
+                .unwrap();
+        }
+        a.detach().await.unwrap();
+    });
+    let t = Instant::now();
+    while read() == 0 {
+        assert!(t.elapsed().as_secs() < 60, "no pass began");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for pool in [SECOND_POOL, POOL] {
+        assert_eq!(c.sweep_now(pool), Ok((1, true)), "pool {pool}");
+    }
+    let t = Instant::now();
+    loop {
+        let s = c.sweeps();
+        let done = |p| s.get(&p).is_some_and(|s| !s.runs() && s.complete >= 1);
+        // Read before the check: the pass was still going at it.
+        let at = read();
+        assert!(
+            at < CHUNKS,
+            "the pass read all {CHUNKS} chunks in {:?} before the sweeps completed: {s:?}",
+            t.elapsed()
+        );
+        if done(SECOND_POOL) && done(POOL) {
+            eprintln!("swept in {:?}, {at} chunks read", t.elapsed());
+            break;
+        }
+        assert!(t.elapsed().as_secs() < 180, "not complete: {s:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    c.stop();
 }
 
 /// Dedup's pass stops once dedup is off (#736, D566): at 1 MiB/s a

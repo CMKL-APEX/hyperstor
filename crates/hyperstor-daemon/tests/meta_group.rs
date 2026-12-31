@@ -612,24 +612,43 @@ fn scrub_records_survive_the_group_restarting() {
         compared: 12,
         ..deep.clone()
     };
-    with_client(maps.clone(), 5, async move |cl| {
-        for d in [deep, light] {
-            let r = cl
-                .call_meta_with(
-                    &Msg::ScrubReport {
-                        pool: POOL,
-                        pg: 3,
-                        unresolved: 0,
-                    },
-                    &encode_scrub_detail(&d),
-                )
-                .await
-                .unwrap();
-            assert!(matches!(r.0, Msg::Noted { .. }), "{:?}", r.0);
+    let report = || {
+        let ds = [deep.clone(), light.clone()];
+        with_client(maps.clone(), 5, async move |cl| {
+            for d in ds {
+                let r = cl
+                    .call_meta_with(
+                        &Msg::ScrubReport {
+                            pool: POOL,
+                            pg: 3,
+                            unresolved: 0,
+                        },
+                        &encode_scrub_detail(&d),
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(r.0, Msg::Noted { .. }), "{:?}", r.0);
+            }
+        });
+    };
+    report();
+    // Until a member has applied them: they are committed then (#796).
+    // Reported again now and then, for a lead that moved: the last
+    // leader's unwritten reports go with it.
+    let (t, mut reported) = (Instant::now(), Instant::now());
+    while !g.members.iter().any(|m| {
+        hyperstor_meta::scrubs::load(m.db.as_ref().unwrap())
+            .unwrap()
+            .get(&(POOL, 3))
+            .is_some_and(|r| (r.light_at(), r.deep_at()) == (1_700_000_500, 1_700_000_000))
+    }) {
+        assert!(t.elapsed() < Duration::from_secs(60), "never committed");
+        std::thread::sleep(Duration::from_millis(50));
+        if reported.elapsed() > Duration::from_secs(5) {
+            report();
+            reported = Instant::now();
         }
-    });
-    // Past the writer's interval, and a commit.
-    std::thread::sleep(Duration::from_secs(1));
+    }
     for i in 0..3 {
         g.kill_member(i);
     }

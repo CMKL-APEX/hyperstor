@@ -72,8 +72,8 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   I575); the queue pairs then send in that network's traffic class
   (D31): its service level on InfiniBand (I526), its DSCP value and
   PFC priority on RoCE (I576).
-- **The path MTU of a moved session** (version 31, D581, I657). Between
-  peers of version 31, `StartRdma` and `StartRdmaOk` end with the
+- **The path MTU of a moved session** (version 32, D581, I657). Between
+  peers of version 32, `StartRdma` and `StartRdmaOk` end with the
   sender's port's active path MTU in bytes (a `u16`: 256, 512, 1024,
   2048 or 4096), and both queue pairs use the smaller. Left out for an
   older peer, which refuses bytes it doesn't know; each end then uses
@@ -183,6 +183,13 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   34-dedup.md §37.10.6). The map's format 34 carries, per pool with
   dedup off, the rate its sweeps write at, only while one has a rate
   other than the default. No new message.
+- **Owners of ids** (version 31, D591, I660; 29-hsfs.md §32.13).
+  `FsOwner { name, groups }` (kind 140), from a metadata server to the
+  map service's leader at a mapped mount, is answered `FsOwnerOk {
+  extents }` (kind 141), each (guest start, stored start, length), or
+  `Denied` for no such owner or a group that can't be shared. In
+  `hyperstor-fsmeta`'s encoding, `MountMapped { readonly, checked,
+  resume, owner, groups }` (37) is answered as `Mount`.
 - **Security** per D25.
 
 ### 13.2 Transports (D30)

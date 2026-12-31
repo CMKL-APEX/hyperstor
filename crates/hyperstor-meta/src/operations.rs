@@ -131,6 +131,9 @@ pub enum Work {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rate_mib: Option<u16>,
     },
+    /// A pool's dedup sweep `sweep` (34-dedup.md §37.10.6, D586): done
+    /// when it completes; cancelled, it is abandoned (D587).
+    DedupSweep { pool: u32, sweep: u64 },
 }
 
 /// Volume ids as 32 hex digits: serde can't buffer a `u128` in a tagged
@@ -192,6 +195,7 @@ impl Work {
             Work::CloneFilesystem { .. } => "clone-filesystem",
             Work::FlattenFilesystem { .. } => "flatten-filesystem",
             Work::DedupUndo { .. } => "dedup-undo",
+            Work::DedupSweep { .. } => "dedup-sweep",
         }
     }
 }

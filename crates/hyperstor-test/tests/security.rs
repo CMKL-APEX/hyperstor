@@ -310,6 +310,103 @@ fn sealing_keys_as(
     })
 }
 
+/// Owners of ids (D591): `hsctl fs-owner` makes them with ranges that no
+/// two ever share, even once deleted, and audits each change.
+#[test]
+fn owners_of_ids_never_share_a_range() {
+    let c = Cluster::all_in_one("fsowners", 1);
+    c.ctl(&["status", "--wait", "60"]).ok();
+    assert!(c.ctl(&["fs-owner", "list"]).ok().has("no owners"));
+    let row = |out: &str, name: &str| {
+        out.lines()
+            .find(|l| l.split_whitespace().next() == Some(name))
+            .unwrap_or_else(|| panic!("no {name}: {out}"))
+            .split_whitespace()
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    // The default: 65536 ids, stored where hyperstor picks.
+    let r = c.ctl(&["fs-owner", "create", "--name", "alice"]).ok();
+    assert_eq!(
+        row(&r.out, "alice")[1..4],
+        ["0-65535", "2147483648-2147549183", "live"]
+    );
+    let r = c.ctl(&["fs-owner", "create", "--name", "bob"]).ok();
+    assert_eq!(row(&r.out, "bob")[2], "2147549184-2147614719");
+    // More for rootless containers, and a place of the administrator's.
+    let more = ["fs-owner", "extend", "--name", "alice", "--extent"];
+    let r = c.ctl(&[&more[..], &["100000:1000000:65536"]].concat()).ok();
+    assert!(
+        r.has("100000-165535") && r.has("1000000-1065535"),
+        "{}",
+        r.out
+    );
+    let refused = |args: &[&str], code: i32, why: &str| {
+        let r = c.ctl(args).expect(code);
+        assert!(r.has(why), "{args:?}: {}", r.out);
+    };
+    let taken = "id_range_taken";
+    refused(
+        &[
+            "fs-owner",
+            "create",
+            "--name",
+            "eve",
+            "--extent",
+            "0:1065535:10",
+        ],
+        1,
+        taken,
+    );
+    refused(
+        &["fs-owner", "create", "--name", "bob"],
+        1,
+        "already_exists",
+    );
+    refused(&[&more[..], &["5:10"]].concat(), 1, "invalid_argument");
+    refused(&["fs-owner", "delete", "--name", "eve"], 1, "not_found");
+    refused(
+        &["fs-owner", "create", "--name", "eve", "--extent", "x"],
+        2,
+        "",
+    );
+    refused(&["fs-owner", "extend", "--name", "bob"], 2, "");
+
+    // Deleted: gone from the list, its ids never given out again, even to
+    // a new owner of its name.
+    c.ctl(&["fs-owner", "delete", "--name", "alice"]).ok();
+    let l = c.ctl(&["fs-owner", "list"]).ok();
+    assert!(!l.has("alice") && l.has("bob"), "{}", l.out);
+    let l = c.ctl(&["fs-owner", "list", "--all"]).ok();
+    assert_eq!(row(&l.out, "alice")[3], "deleted");
+    refused(
+        &[
+            "fs-owner",
+            "create",
+            "--name",
+            "eve",
+            "--extent",
+            "0:1000000:1",
+        ],
+        1,
+        taken,
+    );
+    let r = c.ctl(&["fs-owner", "create", "--name", "alice"]).ok();
+    assert_eq!(row(&r.out, "alice")[2], "2147614720-2147680255");
+    let j = c.ctl(&["fs-owner", "list", "--json"]).ok();
+    assert!(j.has("\"stored\":2147614720"), "{}", j.out);
+
+    let audit = c.audit();
+    for op in ["CreateFsOwner", "ExtendFsOwner", "DeleteFsOwner"] {
+        assert!(
+            audit.iter().any(|l| l.contains(&format!("\"op\":\"{op}\""))
+                && l.contains("owner alice")
+                && l.contains("\"result\":\"ok")),
+            "{op}: {audit:#?}"
+        );
+    }
+}
+
 /// Sealing keys (D133, D363, D370): the first is made when a storage node
 /// asks, which an installed node does at start; a rotation makes the next
 /// and keeps the one before, so what the old key sealed still opens until

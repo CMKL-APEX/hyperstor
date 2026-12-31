@@ -1105,6 +1105,10 @@ message StartDedupSweepResponse {
   uint64 sweep = 1;
   // Whether it was started now: false if it was already running.
   bool started = 2;
+  // The sweep's operation, of kind "dedup-sweep" (D586): progress is
+  // PGs reported out of the pool's; done when the sweep completes, with
+  // what it measured; cancelling it abandons the sweep (D587).
+  Operation operation = 3;
 }
 
 message SetPoolCopiesRequest {

@@ -221,7 +221,7 @@ A data network on Ethernet can carry them by RDMA too, on RoCE v2:
   a packet's priority from one or the other, by its trust setting.
   Both are 0 unless set, which is the port's default class.
 - Two ends whose ports have different MTUs use the smaller. An end from
-  before protocol 31 sends packets as large as its own port takes, so
+  before protocol 32 sends packets as large as its own port takes, so
   until both are newer give their ports the same MTU.
 - So far this has run on the kernel's RoCE in software (`rdma_rxe`)
   only, not on RoCE NICs.

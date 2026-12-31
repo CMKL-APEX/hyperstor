@@ -15,6 +15,7 @@ pub mod datasets;
 pub mod fabric;
 pub mod fullness;
 pub mod health;
+pub mod idowners;
 pub mod member_maps;
 pub mod mgmt_store;
 pub mod operations;
@@ -469,6 +470,15 @@ pub enum Admin {
     DedupSweepNow {
         pool: u32,
         reply: hyperstor_reactor::chan::OneSender<Result<(u64, bool), String>>,
+    },
+    /// A `dedup-sweep` operation's progress (D586): `pool`'s sweeps and
+    /// the PGs that reported `sweep`; abandons it first if `abandon` and
+    /// it runs (D587). Only the leader.
+    DedupSweepProgress {
+        pool: u32,
+        sweep: u64,
+        abandon: bool,
+        reply: hyperstor_reactor::chan::OneSender<Result<SweepProgress, String>>,
     },
     /// `StartScrub`'s progress (D229): asks the primaries of `pool`'s
     /// `pgs` (every PG if empty) not yet scrubbed since `since` (Unix
@@ -1289,6 +1299,7 @@ async fn run_fs_op(
                 gid,
                 groups: Vec::new(),
                 checked: false,
+                map: None,
             };
             let fs = Fs::make(&store, &info, index_pool, &owner, mode)
                 .await
@@ -1919,11 +1930,28 @@ struct SweepState {
 /// Where the leader keeps scrub records ([`Meta::keep_scrubs`]).
 struct ScrubStore {
     db: std::sync::Arc<store::Db>,
-    writes: std::sync::mpsc::Sender<scrubs::Changes>,
+    /// Batches to write, each with the lead term it was made in.
+    writes: std::sync::mpsc::Sender<(u64, scrubs::Changes)>,
+    /// PGs of the batches the store refused, with their lead term, for
+    /// [`Meta::scrub_writer`] to write again.
+    refused: std::sync::Arc<std::sync::Mutex<RefusedScrubs>>,
 }
+
+/// PGs whose scrub record the store refused, each with the lead term.
+type RefusedScrubs = Vec<(u64, (u32, u32))>;
 
 /// PGs whose last scrub left objects unresolved, with how many.
 pub type Inconsistent = BTreeMap<(u32, u32), u32>;
+
+/// A `dedup-sweep` operation's progress, as
+/// [`Admin::DedupSweepProgress`] answers it (D586): the pool's sweeps,
+/// and how many of its `pgs` reported the sweep asked about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SweepProgress {
+    pub sweep: sweeps::Sweep,
+    pub reported: u32,
+    pub pgs: u32,
+}
 
 /// One device's stuck PGs, as `Stuck` reports them: (pool, PG, epoch).
 type StuckPgs = Vec<(u32, u32, u64)>;
@@ -2233,8 +2261,20 @@ impl Meta {
 
     /// Keeps scrub records (D227) in `db`, the replicated store: loaded
     /// when this member takes the lead, written by a thread of their own.
+    /// Those the store refuses are written again while it still leads.
     pub fn keep_scrubs(&self, db: std::sync::Arc<store::Db>) {
-        let (writes, rx) = std::sync::mpsc::channel::<scrubs::Changes>();
+        self.keep_scrubs_by(db, |db, batch| scrubs::write(db, batch));
+    }
+
+    /// [`Meta::keep_scrubs`], written with `write`.
+    fn keep_scrubs_by(
+        &self,
+        db: std::sync::Arc<store::Db>,
+        mut write: impl FnMut(&store::Db, &scrubs::Changes) -> Result<(), String> + Send + 'static,
+    ) {
+        let (writes, rx) = std::sync::mpsc::channel::<(u64, scrubs::Changes)>();
+        let refused = std::sync::Arc::new(std::sync::Mutex::new(RefusedScrubs::new()));
+        let again = refused.clone();
         let w = db.clone();
         std::thread::Builder::new()
             .name("scrub-records".into())
@@ -2242,19 +2282,27 @@ impl Meta {
                 // One line per kind of failure while it lasts, not one a
                 // minute: a member that lost the lead refuses them all.
                 let mut failing = false;
-                for batch in rx {
-                    match scrubs::write(&w, &batch) {
-                        Ok(()) => failing = false,
-                        Err(e) if !failing => {
-                            failing = true;
-                            eprintln!("hyperstor-meta: scrub records not written: {e}");
-                        }
-                        Err(_) => {}
+                for (term, batch) in rx {
+                    let Err(e) = write(&w, &batch) else {
+                        failing = false;
+                        continue;
+                    };
+                    again
+                        .lock()
+                        .unwrap()
+                        .extend(batch.iter().map(|(at, _)| (term, *at)));
+                    if !failing {
+                        failing = true;
+                        eprintln!("hyperstor-meta: scrub records not written: {e}");
                     }
                 }
             })
             .expect("scrub records thread");
-        *self.scrub_store.borrow_mut() = Some(ScrubStore { db, writes });
+        *self.scrub_store.borrow_mut() = Some(ScrubStore {
+            db,
+            writes,
+            refused,
+        });
     }
 
     /// Keeps this member's extra map addresses `more` (D457) in `db`, the
@@ -2442,6 +2490,7 @@ impl Meta {
 
     /// Keeps dedup's sweep numbers in `db`, the replicated store: read
     /// when this member takes the lead, written as sweeps start and end.
+    /// Owners of ids are read from it too (D591).
     pub fn keep_sweeps(&self, db: std::sync::Arc<store::Db>) {
         *self.sweep_store.borrow_mut() = Some(db);
     }
@@ -2671,6 +2720,84 @@ impl Meta {
             e.0.running
         );
         Ok((e.0.running, true))
+    }
+
+    /// A `dedup-sweep` operation's view of `pool`'s sweep `sweep` (D586):
+    /// the pool's numbers, and how many of its PGs reported `sweep` under
+    /// the PG epoch and PG count the published map has now. With
+    /// `abandon`, abandons it first if it is the one running (D587): its
+    /// reports are dropped, nodes see no sweep run at their next ask, and
+    /// the next sweep takes its number.
+    /// Only the leader; reports are its own, so a new leader counts from
+    /// nothing until the PGs send theirs again (I655).
+    pub async fn dedup_sweep_progress(
+        self: Rc<Self>,
+        pool: u32,
+        sweep: u64,
+        abandon: bool,
+    ) -> Result<SweepProgress, String> {
+        if !self.leads() {
+            return Err(self.not_leader());
+        }
+        let pgs = match self.published.borrow().pools.get(&pool) {
+            Some(p) => p.pg_count,
+            None => return Err(format!("no pool {pool}")),
+        };
+        let term = self.lead_gen.get();
+        let cur = {
+            let mut st = self.sweep_state.borrow_mut();
+            self.sweeps_of_lead(&mut st, term);
+            st.pools
+                .get(&pool)
+                .map_or_else(sweeps::Sweep::default, |e| e.0)
+        };
+        let mut s = cur;
+        if abandon && let Some(next) = sweeps::abandon(cur, sweep) {
+            self.write_sweep(pool, next).await?;
+            let completed = {
+                let mut st = self.sweep_state.borrow_mut();
+                if st.term != term {
+                    return Err(self.not_leader());
+                }
+                let e = st.pools.entry(pool).or_insert((next, Instant::now()));
+                let completed = e.0.complete >= sweep;
+                if !completed {
+                    // The next counts its day from now, as from an end.
+                    *e = (next, Instant::now());
+                }
+                s = e.0;
+                if !completed {
+                    st.reports.retain(|(p, _), _| *p != pool);
+                    st.counts.retain(|(p, _), _| *p != pool);
+                }
+                completed
+            };
+            if completed {
+                // An ask completed it meanwhile: it stays complete, and the
+                // store has it so again.
+                self.write_sweep(pool, s).await?;
+            } else {
+                eprintln!("hyperstor-meta: pool {pool}: dedup sweep {sweep} abandoned on request");
+            }
+        }
+        let reported = {
+            let st = self.sweep_state.borrow();
+            let map = self.published.borrow();
+            st.reports
+                .iter()
+                .filter(|((p, pg), (epoch, count, sw))| {
+                    *p == pool
+                        && *sw == sweep
+                        && *count == pgs
+                        && map.pg(pool, *pg).is_some_and(|i| i.epoch == *epoch)
+                })
+                .count() as u32
+        };
+        Ok(SweepProgress {
+            sweep: s,
+            reported,
+            pgs,
+        })
     }
 
     /// Each pool's sweeps as this member's copy of the store has them, with
@@ -3324,14 +3451,22 @@ impl Meta {
     }
 
     /// The leader's writes of scrub records (D227): every `every`, the
-    /// records changed since the last, new PGs' and removed PGs'.
+    /// records changed since the last, new PGs' and removed PGs', and those
+    /// of a batch the store refused (#796), as they are now. Not those of
+    /// an earlier lead: another leader may have written newer ones since,
+    /// and this one loaded what the store has.
     pub async fn scrub_writer(self: Rc<Self>, every: Duration) {
         loop {
             sleep(every).await;
             if !self.leads() {
                 continue;
             }
-            let changed = std::mem::take(&mut *self.scrubs_changed.borrow_mut());
+            let mut changed = std::mem::take(&mut *self.scrubs_changed.borrow_mut());
+            let term = self.lead_gen.get();
+            if let Some(s) = &*self.scrub_store.borrow() {
+                let refused = std::mem::take(&mut *s.refused.lock().unwrap());
+                changed.extend(refused.iter().filter(|r| r.0 == term).map(|r| r.1));
+            }
             let batch = scrubs::changes(
                 &self.published.borrow(),
                 &mut self.scrubs.borrow_mut(),
@@ -3342,7 +3477,7 @@ impl Meta {
                 continue;
             }
             if let Some(s) = &*self.scrub_store.borrow() {
-                let _ = s.writes.send(batch);
+                let _ = s.writes.send((term, batch));
             }
         }
     }
@@ -5563,6 +5698,18 @@ impl Meta {
                         let _ = reply.send(me.dedup_sweep_now(pool).await);
                     });
                 }
+                Admin::DedupSweepProgress {
+                    pool,
+                    sweep,
+                    abandon,
+                    reply,
+                } => {
+                    let me = self.clone();
+                    hyperstor_reactor::spawn(async move {
+                        let r = me.dedup_sweep_progress(pool, sweep, abandon).await;
+                        let _ = reply.send(r);
+                    });
+                }
                 Admin::ScrubNow {
                     pool,
                     pgs,
@@ -7013,6 +7160,28 @@ impl Meta {
         Msg::Noted { map_epoch: epoch }
     }
 
+    /// Owner `name`'s ids for a mount (D591), as this leader's store has
+    /// them; `Denied` for no such owner or a group it can't share.
+    fn fs_owner(&self, name: &str, groups: &[u32]) -> hyperstor_proto::Msg {
+        use hyperstor_proto::{Code, Msg};
+        let refuse = |code, detail| Msg::Error {
+            code,
+            map_epoch: self.published.borrow().epoch,
+            detail,
+        };
+        let store = self.sweep_store.borrow();
+        let Some(db) = &*store else {
+            return refuse(Code::Denied, "this map service keeps no owners".into());
+        };
+        match idowners::mount(db, name, groups) {
+            Ok(x) => Msg::FsOwnerOk {
+                extents: x.iter().map(|e| (e.guest, e.stored, e.len)).collect(),
+            },
+            Err(tokens::TokenError::Refused { why, .. }) => refuse(Code::Denied, why),
+            Err(e) => refuse(Code::Unavailable, format!("{e:?}")),
+        }
+    }
+
     /// Puts the filesystems over a quota in the map (D558) and keeps what
     /// `df` shows (D561), a new version of it if it changed: the map's
     /// epoch. Filesystems go in the map only once every storage node that
@@ -7597,6 +7766,8 @@ impl Meta {
                     | Msg::PortReport { .. }
                     | Msg::Unauthenticated { .. }
                     | Msg::FsHeartbeat { .. }
+                    | Msg::FsOwner { .. }
+                    | Msg::FsBeat { .. }
                     | Msg::NodeHost { .. })
             )
         {
@@ -7765,6 +7936,7 @@ impl Meta {
                 }
                 m => m,
             },
+            Ok(Msg::FsOwner { name, groups }) => self.fs_owner(&name, &groups),
             Ok(Msg::PerfReport { report }) => {
                 self.perf.borrow_mut().note(report);
                 Msg::Noted {
@@ -10479,6 +10651,29 @@ mod tests {
                 }
             ));
             assert!(m.space.borrow().is_empty());
+            // A metadata server's heartbeats, both kinds: one this member
+            // kept to itself would never count with the leader.
+            let (id, addr) = ("fsmeta-1".to_string(), "127.0.0.1:7450".to_string());
+            for beat in [
+                Msg::FsHeartbeat {
+                    id: id.clone(),
+                    addr: addr.clone(),
+                },
+                Msg::FsBeat { id, addr, rooms: 0 },
+            ] {
+                let r = m.handle(Ok(beat));
+                assert!(
+                    matches!(
+                        r,
+                        Msg::Error {
+                            code: Code::NotLeader,
+                            ..
+                        }
+                    ),
+                    "{r:?}"
+                );
+            }
+            assert!(m.fs_beats.borrow().is_empty());
             assert!(matches!(
                 m.handle(Ok(Msg::GetMap { have_epoch: 0 })),
                 Msg::Map { .. }
@@ -10872,6 +11067,59 @@ mod tests {
                 }
             ));
         });
+    }
+
+    /// #796: scrub records the store refuses are written again at the next
+    /// interval, as they are by then, with no new report; those refused in
+    /// an earlier lead are not.
+    #[test]
+    fn scrub_records_refused_are_written_again() {
+        use hyperstor_reactor::{block_on, spawn};
+        const EVERY: Duration = Duration::from_millis(20);
+        let dir = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(store::Db::create(dir.path().join("map.redb")).unwrap());
+        let m = Meta::new(map());
+        let at = *m.published.borrow().pgs.keys().next().unwrap();
+        let (tried, tries) = std::sync::mpsc::channel();
+        let mut refuse = 3;
+        m.keep_scrubs_by(db.clone(), move |db, batch| {
+            let _ = tried.send(batch.len());
+            if refuse > 0 {
+                refuse -= 1;
+                return Err("refused for the test".into());
+            }
+            scrubs::write(db, batch)
+        });
+        let detail = hyperstor_proto::ScrubDetail {
+            started: 1_700_000_000,
+            compared: 12,
+            ..Default::default()
+        };
+        m.scrub_reported(at.0, at.1, 0, Some(&detail));
+        // As if refused before this member lost the lead and took it again.
+        let gone = (u32::MAX, 0);
+        let of_term = |t: u64| {
+            let s = m.scrub_store.borrow();
+            s.as_ref().unwrap().refused.lock().unwrap().push((t, gone));
+        };
+        of_term(m.lead_gen.get() + 1);
+        let pgs = m.published.borrow().pgs.len();
+        block_on(async move {
+            spawn(m.clone().scrub_writer(EVERY));
+            let t = Instant::now();
+            loop {
+                let kept = scrubs::load(&db).unwrap();
+                if kept.len() == pgs {
+                    assert_eq!(kept[&at].light_at(), 1_700_000_000);
+                    break;
+                }
+                assert!(t.elapsed() < Duration::from_secs(10), "never written");
+                hyperstor_reactor::time::sleep(EVERY).await;
+            }
+            // Once written, nothing is left to write.
+            hyperstor_reactor::time::sleep(EVERY * 5).await;
+        });
+        assert_eq!(tries.try_iter().collect::<Vec<_>>(), [pgs; 4]);
     }
 
     #[test]

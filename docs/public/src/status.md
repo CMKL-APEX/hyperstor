@@ -101,6 +101,7 @@ measurement, by a recorded run.
 | A device deletes its copies of PGs it no longer serves, once they are clean elsewhere | Done |
 | Objects too large for one frame are pushed in parts (backfill, peer sync, scrub repair) | Done |
 | A primary fetches a member's copy of a large object in parts (repair of its own copy) | Done |
+| A copy being replaced in parts is marked on the device until every part is in, and counts as damaged until then, also after a crash | Done |
 | Peer and map-service calls have deadlines; one connection per peer; TCP keepalive and connect timeouts | Done |
 | Map leases with fencing and pushes: a cut-off primary stops serving | Done |
 | Failure reports from peers, pinged over UDP with TCP as the fallback | Done |
@@ -259,7 +260,8 @@ measurement, by a recorded run.
 | hsfs usage, part 1: each filesystem's referenced and snapshot-only bytes from the primaries' 30 s walk over file chunks, laid over each filesystem's head (its chain, less the epochs its rollbacks skipped); each fence records its cuts, and what a cut hides of versions a snapshot keeps counts as snapshot-only; attributed by the leader, used summed over children when read; in ListDatasets, hsctl dataset list, hsfs list, hsctl space and the Filesystems page | Done |
 | hsfs usage, part 2: each filesystem's files (inodes, directories and orphans included), counted exactly by the transactions that make and free them as deltas in the committing operation (kv transactions count, Txn::count), by rollbacks and by clones' copies; read by the leader with its catalog; in ListDatasets, hsctl dataset list, hsfs list and the Filesystems page | Done |
 | hsfs usage, part 3: refquota and quota enforced by the metadata servers from the latest counts (EDQUOT on growth, the set in the map); df shows the nearest limit, sent with heartbeats' answers | Done |
-| hsfs ids for VMs that users own: a registry of owners and id ranges, mapped and enforced by the metadata servers, and mounts granted per filesystem to hosts whose root is a user's | Planned |
+| hsfs ids for VMs that users own, part 1: a registry of owners and id ranges that no two ever share, through the API and hsctl, and mounts whose ids the metadata servers map into an owner's ranges and check; no command mounts so yet | Done |
+| hsfs ids for VMs that users own, parts 2 and 3: attaching for an owner, filesystems that require it, node ids a guest can't make up and handles opened by the server's record, and mounts granted per filesystem to hosts whose root is a user's | Planned |
 
 ## HS15: Tenancy: quotas and fair share between tenants
 

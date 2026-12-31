@@ -543,7 +543,7 @@ interface.
   moves between hosts.
 - **When a network may list `ib` or `roce`** (D582, I657): `SetNetwork`
   asks every storage node that is up which protocol it speaks, and
-  refuses to add `ib` before version 15 and `roce` before version 31
+  refuses to add `ib` before version 15 and `roce` before version 32
   (13-protocol.md §13.1). A change to a network that lists the
   transport already isn't held up.
 

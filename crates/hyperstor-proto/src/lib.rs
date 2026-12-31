@@ -59,14 +59,15 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// rate in KiB/s and a time limit (D567). 29: hsfs quotas (29-hsfs.md
 /// §32.12, D558, D561): [`Msg::FsBeat`] and [`Msg::FsBeatOk`], and the
 /// map's format 33 with the filesystems over a quota. 30: the map's
-/// format 34, with the sweep rates of pools with dedup off (D570).
-/// 31: [`Msg::StartRdma`]'s and [`Msg::StartRdmaOk`]'s `mtu` (D581).
-pub const VERSION: u16 = 31;
+/// format 34, with the sweep rates of pools with dedup off (D570). 31:
+/// owners of ids ([`Msg::FsOwner`]; 29-hsfs.md §32.13, D591). 32:
+/// [`Msg::StartRdma`]'s and [`Msg::StartRdmaOk`]'s `mtu` (D581).
+pub const VERSION: u16 = 32;
 /// The first version that says its port's path MTU in
 /// [`Msg::StartRdma`] and [`Msg::StartRdmaOk`], so both ends use the
 /// smaller (D581): what the map service wants of every storage node that
 /// is up before a network lists `roce` (D582).
-pub const PATH_MTU_VERSION: u16 = 31;
+pub const PATH_MTU_VERSION: u16 = 32;
 /// The first version that reads a map with a pool's sweep rate while its
 /// dedup is off (format 34, 34-dedup.md §37.10.6, D570): what the map
 /// service wants of every storage node that is up before it puts one in
@@ -649,6 +650,20 @@ pub enum Msg {
         map_epoch: u64,
         version: u64,
         rooms: Vec<space::FsRoom>,
+    },
+    /// hsfs metadata server to map service, at a mount for a VM that a
+    /// user owns: the ids of owner `name` (D591), and whether stored gids
+    /// `groups` may be shared with it. Answered `FsOwnerOk`, or
+    /// [`Code::Denied`] for no such owner or a group that is some owner's.
+    /// Only the leader answers, so an owner just made or deleted counts.
+    FsOwner {
+        name: String,
+        groups: Vec<u32>,
+    },
+    /// Its extents: where each starts in the VM and as stored, and its
+    /// length.
+    FsOwnerOk {
+        extents: Vec<(u32, u32, u32)>,
     },
     /// Client to hsfs metadata server: one call, its request in the
     /// payload as `hyperstor-fsmeta` encodes it (D468). Answered
@@ -1438,6 +1453,8 @@ mod kind {
     pub const DEDUP_UNDO_OK: u16 = 137;
     pub const FS_BEAT: u16 = 138;
     pub const FS_BEAT_OK: u16 = 139;
+    pub const FS_OWNER: u16 = 140;
+    pub const FS_OWNER_OK: u16 = 141;
 }
 
 /// A pool's sweeps as [`Msg::DedupSweepOk`] describes them to a node of
@@ -1598,6 +1615,7 @@ impl Msg {
             | Msg::BlocklistOk { .. }
             | Msg::FsFloorOk { .. }
             | Msg::FsBeatOk { .. }
+            | Msg::FsOwnerOk { .. }
             | Msg::ScrubAgesOk { .. }
             | Msg::ScrubNowOk { .. }
             | Msg::StuckStateOk { .. }
@@ -1647,7 +1665,10 @@ impl Msg {
             | Msg::FsCall
             | Msg::FsWrite { .. }
             | Msg::Release { .. } => Sender::Client,
-            Msg::FsHeartbeat { .. } | Msg::FsBeat { .. } | Msg::FsFence { .. } => Sender::Fsmeta,
+            Msg::FsHeartbeat { .. }
+            | Msg::FsBeat { .. }
+            | Msg::FsOwner { .. }
+            | Msg::FsFence { .. } => Sender::Fsmeta,
             Msg::FsFloor { .. } => Sender::FsmetaOrMeta,
             Msg::Repl { .. }
             | Msg::ReplExec { .. }
@@ -1848,6 +1869,8 @@ impl Msg {
             Msg::FsHeartbeat { .. } => FS_HEARTBEAT,
             Msg::FsBeat { .. } => FS_BEAT,
             Msg::FsBeatOk { .. } => FS_BEAT_OK,
+            Msg::FsOwner { .. } => FS_OWNER,
+            Msg::FsOwnerOk { .. } => FS_OWNER_OK,
             Msg::FsCall => FS_CALL,
             Msg::FsReply => FS_REPLY,
             Msg::FsWrite { .. } => FS_WRITE,
@@ -1951,6 +1974,7 @@ impl Msg {
                 | Msg::BlocklistOk { .. }
                 | Msg::FsFloorOk { .. }
                 | Msg::FsBeatOk { .. }
+                | Msg::FsOwnerOk { .. }
                 | Msg::Noted { .. }
                 | Msg::StartTlsOk
                 | Msg::StartTlsEncrypted
@@ -2154,6 +2178,16 @@ impl Msg {
             } => {
                 e.u64(*map_epoch).u64(*version);
                 e.seq(rooms, |e, r| r.encode(e));
+            }
+            Msg::FsOwner { name, groups } => {
+                e.str(name).seq(groups, |e, g| {
+                    e.u32(*g);
+                });
+            }
+            Msg::FsOwnerOk { extents } => {
+                e.seq(extents, |e, (guest, stored, len)| {
+                    e.u32(*guest).u32(*stored).u32(*len);
+                });
             }
             Msg::Unauthenticated { device, peers } => {
                 e.u32(*device).seq(peers, |e, (addr, n)| {
@@ -2880,6 +2914,13 @@ impl Msg {
                 map_epoch: d.u64()?,
                 version: d.u64()?,
                 rooms: d.seq(space::FsRoom::MIN_BYTES, space::FsRoom::decode)?,
+            },
+            FS_OWNER => Msg::FsOwner {
+                name: d.str()?.to_string(),
+                groups: d.seq(4, |d| d.u32())?,
+            },
+            FS_OWNER_OK => Msg::FsOwnerOk {
+                extents: d.seq(12, |d| Ok((d.u32()?, d.u32()?, d.u32()?)))?,
             },
             FS_CALL => Msg::FsCall,
             FS_REPLY => Msg::FsReply,
@@ -4052,6 +4093,13 @@ mod tests {
                         avail: None,
                     },
                 ],
+            },
+            Msg::FsOwner {
+                name: "alice".into(),
+                groups: vec![500],
+            },
+            Msg::FsOwnerOk {
+                extents: vec![(0, 1 << 31, 65536), (100_000, 3, 1)],
             },
             Msg::FsCall,
             Msg::FsReply,
