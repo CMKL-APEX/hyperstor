@@ -9,6 +9,7 @@
 | [hsctl](hsctl.md) | Managing and testing a cluster |
 | [hyperstor-ublk](hyperstor-ublk.md) | A volume as a Linux block device |
 | [hyperstor-vhost](hyperstor-vhost.md) | Volumes as virtual machines' disks, over vhost-user-blk |
+| [hyperstor-csi](hyperstor-csi.md) | Volumes for Kubernetes, through the Container Storage Interface |
 | [hyperstor-s3](hyperstor-s3.md) | The S3 gateway: buckets and objects over HTTPS |
 | [hyperstor-fsmeta](hyperstor-fsmeta.md) | An hsfs metadata server |
 | [hyperstor-install](hyperstor-install.md) | Host checks and the installer |
