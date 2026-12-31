@@ -223,8 +223,9 @@ A data network on Ethernet can carry them by RDMA too, on RoCE v2:
 - Two ends whose ports have different MTUs use the smaller. An end from
   before protocol 32 sends packets as large as its own port takes, so
   until both are newer give their ports the same MTU.
-- So far this has run on the kernel's RoCE in software (`rdma_rxe`)
-  only, not on RoCE NICs.
+- So far this has run on the kernel's RoCE in software (`rdma_rxe`),
+  and briefly between two hosts with ConnectX cards, at a low rate and
+  without priority flow control. It hasn't been tried under full load.
 
 Nodes ping each other on every endpoint. When a port fails, its
 endpoints are marked down (`hsctl nodes --json` shows `down`),

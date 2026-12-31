@@ -142,6 +142,18 @@ pub const NODE_ARGS: [&str; 6] = [
     "10000",
 ];
 
+/// `GET /metrics` from `addr`, as Prometheus reads it.
+pub fn scrape(addr: &str) -> String {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    let mut t = String::new();
+    s.read_to_string(&mut t).unwrap();
+    assert!(t.starts_with("HTTP/1.1 200 OK"), "{t}");
+    t
+}
+
 /// `n` consecutive free ports on 127.0.0.1, from 10000 up to the
 /// ephemeral range: a block of 500 per process (by pid) and 12 more on
 /// each call, so parallel tests and test processes don't collide.
@@ -1294,15 +1306,7 @@ impl Cluster {
 
     /// Node `n`'s `GET /metrics`.
     pub fn metrics(&self, n: u32) -> String {
-        use std::io::{Read, Write};
-        let mut s =
-            std::net::TcpStream::connect(("127.0.0.1", self.admin_port + n as u16)).unwrap();
-        s.write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n")
-            .unwrap();
-        let mut t = String::new();
-        s.read_to_string(&mut t).unwrap();
-        assert!(t.starts_with("HTTP/1.1 200 OK"), "{t}");
-        t
+        scrape(&format!("127.0.0.1:{}", self.admin_port + n as u16))
     }
 
     /// The sum over every node of the samples of `name` whose labels

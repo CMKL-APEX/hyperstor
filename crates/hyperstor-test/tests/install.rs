@@ -981,7 +981,14 @@ fn hyperstor_vhost_is_installed_for_its_users() {
     let c = Cluster::all_in_one("inst-vhost", 3);
     let out = Command::new("id").arg("-un").output().unwrap();
     let me = String::from_utf8(out.stdout).unwrap().trim().to_string();
-    let r = install(&c.root, &["--vhost", "--vhost-user", &me]);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .unwrap();
+    let metrics = port.to_string();
+    let r = install(
+        &c.root,
+        &["--vhost", "--vhost-user", &me, "--vhost-metrics", &metrics],
+    );
     for f in [
         "/etc/hyperstor/vhost.env",
         "/etc/systemd/system/hyperstor-vhost.service",
@@ -1026,13 +1033,29 @@ fn hyperstor_vhost_is_installed_for_its_users() {
     };
     let a = ctl(&["attach", &id]);
     assert!(a.status.success(), "{}", String::from_utf8_lossy(&a.stdout));
+    // Its metrics, where Prometheus is told they are (D596).
+    let targets = c.root.join("etc/hyperstor/prometheus-vhost-targets.json");
+    let t = std::fs::read_to_string(&targets).unwrap();
+    assert!(t.contains(&format!("[\"{metrics}\"]")), "{t}");
+    assert!(
+        t.contains(&format!("\"cluster\": \"{}\"", c.cluster_id)),
+        "{t}"
+    );
+    let m = hyperstor_test::scrape(&metrics);
+    let held = format!("hyperstor_vhost_held_requests{{volume=\"{id}\",kind=\"outage\"}} 0\n");
+    assert!(m.contains(&held), "{m}");
     assert!(ctl(&["detach", &id]).status.success());
+    let m = hyperstor_test::scrape(&metrics);
+    assert!(m.contains("hyperstor_vhost_volumes 0\n"), "{m}");
+    assert!(!m.contains(&id), "{m}");
     // SAFETY: kill on our own child's pid.
     unsafe { libc::kill(child.0.id() as i32, libc::SIGTERM) };
     assert!(child.0.wait().unwrap().success());
     let _ = std::fs::remove_dir_all(&dir);
     // Saved: a run with no flags changes nothing; --no-vhost removes it.
     assert!(install(&c.root, &[]).has("Nothing to change"));
+    install(&c.root, &["--vhost-metrics", "off"]);
+    assert!(!targets.exists(), "no target without metrics");
     let r = install(&c.root, &["--no-vhost"]);
     assert!(
         r.has("removed /etc/systemd/system/hyperstor-vhost.service"),
