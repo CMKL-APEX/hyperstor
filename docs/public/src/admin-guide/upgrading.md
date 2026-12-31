@@ -91,6 +91,17 @@ Not released yet: this lists what `main` changes since v0.0.9.
   in its subnet, as the data path does. An address on an Open vSwitch
   internal interface has none, so such a port is no longer listed for
   the network.
+- **List `roce` on a network only after every storage node is
+  upgraded.** The map service refuses `hsctl network set` with
+  `--transports tcp,roce`, naming the node, while a storage node that is
+  up still runs v0.0.9 or older, and one with `tcp,ib` while one runs a
+  build too old to read it. It doesn't ask clients or its own other
+  members: upgrade those first too. A network that already lists the
+  transport keeps it and can still be changed.
+- **RDMA between ports of different MTUs.** Two upgraded ends use the
+  smaller of their ports' MTUs. While one end still runs v0.0.9 or
+  older, each uses its own port's, so keep the MTUs the same until every
+  host is upgraded.
 
 ## From v0.0.8 to v0.0.9
 

@@ -143,6 +143,14 @@ enum MetaCmd {
         hyperstor_meta::DedupChange,
         std::sync::mpsc::Sender<Result<(u64, bool), String>>,
     ),
+    /// Adds or changes a network as `SetNetwork` does, with its
+    /// transports named (D582).
+    Carry(
+        String,
+        hyperstor_meta::NetworkDef,
+        &'static str,
+        std::sync::mpsc::Sender<Result<u64, String>>,
+    ),
     /// Sets or removes a network (D284).
     Network(
         String,
@@ -714,6 +722,13 @@ impl Cluster {
                         MetaCmd::Revoke(list, tx) => {
                             let _ = tx.send(meta.revoke_on_data_path(list).await);
                         }
+                        MetaCmd::Carry(name, def, transports, tx) => {
+                            let by = hyperstor_meta::Carriage {
+                                transports: Some(transports.into()),
+                                ..Default::default()
+                            };
+                            let _ = tx.send(meta.change_network(&name, Some(def), &by).await);
+                        }
                         MetaCmd::Network(name, def, tx) => {
                             let _ = tx.send(meta.set_network(&name, def));
                         }
@@ -1128,6 +1143,20 @@ impl Cluster {
     ) -> Result<(u64, bool), String> {
         let (tx, rx) = std::sync::mpsc::channel();
         assert!(self.meta_tx.send(MetaCmd::Dedup(pool, change, tx)).is_ok());
+        rx.recv().unwrap()
+    }
+
+    /// Adds or changes network `name` with its transports named, as
+    /// `SetNetwork` does (D582).
+    fn carry(
+        &self,
+        name: &str,
+        def: &hyperstor_meta::NetworkDef,
+        transports: &'static str,
+    ) -> Result<u64, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cmd = MetaCmd::Carry(name.into(), def.clone(), transports, tx);
+        assert!(self.meta_tx.send(cmd).is_ok());
         rx.recv().unwrap()
     }
 
@@ -13514,6 +13543,61 @@ fn data_tls_allow_is_refused_while_a_node_is_too_old_to_read_it() {
     assert!(c.data_tls_encrypt(DataTls::Allow, Some(true)).is_err());
     assert_eq!(c.published().data_tls, DataTls::Off);
     c.stop();
+}
+
+/// A network doesn't come to list `ib` or `roce` while a storage node
+/// speaks a protocol from before it (D582): such a node would drop the
+/// map and keep its old one. What needs no newer node goes on: `tcp`,
+/// and changes to a network that lists the transport already.
+#[test]
+fn a_network_lists_rdma_only_once_every_node_reads_it() {
+    use hyperstor_meta::NetworkDef;
+    use hyperstor_proto::{BULK_VERSION, PATH_MTU_VERSION};
+    let ib = NetworkDef::parse("data", false, "ib fe80:0000:0000:0000").unwrap();
+    let eth = NetworkDef::parse("data", false, "subnet 198.51.100.0/24").unwrap();
+    // Node 1's version, and whether each transport may be listed.
+    for (version, ib_ok, roce_ok) in [
+        (BULK_VERSION - 1, false, false),
+        (PATH_MTU_VERSION - 1, true, false),
+        (PATH_MTU_VERSION, true, true),
+    ] {
+        let c = Cluster::start(3, 1);
+        c.older.set_version(1, Some(version));
+        for (name, def, transports, ok) in [
+            ("ib", &ib, "tcp,ib", ib_ok),
+            ("eth", &eth, "tcp,roce", roce_ok),
+        ] {
+            c.carry(name, def, "tcp").unwrap();
+            let r = c.carry(name, def, transports);
+            let lists = || {
+                let map = c.published();
+                let net = map.networks.get(name);
+                net.is_some_and(|n| n.transports != hyperstor_meta::Transports::TCP)
+            };
+            if ok {
+                r.unwrap();
+                let t = std::time::Instant::now();
+                while !lists() {
+                    assert!(
+                        t.elapsed() < std::time::Duration::from_secs(10),
+                        "not published"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                let mut trusted = def.clone();
+                trusted.trusted = true;
+                c.carry(name, &trusted, transports).unwrap();
+            } else {
+                let e = r.unwrap_err();
+                assert!(
+                    e.contains("node 1 speaks protocol") && e.contains("upgrade it first"),
+                    "{e}"
+                );
+                assert!(!lists());
+            }
+        }
+        c.stop();
+    }
 }
 
 /// Sessions encrypted on networks not marked trusted (D405, D406;

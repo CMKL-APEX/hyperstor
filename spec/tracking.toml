@@ -1251,7 +1251,7 @@ tests = [
 
 [[milestone.item]]
 what = "Transports per network in the map (`tcp`, `roce`, `ib`), RDMA to a peer when both have it on a common network, TCP otherwise"
-spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "26-networks.md §29.16", "I525", "I575", "I599", "D577", "I650", "D580", "I654"]
+spec = ["13-protocol.md §13.2", "26-networks.md §29.5", "26-networks.md §29.6", "26-networks.md §29.16", "I525", "I575", "I599", "D577", "I650", "D580", "I654", "D581", "D582", "I657"]
 status = "done"
 tests = [
     "hyperstor_map::network_tests::a_networks_transports_say_which_sessions_may_move_to_rdma",
@@ -1259,6 +1259,9 @@ tests = [
     "hyperstor_rpc::verbs::tests::a_roce_address_is_found_by_its_v2_gid",
     "hyperstor_rpc::verbs::tests::a_session_takes_a_roce_v2_gid_in_its_networks_subnet",
     "hyperstor_install::tests::endpoints_leave_out_the_addresses_glidex_keeps_for_roce",
+    "hyperstor_proto::tests::a_start_rdma_without_an_mtu_is_what_version_14_sent",
+    "hyperstor_rpc::verbs::tests::both_ends_of_a_session_use_the_smaller_path_mtu",
+    "cluster::a_network_lists_rdma_only_once_every_node_reads_it",
     "hyperstor_fabric::readiness::tests::a_port_carries_the_roce_networks_its_gid_table_has",
     "hyperstor_fabric::tests::an_address_off_the_ports_is_an_endpoint_where_no_port_has_one",
     "hyperstor_install::tests::endpoints_may_take_the_address_of_any_interface_that_is_up",

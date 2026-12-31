@@ -60,8 +60,14 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// §32.12, D558, D561): [`Msg::FsBeat`] and [`Msg::FsBeatOk`], and the
 /// map's format 33 with the filesystems over a quota. 30: the map's
 /// format 34, with the sweep rates of pools with dedup off (D570). 31:
-/// owners of ids ([`Msg::FsOwner`]; 29-hsfs.md §32.13, D591).
-pub const VERSION: u16 = 31;
+/// owners of ids ([`Msg::FsOwner`]; 29-hsfs.md §32.13, D591). 32:
+/// [`Msg::StartRdma`]'s and [`Msg::StartRdmaOk`]'s `mtu` (D581).
+pub const VERSION: u16 = 32;
+/// The first version that says its port's path MTU in
+/// [`Msg::StartRdma`] and [`Msg::StartRdmaOk`], so both ends use the
+/// smaller (D581): what the map service wants of every storage node that
+/// is up before a network lists `roce` (D582).
+pub const PATH_MTU_VERSION: u16 = 32;
 /// The first version that reads a map with a pool's sweep rate while its
 /// dedup is off (format 34, 34-dedup.md §37.10.6, D570): what the map
 /// service wants of every storage node that is up before it puts one in
@@ -576,7 +582,9 @@ pub enum Msg {
     /// The caller has made its queue pair and says how to reach it: its
     /// number, its first packet number, the port's LID and GID, how many
     /// chunks with bytes the answerer may have outstanding, and the
-    /// largest chunk it takes. Answered `StartRdmaOk` with the answerer's
+    /// largest chunk it takes; to a node of [`PATH_MTU_VERSION`] or more
+    /// also `mtu`, its port's active path MTU in bytes, and both ends use
+    /// the smaller (D581). Answered `StartRdmaOk` with the answerer's
     /// own, after which frames both ways go by the queue pairs and the
     /// connection stays open, idle; or `Error` with [`Code::Invalid`],
     /// after which they go on as before. The caller sends nothing else
@@ -588,6 +596,7 @@ pub enum Msg {
         gid: u128,
         window: u32,
         chunk: u32,
+        mtu: Option<u16>,
     },
     StartRdmaOk {
         qpn: u32,
@@ -596,6 +605,7 @@ pub enum Msg {
         gid: u128,
         window: u32,
         chunk: u32,
+        mtu: Option<u16>,
     },
     /// Client to storage node, after `Hello` and `Host`, when the node's
     /// `HelloOk` answered [`CAPABILITY_VERSION`] or more: a sealed
@@ -2129,6 +2139,7 @@ impl Msg {
                 gid,
                 window,
                 chunk,
+                mtu,
             }
             | Msg::StartRdmaOk {
                 qpn,
@@ -2137,6 +2148,7 @@ impl Msg {
                 gid,
                 window,
                 chunk,
+                mtu,
             } => {
                 e.u32(*qpn)
                     .u32(*psn)
@@ -2144,6 +2156,11 @@ impl Msg {
                     .u128(*gid)
                     .u32(*window)
                     .u32(*chunk);
+                // Left out for a peer from before it, which refuses
+                // bytes it doesn't know.
+                if let Some(m) = mtu {
+                    e.u16(*m);
+                }
             }
             Msg::NodeHost { node, name } => {
                 e.u32(*node).str(name);
@@ -2855,6 +2872,11 @@ impl Msg {
                 gid: d.u128()?,
                 window: d.u32()?,
                 chunk: d.u32()?,
+                mtu: if d.remaining() > 0 {
+                    Some(d.u16()?)
+                } else {
+                    None
+                },
             },
             START_RDMA_OK => Msg::StartRdmaOk {
                 qpn: d.u32()?,
@@ -2863,6 +2885,11 @@ impl Msg {
                 gid: d.u128()?,
                 window: d.u32()?,
                 chunk: d.u32()?,
+                mtu: if d.remaining() > 0 {
+                    Some(d.u16()?)
+                } else {
+                    None
+                },
             },
             CAPABILITY => Msg::Capability {
                 sealed: d.bytes()?.to_vec(),
@@ -4133,6 +4160,7 @@ mod tests {
                 gid: 0xfe80_0000_0000_0000_0102_0304_0506_0708,
                 window: 96,
                 chunk: 16896,
+                mtu: Some(4096),
             },
             Msg::StartRdmaOk {
                 qpn: 9,
@@ -4141,6 +4169,7 @@ mod tests {
                 gid: 7,
                 window: 96,
                 chunk: 16896,
+                mtu: None,
             },
             Msg::NodeHost {
                 node: 2,
@@ -4995,6 +5024,47 @@ mod tests {
             }
         );
         assert!(decode_scrub_detail(&b[..5]).is_err());
+    }
+
+    /// D581: without an MTU both messages are what version 14 sent,
+    /// which such a peer reads and sends; with one, two bytes more.
+    #[test]
+    fn a_start_rdma_without_an_mtu_is_what_version_14_sent() {
+        for ok in [false, true] {
+            let msg = |mtu| {
+                let (qpn, psn, lid, gid, window, chunk) = (9, 1, 23, 7, 96, 16896);
+                if ok {
+                    Msg::StartRdmaOk {
+                        qpn,
+                        psn,
+                        lid,
+                        gid,
+                        window,
+                        chunk,
+                        mtu,
+                    }
+                } else {
+                    Msg::StartRdma {
+                        qpn,
+                        psn,
+                        lid,
+                        gid,
+                        window,
+                        chunk,
+                        mtu,
+                    }
+                }
+            };
+            let frame = |m: &Msg| encode_frame(1, m, &[])[HEADER_LEN..].to_vec();
+            let (old, new) = (frame(&msg(None)), frame(&msg(Some(1024))));
+            assert_eq!(old.len(), 4 + 4 + 2 + 16 + 4 + 4);
+            assert_eq!(new[..old.len()], old[..]);
+            assert_eq!(new[old.len()..], 1024u16.to_le_bytes());
+            let kind = msg(None).kind();
+            assert_eq!(Msg::decode(kind, &old), Ok(msg(None)));
+            assert_eq!(Msg::decode(kind, &new), Ok(msg(Some(1024))));
+            assert!(Msg::decode(kind, &new[..old.len() + 1]).is_err());
+        }
     }
 
     #[test]

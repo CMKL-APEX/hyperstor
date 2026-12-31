@@ -72,6 +72,13 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   I575); the queue pairs then send in that network's traffic class
   (D31): its service level on InfiniBand (I526), its DSCP value and
   PFC priority on RoCE (I576).
+- **The path MTU of a moved session** (version 32, D581, I657). Between
+  peers of version 32, `StartRdma` and `StartRdmaOk` end with the
+  sender's port's active path MTU in bytes (a `u16`: 256, 512, 1024,
+  2048 or 4096), and both queue pairs use the smaller. Left out for an
+  older peer, which refuses bytes it doesn't know; each end then uses
+  its own port's, as before. Why: queue pairs whose MTUs differ fail at
+  the first large message.
 - **Large payloads on a moved session** (version 15, D13, I524). Between
   peers of version 15 a chunk's first eight bytes also say how many of
   the peer's named buffers this end has read, and, in a frame's first

@@ -378,6 +378,10 @@ pub fn choose_promoted(held: &[Held], named: Option<u32>) -> (usize, Result<u32,
 /// now asked to convert, and those already converted.
 pub type Upgraded = (u64, Vec<u32>, Vec<u32>);
 
+/// How [`Meta::change_network`]'s refusal begins while a storage node is
+/// too old for the transport asked (D582).
+pub(crate) const NOT_CARRIED: &str = "not every node is ready: network ";
+
 /// How a network's sessions go, as `SetNetwork` names it (13-protocol.md
 /// §13.2, D31): what isn't named stays as the network has it, so a change
 /// of its kind, trust or match leaves its transports alone.
@@ -4546,18 +4550,51 @@ impl Meta {
 
     /// [`Meta::set_network`] as `SetNetwork` asks it: `def`'s transports
     /// and service level are `carriage`'s, or the network's own where it
-    /// names none.
-    pub fn change_network(
+    /// names none. One that would list `ib` or `roce`, and doesn't yet,
+    /// is refused until every storage node that is up reads such a map
+    /// (D582): an older node drops a map it can't decode and keeps the
+    /// one it has. Clients aren't asked.
+    pub async fn change_network(
         &self,
         name: &str,
         def: Option<hyperstor_map::NetworkDef>,
         carriage: &Carriage,
     ) -> Result<u64, String> {
-        let def = match def {
-            Some(d) => Some(carriage.onto(d, self.map.borrow().networks.get(name))?),
-            None => None,
+        let Some(def) = def else {
+            return self.set_network(name, None);
         };
-        self.set_network(name, def)
+        // What the network becomes, and the first version that reads it
+        // if it lists a transport it doesn't have now.
+        let becomes = || {
+            let map = self.map.borrow();
+            let was = map.networks.get(name);
+            let new = carriage.onto(def.clone(), was)?;
+            let had = was.map_or(hyperstor_map::Transports::TCP, |w| w.transports);
+            let needs = if new.transports.roce() && !had.roce() {
+                Some(("roce", hyperstor_proto::PATH_MTU_VERSION))
+            } else if new.transports.ib() && !had.ib() {
+                Some(("ib", hyperstor_proto::BULK_VERSION))
+            } else {
+                None
+            };
+            Ok::<_, String>((new, needs))
+        };
+        if !self.leads() {
+            return Err(self.not_leader());
+        }
+        let (mut new, needs) = becomes()?;
+        if let Some((transport, version)) = needs {
+            self.nodes_speak(version, Duration::from_secs(5))
+                .await
+                .map_err(|why| format!("{NOT_CARRIED}{name} doesn't list {transport}: {why}"))?;
+            // The network may have changed while the nodes were asked.
+            let (now, still) = becomes()?;
+            if still.is_some_and(|s| s != (transport, version)) {
+                return Err(format!("network {name} changed meanwhile: try again"));
+            }
+            new = now;
+        }
+        self.set_network(name, Some(new))
     }
 
     /// Sets port `NODE/NETDEV`'s role, or with `None` returns it to the
@@ -5833,8 +5870,14 @@ impl Meta {
                     carriage,
                     reply,
                 } => {
-                    let r = self.change_network(&name, def, &carriage);
-                    self.reply_published(reply, r, |e| e);
+                    // One that adds an RDMA transport asks every node
+                    // first: in a task of its own, so other requests go
+                    // on.
+                    let me = self.clone();
+                    hyperstor_reactor::spawn(async move {
+                        let r = me.change_network(&name, def, &carriage).await;
+                        me.reply_published(reply, r, |e| e);
+                    });
                 }
                 Admin::SetDataTls {
                     mode,

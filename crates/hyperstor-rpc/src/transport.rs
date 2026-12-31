@@ -1173,8 +1173,16 @@ mod tests {
             assert_eq!(probe::pending(dev), before);
             let (a, mine) = verbs::prepare(&near, false, true, class).unwrap();
             let (b, theirs) = verbs::prepare(&far, true, true, class).unwrap();
-            let a = verbs::connect(a, &theirs).unwrap();
-            let b = verbs::connect(b, &mine).unwrap();
+            // As if each end's peer had a port of a smaller MTU: both
+            // queue pairs take it (D581), and frames get through below.
+            assert!(mine.mtu.is_some_and(|m| m >= 512) && mine.mtu == theirs.mtu);
+            let small = |p| verbs::Params {
+                mtu: Some(512),
+                ..p
+            };
+            let a = verbs::connect(a, &small(theirs)).unwrap();
+            let b = verbs::connect(b, &small(mine)).unwrap();
+            assert_eq!((a.path_mtu(), b.path_mtu()), (Some(512), Some(512)));
             for (end, own, peer) in [(&a, mine, theirs), (&b, theirs, mine)] {
                 let (by_gid, from, to) = end.route();
                 assert_eq!(by_gid, roce);

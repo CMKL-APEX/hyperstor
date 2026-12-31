@@ -541,6 +541,11 @@ interface.
   port gives the device an endpoint on that network and the device's
   own address isn't on it: such an address may be a virtual one that
   moves between hosts.
+- **When a network may list `ib` or `roce`** (D582, I657): `SetNetwork`
+  asks every storage node that is up which protocol it speaks, and
+  refuses to add `ib` before version 15 and `roce` before version 32
+  (13-protocol.md §13.1). A change to a network that lists the
+  transport already isn't held up.
 
 Why: the alternatives were a RoCE address per endpoint in the map, or a
 VLAN. The first changes the map for what the GID table already says;

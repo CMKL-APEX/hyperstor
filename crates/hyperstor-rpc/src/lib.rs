@@ -385,10 +385,15 @@ pub async fn answer_start_rdma(
     let made = allowed.and_then(|class| verbs::prepare(s, true, bulk, class));
     let connected =
         made.and_then(|(pending, mine)| Some((verbs::connect(pending, &theirs).ok()?, mine)));
-    let Some((v, mine)) = connected else {
+    let Some((v, mut mine)) = connected else {
         let _ = tx.send(Frame::new(req, &refusal, &[]));
         return Ok(None);
     };
+    // A caller that says its MTU reads this end's; one from before that
+    // refuses it (D581).
+    if theirs.mtu.is_none() {
+        mine.mtu = None;
+    }
     let (flushed, wait) = oneshot();
     if tx.send(Frame::new(req, &mine.ok(), &[])).is_err()
         || tx.send(Frame::barrier(flushed)).is_err()
@@ -774,9 +779,13 @@ impl Conn {
             if let Some(class) = rdma
                 && version >= hyperstor_proto::RDMA_VERSION
                 && !encrypted
-                && let Some((pending, mine)) =
+                && let Some((pending, mut mine)) =
                     verbs::prepare(&s, false, version >= hyperstor_proto::BULK_VERSION, class)
             {
+                // An older node refuses a message with an MTU in it.
+                if version < hyperstor_proto::PATH_MTU_VERSION {
+                    mine.mtu = None;
+                }
                 ask(&mine.ask())
                     .await
                     .0
