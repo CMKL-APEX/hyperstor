@@ -372,6 +372,7 @@ async fn run(
     // Who leads.
     let watcher = {
         let (node, to, prevote) = (node.clone(), to_reactor.clone(), prevote.clone());
+        let watched_db = db.clone();
         tokio::spawn(async move {
             let mut metrics = node.raft.metrics();
             let mut last = None;
@@ -385,7 +386,27 @@ async fn run(
                 // second read while this one is held deadlocks once
                 // openraft queues a write between them (the lock is fair).
                 // On a follower, that stopped this member's Raft for good.
-                let current = metrics.borrow_watched().current_leader;
+                let (current, ready) = {
+                    let m = metrics.borrow_watched();
+                    (
+                        m.current_leader,
+                        leads_with_all_applied(m.current_term, m.last_applied.as_ref()),
+                    )
+                };
+                // Elected, but its term's first entry isn't committed and
+                // applied yet: it doesn't act as the leader until then
+                // (D73, #803), and names no other. Kept as `last`, so
+                // whoever leads next is told, the leader before included.
+                if current == Some(node.id) && !ready && last != Some(Leading::Me) {
+                    if last != Some(Leading::Unknown) {
+                        last = Some(Leading::Unknown);
+                        let _ = to.send(ToReactor::Leader(Leading::Unknown));
+                    }
+                    if metrics.changed().await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
                 let leading = match current {
                     Some(l) if l == node.id => Leading::Me,
                     Some(l) => map_of(l).map_or(Leading::Unknown, Leading::Other),
@@ -409,6 +430,13 @@ async fn run(
                             &format!("member {}", node.id),
                             &result,
                         );
+                    }
+                    // The map as committed before this lead, ahead of it: the
+                    // applier's own notice may come after.
+                    if leading == Leading::Me
+                        && let Ok(Some(m)) = store::load(&watched_db)
+                    {
+                        let _ = to.send(ToReactor::Applied(Box::new(m)));
                     }
                     let _ = to.send(ToReactor::Leader(leading));
                 }
@@ -536,6 +564,17 @@ fn leader_change(
         None if before == Some(me) => Some(("LeaderLost", format!("term {term}; no leader"))),
         _ => None,
     }
+}
+
+/// Whether a member elected in `term` has applied an entry of that term.
+/// A leader's first entry follows every entry committed before it was
+/// elected, so once a majority holds it and it is applied here, this
+/// member's store has all of them, and the group survives its loss.
+fn leads_with_all_applied(
+    term: u64,
+    applied: Option<&openraft::LogId<glidex_raftstore::raft::CommittedLeaderId>>,
+) -> bool {
+    applied.is_some_and(|l| l.committed_leader_id().term == term)
 }
 
 /// The group from this member's metrics.

@@ -441,7 +441,9 @@ fn the_map_service_survives_its_leader() {
     let second = wait_leader(&maps, Duration::from_secs(5));
     assert_ne!(second, first);
     eprintln!("map service failover: longest gap between writes {gap:?}");
-    assert!(gap < Duration::from_secs(3), "writes stalled {gap:?}");
+    // About 0.7 s on an idle host; on a busy one the elections and the
+    // new leader's first commit take seconds (#803).
+    assert!(gap < Duration::from_secs(6), "writes stalled {gap:?}");
     // The new leader marks a failed storage node down and moves its PGs.
     g.kill_node(3);
     let d = data.clone();
@@ -481,6 +483,29 @@ fn the_map_service_survives_its_leader() {
         assert!(cl.read(POOL, 1, 0, want.len() as u64).await.unwrap() == want);
     });
     g.stop();
+}
+
+/// #803: a leader answers as one only once a majority holds an entry of
+/// its term. A new group's members get their membership with it: a leader
+/// that answered before and then died left two members that knew of no
+/// others, which could never elect one.
+#[test]
+fn a_leader_lost_as_soon_as_it_answers_is_replaced() {
+    for _ in 0..8 {
+        let mut g = Group::start(0);
+        let maps = g.maps();
+        let t = Instant::now();
+        let first = loop {
+            if let Some(l) = leader(&maps) {
+                break l;
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "no leader elected");
+        };
+        g.kill_member(first);
+        let second = wait_leader(&maps, Duration::from_secs(20));
+        assert_ne!(second, first);
+        g.stop();
+    }
 }
 
 /// Transaction timestamps (D428; 32-kv-transactions.md §35.3) only rise:
