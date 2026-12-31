@@ -1267,6 +1267,8 @@ fn a_bound_client_lists_its_tokens_and_revokes_the_hosts_it_joined() {
     let revoke =
         |dir: &std::path::Path| c.ctl_via(Via::Tls(dir), &["cert", "revoke", "--host", &name]);
 
+    // JSON leaves out a field that is false.
+    let flag = |t: &serde_json::Value, f: &str| t[f].as_bool().unwrap_or(false);
     // Each client sees its own tokens, and none of an administrator's.
     c.ctl(&["token", "create", "--role", "node"]).ok();
     let t = c
@@ -1278,7 +1280,7 @@ fn a_bound_client_lists_its_tokens_and_revokes_the_hosts_it_joined() {
     let mine = tokens_of(&gx);
     assert_eq!(mine.len(), 1, "{mine:?}");
     assert_eq!(mine[0]["name"], name.as_str());
-    assert_eq!(mine[0]["used"], serde_json::json!(false), "{mine:?}");
+    assert!(!flag(&mine[0], "used"), "{mine:?}");
     assert!(tokens_of(&other).is_empty());
     assert!(
         json(&c.ctl(&["token", "list", "--json"]).ok().out)["tokens"]
@@ -1294,7 +1296,7 @@ fn a_bound_client_lists_its_tokens_and_revokes_the_hosts_it_joined() {
 
     join("vm-a", &t.out).ok();
     let mine = tokens_of(&gx);
-    assert_eq!(mine[0]["used"], serde_json::json!(true), "{mine:?}");
+    assert!(flag(&mine[0], "used"), "{mine:?}");
     // Another client didn't join it.
     let r = revoke(&other);
     assert_ne!(r.code, 0, "{}", r.out);
@@ -1303,7 +1305,7 @@ fn a_bound_client_lists_its_tokens_and_revokes_the_hosts_it_joined() {
     let r = revoke(&gx).ok();
     let id = mine[0]["id"].as_str().unwrap();
     assert!(r.has(&format!("tokens revoked: {id}")), "{}", r.out);
-    assert_eq!(tokens_of(&gx)[0]["revoked"], serde_json::json!(true));
+    assert!(flag(&tokens_of(&gx)[0], "revoked"));
     let certs = json(&c.ctl(&["cert", "list", "--json"]).ok().out);
     assert!(
         certs["revoked"]
@@ -1337,9 +1339,7 @@ fn a_bound_client_lists_its_tokens_and_revokes_the_hosts_it_joined() {
     join("vm-b", &t.out).ok();
     let mine = tokens_of(&gx);
     assert!(
-        mine.iter()
-            .any(|t| t["used"] == serde_json::json!(true)
-                && t["revoked"] == serde_json::json!(false)),
+        mine.iter().any(|t| flag(t, "used") && !flag(t, "revoked")),
         "{mine:?}"
     );
 
