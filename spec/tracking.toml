@@ -531,6 +531,16 @@ status = "done"
 tests = ["cluster::an_outvoted_primary_fetches_a_large_table_in_parts"]
 
 [[milestone.item]]
+what = "A copy being replaced in parts is marked on the device until every part is in, and counts as damaged until then, also after a crash"
+spec = ["09-replication.md §8.5", "D595", "I663"]
+status = "done"
+tests = [
+    "cluster::a_table_fetched_in_parts_is_never_seen_in_part",
+    "cluster::a_primary_stopped_while_fetching_in_parts_spreads_no_part",
+    "cluster::a_member_stopped_while_pushed_to_in_parts_is_refilled",
+]
+
+[[milestone.item]]
 what = "Peer and map-service calls have deadlines; one connection per peer; TCP keepalive and connect timeouts"
 spec = ["09-replication.md §15", "I184"]
 status = "done"

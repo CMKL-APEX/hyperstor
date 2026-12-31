@@ -158,8 +158,16 @@ members, as long as there are at least `min_size` of them. Below
   well under the frame limit, in order on one connection. A primary
   fetching a member's copy (a damaged or outvoted copy of its own)
   takes it in parts the same way, holding the object's lock so the
-  member's copy can't change between parts; a copy left half replaced
-  stays marked damaged, so reads go to repair (I182).
+  member's copy can't change between parts (I182).
+- **A copy being replaced in parts is marked on the device** (D595,
+  I663, issue #800), by the same atomic list that starts the
+  replacement, until every part is committed. Its table may be short
+  meanwhile, also after a crash, though its checksums are valid. A marked
+  copy counts as damaged: it is never pushed or fetched, its digest
+  matches no other, and its primary answers no lookup and decides no
+  operation list on it before it has a member's copy. A primary that
+  finds its own marked when a PG peers takes a sound member's before it
+  compares the others; with none to be had, only that object is refused.
 - **Holes are copied as holes** (I243, issue #158). A whole object sent
   by backfill, refill, peering or repair lists the blocks it holds and
   carries only theirs. A hole isn't zeros: in a volume's version, a read
