@@ -68,8 +68,9 @@ map, and the others send nodes to it.
 
 - **When the leader fails,** the others elect a new one within about half
   a second. Storage nodes keep serving on their leases meanwhile and get
-  new ones from the new leader at once, so I/O pauses for about one lease
-  at most. The new leader then waits until every lease the old one gave
+  new ones from the new leader as soon as a majority of the members has
+  stored its first entry, so I/O pauses for about one lease at most on
+  storage that writes quickly. The new leader then waits until every lease the old one gave
   has run out before it marks any node down or moves any data.
 - **The map survives restarts,** of one member or all of them: a member
   that comes back catches up with the others. The cluster file seeds the
