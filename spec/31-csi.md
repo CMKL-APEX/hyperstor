@@ -6,9 +6,11 @@ glidex VMs, through disks glidex hot-plugs. Part of the hyperstor design;
 sections keep their numbers across documents, so `§N` in one document is
 the same section everywhere (see [README.md](README.md)).
 
-Status: **design.** D390–D404 are settled with the owner (05-decision-log.md
-points 354–364, 2026-11-27). Host checks G70–G72 are to run.
-Nothing is built. Milestone HS21 (17-milestones.md §21; #454).
+Status: **C1 under way.** D390–D404 are settled with the owner (05-decision-log.md
+points 354–364, 2026-11-27). Host checks G70–G72 are to run. Built: the
+controller (§34.1–§34.3; 01-implementation-notes.md I670). Next: the node
+plugin (§34.4), node identities (§34.6), csi-sanity. Milestone HS21
+(17-milestones.md §21; #454, #469).
 
 ## 34. Kubernetes CSI driver
 

@@ -4,6 +4,7 @@ members = [
     "crates/hyperstor-authd",
     "crates/hyperstor-client",
     "crates/hyperstor-codec",
+    "crates/hyperstor-csi",
     "crates/hyperstor-ctl",
     "crates/hyperstor-daemon",
     "crates/hyperstor-engine",
