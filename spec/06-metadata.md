@@ -37,7 +37,7 @@ that no single node sees every change (D28):
   Members talk Raft over TCP with mutual TLS; nodes and clients follow
   the leader by redirect (D72), and a new leader waits out the old
   leases before it changes roles (D73). A member elected acts as the
-  leader once it has applied an entry of its own term (I666); until then
+  leader once it has applied an entry of its own term (I667); until then
   it answers that no leader is known. A member is connected to within
   300 ms, and one that doesn't answer is skipped for 1 s, doubling to
   30 s; with every member skipped, the one that answered last is tried

@@ -137,7 +137,10 @@ members, as long as there are at least `min_size` of them. Below
   inconsistency that can't be decided is reported, not guessed at.
 - **As built** (HS2, 01-implementation-notes.md I58): light scrub by the
   same digests, every pool's `scrub.hours` (default 24; D224, I263) for
-  each clean PG a device is primary of, spread evenly over the interval. A difference that persists after a
+  each clean PG a device is primary of, spread evenly over the interval:
+  each is due a step after the one before was due, however long the scrubs
+  take, and a device that is late catches up, on one interval at most
+  (I665). A difference that persists after a
   second look, taken with the objects that differed held against writes
   and the PG's writes in flight answered (I506), is repaired from the primary's copy when a majority of
   the copies agree with it, and otherwise reported. A PG is scrubbed
