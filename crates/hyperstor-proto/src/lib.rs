@@ -665,6 +665,18 @@ pub enum Msg {
     FsOwnerOk {
         extents: Vec<(u32, u32, u32)>,
     },
+    /// Metadata server to map service: whether a mount of a filesystem
+    /// must say whose its ids are (`idmap=required`, D590), as `fs`, the
+    /// filesystem then its parents, the nearest first, its project and
+    /// its tenant have it set. Answered `FsIdmapOk` by the leader alone.
+    FsIdmap {
+        tenant: u32,
+        project: u32,
+        fs: Vec<u128>,
+    },
+    FsIdmapOk {
+        required: bool,
+    },
     /// Client to hsfs metadata server: one call, its request in the
     /// payload as `hyperstor-fsmeta` encodes it (D468). Answered
     /// `FsReply`, or `Error`.
@@ -1455,6 +1467,8 @@ mod kind {
     pub const FS_BEAT_OK: u16 = 139;
     pub const FS_OWNER: u16 = 140;
     pub const FS_OWNER_OK: u16 = 141;
+    pub const FS_IDMAP: u16 = 142;
+    pub const FS_IDMAP_OK: u16 = 143;
 }
 
 /// A pool's sweeps as [`Msg::DedupSweepOk`] describes them to a node of
@@ -1616,6 +1630,7 @@ impl Msg {
             | Msg::FsFloorOk { .. }
             | Msg::FsBeatOk { .. }
             | Msg::FsOwnerOk { .. }
+            | Msg::FsIdmapOk { .. }
             | Msg::ScrubAgesOk { .. }
             | Msg::ScrubNowOk { .. }
             | Msg::StuckStateOk { .. }
@@ -1668,6 +1683,7 @@ impl Msg {
             Msg::FsHeartbeat { .. }
             | Msg::FsBeat { .. }
             | Msg::FsOwner { .. }
+            | Msg::FsIdmap { .. }
             | Msg::FsFence { .. } => Sender::Fsmeta,
             Msg::FsFloor { .. } => Sender::FsmetaOrMeta,
             Msg::Repl { .. }
@@ -1871,6 +1887,8 @@ impl Msg {
             Msg::FsBeatOk { .. } => FS_BEAT_OK,
             Msg::FsOwner { .. } => FS_OWNER,
             Msg::FsOwnerOk { .. } => FS_OWNER_OK,
+            Msg::FsIdmap { .. } => FS_IDMAP,
+            Msg::FsIdmapOk { .. } => FS_IDMAP_OK,
             Msg::FsCall => FS_CALL,
             Msg::FsReply => FS_REPLY,
             Msg::FsWrite { .. } => FS_WRITE,
@@ -1975,6 +1993,7 @@ impl Msg {
                 | Msg::FsFloorOk { .. }
                 | Msg::FsBeatOk { .. }
                 | Msg::FsOwnerOk { .. }
+                | Msg::FsIdmapOk { .. }
                 | Msg::Noted { .. }
                 | Msg::StartTlsOk
                 | Msg::StartTlsEncrypted
@@ -2183,6 +2202,18 @@ impl Msg {
                 e.str(name).seq(groups, |e, g| {
                     e.u32(*g);
                 });
+            }
+            Msg::FsIdmap {
+                tenant,
+                project,
+                fs,
+            } => {
+                e.u32(*tenant).u32(*project).seq(fs, |e, f| {
+                    e.u128(*f);
+                });
+            }
+            Msg::FsIdmapOk { required } => {
+                e.bool(*required);
             }
             Msg::FsOwnerOk { extents } => {
                 e.seq(extents, |e, (guest, stored, len)| {
@@ -2921,6 +2952,14 @@ impl Msg {
             },
             FS_OWNER_OK => Msg::FsOwnerOk {
                 extents: d.seq(12, |d| Ok((d.u32()?, d.u32()?, d.u32()?)))?,
+            },
+            FS_IDMAP => Msg::FsIdmap {
+                tenant: d.u32()?,
+                project: d.u32()?,
+                fs: d.seq(16, |d| d.u128())?,
+            },
+            FS_IDMAP_OK => Msg::FsIdmapOk {
+                required: d.bool()?,
             },
             FS_CALL => Msg::FsCall,
             FS_REPLY => Msg::FsReply,
@@ -4101,6 +4140,12 @@ mod tests {
             Msg::FsOwnerOk {
                 extents: vec![(0, 1 << 31, 65536), (100_000, 3, 1)],
             },
+            Msg::FsIdmap {
+                tenant: 1,
+                project: 2,
+                fs: vec![7, u128::MAX],
+            },
+            Msg::FsIdmapOk { required: true },
             Msg::FsCall,
             Msg::FsReply,
             Msg::FsWrite {

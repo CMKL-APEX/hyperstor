@@ -38,6 +38,7 @@ pub struct OpenFile {
     mount: Rc<Mount>,
     creds: Creds,
     ino: u64,
+    read: bool,
     write: bool,
     data: Cell<FileData>,
     attr: RefCell<Attr>,
@@ -72,7 +73,33 @@ impl Mount {
         read: bool,
         write: bool,
     ) -> Result<OpenFile, Errno> {
-        let a = attr(self.call(creds, Op::Open { ino, read, write }).await)?;
+        self.open_by(creds, ino, read, write, Op::Open { ino, read, write })
+            .await
+    }
+
+    /// Takes up an open of `ino` an earlier process answered, in a mapped
+    /// mount (D594): unchecked if the session's record has it, else a
+    /// fresh open as `creds`.
+    pub async fn reopen(
+        self: &Rc<Self>,
+        creds: &Creds,
+        ino: u64,
+        read: bool,
+        write: bool,
+    ) -> Result<OpenFile, Errno> {
+        self.open_by(creds, ino, read, write, Op::Reopen { ino, read, write })
+            .await
+    }
+
+    async fn open_by(
+        self: &Rc<Self>,
+        creds: &Creds,
+        ino: u64,
+        read: bool,
+        write: bool,
+        op: Op,
+    ) -> Result<OpenFile, Errno> {
+        let a = attr(self.call(creds, op).await)?;
         let data = (a.kind == Kind::File)
             .then_some(a.layout)
             .flatten()
@@ -87,6 +114,7 @@ impl Mount {
                         ino,
                         writing: write,
                         written: None,
+                        reads: self.mapped().then_some(read),
                     },
                 )
                 .await;
@@ -105,6 +133,7 @@ impl Mount {
             mount: self.clone(),
             creds: creds.clone(),
             ino,
+            read,
             write,
             data: Cell::new(data),
             attr: RefCell::new(a),
@@ -177,6 +206,11 @@ impl OpenFile {
     /// Whether it wrote anything not yet committed.
     pub fn pending(&self) -> bool {
         self.written.get().is_some()
+    }
+
+    /// Whether it was opened for reading.
+    pub fn reading(&self) -> bool {
+        self.read
     }
 
     /// Whether it was opened for writing.
@@ -334,6 +368,7 @@ impl OpenFile {
                 ino: self.ino,
                 writing: self.write,
                 written: None,
+                reads: self.mount.mapped().then_some(self.read),
             };
             let _ = self.mount.call(&self.creds, op).await;
             return Err(Errno::Stale);
@@ -344,6 +379,7 @@ impl OpenFile {
             ino: self.ino,
             writing: self.write,
             written: self.written.take(),
+            reads: self.mount.mapped().then_some(self.read),
         };
         attr(self.mount.call(&self.creds, op).await)
     }

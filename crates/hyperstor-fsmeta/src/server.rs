@@ -51,6 +51,9 @@ use std::time::{Duration, Instant};
 
 /// A session's time-to-live (F7): a client renews it every third of it.
 pub const SESSION_TTL: Duration = Duration::from_secs(30);
+/// How long a mount waits for the map service to have a leader to ask
+/// (D590): an election takes a second or two.
+const LEADER_WAIT: Duration = Duration::from_secs(5);
 /// How long past its expiry a sweep leaves a session: the servers'
 /// clocks may differ by this much without ending a live one.
 pub const SWEEP_GRACE: Duration = Duration::from_secs(2);
@@ -451,6 +454,14 @@ impl Local {
                 v.access(c, *ino, 4).await?;
                 Answer::Attr(v.getattr(*ino).await?)
             }
+            // The snapshot's view has no record of opens: checked again
+            // (D594).
+            Op::Reopen {
+                ino, write: false, ..
+            } => {
+                v.access(c, *ino, 4).await?;
+                Answer::Attr(v.getattr(*ino).await?)
+            }
             Op::Close { ino, .. } => Answer::Attr(v.getattr(*ino).await?),
             Op::TestLock { .. } => Answer::Lock(None),
             Op::SetLock { .. } | Op::Unlock { .. } => Answer::Done,
@@ -622,6 +633,23 @@ impl Local {
         Ok(f)
     }
 
+    /// Asks the map service's leader, waiting up to [`LEADER_WAIT`] for
+    /// one: an election mustn't fail a mount.
+    async fn ask_leader(
+        &self,
+        ask: &Msg,
+    ) -> std::result::Result<rpc::Reply, hyperstor_client::ClientError> {
+        let until = std::time::Instant::now() + LEADER_WAIT;
+        loop {
+            match self.client().call_meta(ask).await {
+                Err(_) if std::time::Instant::now() < until => {
+                    sleep(Duration::from_millis(100)).await;
+                }
+                r => return r,
+            }
+        }
+    }
+
     /// Owner `name`'s map with `groups` shared, from the map service
     /// (D591): `EACCES` for an owner it doesn't have or a group it won't
     /// share, `EIO` while it doesn't answer.
@@ -637,7 +665,7 @@ impl Local {
             name: name.to_string(),
             groups: groups.iter().map(|g| g.stored).collect(),
         };
-        let extents = match self.client().call_meta(&ask).await {
+        let extents = match self.ask_leader(&ask).await {
             Ok((Msg::FsOwnerOk { extents }, _)) => extents,
             Ok((
                 Msg::Error {
@@ -667,14 +695,69 @@ impl Local {
         }
     }
 
+    /// Whether a mount of `fs` must say whose its ids are
+    /// (`idmap=required`, D590), as the map service has it now; `EIO`
+    /// while it doesn't answer.
+    async fn ids_required(&self, fs: &Fs<'static>) -> Result<bool> {
+        let info = fs.info();
+        let mut at = vec![info.id];
+        // Its parents, which it inherits from, the nearest first (D537).
+        if info.project != 0 && info.name.contains('/') {
+            let mut above: Vec<_> = Fs::list(self.store)
+                .await?
+                .into_iter()
+                .filter(|p| {
+                    p.tenant == info.tenant
+                        && p.project == info.project
+                        && info
+                            .name
+                            .strip_prefix(&p.name)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+                .collect();
+            above.sort_by_key(|p| std::cmp::Reverse(p.name.len()));
+            at.extend(above.iter().map(|p| p.id));
+        }
+        let ask = Msg::FsIdmap {
+            tenant: self.map().volume_tenant(info.tenant, info.project),
+            project: info.project,
+            fs: at,
+        };
+        match self.ask_leader(&ask).await {
+            Ok((Msg::FsIdmapOk { required }, _)) => Ok(required),
+            // A map service from before the property: it has none set.
+            Ok((
+                Msg::Error {
+                    code: Code::Invalid,
+                    ..
+                },
+                _,
+            )) => Ok(false),
+            r => {
+                eprintln!(
+                    "hyperstor-fsmeta: {}: whether {:032x} has idmap=required: {r:?}",
+                    self.o.id, info.id
+                );
+                Err(Errno::Io.into())
+            }
+        }
+    }
+
     /// Answers one call.
     async fn call(&self, r: Request, who: &Caller) -> Result<Answer> {
         let fs = match r.op {
-            Op::Mount { .. } | Op::MountMapped { .. } | Op::Info => self.fresh(r.fs).await?,
+            Op::Mount { .. } | Op::MountMapped { .. } | Op::MountPassthrough { .. } | Op::Info => {
+                self.fresh(r.fs).await?
+            }
             _ => self.fs(r.fs).await?,
         };
         let mount = match &r.op {
             Op::Mount {
+                readonly,
+                checked,
+                resume,
+            }
+            | Op::MountPassthrough {
                 readonly,
                 checked,
                 resume,
@@ -693,6 +776,13 @@ impl Local {
             let info = fs.info();
             // F12: the host's realms (D251, D259).
             if !map.host_may_attach(&who.host, map.volume_tenant(info.tenant, info.project)) {
+                return Err(Errno::Acces.into());
+            }
+            if matches!(r.op, Op::Mount { .. }) && self.ids_required(&fs).await? {
+                eprintln!(
+                    "hyperstor-fsmeta: {}: {} may not mount {:032x}: it has idmap=required, and the mount names neither an owner nor passthrough",
+                    self.o.id, who.host, r.fs
+                );
                 return Err(Errno::Acces.into());
             }
             let ids = match owner {
@@ -825,7 +915,9 @@ impl Local {
         let c = &r.creds;
         let sid = r.session;
         Ok(match r.op {
-            Op::Mount { .. } | Op::MountMapped { .. } => unreachable!("answered above"),
+            Op::Mount { .. } | Op::MountMapped { .. } | Op::MountPassthrough { .. } => {
+                unreachable!("answered above")
+            }
             Op::Renew => {
                 let s = fs.renew_session(sid, self.o.ttl).await?;
                 if let Some(seen) = self.sessions.borrow_mut().get_mut(&(r.fs, sid)) {
@@ -1027,6 +1119,15 @@ impl Local {
                 let a = fs.open_file(c, sid, ino, read, write).await?;
                 Answer::Attr(self.settled(&fs, ino, a).await?)
             }
+            Op::Reopen { ino, read, write } => {
+                // Any other mount's guest is trusted with its handles
+                // (D489), and opens again as root.
+                if c.map.is_none() {
+                    return Err(Errno::Inval.into());
+                }
+                let a = fs.reopen_file(c, sid, ino, read, write).await?;
+                Answer::Attr(self.settled(&fs, ino, a).await?)
+            }
             Op::Commit { ino, written } => {
                 Answer::Attr(fs.commit_written(sid, ino, &written).await?)
             }
@@ -1034,8 +1135,11 @@ impl Local {
                 ino,
                 writing,
                 written,
+                reads,
             } => {
-                let a = fs.close_file(sid, ino, writing, written.as_ref()).await?;
+                let a = fs
+                    .close_file(sid, ino, writing, written.as_ref(), reads)
+                    .await?;
                 // The last open of a file without links: it goes now
                 // (F11), unless another session still holds it.
                 if a.nlink == 0 {

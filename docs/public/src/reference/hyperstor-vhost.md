@@ -9,7 +9,7 @@ volumes and filesystems through its control socket; operators can do
 the same with `ctl`.
 
 ```text
-usage: hyperstor-vhost serve --meta ADDR[,ADDR...] [--dir DIR] [--allow-uid UID]... [--group GID] [--queues N] [--hold-full SECS] [--hold-outage SECS] [--hold-standby SECS] [--networks NAME[,NAME...]] [--host NAME] [--identity DIR] [--cpus LIST] [--poll-us N] | ctl [--dir DIR] hello | list | attach ID [--serial S] [--take-over | --preempt | --delegate D] [--holder NAME] [--poll] [--for USER] | detach ID [--force] | delegate ID | undelegate ID D | promote ID | fs-attach FILESYSTEM NAME [--readonly] [--for USER] | fs-detach NAME [--force]
+usage: hyperstor-vhost serve --meta ADDR[,ADDR...] [--dir DIR] [--allow-uid UID]... [--group GID] [--queues N] [--hold-full SECS] [--hold-outage SECS] [--hold-standby SECS] [--networks NAME[,NAME...]] [--host NAME] [--identity DIR] [--cpus LIST] [--poll-us N] | ctl [--dir DIR] hello | list | attach ID [--serial S] [--take-over | --preempt | --delegate D] [--holder NAME] [--poll] [--for USER] | detach ID [--force] | delegate ID | undelegate ID D | promote ID | fs-attach FILESYSTEM NAME [--readonly] [--owner OWNER [--group GUEST:STORED]... | --passthrough] [--for USER] | fs-detach NAME [--force]
 ```
 
 | Command | Does |
@@ -48,6 +48,9 @@ usage: hyperstor-vhost serve --meta ADDR[,ADDR...] [--dir DIR] [--allow-uid UID]
 | `--holder NAME` | | `attach`: who asks, for the lease's label, `vhost:NAME`; glidex gives its node's name |
 | `--poll` | off | `attach`: poll the disk's queues while it is busy, for latency-critical VMs. See [Polling](#polling) |
 | `--for USER` | | `attach` and `fs-attach`, as root: the user the socket is for, one of `--allow-uid`'s. Without it, the socket is for whoever attaches |
+| `--owner OWNER` | | `fs-attach`: the VM is this owner's (`hsctl fs-owner`), its ids mapped into their ranges (see [VMs that users own](#vms-that-users-own)) |
+| `--group GUEST:STORED` | | `fs-attach` with `--owner`: a group shared with the VM, by the gid it sees and the gid stored. Repeat it for more |
+| `--passthrough` | off | `fs-attach`: the VM is the tenant's own, its ids kept as they are. A filesystem with `idmap=required` wants this or `--owner` |
 | `--readonly` | off | `fs-attach`: mount the filesystem read-only for this VM; its writes fail with `EROFS` |
 | `--force` | off | `detach`, `fs-detach`: detach even while a hypervisor is connected; the VM loses its disk or filesystem |
 
@@ -144,21 +147,22 @@ mount -t virtiofs vm1-home /mnt
 
 | Request | Arguments | Answer |
 |---|---|---|
-| `fs_attach` | `filesystem` (32 hex digits), `name`, `readonly` (false), `for` (as `attach`) | `{"socket": "…/fs-<name>.sock", "tag": "<name>"}` |
+| `fs_attach` | `filesystem` (32 hex digits), `name`, `readonly` (false), `ids` (`"passthrough"`, or `{"owner": "…", "groups": [{"guest": N, "stored": N}]}`; none), `for` (as `attach`) | `{"socket": "…/fs-<name>.sock", "tag": "<name>"}` |
 | `fs_detach` | `name`, `force` (false) | `{}` |
 
 - **The name** is 1 to 36 letters, digits, `.`, `_` and `-`, not
   starting with `.`: it is the socket's name and the guest's mount tag.
   Its socket's path must fit Unix's 107 bytes with `--dir`. Attaching a
   name again with the same filesystem, mode and user answers its socket;
-  with another filesystem or mode it is refused (`invalid`), and for
+  with another filesystem, mode or owner it is refused (`invalid`), and for
   another user `denied`. A filesystem that isn't there is `not_found`;
   one this host may not mount, `denied`; no metadata server answering,
   `unavailable`.
 - **Queues:** a high-priority queue and `--queues` request queues
   (`num_queues` in Cloud Hypervisor). The memory must be shared, as for
   disks. There is no DAX window and no notification queue.
-- **Who:** the guest's uids and gids reach the metadata server as they
+- **Who**, unless the attach names an owner
+  ([below](#vms-that-users-own)): the guest's uids and gids reach the metadata server as they
   are, root's too: the guest is its tenant's, and the filesystem's
   capability is what keeps tenants apart. The guest's kernel checks
   permissions, with its users' supplementary groups, and the server
@@ -195,6 +199,52 @@ mount -t virtiofs vm1-home /mnt
   VM, a process waiting for a lock can't be interrupted, not even
   killed, until the lock is free or its holder's session ends. Linux's
   virtio-fs driver doesn't pass signals on to waiting requests.
+
+### VMs that users own
+
+When users have root in their own VMs and share a filesystem, name each
+VM's owner. Its uids and gids are then stored in ranges that are that
+owner's alone, and the metadata servers check what it does to anyone
+else's files.
+
+```sh
+hsctl fs-owner create --name alice          # 65536 ids, stored where hyperstor picks
+hsfs set idmap=required acme/ml/home        # no mount without an owner or passthrough
+# From a VM or host of the tenant's own, a directory for alice:
+#   mkdir /mnt/alice && chown 2147483648:2147483648 /mnt/alice && chmod 700 /mnt/alice
+sudo hyperstor-vhost ctl fs-attach "$fs" vm-alice --owner alice --group 5000:500 --for "$USER"
+```
+
+- **In the VM** it is an ordinary filesystem: its root may `chown` files
+  among the VM's own ids and run services as other users. Ids that
+  aren't its owner's show as 65534 (`nobody`), and a `chown` to one is
+  refused (`EINVAL`). Rootless containers need more ids: `hsctl fs-owner
+  extend`.
+- **Others' files:** the VM gets what their mode gives others, whoever
+  its processes claim to be. All of its users count as members of the
+  groups in `--group`.
+- **The filesystem's own root directory** isn't the owner's, so an
+  administrator makes each owner a directory there, and the directory of
+  a child filesystem if it is missing: a VM with an owner can't.
+- **Refused:** device nodes (but overlayfs's whiteouts), and
+  `security.*` and `trusted.*` attributes.
+- **A hostile VM** can't name a file it wasn't shown: the ids its kernel
+  uses are encrypted for the mount. One that keeps sending ids it was
+  never given is detached, and the service logs it. Files it had open
+  stay open across a restart of the service, as the metadata servers
+  recorded them.
+- **`idmap=required`** needs every metadata server on a build that knows
+  it: an earlier one ignores it. It is inherited, by child filesystems
+  too, and counts from the next mount. A host of the tenant's own mounts
+  such a filesystem with
+  [`-o idmap=passthrough`](mount.fuse.hsfs.md).
+- **Not for hosts:** a user with root on a host that mounts the
+  filesystem itself reaches its data past the metadata servers. Give
+  them a VM, or a filesystem of their own.
+- **An earlier `hyperstor-vhost`** doesn't know owners: `ctl` refuses to
+  ask it for one, and other callers check that `hello` lists `fs_ids`.
+  Going back to one drops these mounts at its start, rather than serve
+  them with every id as it is.
 
 ## NUMA nodes
 

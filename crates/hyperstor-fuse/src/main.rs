@@ -18,6 +18,9 @@
 //! - `identity=DIR`: the host's certificate there (`host`, else its
 //!   node's or member's), for the data path's mutual TLS (D373).
 //! - `host=NAME`: the host's name in sessions; its hostname by default.
+//! - `idmap=passthrough`: ids pass as they are, said so, for a filesystem
+//!   that wants it said (`idmap=required`, D590). A host whose root is a
+//!   user's must not mount such a filesystem at all (D593).
 //! - `ro`, `rw`; `depth=N`: entries per CPU's queue (2).
 //! - `retry=SECONDS` (60): how long to keep trying while the map service
 //!   or a metadata server can't be reached, as at boot on a host that
@@ -27,7 +30,8 @@
 //!   (every mount is `nosuid`, `nodev`).
 
 use hyperstor_client::{Client, ClientError, rpc::RpcError};
-use hyperstor_fsmeta::client::{Mount, MountError};
+use hyperstor_fsmeta::Errno;
+use hyperstor_fsmeta::client::{Ids, Mount, MountError};
 use hyperstor_fuse::{FuseFs, session, sys};
 use hyperstor_proto::Code;
 use std::io::{Read, Write};
@@ -48,6 +52,8 @@ struct Opts {
     meta: Vec<SocketAddr>,
     identity: Option<PathBuf>,
     host: String,
+    /// Whose its ids are, if said (D590): never an owner's here (D593).
+    ids: Ids,
     readonly: bool,
     depth: usize,
     /// How long to keep trying while the cluster can't be reached (D486).
@@ -106,6 +112,11 @@ fn apply(o: &mut Opts, opt: &str) -> Result<(), String> {
         "meta" => o.meta = addrs(v)?,
         "identity" => o.identity = Some(PathBuf::from(v)),
         "host" => o.host = v.to_string(),
+        // The host is the tenant's own: its ids pass as they are (D590).
+        "idmap" => match v {
+            "passthrough" => o.ids = Ids::Passthrough,
+            _ => return Err(format!("idmap={v}: passthrough")),
+        },
         "ro" => o.readonly = true,
         "rw" => o.readonly = false,
         "depth" => {
@@ -181,6 +192,7 @@ fn parse() -> Opts {
         meta: Vec::new(),
         identity: None,
         host: Client::this_host(),
+        ids: Ids::Unsaid,
         readonly: false,
         depth: session::Config::default().depth,
         retry: Duration::from_secs(60),
@@ -224,6 +236,7 @@ fn run(o: &Opts, ready: impl FnOnce() + 'static) -> Result<(), String> {
     let snapshot = o.snapshot.clone();
     let (source, target, depth) = (o.source.clone(), o.target.clone(), o.depth);
     let retry = o.retry;
+    let ids = o.ids.clone();
     hyperstor_reactor::block_on(async move {
         // Until the deadline, what can pass is tried again: at boot, the
         // map service and the metadata server may be starting (D486).
@@ -250,11 +263,16 @@ fn run(o: &Opts, ready: impl FnOnce() + 'static) -> Result<(), String> {
                 let _ = client.refresh_map().await;
                 continue;
             }
-            match Mount::mount(client.clone(), fs, ro).await {
+            match Mount::mount_as(client.clone(), fs, ro, false, 0, &ids).await {
                 Ok(m) => break m,
                 Err(MountError::Unreachable(_)) if Instant::now() < until => {
                     hyperstor_reactor::time::sleep(RETRY_EVERY).await;
                     let _ = client.refresh_map().await;
+                }
+                Err(MountError::Refused(Errno::Acces)) if ids == Ids::Unsaid => {
+                    return Err(format!(
+                        "filesystem {fs:032x}: permission denied (if it has idmap=required, a host of the tenant's own mounts with -o idmap=passthrough)"
+                    ));
                 }
                 Err(e) => return Err(format!("filesystem {fs:032x}: {e}")),
             }
@@ -362,6 +380,7 @@ mod tests {
             meta: Vec::new(),
             identity: None,
             host: String::new(),
+            ids: Ids::Unsaid,
             readonly: false,
             depth: 2,
             retry: Duration::from_secs(60),

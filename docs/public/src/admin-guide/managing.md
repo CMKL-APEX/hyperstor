@@ -849,6 +849,12 @@ hsfs snapshot -r acme/ml/home@monday  # it and its children, at one point in tim
   leaves; `df -i` shows its files. A `refquota` set on a parent isn't
   its children's, and a tenant's or project's `quota` is kept and shown
   but not enforced yet (it will be the tenant's or project's total).
+- **`idmap=required`** acts on filesystems, and is inherited by those
+  below: a mount must then say whose its ids are, an owner's or the
+  tenant's own (`passthrough`), or it is refused (`EACCES`). Set it on
+  a filesystem shared by [VMs that users
+  own](../reference/hyperstor-vhost.md#vms-that-users-own), once every
+  metadata server runs a build that knows it. Mounts there now stay.
 - **The others** (`reservation`, `compression`, `encryption`, `reads`, `weight`,
   `class`, `snapdir`, `nfs`, `s3`, `sync`) are kept and shown, marked
   *not enforced yet*: set a tenant's plan now, and each is applied as

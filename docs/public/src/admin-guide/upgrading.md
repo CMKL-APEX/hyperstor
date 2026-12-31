@@ -102,6 +102,15 @@ Not released yet: this lists what `main` changes since v0.0.9.
   smaller of their ports' MTUs. While one end still runs v0.0.9 or
   older, each uses its own port's, so keep the MTUs the same until every
   host is upgraded.
+- **VMs that users own can share a filesystem.** `hsctl fs-owner`
+  gives each user a range of ids of their own, and `hyperstor-vhost ctl
+  fs-attach --owner` attaches a filesystem for their VM ([VMs that users
+  own](../reference/hyperstor-vhost.md#vms-that-users-own)). Attaches
+  that name no owner work as before. Before the first owner's attach and
+  before setting `idmap=required`, upgrade the map service, every
+  metadata server and every `hyperstor-vhost`: an earlier metadata server
+  refuses an owner's attach and ignores `idmap=required`, and an earlier
+  `hyperstor-vhost` drops owners' mounts when it starts.
 
 ## From v0.0.8 to v0.0.9
 

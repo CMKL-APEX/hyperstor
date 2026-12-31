@@ -34,7 +34,7 @@ fn a_filesystem_is_served_over_virtio_fs() {
     let (c, _server, fs) = with_filesystem("virtiofs");
     let svc = Service::start(&c, "vfs", &[]);
     let hello = svc.ctl(json!({"id": 1, "op": "hello"}));
-    assert_eq!(hello["ok"]["protocol"], 5, "{hello}");
+    assert_eq!(hello["ok"]["protocol"], 6, "{hello}");
     assert!(hello["ok"]["features"].to_string().contains("virtio_fs"));
     let r = fs_attach(&svc, &fs, "vm1-home", false);
     let sock = socket(&r);
@@ -380,5 +380,238 @@ fn a_filesystems_children_are_submounts_of_its_device() {
     assert_eq!(g.lookup(ROOT, "alice").unwrap().0, a);
     assert_eq!(g.lookup(a, "notes").unwrap().1.size, 8);
     drop(g);
+    svc.stop();
+}
+
+/// `fs_attach` for a VM whose ids are `ids` (D590).
+fn attach_for(svc: &Service, fs: &str, name: &str, ids: serde_json::Value) -> serde_json::Value {
+    svc.ctl(json!({"id": 1, "op": "fs_attach", "args": {
+        "filesystem": fs, "name": name, "ids": ids}}))
+}
+
+fn mounted_again(svc: &Service) {
+    wait_for("the mounts again", 60, || {
+        let l = svc.ctl(json!({"id": 1, "op": "list"}));
+        let fss = l["ok"]["filesystems"].as_array()?.clone();
+        (!fss.is_empty() && fss.iter().all(|f| f["mounting"] == false)).then_some(())
+    });
+}
+
+/// G82 (D590, D592, D594): a VM one user owns, whose guest sends any
+/// request it likes. It gets what the server gives it by path, or by an
+/// id it was given: not by an inode's number, an id of another mount, a
+/// handle it made up, or one it may only write through; nor after a
+/// restart, a crash or an expired session. A guest that goes on making
+/// ids up is detached, and others' mounts serve on.
+#[test]
+fn a_hostile_guest_gets_nothing_by_making_ids_up() {
+    const EACCES: i32 = 13;
+    const EIO: i32 = 5;
+    const O_RDONLY: u32 = 0;
+    const O_WRONLY: u32 = 1;
+    const NOBODY: u32 = 65534;
+    let (c, _server, fs) = with_filesystem("virtiofs-hostile");
+    c.hsfs(&["create", "acme/ml/home/child"]).ok();
+    let start = |name: &str| -> u32 {
+        let r = c.ctl(&["fs-owner", "create", "--name", name]).ok();
+        let line = r.out.lines().find(|l| l.starts_with(name)).unwrap();
+        let stored = line.split_whitespace().nth(2).unwrap();
+        stored.split('-').next().unwrap().parse().unwrap()
+    };
+    let (alice, bob) = (start("alice"), start("bob"));
+    let mut svc = Service::start(&c, "vfs-h", &[]);
+
+    // A filesystem that wants the choice said: a mount that says nothing
+    // is refused, its child's too, which inherits it.
+    c.hsfs(&["set", "idmap=required", "acme/ml/home"]).ok();
+    let child = made_id(&c.hsfs(&["list", "acme/ml/home/child", "--json"]).ok().out);
+    for (id, name) in [(&fs, "x"), (&child, "y")] {
+        let r = fs_attach(&svc, id, name, false);
+        assert_eq!(r["error"]["code"], "denied", "{r}");
+        assert!(r["error"]["message"].to_string().contains("idmap"), "{r}");
+    }
+    let r = attach_for(&svc, &fs, "x", json!({"owner": "carol"}));
+    assert_eq!(r["error"]["code"], "denied", "{r}");
+
+    // The administrator's part, from a VM of the tenant's own.
+    let admin = socket(&attach_for(&svc, &fs, "admin", json!("passthrough")));
+    let mut root = FsGuest::connect(&admin);
+    root.init();
+    let give = |g: &mut FsGuest, name: &str, who: u32, mode: u32| {
+        let d = g.mkdir(ROOT, name).unwrap();
+        g.setattr(d, Some(mode), Some((who, who))).unwrap();
+        d
+    };
+    let home_a = give(&mut root, "alice", alice, 0o700);
+    let home_b = give(&mut root, "bob", bob, 0o700);
+    let public = give(&mut root, "public", 0, 0o755);
+    let file = |g: &mut FsGuest, dir: u64, name: &str, who: u32, mode: u32, body: &[u8]| {
+        let (ino, fh) = g.create(dir, name, O_RDWR).unwrap();
+        g.write(ino, fh, 0, body).unwrap();
+        g.on_handle(op::FLUSH, ino, fh).unwrap();
+        g.on_handle(op::RELEASE, ino, fh).unwrap();
+        g.setattr(ino, Some(mode), Some((who, who))).unwrap();
+        ino
+    };
+    // Open to all by its own mode, behind a directory that isn't.
+    let secret = file(&mut root, home_b, "secret", bob, 0o666, b"bob's secret");
+    // Which others may write and not read, and one they may read for now.
+    file(&mut root, public, "drop", bob, 0o622, b"unread");
+    let news_i = file(&mut root, public, "news", bob, 0o644, b"news");
+
+    let ids = json!({"owner": "alice", "groups": []});
+    let sock = socket(&attach_for(&svc, &fs, "vm-a", ids.clone()));
+    assert_eq!(socket(&attach_for(&svc, &fs, "vm-a", ids.clone())), sock);
+    let r = attach_for(&svc, &fs, "vm-a", json!("passthrough"));
+    assert_eq!(r["error"]["code"], "invalid", "{r}");
+    let state = std::fs::read_to_string(svc.dir.join("state.json")).unwrap();
+    let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+    // Where a service from before maps doesn't look.
+    assert_eq!(state["mapped_filesystems"][0]["name"], "vm-a");
+    assert_eq!(state["filesystems"][0]["name"], "admin");
+    let l = svc.ctl(json!({"id": 1, "op": "list"}));
+    assert_eq!(l["ok"]["filesystems"][1]["ids"], ids, "{l}");
+    assert!(!l.to_string().contains("node_key"), "{l}");
+
+    let mut g = FsGuest::connect(&sock);
+    g.init();
+    // Its own files, with its own ids.
+    let (a, _) = g.lookup(ROOT, "alice").unwrap();
+    assert_ne!(a, home_a, "an id, not a number");
+    g.who = (1000, 1000);
+    let (mine, mfh) = g.create(a, "mine", O_RDWR).unwrap();
+    g.write(mine, mfh, 0, b"alice's").unwrap();
+    g.on_handle(op::FLUSH, mine, mfh).unwrap();
+    let at = g.getattr(mine).unwrap();
+    assert_eq!((at.uid, at.gid), (1000, 1000));
+    assert_eq!(root.getattr(at.ino).unwrap().uid, alice + 1000);
+    g.who = (0, 0);
+    let (sub, attr) = g.lookup(ROOT, "child").unwrap();
+    assert_eq!(attr.flags & abi::ATTR_SUBMOUNT, abi::ATTR_SUBMOUNT);
+    assert_ne!(sub, 1 << 48 | ROOT);
+    assert_eq!(g.getattr(sub).unwrap().ino, ROOT);
+
+    // By path: the directory above decides.
+    let (b, attr) = g.lookup(ROOT, "bob").unwrap();
+    assert_eq!((attr.uid, attr.gid), (NOBODY, NOBODY));
+    assert_eq!(g.lookup(b, "secret").unwrap_err(), EACCES);
+    assert_eq!(g.open(b, 0, true).unwrap_err(), EACCES);
+    // By its number, which a passthrough mount would take, or by the id
+    // another mount was given.
+    assert_eq!(root.getattr(secret).unwrap().size, 12);
+    let sock_b = socket(&attach_for(&svc, &fs, "vm-b", json!({"owner": "bob"})));
+    let mut gb = FsGuest::connect(&sock_b);
+    gb.init();
+    let (hb, _) = gb.lookup(ROOT, "bob").unwrap();
+    let (theirs, _) = gb.lookup(hb, "secret").unwrap();
+    let made_up = [secret, 1 << 48 | secret, 2 << 48 | secret, theirs, hb];
+    for id in made_up {
+        assert!(g.getattr(id).is_err(), "{id:x}");
+        assert!(g.open(id, O_RDONLY, false).is_err(), "{id:x}");
+        let h = 9 << 48 | u64::from(O_RDWR) << 40 | 1;
+        assert!(g.read(id, h, 0, 64).is_err(), "{id:x}");
+        assert!(g.write(id, h, 0, b"x").is_err(), "{id:x}");
+    }
+    // Named in a request's own fields: a link, and a rename's directory.
+    let (e, _) = g.call(
+        op::LINK,
+        a,
+        &secret.to_ne_bytes(),
+        &z("l"),
+        abi::EntryOut::SIZE as u32,
+    );
+    assert_ne!(e, 0);
+    let mut w = abi::Writer::default();
+    abi::RenameIn {
+        newdir: home_b,
+        flags: 0,
+    }
+    .encode(op::RENAME, &mut w);
+    let to = [z("mine"), z("planted")].concat();
+    assert_ne!(g.call(op::RENAME, a, &w.0, &to, 0).0, 0);
+
+    // What it may only write isn't read through the handle it writes by.
+    let (p, _) = g.lookup(ROOT, "public").unwrap();
+    let (drop_id, _) = g.lookup(p, "drop").unwrap();
+    assert_eq!(g.open(drop_id, O_RDONLY, false).unwrap_err(), EACCES);
+    let wfh = g.open(drop_id, O_WRONLY, false).unwrap();
+    g.write(drop_id, wfh, 6, b"!").unwrap();
+    assert_eq!(g.read(drop_id, wfh, 0, 64).unwrap_err(), EBADF);
+    // Nor through handles made up: of a process before this one, in any
+    // mode, or of this one.
+    let old = |epoch: u64, mode: u32, seq: u64| epoch << 48 | u64::from(mode) << 40 | seq;
+    for mode in [O_RDONLY, O_RDWR, 3] {
+        let r = g.read(drop_id, old(9, mode, 1), 0, 64);
+        assert_eq!(r.unwrap_err(), EACCES, "{mode}");
+    }
+    assert_eq!(g.read(drop_id, old(1, 0, 99), 0, 64).unwrap_err(), EBADF);
+    assert_eq!(g.readdir(b, old(9, 0x80, 1), 0).unwrap_err(), EACCES);
+
+    // Files it opened while it might: kept across a restart, in the mode
+    // it opened them, until it closes them.
+    let (news, _) = g.lookup(p, "news").unwrap();
+    assert_eq!(g.open(news, O_RDWR, false).unwrap_err(), EACCES);
+    let f1 = g.open(news, O_RDONLY, false).unwrap();
+    let f2 = g.open(news, O_RDONLY, false).unwrap();
+    root.setattr(news_i, Some(0o600), None).unwrap();
+    assert_eq!(g.open(news, O_RDONLY, false).unwrap_err(), EACCES);
+    svc.restart();
+    mounted_again(&svc);
+    drop((g, gb, root));
+    let mut g = FsGuest::connect(&sock);
+    assert_eq!(g.read(news, f1, 0, 64).unwrap(), b"news");
+    // The same ids, without a lookup.
+    assert_eq!(g.read(mine, mfh, 0, 64).unwrap(), b"alice's");
+    let forged = old(1, O_RDWR, 77);
+    assert_eq!(g.write(news, forged, 0, b"x").unwrap_err(), EACCES);
+    assert_eq!(g.read(drop_id, wfh, 0, 64).unwrap_err(), EBADF);
+    assert_eq!(g.read(drop_id, old(1, 0, 5), 0, 64).unwrap_err(), EACCES);
+    for id in made_up {
+        assert!(g.getattr(id).is_err(), "{id:x}");
+    }
+    // Closed, one of them not used since the restart: a handle kept past
+    // its close opens nothing.
+    g.on_handle(op::RELEASE, news, f1).unwrap();
+    g.on_handle(op::RELEASE, news, f2).unwrap();
+    assert_eq!(g.read(news, f1, 0, 64).unwrap_err(), EACCES);
+    assert_eq!(g.read(news, f2, 0, 64).unwrap_err(), EACCES);
+
+    // A crash: the same, and what the record has stays open.
+    let mut root = FsGuest::connect(&admin);
+    root.setattr(news_i, Some(0o644), None).unwrap();
+    let f3 = g.open(news, O_RDONLY, false).unwrap();
+    root.setattr(news_i, Some(0o600), None).unwrap();
+    svc.kill();
+    svc.resume();
+    mounted_again(&svc);
+    drop((g, root));
+    let mut g = FsGuest::connect(&sock);
+    assert_eq!(g.read(news, f3, 0, 64).unwrap(), b"news");
+    assert_eq!(g.read(drop_id, old(2, 0, 5), 0, 64).unwrap_err(), EACCES);
+
+    // An expired session: every handle is a fresh open, checked.
+    svc.kill();
+    std::thread::sleep(std::time::Duration::from_secs(50));
+    svc.resume();
+    mounted_again(&svc);
+    drop(g);
+    let mut g = FsGuest::connect(&sock);
+    assert_eq!(g.read(news, f3, 0, 64).unwrap_err(), EACCES);
+    assert_eq!(g.read(mine, mfh, 0, 64).unwrap(), b"alice's");
+
+    // Guessing on: cut off, then detached. Others' mounts serve on.
+    let tried = (0..1000u64)
+        .take_while(|i| g.getattr(0x1234_5678_9abc + i).unwrap_err() != EIO)
+        .count();
+    assert!(tried < 100, "{tried} made-up ids answered");
+    wait_for("the hostile VM's mount to go", 10, || {
+        let l = svc.ctl(json!({"id": 1, "op": "list"}));
+        let l = l["ok"]["filesystems"].as_array()?.clone();
+        l.iter().all(|f| f["name"] != "vm-a").then_some(())
+    });
+    assert!(!sock.exists());
+    let mut gb = FsGuest::connect(&sock_b);
+    assert_eq!(gb.getattr(theirs).unwrap().size, 12);
+    drop((g, gb));
     svc.stop();
 }

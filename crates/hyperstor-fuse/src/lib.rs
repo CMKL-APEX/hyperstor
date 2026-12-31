@@ -12,6 +12,7 @@
 
 pub mod abi;
 pub mod fs;
+pub mod nodeid;
 pub mod session;
 pub mod sys;
 pub mod tree;

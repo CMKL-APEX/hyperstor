@@ -4339,3 +4339,20 @@ QD2 1,751 / 1,803 / 1,751 and 2,457 / 2,534 / 2,541; QD4 2,388 / 2,342
    began** (by 25 s, as the table grew from 10 to 37 MB) and held at
    about 1,200/s after it, so the sweeps cost no visible throughput
    here. Why the first 25 s slowed wasn't looked into.
+
+## 2026-12-31: The cost of an encrypted node id (29-hsfs.md §32.13 G82, D594, I665)
+
+- **Host:** a development host, AMD EPYC 7742, Ubuntu 24.04, Linux
+  7.0.0-44; other builds ran beside it.
+- **Commands:** `cargo test --release -p hyperstor-fuse --lib --
+  --ignored --nocapture the_cost`, one run; triple DES in a program of
+  its own (`des` 0.9), three runs.
+
+| One id | Time |
+|---|---|
+| FF1 with AES-256, given out | 5.5 µs |
+| FF1 with AES-256, taken in | 6.4 µs |
+| Either, remembered | 13 ns (taken in) |
+| Triple DES, given out | 0.73–0.78 µs |
+
+What it adds to a guest's requests from end to end wasn't measured.

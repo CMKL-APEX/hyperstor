@@ -7,7 +7,7 @@ hyperstor design; sections keep their numbers across documents, so `§N`
 in one document is the same section everywhere (see
 [README.md](README.md)).
 
-Status: **H0 and H2 built; H1 and H3 mostly built; usage and quotas (§32.12) built; ids of users' own VMs (§32.13, D590–D594) settled 2026-12-28, the owners and the metadata servers' maps built (I660)** (01-implementation-notes.md I439,
+Status: **H0 and H2 built; H1 and H3 mostly built; usage and quotas (§32.12) built; ids of users' own VMs (§32.13, D590–D594) settled 2026-12-28, built for VMs (I660, I665), hosts' grants (D593) not** (01-implementation-notes.md I439,
 I440, I442: the sealing keys, the capability's format, storage nodes
 holding the keys, and reactors checking capabilities in pools that
 require them; metadata servers issue capabilities since H2b (I567), and peers aren't told
@@ -89,6 +89,7 @@ Set on any level, inherited by everything below unless set there.
 | `reads` | all | `primary` or `any` (D140) |
 | `weight`, `class` | all | Fair share and priority class (D46, D62) |
 | `snapdir` | filesystem | Whether `.snapshot/` is visible |
+| `idmap` | filesystem | `required`: a mount must say whose its ids are (§32.13, D590) |
 | `nfs` | filesystem | The export's options (D141 becomes this property) |
 | `s3` | bucket | The bucket's gateway options |
 | `sync` | all | Replication policy for `hyperstor-sync` (D64) |
@@ -784,11 +785,11 @@ it, with the same meanings as ZFS's and the same counting as volumes'
 
 ### 32.13 Ids of VMs that users own (D590–D594; settled, partly built)
 
-**Built (I660):** the registry with `hsctl fs-owner` (D591), and mapped
-sessions in the metadata servers (D592). **Not built:** `owner` on
-`fs_attach`, `idmap=required`, encrypted node ids and handles by the
-server's record (D590, D594), and grants to hosts (D593). No command
-mounts with a map until D594 is built and G82 passes.
+**Built:** the registry with `hsctl fs-owner` (D591) and mapped sessions
+in the metadata servers (D592), I660; attaching for an owner,
+`idmap=required`, encrypted node ids and handles by the server's record
+(D590, D594), I665, with G82's test. **Not built:** grants to hosts
+(D593).
 
 **The gap.** A guest's uids reach the metadata server as they are
 (D489), and the server refuses a VM's mount nothing for permissions
@@ -810,6 +811,18 @@ that several owners share.
 
 - `idmap=required` on a filesystem refuses a mount that names neither.
   Why: a caller that forgets the owner must not get every user's files.
+  - It is a property (§32.3), inherited by child filesystems too. The
+    metadata server asks the map service's leader at each mount that
+    names neither, so a change counts at once, and such a mount waits
+    for a leader.
+  - A metadata server from before it doesn't know it.
+- `fs_attach` takes `ids`: `"passthrough"`, or an owner and the groups
+  shared with it. A FUSE host says `-o idmap=passthrough`; it has no way
+  to name an owner (D593).
+- A service from before `ids` would ignore them and mount with ids as
+  they are. So `hello` lists `fs_ids`, `ctl` checks it, and the state
+  file keeps mapped mounts under a name of their own, which such a
+  service doesn't read: a downgrade drops them.
 - `hyperstor-vhost` names the owner to the metadata server, which can't
   check it: it sees the host's certificate. So the hosts that run VMs
   are the operator's.
@@ -899,8 +912,16 @@ up both. In a mapped mount:
     64 bits a lucky guess is unlikely, not impossible, so a mount that
     keeps sending such ids is detached, and the server's check of the
     inode's own mode still applies to a lucky one.
-  - The cipher is a vetted 64-bit construction, not one of ours; which,
-    and its cost, are settled when building.
+  - As built, "keeps sending" is 64 ids of no slot over the mount's life
+    in one process: from then on every request fails, and the service
+    detaches it within a second. With few children nearly every guess
+    is one of no slot; the more slots there are, the more pass uncounted.
+  - The cipher is FF1 (NIST SP 800-38G) with AES-256 over 64 binary
+    digits: a permutation of all 64-bit ids. 0 and 1 stand for
+    themselves, the cipher walked past them. An id costs microseconds
+    (02-benchmarks.md), so each device remembers those lately met. Not
+    taken: triple DES, cheaper, but its software uses tables, which a
+    guest on the same host might time.
 - **A handle is opened again by the server's record.** The metadata
   keeps each session's opens (F11), and a restarted service resumes the
   session (D499).
@@ -909,8 +930,13 @@ up both. In a mapped mount:
   - If not, as when the session expired, it is a fresh open by the
     request's caller, checked. An open whose file's mode changed since
     may then fail.
-  - The record counts opens and those that write; it must count those
-    that read too.
+  - The record counts opens, those that write and, as built, those that
+    read. A handle taken up again is the open the record has, not another,
+    so closing it closes that one; closed without being used since the
+    restart, its record goes too.
+  - The record has files alone. A directory's handle is a fresh open.
+  - A read through a handle opened only to write is refused here: the
+    guest's kernel does so, but a hostile one doesn't.
 - **What stays:** a guest keeps the ids it was given. Closing a parent
   directory later doesn't take away files it already looked up: change
   the file's own mode, or detach the mount. Files already open stay
@@ -937,12 +963,12 @@ attaches any volume of its realms; it is not covered here.
 
 **Open, to check when building.**
 
-- **G82. A hostile guest gets nothing by making ids up** (D594). A FUSE
-  client of our own, on a mapped mount's rings, sends made-up node ids,
-  slots, handles and modes, and ids of another mount, also across a
-  restart, a crash and an expired session. It must get only what the
-  server gives it by path, or by an id it was given. Must pass before
-  `map` ships. Also the cipher's cost per request.
+- **G82. A hostile guest gets nothing by making ids up** (D594). *Passes
+  (I665):* `virtiofs::a_hostile_guest_gets_nothing_by_making_ids_up`, a
+  FUSE client of our own on a mapped mount's rings. It sends made-up node
+  ids, slots, handles and modes, and ids of another mount, also across a
+  restart, a crash and an expired session, and gets only what the server
+  gives it by path, or by an id it was given.
 - That overlayfs works with its upper directory on a mapped mount
   (whiteouts, `userxattr`), as rootless containers may ask for.
 - That a guest's page and attribute caches never show it another
