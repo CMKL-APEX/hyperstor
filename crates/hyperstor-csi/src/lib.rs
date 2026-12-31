@@ -44,19 +44,34 @@ pub async fn serve(
     let listener =
         tokio::net::UnixListener::bind(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
-    let stop = async {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("SIGTERM handler");
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|e| format!("SIGTERM: {e}"))?;
+    let (tx, stopping) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
         tokio::select! {
             _ = term.recv() => {}
             _ = tokio::signal::ctrl_c() => {}
         }
-    };
-    router
-        .serve_with_incoming_shutdown(incoming, stop)
-        .await
-        .map_err(|e| e.to_string())
+        let _ = tx.send(true);
+    });
+    let mut s2 = stopping.clone();
+    let served = router.serve_with_incoming_shutdown(incoming, async move {
+        let _ = s2.wait_for(|s| *s).await;
+    });
+    // A graceful stop waits for every connection to close, and the
+    // sidecars keep theirs open: calls in flight get STOP_GRACE.
+    let mut s3 = stopping;
+    tokio::select! {
+        r = served => r.map_err(|e| e.to_string()),
+        _ = async {
+            let _ = s3.wait_for(|s| *s).await;
+            tokio::time::sleep(STOP_GRACE).await;
+        } => Ok(()),
+    }
 }
+
+/// How long calls in flight may finish after SIGTERM.
+pub const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A gRPC channel to a CSI endpoint's Unix socket, as Kubernetes'
 /// sidecars open one; for tests and tools.

@@ -295,7 +295,9 @@ impl NodePlugin {
 
 impl Drop for NodePlugin {
     fn drop(&mut self) {
-        let _ = sudo(&["kill", "-TERM", &self.child.id().to_string()]);
+        // To the plugin, not to sudo: sudo relays no signal sent from its
+        // command's process group, which this test's `sudo kill` is in.
+        let _ = sudo(&["pkill", "-TERM", "-P", &self.child.id().to_string()]);
         let _ = self.child.wait();
         let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
         let mut under: Vec<_> = hyperstor_csi::host::parse_mountinfo(&info)
