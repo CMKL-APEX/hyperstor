@@ -454,7 +454,7 @@ fn a_hostile_guest_gets_nothing_by_making_ids_up() {
         ino
     };
     // Open to all by its own mode, behind a directory that isn't.
-    let secret = file(&mut root, home_b, "secret", bob, 0o666, b"bob's secret");
+    let bobs_file = file(&mut root, home_b, "secret", bob, 0o666, b"bob's secret");
     // Which others may write and not read, and one they may read for now.
     file(&mut root, public, "drop", bob, 0o622, b"unread");
     let news_i = file(&mut root, public, "news", bob, 0o644, b"news");
@@ -498,13 +498,19 @@ fn a_hostile_guest_gets_nothing_by_making_ids_up() {
     assert_eq!(g.open(b, 0, true).unwrap_err(), EACCES);
     // By its number, which a passthrough mount would take, or by the id
     // another mount was given.
-    assert_eq!(root.getattr(secret).unwrap().size, 12);
+    assert_eq!(root.getattr(bobs_file).unwrap().size, 12);
     let sock_b = socket(&attach_for(&svc, &fs, "vm-b", json!({"owner": "bob"})));
     let mut gb = FsGuest::connect(&sock_b);
     gb.init();
     let (hb, _) = gb.lookup(ROOT, "bob").unwrap();
     let (theirs, _) = gb.lookup(hb, "secret").unwrap();
-    let made_up = [secret, 1 << 48 | secret, 2 << 48 | secret, theirs, hb];
+    let made_up = [
+        bobs_file,
+        1 << 48 | bobs_file,
+        2 << 48 | bobs_file,
+        theirs,
+        hb,
+    ];
     for id in made_up {
         assert!(g.getattr(id).is_err(), "{id:x}");
         assert!(g.open(id, O_RDONLY, false).is_err(), "{id:x}");
@@ -516,7 +522,7 @@ fn a_hostile_guest_gets_nothing_by_making_ids_up() {
     let (e, _) = g.call(
         op::LINK,
         a,
-        &secret.to_ne_bytes(),
+        &bobs_file.to_ne_bytes(),
         &z("l"),
         abi::EntryOut::SIZE as u32,
     );
