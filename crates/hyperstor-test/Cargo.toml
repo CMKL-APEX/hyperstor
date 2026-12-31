@@ -17,6 +17,9 @@ connectrpc = { version = "=0.10.0", default-features = false, features = ["json"
 # A PAM helper with made-up people, for hyperstor-mgmt's logins.
 glidex-authd = { workspace = true }
 serde_json = "1"
+# The CSI driver's gRPC, for its controller's test.
+hyperstor-csi = { path = "../hyperstor-csi" }
+tonic = { version = "0.14", default-features = false }
 # A made-up identity provider for hyperstor-mgmt's OIDC logins: ES256 keys
 # and ID tokens.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
@@ -26,7 +29,7 @@ base64 = "0.23"
 glidex-tls = { workspace = true, features = ["test-util"] }
 # A fake glidex directory, for mgmt's trust in directories (D306).
 glidex-trust = { workspace = true, features = ["fake"] }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "net"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time"] }
 # HTTPS to hyperstor-mgmt, verified against the cluster's root (D108).
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 libc.workspace = true
