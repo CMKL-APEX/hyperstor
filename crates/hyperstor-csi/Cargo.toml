@@ -13,6 +13,10 @@ path = "src/main.rs"
 [dependencies]
 hyperstor-api = { path = "../hyperstor-api", features = ["client"] }
 hyperstor-pki = { path = "../hyperstor-pki" }
+# The node plugin serves volumes as ublk devices (31-csi.md §34.4).
+hyperstor-client = { path = "../hyperstor-client" }
+hyperstor-ublk = { path = "../hyperstor-ublk" }
+libc.workspace = true
 # CSI's gRPC over a Unix socket (31-csi.md §34.1, D401).
 tonic = { version = "0.14", default-features = false, features = ["codegen", "router", "server", "transport"] }
 tonic-prost = "0.14"

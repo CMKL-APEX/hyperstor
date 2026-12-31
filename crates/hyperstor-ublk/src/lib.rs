@@ -6,6 +6,8 @@
 //! adds the device through the control ring, maps queue 0 and fetches
 //! every tag, starts the device, and serves until told to stop; then it
 //! stops the device, lets every fetch complete, detaches and deletes it.
+//! The device grows with the volume, where the kernel can resize it
+//! (Linux 6.16).
 //! One queue: enough for tests and the stopgap; more need one client
 //! instance shared by every queue's reactor, so the lease and blocklist
 //! cover them all.
@@ -15,8 +17,8 @@ pub mod hold;
 pub mod queue;
 pub mod sys;
 
-use hyperstor_client::Client;
 use hyperstor_client::volume::Volume;
+use hyperstor_client::{Client, ClientError};
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -36,6 +38,44 @@ pub enum Take {
     Preempt,
 }
 
+/// Why [`serve`] failed.
+#[derive(Debug)]
+pub struct Error {
+    pub kind: ErrorKind,
+    pub msg: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// The volume is attached by another holder and wasn't taken from it:
+    /// the holder's label (D153).
+    Held(String),
+    /// There is no such volume.
+    NoVolume,
+    Other,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl From<String> for Error {
+    fn from(msg: String) -> Self {
+        Error {
+            kind: ErrorKind::Other,
+            msg,
+        }
+    }
+}
+
+impl From<&str> for Error {
+    fn from(msg: &str) -> Self {
+        msg.to_string().into()
+    }
+}
+
 pub struct Options {
     pub meta: Vec<SocketAddr>,
     pub volume: u128,
@@ -48,6 +88,13 @@ pub struct Options {
     /// How long a request the cluster can't serve is held before it
     /// fails (`--hold-outage`, #701); zero fails it at once.
     pub hold_outage: Duration,
+    /// The label the lease is taken with (D153): `ublk` for
+    /// `hyperstor-ublk`, `csi:<node>` for the CSI driver's node plugin.
+    pub label: String,
+    /// With [`Take::Preempt`], only holders whose label starts with this
+    /// are preempted; any other is refused ([`ErrorKind::Held`]). The CSI
+    /// driver takes volumes from its own plugins only (D399).
+    pub preempt_only: Option<String>,
 }
 
 /// A device being served.
@@ -67,7 +114,9 @@ enum Event {
     /// Every tag's fetch ended: the driver stopped the device.
     Ended,
     Stop,
-    Done(Result<(), String>),
+    /// The volume grew to this size.
+    Grown(u64),
+    Done(Result<(), Error>),
 }
 
 /// Serves `opts.volume` until `stop` receives (or is dropped), or the
@@ -77,7 +126,7 @@ pub fn serve(
     opts: Options,
     ready: impl FnOnce(&Served),
     stop: mpsc::Receiver<()>,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     let mut ctrl = ctrl::Control::open().map_err(|e| {
         format!("/dev/ublk-control: {e} (load the module: modprobe ublk_drv; and run as root)")
     })?;
@@ -93,7 +142,7 @@ pub fn serve(
         .name("hs-ublk-queue".into())
         .spawn(move || queue_thread(opts, ev, from_main))
         .map_err(|e| e.to_string())?;
-    let finish = |r: Result<(), String>| {
+    let finish = |r: Result<(), Error>| {
         let _ = thread.join();
         r
     };
@@ -106,9 +155,10 @@ pub fn serve(
         Ok(i) => i,
         Err(e) => {
             let _ = to_queue.send(ToQueue::Stop);
-            return finish(Err(format!("adding the device: {e}")));
+            return finish(Err(format!("adding the device: {e}").into()));
         }
     };
+    let resizable = info.flags & sys::F_UPDATE_SIZE != 0;
     let dev = info.dev_id;
     let fail = |ctrl: &mut ctrl::Control, e: String| {
         let _ = ctrl.stop(dev);
@@ -117,7 +167,7 @@ pub fn serve(
         // character device, before the device can be deleted.
         let _ = events.recv_timeout(Duration::from_secs(15));
         let _ = ctrl.delete(dev);
-        Err(e)
+        Err(Error::from(e))
     };
     if let Err(e) = ctrl.set_params(dev, &ctrl::params(volume.size, BUF_BYTES)) {
         let r = fail(&mut ctrl, format!("setting the parameters: {e}"));
@@ -144,6 +194,16 @@ pub fn serve(
     loop {
         match events.recv() {
             Ok(Event::Stop) | Ok(Event::Ended) | Err(_) => break,
+            Ok(Event::Grown(size)) => {
+                let r = if resizable {
+                    ctrl.update_size(dev, size).map_err(|e| e.to_string())
+                } else {
+                    Err("the kernel can't resize ublk devices (Linux 6.16 can)".into())
+                };
+                if let Err(e) = r {
+                    eprintln!("hyperstor-ublk: device {dev} stays at its size: {e}");
+                }
+            }
             Ok(Event::Done(r)) => {
                 let _ = ctrl.delete(dev);
                 return finish(r);
@@ -176,14 +236,31 @@ fn queue_thread(
         let client = Client::connect_members(opts.meta.clone(), std::process::id() as u64)
             .await
             .map_err(|e| format!("map service: {e}"))?;
-        client.set_lease_label("ublk");
+        client.set_lease_label(&opts.label);
         client.set_host(&opts.host);
-        let vol = match opts.take {
-            Take::Attach => client.attach(opts.volume).await,
-            Take::TakeOver => client.take_over(opts.volume).await,
-            Take::Preempt => client.preempt(opts.volume).await,
-        }
-        .map_err(|e| format!("volume {:032x}: {e}", opts.volume))?;
+        let id = opts.volume;
+        let r = match (opts.take, &opts.preempt_only) {
+            (Take::Attach, _) => client.attach(id).await,
+            (Take::TakeOver, _) => client.take_over(id).await,
+            (Take::Preempt, None) => client.preempt(id).await,
+            // Attached first, to see who holds it. A holder that changes
+            // between the two calls is preempted whatever its label: the
+            // window is one round trip.
+            (Take::Preempt, Some(only)) => match client.attach(id).await {
+                Err(ClientError::LeaseHeld { label, .. }) if label.starts_with(only.as_str()) => {
+                    client.preempt(id).await
+                }
+                r => r,
+            },
+        };
+        let vol = r.map_err(|e| Error {
+            kind: match &e {
+                ClientError::LeaseHeld { label, .. } => ErrorKind::Held(label.clone()),
+                ClientError::NoVolume(_) => ErrorKind::NoVolume,
+                _ => ErrorKind::Other,
+            },
+            msg: format!("volume {id:032x}: {e}"),
+        })?;
         let _ = ev2.send(Event::Attached(Box::new(vol.volume())));
         let dev = match from_main.recv().await {
             Some(ToQueue::Dev(d)) => d,
@@ -197,7 +274,7 @@ fn queue_thread(
             Ok(q) => Rc::new(q),
             Err(e) => {
                 let _ = vol.detach().await;
-                return Err(format!("/dev/ublkc{dev}: {e}"));
+                return Err(format!("/dev/ublkc{dev}: {e}").into());
             }
         };
         let tags: Vec<_> = (0..q.depth())
@@ -213,6 +290,24 @@ fn queue_thread(
             e2.set(true);
             let _ = ev3.send(Event::Ended);
         });
+        // The device follows the volume's size: the header's watch reads
+        // it again when it grows.
+        let (weak, e3, ev4) = (Rc::downgrade(&vol), ended.clone(), ev2.clone());
+        hyperstor_reactor::spawn(async move {
+            let mut size = match weak.upgrade() {
+                Some(v) => v.volume().size,
+                None => return,
+            };
+            while !e3.get() {
+                hyperstor_reactor::time::sleep(Duration::from_secs(1)).await;
+                let Some(v) = weak.upgrade() else { return };
+                let now = v.volume().size;
+                if now > size {
+                    size = now;
+                    let _ = ev4.send(Event::Grown(now));
+                }
+            }
+        });
         let _ = ev2.send(Event::Fetching);
         let _ = from_main.recv().await;
         // Stopped: every pending fetch completes as aborted.
@@ -220,7 +315,9 @@ fn queue_thread(
         while !ended.get() && t.elapsed() < Duration::from_secs(10) {
             hyperstor_reactor::time::sleep(Duration::from_millis(10)).await;
         }
-        vol.detach().await.map_err(|e| format!("detaching: {e}"))
+        vol.detach()
+            .await
+            .map_err(|e| Error::from(format!("detaching: {e}")))
     });
     let _ = ev.send(Event::Done(r));
 }
