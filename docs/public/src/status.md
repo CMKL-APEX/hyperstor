@@ -35,7 +35,7 @@ measurement, by a recorded run.
 | HS18: Pools and devices at run time | In progress |
 | HS19: Networks | In progress |
 | HS20: Data-path mutual TLS | In progress |
-| HS21: Kubernetes CSI driver | Planned |
+| HS21: Kubernetes CSI driver | In progress |
 | HS22: The on-device index | In progress |
 | AD0: Administration API, identities and CLI | In progress |
 | AD1: Installer and cluster join | In progress |
@@ -335,7 +335,7 @@ measurement, by a recorded run.
 
 | Feature | Status |
 |---|---|
-| C1: volumes on storage-network nodes: `hyperstor-csi` controller and node, filesystem and raw block, RWO and RWOP, expansion, stats, ids derived from CSI names, node identities, csi-sanity | Planned |
+| C1: volumes on storage-network nodes: `hyperstor-csi` controller and node, filesystem and raw block, RWO and RWOP, expansion, stats, ids derived from CSI names, node identities, csi-sanity | In progress |
 | C2: snapshots and clones: snapshot names unique per volume, volumes from snapshots and from volumes | Planned |
 | C3: node plugin restarts keep their devices: ublk user recovery and the plugin's state file | Planned |
 | C4: ReadOnlyMany: read-only snapshot attachments with no lease, in the client and hyperstor-ublk | Planned |

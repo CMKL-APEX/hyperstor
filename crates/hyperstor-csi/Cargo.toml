@@ -1,0 +1,39 @@
+[package]
+name = "hyperstor-csi"
+description = "hyperstor-csi: the Kubernetes CSI driver for hyperstor volumes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "hyperstor-csi"
+path = "src/main.rs"
+
+[dependencies]
+hyperstor-api = { path = "../hyperstor-api", features = ["client"] }
+hyperstor-pki = { path = "../hyperstor-pki" }
+# CSI's gRPC over a Unix socket (31-csi.md §34.1, D401).
+tonic = { version = "0.14", default-features = false, features = ["codegen", "router", "server", "transport"] }
+tonic-prost = "0.14"
+prost = "0.14"
+prost-types = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "signal", "fs"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+# Pinned with hyperstor-api's (D51).
+connectrpc = { version = "=0.10.0", default-features = false, features = ["json", "client", "client-tls"] }
+http = "1"
+aws-lc-rs = "1"
+# The client side of a CSI socket (`connect`).
+tower = { version = "0.5", features = ["util"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+
+[dev-dependencies]
+rand.workspace = true
+
+[build-dependencies]
+protox = "0.10"
+tonic-prost-build = "0.14"
+
+[lints]
+workspace = true
