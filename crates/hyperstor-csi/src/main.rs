@@ -142,6 +142,8 @@ fn main() {
                 .enable_all()
                 .build()
                 .unwrap_or_else(|e| fail(&e.to_string()));
+            let node = node::Node::new(plugin.clone(), node, host);
+            let stop = node.stopper();
             let router = tonic::transport::Server::builder()
                 .add_service(pb::identity_server::IdentityServer::new(
                     controller::Identity {
@@ -149,10 +151,10 @@ fn main() {
                         controller: false,
                     },
                 ))
-                .add_service(pb::node_server::NodeServer::new(node::Node::new(
-                    plugin, node, host,
-                )));
-            if let Err(e) = rt.block_on(hyperstor_csi::serve(router, &path)) {
+                .add_service(pb::node_server::NodeServer::new(node));
+            let r = rt.block_on(hyperstor_csi::serve(router, &path));
+            stop();
+            if let Err(e) = r {
                 fail(&e);
             }
         }

@@ -118,6 +118,22 @@ impl<H: Host> Node<H> {
         }
     }
 
+    /// What stops every device and releases its lease as the plugin
+    /// exits. Devices don't outlive their plugin in C1: a restart loses
+    /// what was staged until it is staged again; user recovery keeps them
+    /// (C3, D394).
+    pub fn stopper(&self) -> impl FnOnce() + Send + 'static {
+        let (host, staged) = (self.host.clone(), self.staged.clone());
+        move || {
+            let all: Vec<_> = staged.lock().unwrap().drain().collect();
+            for (id, st) in all {
+                if let Err(e) = host.detach(st.dev) {
+                    eprintln!("hyperstor-csi: volume {id:032x}: {e}");
+                }
+            }
+        }
+    }
+
     /// The volumes staged here, for tests.
     pub fn staged(&self) -> Vec<(u128, PathBuf)> {
         let s = self.staged.lock().unwrap();

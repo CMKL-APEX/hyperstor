@@ -393,11 +393,11 @@ fn the_node_plugin_stages_publishes_grows_and_hands_over_volumes() {
             ("project".to_string(), ml.clone()),
         ]
         .into();
-        let mut create = async |name: &str, block: bool, fs: &str| {
+        let mut create = async |name: &str, bytes: i64, block: bool, fs: &str| {
             ctl.create_volume(pb::CreateVolumeRequest {
                 name: name.into(),
                 capacity_range: Some(pb::CapacityRange {
-                    required_bytes: 256 << 20,
+                    required_bytes: bytes,
                     limit_bytes: 0,
                 }),
                 volume_capabilities: vec![capability(block, fs, false)],
@@ -411,10 +411,10 @@ fn the_node_plugin_stages_publishes_grows_and_hands_over_volumes() {
             .unwrap()
             .volume_id
         };
-        let a = create("pvc-a", false, "ext4").await;
-        let x = create("pvc-x", false, "xfs").await;
-        let b = create("pvc-b", true, "").await;
-        let foreign = create("pvc-vm", true, "").await;
+        let a = create("pvc-a", 256 << 20, false, "ext4").await;
+        let x = create("pvc-x", 512 << 20, false, "xfs").await;
+        let b = create("pvc-b", 256 << 20, true, "").await;
+        let foreign = create("pvc-vm", 256 << 20, true, "").await;
         let stage = |id: &str, at: &str, block: bool, fs: &str| pb::NodeStageVolumeRequest {
             volume_id: id.into(),
             staging_target_path: at.into(),
