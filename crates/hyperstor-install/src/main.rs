@@ -41,7 +41,8 @@
 //!   (D144); `--no-vhost` removes it. A restart keeps its volumes (D143).
 //!   Its reactors run on the host CPUs glidex reserves, the first of
 //!   each NUMA node (D290, host-topology.md H7); `--vhost-cpus LIST`
-//!   names others.
+//!   names others. `--vhost-metrics IP:PORT` has it serve metrics there
+//!   (D596) and writes this host's Prometheus targets file.
 //! - `--s3` adds `hyperstor-s3`, the S3 gateway (14-s3.md §14.2, D233),
 //!   listening on every address on `--s3-port` (8848, D247), with the site's
 //!   certificate in `--s3-tls DIR` (`s3.crt`, `s3.key`) or its own `s3`
@@ -91,7 +92,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const USAGE: &str = "usage: hyperstor-install check|install|uninstall|root-backup|root-restore|format-device|convert-device [--all-in-one] [--cluster FILE] [--join API] [--token-file F] [--token T] [--address IP] [--reactors N] [--rack R] [--role R] [--node N] [--map ADDR] [--members LIST] [--member-id N] [--raft-port P] [--force] [--nodes N] [--size-gib G] [--data-dir DIR] [--api-port P] [--map-port P] [--node-port P] [--admin-port P] [--mgmt-port P] [--root DIR] [--no-start] [--json] [--out FILE] [--in FILE] [--passphrase-file F] [--remove-key] [--ui DIR] [--libblkid-deb DIR] [--mgmt-listen all|loopback] [--endpoints auto|off] [--client-networks auto|none|NAME,...] [--web-tls DIR] [--mgmt-hosts NAME,...] [--mgmt-proxy-ca FILE] [--mgmt-trusted-proxies CIDR,...] [--mgmt-proxy-only on|off] [--tailscale-cert] [--no-tailscale-cert] [--vhost] [--no-vhost] [--vhost-user NAME]... [--vhost-cpus auto|LIST] [--index-cache-mib auto|N] [--api-addresses IP,...] [--api IP:PORT,...] [--s3] [--no-s3] [--s3-port P] [--s3-tls DIR] [--s3-realm NAME] [--s3-domain NAME] [--fsmeta] [--no-fsmeta] [--fsmeta-port P] [--device PATH]... [--device-address IP:PORT] [--remove-device ID]... [--path P] [--id D] [--force-format] [--index runs|tree]";
+const USAGE: &str = "usage: hyperstor-install check|install|uninstall|root-backup|root-restore|format-device|convert-device [--all-in-one] [--cluster FILE] [--join API] [--token-file F] [--token T] [--address IP] [--reactors N] [--rack R] [--role R] [--node N] [--map ADDR] [--members LIST] [--member-id N] [--raft-port P] [--force] [--nodes N] [--size-gib G] [--data-dir DIR] [--api-port P] [--map-port P] [--node-port P] [--admin-port P] [--mgmt-port P] [--root DIR] [--no-start] [--json] [--out FILE] [--in FILE] [--passphrase-file F] [--remove-key] [--ui DIR] [--libblkid-deb DIR] [--mgmt-listen all|loopback] [--endpoints auto|off] [--client-networks auto|none|NAME,...] [--web-tls DIR] [--mgmt-hosts NAME,...] [--mgmt-proxy-ca FILE] [--mgmt-trusted-proxies CIDR,...] [--mgmt-proxy-only on|off] [--tailscale-cert] [--no-tailscale-cert] [--vhost] [--no-vhost] [--vhost-user NAME]... [--vhost-cpus auto|LIST] [--vhost-metrics off|IP:PORT] [--index-cache-mib auto|N] [--api-addresses IP,...] [--api IP:PORT,...] [--s3] [--no-s3] [--s3-port P] [--s3-tls DIR] [--s3-realm NAME] [--s3-domain NAME] [--fsmeta] [--no-fsmeta] [--fsmeta-port P] [--device PATH]... [--device-address IP:PORT] [--remove-device ID]... [--path P] [--id D] [--force-format] [--index runs|tree]";
 
 const BINARIES: [&str; 10] = [
     "hyperstor-meta",
@@ -136,6 +137,8 @@ const OLD_CTL_CONF: &str = "/etc/hyperstor/hyperstorctl.conf";
 /// Where `hyperstor-vhost`'s sockets and state file are (its unit's
 /// runtime directory).
 const VHOST_DIR: &str = "/run/hyperstor/vhost";
+/// This host's `hyperstor-vhost` as a Prometheus target (D596).
+const VHOST_TARGETS: &str = "/etc/hyperstor/prometheus-vhost-targets.json";
 
 fn usage() -> ! {
     eprintln!("{USAGE}");
@@ -201,6 +204,9 @@ struct Settings {
     /// The CPUs `hyperstor-vhost`'s reactors run on (D290): `auto`, the
     /// host CPUs glidex reserves; or a CPU list, one reactor per CPU.
     vhost_cpus: String,
+    /// Where `hyperstor-vhost` serves its metrics (D596): `IP:PORT`, or
+    /// `off`.
+    vhost_metrics: String,
     /// More addresses this host's cluster API is served on, besides the
     /// member's own (D455): IPs, comma-separated; empty for none. Each is
     /// named in the API's certificate, so clients on another network can
@@ -290,6 +296,7 @@ impl Settings {
             endpoints: "auto".into(),
             client_networks: "auto".into(),
             vhost_cpus: "auto".into(),
+            vhost_metrics: "off".into(),
             index_cache_mib: "auto".into(),
             api_addresses: String::new(),
             api: String::new(),
@@ -388,6 +395,7 @@ impl Settings {
                 "endpoints" => self.endpoints = v.to_string(),
                 "client_networks" => self.client_networks = v.to_string(),
                 "vhost_cpus" => self.vhost_cpus = v.to_string(),
+                "vhost_metrics" => self.vhost_metrics = v.to_string(),
                 "index_cache_mib" => self.index_cache_mib = v.to_string(),
                 "api_addresses" => self.api_addresses = v.to_string(),
                 "api" => self.api = v.to_string(),
@@ -491,6 +499,10 @@ impl Settings {
             String::new()
         } else {
             format!("vhost_cpus = {}\n", self.vhost_cpus)
+        } + &if self.vhost_metrics == "off" {
+            String::new()
+        } else {
+            format!("vhost_metrics = {}\n", self.vhost_metrics)
         } + &if self.index_cache_mib == "auto" {
             String::new()
         } else {
@@ -723,6 +735,7 @@ fn main() {
             "--endpoints" => "endpoints",
             "--client-networks" => "client_networks",
             "--vhost-cpus" => "vhost_cpus",
+            "--vhost-metrics" => "vhost_metrics",
             "--index-cache-mib" => "index_cache_mib",
             "--api-addresses" => "api_addresses",
             "--api" => "api",
@@ -766,6 +779,12 @@ fn main() {
             }
             // CPUs as the kernel lists them (`0,16,32-33`).
             "vhost_cpus" => v == "auto" || cpu_list_ok(&v),
+            // One address (D596), which Prometheus is given: not 0.0.0.0.
+            "vhost_metrics" => {
+                v == "off"
+                    || v.parse::<std::net::SocketAddr>()
+                        .is_ok_and(|a| !a.ip().is_unspecified() && a.port() != 0)
+            }
             // MiB, as hyperstord takes it (D442, D454).
             "index_cache_mib" => v == "auto" || v.parse::<u64>().is_ok_and(|n| n >= 1),
             // IPs (D455); empty: none beyond the member's own.
@@ -4973,6 +4992,25 @@ fn files(s: &Settings, p: &Plan) -> Vec<(String, String, u32)> {
         if !v.cpus.is_empty() {
             args += &format!(" --cpus {}", glidex_topology::numa::format_list(&v.cpus));
         }
+        if s.vhost_metrics != "off" {
+            args += &format!(" --metrics {}", s.vhost_metrics);
+            // For Prometheus, beside the storage nodes' targets
+            // (deploy/prometheus/hyperstor.yml). Each VM host writes its
+            // own: the map service's host doesn't know of them.
+            let labels = if p.cluster_id.is_empty() {
+                String::new()
+            } else {
+                format!("\"cluster\": \"{}\"", p.cluster_id)
+            };
+            out.push((
+                VHOST_TARGETS.to_string(),
+                format!(
+                    "[{{\"targets\": [\"{}\"], \"labels\": {{{labels}}}}}]\n",
+                    s.vhost_metrics
+                ),
+                0o644,
+            ));
+        }
         // It gives each volume's socket to the group of the user it is
         // for, so it is in all of theirs (D355).
         let groups = if v.gids.is_empty() {
@@ -5507,7 +5545,7 @@ fn remove_vhost(root: &Path, real: bool) -> Vec<String> {
         );
     }
     let mut removed = Vec::new();
-    for f in [unit, "/etc/hyperstor/vhost.env"] {
+    for f in [unit, "/etc/hyperstor/vhost.env", VHOST_TARGETS] {
         if fs::remove_file(under(root, f)).is_ok() {
             removed.push(f.to_string());
         }
@@ -6070,6 +6108,8 @@ fn install(
         let removed = remove_vhost(root, real && !no_start);
         units_changed |= !removed.is_empty();
         changed.extend(removed.into_iter().map(|r| format!("removed {r}")));
+    } else if s.vhost_metrics == "off" && fs::remove_file(under(root, VHOST_TARGETS)).is_ok() {
+        changed.push(format!("removed {VHOST_TARGETS}"));
     }
     if p.s3.is_none() {
         let removed = remove_s3(root, real && !no_start);
@@ -9259,10 +9299,26 @@ mod tests {
             !f.iter()
                 .any(|x| x.0.contains("cluster.txt") || x.0.contains("node-"))
         );
+        // Its metrics (D596): off unless set, then on this host's own
+        // targets file, without a cluster label where none is known.
+        assert!(!env.contains("--metrics"), "{env}");
+        assert!(!f.iter().any(|x| x.0 == VHOST_TARGETS));
+        v.vhost_metrics = "10.0.0.7:8854".into();
+        let f = files(&v, &plan(Path::new("/nonexistent"), &v, None));
+        let file = |n: &str| f.iter().find(|x| x.0 == n).unwrap().1.clone();
+        let env = file("/etc/hyperstor/vhost.env");
+        assert!(env.ends_with(" --metrics 10.0.0.7:8854\n"), "{env}");
+        assert_eq!(
+            file(VHOST_TARGETS),
+            "[{\"targets\": [\"10.0.0.7:8854\"], \"labels\": {}}]\n"
+        );
         // Saved and read back.
         let mut t = Settings::defaults();
+        t.apply(&v.save());
+        assert_eq!(t.vhost_metrics, "10.0.0.7:8854");
+        let mut t = Settings::defaults();
         t.apply(&s.save());
-        assert!(t.vhost && t.vhost_users == "root");
+        assert!(t.vhost && t.vhost_users == "root" && t.vhost_metrics == "off");
         assert!(user_name_ok("glidex") && !user_name_ok("Root") && !user_name_ok("a b"));
     }
 

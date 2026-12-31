@@ -1101,7 +1101,12 @@ import the shipped Grafana dashboard:
 
 - `deploy/prometheus/hyperstor.yml`: a scrape job reading its targets
   from `/etc/hyperstor/prometheus-targets.json`, which the installer
-  writes on the map service's host.
+  writes on the map service's host, and one for the hosts that run VMs
+  (`hyperstor-vhost`): turn their metrics on with `hyperstor-install
+  --vhost-metrics IP:PORT` on each. That writes the host's own
+  `/etc/hyperstor/prometheus-vhost-targets.json`: copy it to the
+  Prometheus host as `prometheus-vhost-targets-HOST.json`. The map
+  service's host doesn't know the VM hosts, so it can't list them.
 - `deploy/grafana/hyperstor.json`: the dashboard (Grafana 10 or later):
   I/O rates and bytes by kind, write and read latency (p50, p99, and p99
   per device), space (orange at 85 %, red at 95 %), log use, commits and
@@ -1112,3 +1117,11 @@ Health warns when a device passes `nearfull` (see
 [Full devices](pools-and-devices.md#full-devices)); for history and alerts on space, use the
 Grafana dashboard.
 
+To hear of a VM's disk before its user does, alert on
+`hyperstor_vhost_held_seconds > 30` (its requests are waiting for the
+cluster, or for space) and on any
+`increase(hyperstor_vhost_io_errors_total[5m]) > 0`. An error's series
+appears with the first error, which `increase` can't see: also alert on
+`hyperstor_vhost_io_errors_total unless hyperstor_vhost_io_errors_total
+offset 5m`. The metrics are in
+[hyperstor-vhost](../reference/hyperstor-vhost.md#metrics).

@@ -44,6 +44,7 @@
 | 8851 | Raft between map service members (mutual TLS) |
 | 8852 | Management service |
 | 8853 | Storage node metrics and health |
+| set by `--vhost-metrics` | `hyperstor-vhost` metrics and health; off by default |
 | one per reactor | Data path: each device shard listens on its own TCP port, recorded in the map, and answers its peers' pings over UDP on the same port number |
 
 **Why a port per reactor:** a connection lands on the thread that owns

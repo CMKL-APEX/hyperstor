@@ -3143,6 +3143,12 @@ status = "done"
 tests = ["vhost::requests_are_held_through_an_outage"]
 
 [[milestone.item]]
+what = "hyperstor-vhost serves metrics on a port of its own: each volume's requests held, for how long, and the I/O errors its guest was answered; the installer writes the host's Prometheus targets"
+spec = ["D596", "I671", "15-operations.md §16"]
+status = "done"
+tests = ["hyperstor_vhost::metrics::tests::holds_are_timed_and_counted"]
+
+[[milestone.item]]
 what = "Every I/O error hyperstor-vhost answers to a guest is logged, up to a rate per volume, and counted by operation and cause in ctl list"
 spec = ["I664", "11-frontends.md §11.1"]
 status = "done"

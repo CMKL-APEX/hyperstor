@@ -1097,7 +1097,25 @@ fn a_write_refused_for_space_is_held() {
 fn requests_are_held_through_an_outage() {
     let mut c = Cluster::all_in_one("vhostout", 3);
     let id = volume(&c, "256M");
-    let svc = Service::start(&c, "out-a", &["--hold-outage", "120"]);
+    let metrics = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .unwrap()
+        .to_string();
+    let svc = Service::start(
+        &c,
+        "out-a",
+        &["--hold-outage", "120", "--metrics", &metrics],
+    );
+    // A metric's value for the volume's outages (#809).
+    let metric = |name: &str| -> f64 {
+        let m = hyperstor_test::scrape(&metrics);
+        let line = format!("{name}{{volume=\"{id}\",kind=\"outage\"}} ");
+        m.lines()
+            .find_map(|l| l.strip_prefix(&line))
+            .unwrap_or_else(|| panic!("{name}: {m}"))
+            .parse()
+            .unwrap()
+    };
     let r = svc.attach(&id, "attach");
     let mut g = Guest::connect(&PathBuf::from(r["ok"]["socket"].as_str().unwrap()), false);
     g.wait = std::time::Duration::from_secs(150);
@@ -1143,6 +1161,8 @@ fn requests_are_held_through_an_outage() {
         assert_eq!(d["held_for"], "outage", "{d}");
         assert!(d["held_secs"].as_u64().unwrap() >= 2, "{d}");
         assert!(!d["held_cause"].as_str().unwrap().is_empty(), "{d}");
+        assert_eq!(metric("hyperstor_vhost_held_requests"), 1.0);
+        assert!(metric("hyperstor_vhost_held_seconds") >= 2.0);
         back(&mut c);
         w.join().unwrap()
     });
@@ -1151,6 +1171,11 @@ fn requests_are_held_through_an_outage() {
     let d = listed(&svc);
     assert_eq!(d["held"], 0, "{d}");
     assert!(d["held_for"].is_null() && d["held_cause"].is_null(), "{d}");
+    // Over, and still seen to have been.
+    assert_eq!(metric("hyperstor_vhost_held_requests"), 0.0);
+    assert_eq!(metric("hyperstor_vhost_held_seconds"), 0.0);
+    assert!(metric("hyperstor_vhost_holds_total") >= 1.0);
+    assert!(metric("hyperstor_vhost_held_seconds_total") >= 2.0);
     // A read waits the same way.
     outage(&mut c);
     let (got, t) = std::thread::scope(|s| {
