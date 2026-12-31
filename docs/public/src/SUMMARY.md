@@ -48,6 +48,7 @@
   - [hsfs](reference/hsfs.md)
   - [hyperstor-ublk](reference/hyperstor-ublk.md)
   - [hyperstor-vhost](reference/hyperstor-vhost.md)
+  - [hyperstor-csi](reference/hyperstor-csi.md)
   - [hyperstor-s3](reference/hyperstor-s3.md)
   - [hyperstor-fsmeta](reference/hyperstor-fsmeta.md)
   - [mount.fuse.hsfs](reference/mount.fuse.hsfs.md)

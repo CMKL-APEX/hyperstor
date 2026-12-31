@@ -1,0 +1,220 @@
+//! What the controller asks of the cluster API (31-csi.md §34.2, §34.3):
+//! a trait, so its idempotency can be tested against a model, and its
+//! implementation over the API's mutual TLS as a management client (D393).
+
+use std::future::Future;
+
+/// A volume as the controller sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Vol {
+    /// 32 hexadecimal digits.
+    pub id: String,
+    pub pool: u32,
+    pub size: u64,
+    pub name: String,
+}
+
+/// What `CreateVolume` asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewVolume {
+    pub id: String,
+    /// 0: the project's `pool` property (D360).
+    pub pool: u32,
+    pub size: u64,
+    pub name: String,
+    pub project: u32,
+    pub directory_project: String,
+}
+
+/// A refusal or failure of the API, by what CSI makes of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiError {
+    NotFound(String),
+    AlreadyExists(String),
+    /// The volume is attached, the pool is full, and the like.
+    Precondition(String),
+    Invalid(String),
+    Denied(String),
+    /// Worth a retry: the map service has no leader, the call timed out.
+    Unavailable(String),
+    Other(String),
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ApiError::NotFound(m)
+            | ApiError::AlreadyExists(m)
+            | ApiError::Precondition(m)
+            | ApiError::Invalid(m)
+            | ApiError::Denied(m)
+            | ApiError::Unavailable(m)
+            | ApiError::Other(m) => f.write_str(m),
+        }
+    }
+}
+
+/// The cluster API's calls the controller makes.
+pub trait Api: Send + Sync + 'static {
+    fn create_volume(&self, v: NewVolume) -> impl Future<Output = Result<Vol, ApiError>> + Send;
+    /// To the trash, with the pool's grace (D400).
+    fn delete_volume(&self, id: &str) -> impl Future<Output = Result<(), ApiError>> + Send;
+    fn expand_volume(
+        &self,
+        id: &str,
+        size: u64,
+    ) -> impl Future<Output = Result<Vol, ApiError>> + Send;
+    /// Every volume the client reaches; `pool` 0: in every pool.
+    fn list_volumes(&self, pool: u32) -> impl Future<Output = Result<Vec<Vol>, ApiError>> + Send;
+    /// Bytes `pool` can still take, counting its copies; None while the
+    /// map service doesn't know yet.
+    fn pool_free(&self, pool: u32) -> impl Future<Output = Result<Option<u64>, ApiError>> + Send;
+}
+
+use hyperstor_api::proto::hyperstor::v1 as pb;
+
+/// The cluster API over mutual TLS, with a management client's
+/// certificate (19-administration.md §23.12).
+pub struct ClusterApi {
+    uri: http::Uri,
+    tls: std::sync::Arc<connectrpc::rustls::ClientConfig>,
+    timeout: std::time::Duration,
+}
+
+impl ClusterApi {
+    /// `addr`: the API's address (`host:port`); `dir` holds the client's
+    /// `admin.crt`, `admin.key` and `root.crt`, as `hsctl`'s do.
+    pub fn new(addr: &str, dir: &std::path::Path) -> Result<ClusterApi, String> {
+        let read = |f: &str| {
+            std::fs::read_to_string(dir.join(f))
+                .map_err(|e| format!("{}: {e}", dir.join(f).display()))
+        };
+        let tls = hyperstor_pki::client_config(
+            &read("admin.crt")?,
+            &read("admin.key")?,
+            &read("root.crt")?,
+        )
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+        let uri = format!("https://{addr}")
+            .parse()
+            .map_err(|_| format!("{addr}: not an address"))?;
+        Ok(ClusterApi {
+            uri,
+            tls: std::sync::Arc::new(tls),
+            timeout: std::time::Duration::from_secs(30),
+        })
+    }
+
+    fn client(&self) -> hyperstor_api::ClusterServiceClient<connectrpc::client::HttpClient> {
+        let config = connectrpc::client::ClientConfig::new(self.uri.clone())
+            .with_default_timeout(self.timeout);
+        hyperstor_api::ClusterServiceClient::new(
+            connectrpc::client::HttpClient::with_tls(self.tls.clone()),
+            config,
+        )
+    }
+}
+
+fn api_error(e: connectrpc::ConnectError) -> ApiError {
+    use connectrpc::ErrorCode as Code;
+    let msg = match hyperstor_api::reason_of(&e) {
+        Some(r) => format!("{} ({r})", e.message.as_deref().unwrap_or("refused")),
+        None => e.message.clone().unwrap_or_else(|| format!("{:?}", e.code)),
+    };
+    match e.code {
+        Code::NotFound => ApiError::NotFound(msg),
+        Code::AlreadyExists => ApiError::AlreadyExists(msg),
+        Code::FailedPrecondition | Code::ResourceExhausted => ApiError::Precondition(msg),
+        Code::InvalidArgument | Code::OutOfRange => ApiError::Invalid(msg),
+        Code::PermissionDenied | Code::Unauthenticated => ApiError::Denied(msg),
+        Code::Unavailable | Code::DeadlineExceeded | Code::Aborted => ApiError::Unavailable(msg),
+        _ => ApiError::Other(msg),
+    }
+}
+
+fn vol(v: &pb::Volume) -> Vol {
+    Vol {
+        id: v.id.clone(),
+        pool: v.pool,
+        size: v.size,
+        name: v.name.clone(),
+    }
+}
+
+impl Api for ClusterApi {
+    async fn create_volume(&self, v: NewVolume) -> Result<Vol, ApiError> {
+        let r = self
+            .client()
+            .create_volume(pb::CreateVolumeRequest {
+                pool: v.pool,
+                size: v.size,
+                name: v.name,
+                id: v.id,
+                project: v.project,
+                directory_project: v.directory_project,
+                ..Default::default()
+            })
+            .await
+            .map_err(api_error)?
+            .into_owned();
+        r.volume
+            .into_option()
+            .map(|v| vol(&v))
+            .ok_or_else(|| ApiError::Other("CreateVolume answered no volume".into()))
+    }
+
+    async fn delete_volume(&self, id: &str) -> Result<(), ApiError> {
+        self.client()
+            .delete_volume(pb::DeleteVolumeRequest {
+                id: id.to_string(),
+                force: false,
+                ..Default::default()
+            })
+            .await
+            .map_err(api_error)?;
+        Ok(())
+    }
+
+    async fn expand_volume(&self, id: &str, size: u64) -> Result<Vol, ApiError> {
+        let r = self
+            .client()
+            .expand_volume(pb::ExpandVolumeRequest {
+                id: id.to_string(),
+                size,
+                ..Default::default()
+            })
+            .await
+            .map_err(api_error)?
+            .into_owned();
+        r.volume
+            .into_option()
+            .map(|v| vol(&v))
+            .ok_or_else(|| ApiError::Other("ExpandVolume answered no volume".into()))
+    }
+
+    async fn list_volumes(&self, pool: u32) -> Result<Vec<Vol>, ApiError> {
+        let r = self
+            .client()
+            .list_volumes(pb::ListVolumesRequest {
+                pool,
+                ..Default::default()
+            })
+            .await
+            .map_err(api_error)?
+            .into_owned();
+        Ok(r.volumes.iter().map(vol).collect())
+    }
+
+    async fn pool_free(&self, pool: u32) -> Result<Option<u64>, ApiError> {
+        let r = self
+            .client()
+            .get_status(pb::GetStatusRequest::default())
+            .await
+            .map_err(api_error)?
+            .into_owned();
+        match r.pools.iter().find(|p| p.id == pool) {
+            Some(p) => Ok(p.free_bytes),
+            None => Err(ApiError::NotFound(format!("pool {pool}"))),
+        }
+    }
+}
