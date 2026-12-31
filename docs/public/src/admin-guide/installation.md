@@ -569,7 +569,9 @@ projects of that realm.
 hsctl admission offer --tenant acme --directory https://id.acme.example/d/acme \
     --url https://storage.example.org:8852 --ui https://storage.example.org
 # Prints gxo_...: the tenant's administrator redeems it at the directory:
-#   gxctl tenant opt-in --offer gxo_...
+#   gxctl tenant opt-in <tenant> --offer gxo_...
+# For example:
+#   gxctl tenant opt-in default --offer gxo_...
 hsctl admission list
 hsctl admission directories         # the directory, its realm, tenants and feed
 hsctl admission end --directory https://id.acme.example/d/acme --tenant acme
