@@ -480,6 +480,17 @@ pub enum Admin {
         abandon: bool,
         reply: hyperstor_reactor::chan::OneSender<Result<SweepProgress, String>>,
     },
+    /// The pools whose last complete sweep is due a `dedup-free` operation
+    /// (D588), with that sweep: none unless this member leads.
+    DedupFreesDue(hyperstor_reactor::chan::OneSender<Vec<(u32, u64)>>),
+    /// A `dedup-free` operation's progress (D588): the PGs of `pool` that
+    /// freed for `sweep`; cancels it first if `cancel`. Only the leader.
+    DedupFreeProgress {
+        pool: u32,
+        sweep: u64,
+        cancel: bool,
+        reply: hyperstor_reactor::chan::OneSender<Result<FreeProgress, String>>,
+    },
     /// `StartScrub`'s progress (D229): asks the primaries of `pool`'s
     /// `pgs` (every PG if empty) not yet scrubbed since `since` (Unix
     /// seconds; deep if `deep`) to scrub them now, and answers how many
@@ -1925,6 +1936,10 @@ struct SweepState {
     pools: BTreeMap<u32, (sweeps::Sweep, Instant)>,
     reports: sweeps::Reports,
     counts: sweeps::Counts,
+    /// The PGs freed, as their primaries told this lead (D588).
+    freed: sweeps::Freed,
+    /// How each pool's freeing last ended (D588).
+    ends: BTreeMap<u32, sweeps::FreeEnd>,
 }
 
 /// Where the leader keeps scrub records ([`Meta::keep_scrubs`]).
@@ -1951,6 +1966,19 @@ pub struct SweepProgress {
     pub sweep: sweeps::Sweep,
     pub reported: u32,
     pub pgs: u32,
+}
+
+/// A `dedup-free` operation's progress, as [`Admin::DedupFreeProgress`]
+/// answers it (D588): how many of the pool's `pgs` freed for the sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreeProgress {
+    pub freed: u32,
+    pub pgs: u32,
+    /// Every PG freed, or the pool holds nothing to free any more: its end
+    /// is kept, so it isn't started again.
+    pub done: bool,
+    /// Cancelled, now or before: nodes stop after the PG each is on.
+    pub cancelled: bool,
 }
 
 /// One device's stuck PGs, as `Stuck` reports them: (pool, PG, epoch).
@@ -2525,6 +2553,7 @@ impl Meta {
         let mut st = self.sweep_state.borrow_mut();
         st.reports = sweeps::Reports::new();
         st.counts = sweeps::Counts::new();
+        st.freed = sweeps::Freed::new();
     }
 
     /// A PG primary's ask about `pool`'s dedup sweeps (34-dedup.md
@@ -2539,11 +2568,16 @@ impl Meta {
     /// counts each PG's bytes; a sweep that ends with every PG counted is
     /// measured (§37.10.5). Such a node is answered what the pool's last
     /// sweep measured and whether it is swept with dedup off.
+    ///
+    /// `freed`, from a node of [`hyperstor_proto::FREED_VERSION`]: the PGs
+    /// it freed, noted for the `dedup-free` operation (D588). Such a node
+    /// is answered whether that was cancelled.
     pub async fn dedup_sweep(
         self: Rc<Self>,
         pool: u32,
         pgs: Vec<(u32, u64, u32, u64)>,
         bytes: Option<Vec<(u64, u64)>>,
+        freed: Option<Vec<(u32, u64)>>,
     ) -> hyperstor_proto::Msg {
         use hyperstor_proto::{Code, Msg, SweptPool};
         let new_node = bytes.is_some();
@@ -2559,6 +2593,9 @@ impl Meta {
         let (cur, since) = {
             let mut st = self.sweep_state.borrow_mut();
             self.sweeps_of_lead(&mut st, term);
+            if let Some(f) = &freed {
+                sweeps::note_freed(&mut st.freed, pool, f);
+            }
             let now = Instant::now();
             let (cur, since) = *st
                 .pools
@@ -2592,6 +2629,10 @@ impl Meta {
             pool: new_node.then_some(SweptPool {
                 measured: s.measured,
                 swept_off: !on && s.swept_off(),
+                free_held: freed.is_some().then(|| {
+                    let st = self.sweep_state.borrow();
+                    st.ends.get(&pool).is_some_and(|e| e.holds(s.complete))
+                }),
             }),
         };
         let all_in = {
@@ -2669,12 +2710,18 @@ impl Meta {
             // Without Raft: what this member had.
             None => st.pools.iter().map(|(p, (s, _))| (*p, *s)).collect(),
         };
+        let ends = match &*self.sweep_store.borrow() {
+            Some(db) => sweeps::load_ends(db).unwrap_or_default(),
+            None => std::mem::take(&mut st.ends),
+        };
         let now = Instant::now();
         *st = SweepState {
             term,
             pools: kept.into_iter().map(|(p, s)| (p, (s, now))).collect(),
             reports: sweeps::Reports::new(),
             counts: sweeps::Counts::new(),
+            freed: sweeps::Freed::new(),
+            ends,
         };
     }
 
@@ -2797,6 +2844,83 @@ impl Meta {
             sweep: s,
             reported,
             pgs,
+        })
+    }
+
+    /// The pools due a `dedup-free` operation (D588, [`sweeps::free_due`]),
+    /// with the sweep it is for. None until every storage node that is up
+    /// says what it freed, or one would never end.
+    pub fn dedup_frees_due(&self) -> Vec<(u32, u64)> {
+        if !self.leads() {
+            return Vec::new();
+        }
+        let due: Vec<(u32, u64)> = {
+            let mut st = self.sweep_state.borrow_mut();
+            self.sweeps_of_lead(&mut st, self.lead_gen.get());
+            let map = self.published.borrow();
+            st.pools
+                .iter()
+                .filter_map(|(pool, (s, _))| {
+                    let on = map.pools.get(pool)?.dedup.is_some();
+                    let ended = st.ends.get(pool).copied().unwrap_or_default();
+                    Some((*pool, sweeps::free_due(*s, on, ended)?))
+                })
+                .collect()
+        };
+        if due.is_empty() || self.nodes_read(hyperstor_proto::FREED_VERSION).is_err() {
+            return Vec::new();
+        }
+        due
+    }
+
+    /// A `dedup-free` operation's view of `pool`'s freeing after `sweep`
+    /// (D588). Its end, all freed or cancelled with `cancel`, is written
+    /// before the answer, so a new leader keeps to it; nodes hear of a
+    /// cancel at their next ask, before the next PG each would free. A
+    /// cancel once a later sweep completed stops nothing: that one frees
+    /// all this one would. Only the leader.
+    pub async fn dedup_free_progress(
+        self: Rc<Self>,
+        pool: u32,
+        sweep: u64,
+        cancel: bool,
+    ) -> Result<FreeProgress, String> {
+        if !self.leads() {
+            return Err(self.not_leader());
+        }
+        let (pgs, on) = match self.published.borrow().pools.get(&pool) {
+            Some(p) => (p.pg_count, p.dedup.is_some()),
+            None => return Err(format!("no pool {pool}")),
+        };
+        let term = self.lead_gen.get();
+        let (freed, nothing_left, ended) = {
+            let mut st = self.sweep_state.borrow_mut();
+            self.sweeps_of_lead(&mut st, term);
+            let s = st.pools.get(&pool).map_or_else(Default::default, |e| e.0);
+            (
+                sweeps::freed_for(&st.freed, pool, pgs, sweep),
+                !on && !s.swept_off(),
+                st.ends.get(&pool).copied().unwrap_or_default(),
+            )
+        };
+        let was_cancelled = ended.holds(sweep);
+        let done = !was_cancelled && (freed == pgs || nothing_left);
+        let cancelled = was_cancelled || (cancel && !done);
+        if (done || cancelled) && ended.sweep < sweep {
+            let end = sweeps::FreeEnd { sweep, cancelled };
+            self.write_settings("dedup-free", move |db| sweeps::write_end(db, pool, &end))
+                .await?;
+            let mut st = self.sweep_state.borrow_mut();
+            if st.term != term {
+                return Err(self.not_leader());
+            }
+            st.ends.insert(pool, end);
+        }
+        Ok(FreeProgress {
+            freed,
+            pgs,
+            done,
+            cancelled,
         })
     }
 
@@ -3039,15 +3163,26 @@ impl Meta {
     /// Writes a pool's sweep numbers to the replicated store, if kept
     /// there: by a thread, as a write waits for the group.
     async fn write_sweep(&self, pool: u32, s: sweeps::Sweep) -> Result<(), String> {
+        self.write_settings("dedup-sweep", move |db| sweeps::write(db, pool, &s))
+            .await
+    }
+
+    /// Runs `write` on the replicated store, if one is kept, in a thread
+    /// named `name`.
+    async fn write_settings(
+        &self,
+        name: &str,
+        write: impl FnOnce(&store::Db) -> Result<(), String> + Send + 'static,
+    ) -> Result<(), String> {
         let db = self.sweep_store.borrow().clone();
         let Some(db) = db else {
             return Ok(());
         };
         let (tx, rx) = hyperstor_reactor::chan::oneshot();
         std::thread::Builder::new()
-            .name("dedup-sweep".into())
+            .name(name.into())
             .spawn(move || {
-                let _ = tx.send(sweeps::write(&db, pool, &s));
+                let _ = tx.send(write(&db));
             })
             .map_err(|e| e.to_string())?;
         // Not forever: without a majority a write never ends.
@@ -5707,6 +5842,21 @@ impl Meta {
                     let me = self.clone();
                     hyperstor_reactor::spawn(async move {
                         let r = me.dedup_sweep_progress(pool, sweep, abandon).await;
+                        let _ = reply.send(r);
+                    });
+                }
+                Admin::DedupFreesDue(reply) => {
+                    let _ = reply.send(self.dedup_frees_due());
+                }
+                Admin::DedupFreeProgress {
+                    pool,
+                    sweep,
+                    cancel,
+                    reply,
+                } => {
+                    let me = self.clone();
+                    hyperstor_reactor::spawn(async move {
+                        let r = me.dedup_free_progress(pool, sweep, cancel).await;
                         let _ = reply.send(r);
                     });
                 }
@@ -8415,10 +8565,16 @@ pub async fn serve(listener: hyperstor_reactor::net::TcpListener, meta: Rc<Meta>
                     continue;
                 }
                 // Answered later too: the store may be written first.
-                if let Ok(Msg::DedupSweep { pool, pgs, bytes }) = msg {
+                if let Ok(Msg::DedupSweep {
+                    pool,
+                    pgs,
+                    bytes,
+                    freed,
+                }) = msg
+                {
                     let (meta, tx) = (meta.clone(), tx.clone());
                     spawn(async move {
-                        let reply = meta.clone().dedup_sweep(pool, pgs, bytes).await;
+                        let reply = meta.clone().dedup_sweep(pool, pgs, bytes, freed).await;
                         let reply = meta.redirect_for(local, reply);
                         let _ = tx.send(encode_frame(h.req, &reply, &[]).into());
                     });

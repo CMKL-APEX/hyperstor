@@ -111,6 +111,14 @@ Not released yet: this lists what `main` changes since v0.0.9.
   metadata server and every `hyperstor-vhost`: an earlier metadata server
   refuses an owner's attach and ignores `idmap=required`, and an earlier
   `hyperstor-vhost` drops owners' mounts when it starts.
+- **Dedup's sweeps are operations.** `hsctl op list` shows each sweep
+  (`dedup-sweep`) and the freeing after it (`dedup-free`). A map service
+  member on v0.0.9 doesn't list them, and doesn't move them on while it
+  leads; the sweeps themselves go on. `dedup-free` operations start once
+  every storage node is upgraded; content is freed before that too.
+- **The storage protocol goes from version 30 to 33.** Each connection
+  uses the older end's version, so upgraded hosts and hosts on v0.0.9
+  are meant to serve each other during the upgrade.
 
 ## From v0.0.8 to v0.0.9
 

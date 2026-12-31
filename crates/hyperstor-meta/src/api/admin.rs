@@ -1915,6 +1915,7 @@ impl OperationService for Api {
                 | Work::Scrub { .. }
                 | Work::DedupUndo { .. }
                 | Work::DedupSweep { .. }
+                | Work::DedupFree { .. }
         ) {
             return Err(with_reason(
                 ConnectError::failed_precondition(format!(
