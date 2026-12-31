@@ -4356,3 +4356,34 @@ QD2 1,751 / 1,803 / 1,751 and 2,457 / 2,534 / 2,541; QD4 2,388 / 2,342
 | Triple DES, given out | 0.73–0.78 µs |
 
 What it adds to a guest's requests from end to end wasn't measured.
+
+## 2027-01-01: An index checkpoint's writes, queued at once and a part at a time (#793, I673)
+
+- **Host:** a storage host in use (load average about 5 of 256 CPUs),
+  AMD EPYC 7742; a file on ext4 over a md RAID of data-center NVMe,
+  written once first, `O_DIRECT`.
+- **Command:** a throwaway test in `crates/hyperstor-reactor` (not kept):
+  `write_then_sync` of 8,192 scattered writes of 4 KiB, 32 MiB in all,
+  its longest poll timed; three rounds a run, one run before and two
+  after.
+
+| Writes | Longest poll | In all |
+|---|---|---|
+| 8,192 of 4 KiB, all queued at once (before) | 49 to 60 ms | 67 to 73 ms |
+| The same, at most 256 in flight (after) | 0.2 ms or less | 65 to 72 ms |
+| 256 of 128 KiB, all queued at once | under 0.1 ms | 43 to 44 ms |
+
+The engine's part, by D460's test with an attribute change a commit, as
+a dedup sweep's marks are (3 million objects, 1 GiB of cache, a memory
+device), timed by step:
+
+| | Median | Worst |
+|---|---|---|
+| Commits that checkpointed, whole | 30 ms | 45 ms |
+| Of it, sealing and copying the pages | 19 ms | 23 ms |
+
+1. Queueing the writes was the larger part of a checkpoint's hold, and
+   a memory device doesn't show it.
+2. A sweep's marks cost a checkpoint what D460's random updates do.
+3. Together that is about 80 to 100 ms; the pilot's holds were 200 to
+   280 ms. The difference isn't explained here.
