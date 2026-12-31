@@ -190,7 +190,7 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   `Denied` for no such owner or a group that can't be shared. In
   `hyperstor-fsmeta`'s encoding, `MountMapped { readonly, checked,
   resume, owner, groups }` (37) is answered as `Mount`.
-  `FsIdmap { tenant, project, fs }` (kind 142, D590, I665; no version of
+  `FsIdmap { tenant, project, fs }` (kind 142, D590, I666; no version of
   its own, as an older map service refuses it safely), at a mount that
   doesn't say whose its ids are, names the filesystem and its parents, the
   nearest first; `FsIdmapOk { required }` (143) says whether

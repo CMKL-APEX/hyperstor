@@ -4340,7 +4340,7 @@ QD2 1,751 / 1,803 / 1,751 and 2,457 / 2,534 / 2,541; QD4 2,388 / 2,342
    about 1,200/s after it, so the sweeps cost no visible throughput
    here. Why the first 25 s slowed wasn't looked into.
 
-## 2026-12-31: The cost of an encrypted node id (29-hsfs.md §32.13 G82, D594, I665)
+## 2026-12-31: The cost of an encrypted node id (29-hsfs.md §32.13 G82, D594, I666)
 
 - **Host:** a development host, AMD EPYC 7742, Ubuntu 24.04, Linux
   7.0.0-44; other builds ran beside it.

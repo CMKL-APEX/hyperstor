@@ -232,8 +232,31 @@ fn a_volume_is_served_over_vhost_user_blk() {
             .as_str()
             .unwrap_or_else(|| panic!("{r2}")),
     );
+    // Each error the guest is answered is counted, by operation and cause
+    // (#805): one past the volume's end, then the lease lost, which fails
+    // at the first try.
+    let errors = |svc: &Service| {
+        let l = svc.ctl(serde_json::json!({"id": 8, "op": "list"}));
+        let disks = l["ok"]["disks"].as_array().unwrap();
+        disks.iter().find(|d| d["volume"] == id).unwrap().clone()
+    };
+    let e = errors(&svc);
+    assert_eq!(e["io_errors"], 2, "the two bad reads above: {e}");
+    let (s, _, _) = g.request(T_IN, (64 << 20) / 512, &[], 4096);
+    assert_eq!(s, S_IOERR, "past the end");
+    let e = errors(&svc);
+    assert_eq!(e["io_errors"], 3, "{e}");
+    assert_eq!(e["io_errors_by"]["read"]["range"], 3, "{e}");
     let (s, _, _) = g.request(T_IN, 0, &[], 4096);
     assert_eq!(s, S_IOERR, "the preempted holder is cut off");
+    let e = errors(&svc);
+    assert_eq!(e["io_errors"], 4, "{e}");
+    let last = e["last_io_error"].as_str().unwrap();
+    assert!(last.starts_with("read of 4096 bytes at 0: "), "{e}");
+    assert!(
+        e["last_io_error_at"].as_u64().unwrap() > 1_700_000_000,
+        "{e}"
+    );
     drop(g);
     let mut g2 = Guest::connect(&socket2, true);
     assert!(
@@ -267,6 +290,9 @@ fn a_volume_is_served_over_vhost_user_blk() {
     assert!(d.get("ok").is_some(), "{d}");
     let r3 = svc.attach(&id, "attach");
     assert!(r3.get("ok").is_some(), "{r3}");
+    let e = errors(&svc);
+    assert_eq!(e["io_errors"], 0, "counted from the attach: {e}");
+    assert!(e["last_io_error"].is_null(), "{e}");
     // Preempted again, and taken back without a detach (glidex starting
     // its VM here again, D153): the lost disk is let go and attached
     // afresh.

@@ -7,7 +7,7 @@ hyperstor design; sections keep their numbers across documents, so `§N`
 in one document is the same section everywhere (see
 [README.md](README.md)).
 
-Status: **H0 and H2 built; H1 and H3 mostly built; usage and quotas (§32.12) built; ids of users' own VMs (§32.13, D590–D594) settled 2026-12-28, built for VMs (I660, I665), hosts' grants (D593) not** (01-implementation-notes.md I439,
+Status: **H0 and H2 built; H1 and H3 mostly built; usage and quotas (§32.12) built; ids of users' own VMs (§32.13, D590–D594) settled 2026-12-28, built for VMs (I660, I666), hosts' grants (D593) not** (01-implementation-notes.md I439,
 I440, I442: the sealing keys, the capability's format, storage nodes
 holding the keys, and reactors checking capabilities in pools that
 require them; metadata servers issue capabilities since H2b (I567), and peers aren't told
@@ -788,7 +788,7 @@ it, with the same meanings as ZFS's and the same counting as volumes'
 **Built:** the registry with `hsctl fs-owner` (D591) and mapped sessions
 in the metadata servers (D592), I660; attaching for an owner,
 `idmap=required`, encrypted node ids and handles by the server's record
-(D590, D594), I665, with G82's test. **Not built:** grants to hosts
+(D590, D594), I666, with G82's test. **Not built:** grants to hosts
 (D593).
 
 **The gap.** A guest's uids reach the metadata server as they are
@@ -964,7 +964,7 @@ attaches any volume of its realms; it is not covered here.
 **Open, to check when building.**
 
 - **G82. A hostile guest gets nothing by making ids up** (D594). *Passes
-  (I665):* `virtiofs::a_hostile_guest_gets_nothing_by_making_ids_up`, a
+  (I666):* `virtiofs::a_hostile_guest_gets_nothing_by_making_ids_up`, a
   FUSE client of our own on a mapped mount's rings. It sends made-up node
   ids, slots, handles and modes, and ids of another mount, also across a
   restart, a crash and an expired session, and gets only what the server
