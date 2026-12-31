@@ -3136,7 +3136,6 @@ what = "Every I/O error hyperstor-vhost answers to a guest is logged, up to a ra
 spec = ["I664", "11-frontends.md §11.1"]
 status = "done"
 tests = [
-    "vhost::a_volume_is_served_over_vhost_user_blk",
     "hyperstor_vhost::errors::tests::every_error_is_counted_and_the_log_is_limited",
     "hyperstor_vhost::errors::tests::causes_name_what_failed",
 ]
