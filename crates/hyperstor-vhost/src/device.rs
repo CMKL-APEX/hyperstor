@@ -750,21 +750,29 @@ fn start(shared: &Shared, index: usize) {
     // Requests a previous process took and never answered (D145): the
     // ring goes on after them, and they run again first.
     let mut again = Vec::new();
-    if let Some(inf) = s.inflight.clone()
-        && s.vrings[index].recovered != Some(s.vrings[index].generation)
-    {
+    // Requests the frontend's base passes over, unanswered (#826).
+    let mut back = 0;
+    if s.vrings[index].recovered != Some(s.vrings[index].generation) {
+        let inflight = s.inflight.clone();
         let v = &mut s.vrings[index];
         v.recovered = Some(v.generation);
         let used = v
             .queue
             .used_idx(&*mem, std::sync::atomic::Ordering::Acquire)
             .map(|w| w.0)
-            .unwrap_or(0);
-        if let Some(r) = inf.recover(index as u16, used) {
+            .ok();
+        let record = inflight.and_then(|i| i.recover(index as u16, used.unwrap_or(0)));
+        if let Some(r) = record {
             v.queue.set_next_avail(r.next_avail);
-            v.queue.set_next_used(used);
+            v.queue.set_next_used(used.unwrap_or(0));
             v.counter = r.next_counter;
             again = r.heads;
+        } else if let Some(used) = used {
+            back = passed_over(v.queue.next_avail(), used, v.queue.size());
+            if back > 0 {
+                v.queue.set_next_avail(used);
+                v.queue.set_next_used(used);
+            }
         }
     }
     let what = s.what();
@@ -792,6 +800,11 @@ fn start(shared: &Shared, index: usize) {
     let generation = v.generation;
     let (table, size) = (GuestAddress(v.queue.desc_table()), v.queue.size());
     drop(s);
+    if back > 0 {
+        eprintln!(
+            "hyperstor-vhost: {what}: ring {index} starts {back} unanswered requests before the frontend's index"
+        );
+    }
     for head in again {
         match chain_segments(&mem, table, size, head) {
             Some(segs) => {
@@ -811,6 +824,24 @@ fn start(shared: &Shared, index: usize) {
         }
     }
     hyperstor_reactor::spawn(run(shared.clone(), dev, index, generation));
+}
+
+/// How many requests a ring would never answer if it started at `base`
+/// with the used ring at `used`: those between the two, if they can be (at
+/// most a ring of them).
+///
+/// A migration's target has no in-flight record of the source's, and
+/// Cloud Hypervisor gives it the available index as its base unless the
+/// backend offers `DEVICE_STATE`. Requests the source hadn't answered then
+/// lie before the base: skipped, they never complete, and the used index
+/// jumps over entries the guest reads as completions (#826). A stop
+/// finishes the requests it took ([`finish_taken`]), so what follows the
+/// used index wasn't taken, in the ring's order.
+fn passed_over(base: u16, used: u16, size: u16) -> u16 {
+    match base.wrapping_sub(used) {
+        n if n <= size => n,
+        _ => 0,
+    }
 }
 
 /// The readable and writable parts of the chain at `head` of the
@@ -1880,10 +1911,11 @@ async fn run_connection(mut m: Moving) -> Ended {
 const STOP_WAIT: Duration = Duration::from_secs(35);
 
 /// The ring the frontend's next message stops, if it is a
-/// `GET_VRING_BASE`: its header and body are looked at without being
-/// taken (`MSG_PEEK`), and `vhost` then reads them as usual.
+/// `GET_VRING_BASE`, or a `SET_VRING_ENABLE` turning it off: Cloud
+/// Hypervisor pauses a disk with that one, and may ask for no base after
+/// (#826). Its header and body are looked at without being taken
+/// (`MSG_PEEK`), and `vhost` then reads them as usual.
 fn stopping_ring(fd: std::os::fd::RawFd) -> Option<usize> {
-    const GET_VRING_BASE: u32 = 11;
     let mut b = [0u8; 20];
     // SAFETY: recv into a local buffer of its length from the
     // connection's socket, which the handler owns and keeps open;
@@ -1896,10 +1928,19 @@ fn stopping_ring(fd: std::os::fd::RawFd) -> Option<usize> {
             libc::MSG_PEEK | libc::MSG_DONTWAIT,
         )
     };
-    if n < 20 || u32::from_le_bytes(b[0..4].try_into().ok()?) != GET_VRING_BASE {
-        return None;
+    (n == b.len() as isize).then(|| stops(&b)).flatten()
+}
+
+/// [`stopping_ring`], of a message's first 20 bytes: its request, flags,
+/// size, and a ring's index and value.
+fn stops(b: &[u8; 20]) -> Option<usize> {
+    const GET_VRING_BASE: u32 = 11;
+    const SET_VRING_ENABLE: u32 = 18;
+    let word = |at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+    match (word(0), word(16)) {
+        (GET_VRING_BASE, _) | (SET_VRING_ENABLE, 0) => Some(word(12) as usize),
+        _ => None,
     }
-    Some(u32::from_le_bytes(b[12..16].try_into().ok()?) as usize)
 }
 
 /// Ring `index` takes no more requests, and those it has taken complete,
@@ -1989,4 +2030,35 @@ async fn park(shared: &Shared) -> bool {
         sleep(Duration::from_millis(1)).await;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{passed_over, stops};
+
+    #[test]
+    fn a_base_past_the_used_index_goes_back_to_it() {
+        assert_eq!(passed_over(920, 920, 128), 0);
+        assert_eq!(passed_over(920, 906, 128), 14);
+        assert_eq!(passed_over(3, 65533, 128), 6, "the indexes wrap");
+        assert_eq!(passed_over(128, 0, 128), 128, "a whole ring");
+        // Not a distance a ring can have: the frontend's base stands.
+        assert_eq!(passed_over(129, 0, 128), 0);
+        assert_eq!(passed_over(900, 920, 128), 0);
+    }
+
+    #[test]
+    fn a_ring_is_stopped_by_its_base_asked_or_by_turning_it_off() {
+        let msg = |request: u32, value: u32| {
+            let mut b = [0u8; 20];
+            for (at, v) in [(0, request), (4, 1), (8, 8), (12, 3), (16, value)] {
+                b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            b
+        };
+        assert_eq!(stops(&msg(11, 0)), Some(3), "GET_VRING_BASE");
+        assert_eq!(stops(&msg(18, 0)), Some(3), "SET_VRING_ENABLE off");
+        assert_eq!(stops(&msg(18, 1)), None, "SET_VRING_ENABLE on");
+        assert_eq!(stops(&msg(10, 0)), None, "SET_VRING_BASE");
+    }
 }
