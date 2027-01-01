@@ -218,3 +218,59 @@ impl Api for ClusterApi {
         }
     }
 }
+
+impl ClusterApi {
+    fn config(&self) -> connectrpc::client::ClientConfig {
+        connectrpc::client::ClientConfig::new(self.uri.clone()).with_default_timeout(self.timeout)
+    }
+
+    fn http(&self) -> connectrpc::client::HttpClient {
+        connectrpc::client::HttpClient::with_tls(self.tls.clone())
+    }
+}
+
+/// Node identities through the API (D402, D597, D598).
+impl crate::identities::Hosts for ClusterApi {
+    async fn tokens(&self) -> Result<Vec<crate::identities::HostToken>, String> {
+        let r = hyperstor_api::TokenServiceClient::new(self.http(), self.config())
+            .list_tokens(pb::ListTokensRequest::default())
+            .await
+            .map_err(|e| api_error(e).to_string())?
+            .into_owned();
+        Ok(r.tokens
+            .iter()
+            .filter(|t| t.role == "host")
+            .map(|t| crate::identities::HostToken {
+                id: t.id.clone(),
+                name: t.name.clone(),
+                used: t.used,
+                revoked: t.revoked,
+                expires_unix: t.expires_unix,
+            })
+            .collect())
+    }
+
+    async fn create(&self, name: &str) -> Result<String, String> {
+        let r = hyperstor_api::TokenServiceClient::new(self.http(), self.config())
+            .create_token(pb::CreateTokenRequest {
+                role: "host".into(),
+                name: name.to_string(),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| api_error(e).to_string())?
+            .into_owned();
+        Ok(r.token)
+    }
+
+    async fn revoke(&self, name: &str) -> Result<(), String> {
+        hyperstor_api::CaServiceClient::new(self.http(), self.config())
+            .revoke_host(pb::RevokeHostRequest {
+                host: name.to_string(),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| api_error(e).to_string())?;
+        Ok(())
+    }
+}

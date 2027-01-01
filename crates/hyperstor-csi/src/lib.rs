@@ -9,6 +9,9 @@ pub mod api;
 pub mod controller;
 pub mod host;
 pub mod id;
+pub mod identities;
+pub mod join;
+pub mod kube;
 pub mod node;
 
 /// CSI's messages and services, generated from `proto/csi/v1/csi.proto`
