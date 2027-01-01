@@ -1,0 +1,31 @@
+name: G71 probe
+# Temporary: can GitHub's runners serve ublk devices from a kind node?
+on:
+  push:
+    branches: [ "feat/csi-packaging" ]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+    - name: Host
+      run: |
+        uname -r; nproc; free -g | sed -n 2p; df -h / | tail -1
+        docker version --format '{{.Server.Version}}'; kind version; kubectl version --client; helm version --short
+        stat -fc %T /sys/fs/cgroup
+        grep -E 'UBLK|IO_URING' "/boot/config-$(uname -r)" || true
+    - name: Load ublk_drv
+      run: |
+        sudo modprobe ublk_drv || {
+          sudo apt-get update -q
+          sudo apt-get install -y -q "linux-modules-extra-$(uname -r)"
+          sudo modprobe ublk_drv
+        }
+        ls -l /dev/ublk-control; sysctl kernel.io_uring_disabled
+    - name: A kind node sees it
+      run: |
+        kind create cluster --wait 120s
+        docker exec kind-control-plane sh -c 'ls -l /dev/ublk-control; uname -r; containerd --version; mount | grep " /dev "'
+        kubectl get nodes -o wide
