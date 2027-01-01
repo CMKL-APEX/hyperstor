@@ -2848,6 +2848,7 @@ fn a_unit_converted_to_a_reference_reads_through_it_and_frees_its_blocks() {
     )
     .unwrap();
     let digest = sh.digest(&k).unwrap();
+    let held = sh.held(&k);
     let refer = |r: Reference| Op::Refer {
         off: 0,
         reference: r,
@@ -2897,6 +2898,14 @@ fn a_unit_converted_to_a_reference_reads_through_it_and_frees_its_blocks() {
     );
     // Logical usage: the blocks still count as the object's (D497).
     assert_eq!(sh.stat(&k).unwrap().blocks, 16);
+    // And as held: what a scrub compares, and what shows through another
+    // version's hole (#833).
+    assert_eq!(sh.held(&k), held, "converted or not, it holds the same");
+    let over = ObjKey {
+        version: k.version + 1,
+        ..k.clone()
+    };
+    assert_eq!(sh.held_elsewhere(&over, k.name.len(), 2, 20), [(2, 14)]);
     assert_eq!(
         sh.digest(&k),
         Some(digest),

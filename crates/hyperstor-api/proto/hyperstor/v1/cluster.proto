@@ -602,8 +602,8 @@ message ScrubSettings {
   // every this-many scrubs: when its last deep scrub is this many
   // intervals old, or it never had one.
   uint32 deep_every = 2 [json_name = "deep_every"];
-  // "repair": copies holding zeros where another has holes are replaced
-  // from it (D223, D225); "report": only reported.
+  // "repair": copies holding zeros where others have holes are evened out
+  // (D225, D602); "report": only reported.
   string hole_repair = 3 [json_name = "hole_repair"];
   // The most a deep scrub reads, per device, in MiB a second.
   uint32 deep_rate_mib = 4 [json_name = "deep_rate_mib"];

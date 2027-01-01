@@ -493,6 +493,9 @@ ones.
   object.
 - **Deleting** a volume, snapshot, S3 object or file drops its
   reference runs locally. The content stays until a sweep frees it.
+- **A referenced block is a held block** wherever that is asked: a
+  write of zeros over a snapshot's or a parent's referenced block is
+  written, not dropped (D357, D491), and `Holds` counts it (I686).
 
 #### 37.10.5 Accounting (D497)
 

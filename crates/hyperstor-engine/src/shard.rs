@@ -5450,9 +5450,11 @@ impl Shard {
         o.blocks.references().first().map(|(lb, _)| *lb)
     }
 
-    /// The blocks object `key` holds, as (first block, count) in order,
-    /// contiguous ones merged; none if it doesn't exist. What isn't in
-    /// them is a hole, which a layered read passes through (issue #158).
+    /// The blocks object `key` maps, as (first block, count) in order,
+    /// contiguous ones merged; none if it doesn't exist. What is neither
+    /// in them nor a reference to a content object
+    /// ([`Self::first_referenced_block`]) is a hole, which a layered read
+    /// passes through (issue #158).
     pub fn held_runs(&self, key: &ObjKey) -> Option<Vec<(u64, u64)>> {
         let o = self.index.objects.get(key)?;
         let mut out: Vec<(u64, u64)> = Vec::new();
@@ -5471,6 +5473,8 @@ impl Shard {
     /// `key.name[..prefix]`, as (first block, count) in order, merged: for
     /// a volume chunk's version, its chunk's other versions and branches,
     /// which a layered read may fall through to (08-engine.md §7.2, D357).
+    /// A block held as a reference to a content object counts (dedup,
+    /// format 7): it reads as its data too (#833).
     pub fn held_elsewhere(&self, key: &ObjKey, prefix: usize, lb: u64, n: u64) -> Vec<(u64, u64)> {
         let stem = &key.name[..prefix.min(key.name.len())];
         let lo = ObjKey {
@@ -5487,7 +5491,7 @@ impl Shard {
             if k == key {
                 continue;
             }
-            for (first, _, crcs) in o.blocks.runs() {
+            for (first, crcs) in o.blocks.held_crcs() {
                 let (a, b) = (first.max(lb), (first + crcs.len() as u64).min(end));
                 for x in a..b.max(a) {
                     held[(x - lb) as usize] = true;
@@ -5510,11 +5514,22 @@ impl Shard {
 
     /// A digest of which blocks object `key` holds, and how many (D223):
     /// copies with equal [`Shard::digest`]s that differ here differ only in
-    /// blocks of zeros one holds where another has a hole. From the index.
+    /// blocks of zeros one holds where another has a hole. A block counts
+    /// whether mapped or a reference (dedup), as in the digest, so a copy
+    /// converted and one not yet agree. From the index.
     pub fn held(&self, key: &ObjKey) -> Option<(u64, u64)> {
+        let o = self.index.objects.get(key)?;
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for (lb, crcs) in o.blocks.held_crcs() {
+            let n = crcs.len() as u64;
+            match runs.last_mut() {
+                Some((l, c)) if *l + *c == lb => *c += n,
+                _ => runs.push((lb, n)),
+            }
+        }
         let mut h = Fnv::new();
         let mut blocks = 0;
-        for (lb, n) in self.held_runs(key)? {
+        for (lb, n) in runs {
             h.u64(lb).u64(n);
             blocks += n;
         }

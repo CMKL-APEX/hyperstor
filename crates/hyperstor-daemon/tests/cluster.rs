@@ -9911,9 +9911,11 @@ fn scrub_reports_zeros_where_a_copy_has_holes() {
     scrub_holes(false, false);
 }
 
-/// With `--hole-repair`, scrub replaces such copies with the one that
-/// has the holes, even when it is outvoted, and the clone reads its
-/// parent's data again wherever it is served from (D223).
+/// With hole repair, scrub writes the zeros to every copy, even where one
+/// copy alone holds them: a guest may have written them while the others
+/// were away, and the parent's data under the holes must not show (#833,
+/// D602, which amends D223). The clone reads the same wherever it is
+/// served from.
 #[test]
 fn scrub_repairs_zeros_where_a_copy_has_holes() {
     scrub_holes(true, false);
@@ -10097,7 +10099,12 @@ fn scrub_holes(repair: bool, older: bool) {
         std::thread::sleep(std::time::Duration::from_secs(1));
         assert_eq!(count(fixed), 0, "repaired without --hole-repair");
     }
-    let m = model.clone();
+    // The zeros planted: the first 1 + i blocks of chunk i.
+    let mut m = model.clone();
+    for i in 0..2 {
+        let from = i * CHUNK as usize;
+        m[from..from + 4096 * (1 + i)].fill(0);
+    }
     let read = with_client(meta, 7, move |cl| async move {
         let ka = cl.attach(k).await.unwrap();
         let got = ka.read(0, size).await.unwrap();
@@ -10105,7 +10112,7 @@ fn scrub_holes(repair: bool, older: bool) {
         got == m
     });
     if repair {
-        assert!(read, "the repaired clone reads its parent's data");
+        assert!(read, "the repaired clone reads the zeros");
     }
     let (map, devs) = c.stop();
     let shards: std::collections::HashMap<u32, hyperstor_engine::Shard> = devs
@@ -10138,13 +10145,138 @@ fn scrub_holes(repair: bool, older: bool) {
             .map(|d| shards[d].held(&keys[0]).unwrap().1)
             .collect();
         if repair {
-            assert!(held.iter().all(|b| *b == 1), "chunk {i}: {held:?}");
+            assert!(held.iter().all(|b| *b == 2 + i), "chunk {i}: {held:?}");
         } else {
             assert!(
                 held.iter().any(|b| *b > 1),
                 "chunk {i} left as is: {held:?}"
             );
         }
+    }
+}
+
+/// Copies that hold as many blocks of zeros, but different ones, as two
+/// devices away in turn leave them: no copy is right in full, and scrub
+/// used to leave them and warn for good (#833). Each block is settled by
+/// what lies under it (D602): zeros in every copy over the parent's data,
+/// a hole in every copy where there is none.
+#[test]
+fn scrub_settles_copies_that_hold_different_zeros() {
+    use hyperstor_proto::{Msg, Target, WireKey, block_crcs, decode_holds};
+    use std::time::{Duration, Instant};
+    let c = Cluster::start_opts(
+        4,
+        1,
+        LEASE,
+        DOWN_AFTER,
+        Duration::ZERO,
+        Duration::from_millis(300),
+        DOWN_OUT,
+        Duration::ZERO,
+        true,
+    );
+    let meta = c.meta_addr;
+    let (lineage, k) = with_client(meta, 5, move |cl| async move {
+        let size = CHUNK as u64;
+        let v = cl.create_volume(POOL, size, None, "image").await.unwrap();
+        let va = cl.attach(v.id).await.unwrap();
+        // The parent holds blocks 0 and 1, and none of 4 and 5.
+        va.write(0, vec![1; 2 * 4096]).await.unwrap();
+        va.detach().await.unwrap();
+        let s = cl.snapshot(v.id, "s").await.unwrap();
+        let k = cl.clone_snapshot(v.id, s.epoch, "k", None).await.unwrap();
+        let ka = cl.attach(k.id).await.unwrap();
+        ka.write(7 * 4096, vec![2; 4096]).await.unwrap();
+        ka.detach().await.unwrap();
+        wait_backfilled(&cl).await;
+        (v.lineage, k.id)
+    });
+    // Zeros behind the primary's back: 0 and 4 on one member, 1 and 5 on
+    // another, so those two hold three blocks each.
+    with_client(meta, 6, move |cl| async move {
+        let m = cl.map();
+        let pg = pg_of(lineage, 0, m.pools[&POOL].pg_count);
+        let info = m.pg(POOL, pg).unwrap();
+        let to = Target {
+            pool: POOL,
+            pg,
+            map_epoch: m.epoch,
+            pg_epoch: info.epoch,
+            lease: 0,
+        };
+        let conn = |d: u32| {
+            let addr = m.device_addr(d).unwrap();
+            async move { hyperstor_rpc::Conn::connect(addr).await.unwrap() }
+        };
+        let (_, p) = conn(info.acting[0])
+            .await
+            .call(&Msg::Holds { to }, &[])
+            .await
+            .unwrap();
+        let chunk = chunk_name(lineage, 0);
+        let key: WireKey = decode_holds(&p)
+            .unwrap()
+            .into_iter()
+            .find(|(k, h)| k.name.starts_with(&chunk) && k.name != chunk && h.blocks == 1)
+            .expect("the clone's version of the chunk")
+            .0;
+        let (a, b) = (conn(info.acting[1]).await, conn(info.acting[2]).await);
+        let zeros = [0u8; 4096];
+        for (conn, block) in [(&a, 0), (&b, 1), (&a, 4), (&b, 5)] {
+            let plant = Msg::Repl {
+                to,
+                seq: 0,
+                key: key.clone(),
+                off: block * 4096,
+                crcs: block_crcs(&zeros),
+            };
+            let (r, _) = conn.call(&plant, &zeros).await.unwrap();
+            assert!(matches!(r, Msg::ReplOk { .. }), "{r:?}");
+        }
+    });
+    // Until scrubs find nothing more for two seconds, which is several.
+    let found = || -> u64 {
+        c.nodes
+            .iter()
+            .flatten()
+            .flat_map(|n| n.metrics.iter())
+            .map(|(_, m)| m.scrub_holes.load(std::sync::atomic::Ordering::Relaxed))
+            .sum()
+    };
+    let (t, mut last) = (Instant::now(), (0, Instant::now()));
+    while last.0 == 0 || last.1.elapsed() < Duration::from_secs(2) {
+        assert!(t.elapsed().as_secs() < 30, "still found: {}", last.0);
+        let n = found();
+        if n != last.0 {
+            last = (n, Instant::now());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let open = c.scrub_records();
+    with_client(meta, 7, move |cl| async move {
+        let ka = cl.attach(k).await.unwrap();
+        let got = ka.read(0, 8 * 4096).await.unwrap();
+        assert!(got[..7 * 4096].iter().all(|x| *x == 0));
+        assert!(got[7 * 4096..].iter().all(|x| *x == 2));
+        ka.detach().await.unwrap();
+    });
+    let (map, devs) = c.stop();
+    let pg = pg_of(lineage, 0, map.pools[&POOL].pg_count);
+    let warned = format!("{:?}", open.get(&(POOL, pg)));
+    assert!(warned.contains("unresolved: 0"), "{warned}");
+    let chunk = chunk_name(lineage, 0);
+    for (id, d) in devs {
+        if !map.pg(POOL, pg).unwrap().acting.contains(&id) {
+            continue;
+        }
+        let sh = hyperstor_engine::open(&copy(&d)).unwrap().1.pop().unwrap();
+        let key = sh
+            .list_pg(POOL, pg)
+            .into_iter()
+            .find(|k| k.name.starts_with(&chunk) && k.name != chunk)
+            .unwrap();
+        let held = sh.held_runs(&key).unwrap();
+        assert_eq!(held, [(0, 2), (7, 1)], "device {id}");
     }
 }
 
@@ -10859,11 +10991,9 @@ fn writes_of_zeros_drop_blocks() {
 }
 
 /// Zeros dropped while a node is away leave its copy holding blocks of
-/// zeros where the others have holes: their digests agree, so backfill
-/// sends it nothing, and only scrub's check of holes (D223) evens them
-/// out. A drop is made only where no other version or branch holds the
-/// block, so the volume and a clone made after read the same from either
-/// copy.
+/// zeros where the others have holes, and their digests agree. Nothing
+/// else holds those blocks, so backfill makes them holes there too (#833,
+/// D602), and the volume and a clone made after read right from any copy.
 #[test]
 fn zeros_dropped_while_a_node_is_away_read_the_same_from_its_copy() {
     let mut c = Cluster::start(4, 1);
@@ -10925,7 +11055,7 @@ fn zeros_dropped_while_a_node_is_away_read_the_same_from_its_copy() {
             (id, sh)
         })
         .collect();
-    let mut uneven = 0;
+    let (mut uneven, mut dropped) = (0, 0);
     for i in 0..CHUNKS {
         let pg = pg_of(lineage, i, map.pools[&POOL].pg_count);
         let acting = &map.pg(POOL, pg).unwrap().acting;
@@ -10938,9 +11068,231 @@ fn zeros_dropped_while_a_node_is_away_read_the_same_from_its_copy() {
             let zeros: Vec<bool> = acting.iter().map(|d| shards[d].holds(&key, 1)).collect();
             println!("chunk {i} {key:?}: {acting:?} hold block 1: {zeros:?}");
             uneven += u32::from(zeros.contains(&true) && zeros.contains(&false));
+            dropped += u32::from(!zeros.contains(&true));
         }
     }
-    assert!(uneven > 0, "no copy kept its zeros: the test shows nothing");
+    assert_eq!(uneven, 0, "copies hold different blocks");
+    assert!(dropped > 0, "no zeros were dropped: the test shows nothing");
+}
+
+/// Zeros written over a snapshot's block while a node is away leave its
+/// copy a hole there, which would read as the snapshot's older data, and
+/// the digests agree. Backfill evens it out before the node serves reads
+/// (#833, D602). Before, 8 of 32 such blocks read the old data.
+#[test]
+fn zeros_over_a_snapshot_written_while_a_node_is_away_stay_zeros() {
+    zeros_over_a_snapshot(3, false, false);
+}
+
+/// The same with scrub's hole repair going on, which took the copy with
+/// the fewest blocks as right, and so replaced two good copies with the
+/// stale one: 22 of 32 blocks read the old data.
+#[test]
+fn scrub_keeps_zeros_written_over_a_snapshot_while_a_node_is_away() {
+    zeros_over_a_snapshot(3, true, false);
+}
+
+/// In a pool of two copies, where the one good copy has no other beside it.
+#[test]
+fn zeros_over_a_snapshot_stay_zeros_in_a_pool_of_two_copies() {
+    zeros_over_a_snapshot(2, false, false);
+    zeros_over_a_snapshot(2, true, false);
+}
+
+/// The same where dedup made the snapshot's blocks references.
+#[test]
+fn zeros_over_deduplicated_data_written_while_a_node_is_away_stay_zeros() {
+    zeros_over_a_snapshot(3, false, true);
+    zeros_over_a_snapshot(2, false, true);
+}
+
+#[test]
+fn scrub_keeps_zeros_written_over_deduplicated_data() {
+    zeros_over_a_snapshot(3, true, true);
+    zeros_over_a_snapshot(2, true, true);
+}
+
+/// Makes the first four blocks of each chunk, all ones, references to one
+/// content object, as dedup's passes do.
+async fn refer_ones(cl: &std::rc::Rc<Client>, lineage: u128, chunks: u64, epoch: u64) {
+    use hyperstor_proto::WireOp;
+    let (domain, content) = (3u64, [0x11; 32]);
+    let unit = vec![1u8; 16 * 4096];
+    let name = hyperstor_engine::cas_name(domain, &content);
+    cl.write_object(POOL, hyperstor_proto::NS_CAS, &name, 0, &unit, None)
+        .await
+        .unwrap();
+    for i in 0..chunks {
+        let refer = WireOp::Refer {
+            off: 0,
+            domain,
+            content,
+            offset: 0,
+            crcs: hyperstor_proto::block_crcs(&unit[..4 * 4096]),
+        };
+        cl.exec_chunk(POOL, lineage, i, 0, epoch, &[refer])
+            .await
+            .unwrap();
+    }
+}
+
+/// Zeros a guest writes over a snapshot's or a parent's block that dedup
+/// made a reference, with no device away: they read as zeros, whether
+/// written or sent as a write-zeroes. Before, the primary took the block
+/// for one nothing else holds and dropped the zeros, so the older data
+/// showed at once.
+#[test]
+fn zeros_over_deduplicated_data_read_as_zeros() {
+    REFS_FORMAT.with(|f| f.set(true));
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    with_client(meta, 5, move |cl| async move {
+        let v = cl
+            .create_volume(POOL, CHUNK as u64, None, "v")
+            .await
+            .unwrap();
+        let a = cl.attach(v.id).await.unwrap();
+        a.write(0, vec![1; 4 * 4096]).await.unwrap();
+        a.detach().await.unwrap();
+        refer_ones(&cl, v.lineage, 1, v.head_epoch).await;
+        let s = cl.snapshot(v.id, "s").await.unwrap();
+        let k = cl.clone_snapshot(v.id, s.epoch, "k", None).await.unwrap();
+        let mut wrong = Vec::new();
+        for (who, id) in [("head", v.id), ("clone", k.id)] {
+            let a = cl.attach(id).await.unwrap();
+            a.write(4096, vec![0; 4096]).await.unwrap();
+            a.zero(2 * 4096, 4096, true).await.unwrap();
+            let got = a.read(0, 4 * 4096).await.unwrap();
+            for (b, want) in [1u8, 0, 0, 1].into_iter().enumerate() {
+                if got[b * 4096..(b + 1) * 4096].iter().any(|x| *x != want) {
+                    wrong.push((who, b, got[b * 4096]));
+                }
+            }
+            a.detach().await.unwrap();
+        }
+        assert!(wrong.is_empty(), "(volume, block, byte read): {wrong:?}");
+        // Flattened, the clone keeps its zeros and the parent's data.
+        cl.flatten(k.id).await.unwrap();
+        let a = cl.attach(k.id).await.unwrap();
+        let got = a.read(0, 4 * 4096).await.unwrap();
+        let want = [vec![1u8; 4096], vec![0; 8192], vec![1; 4096]].concat();
+        assert!(got[..] == want[..], "the flattened clone");
+        a.detach().await.unwrap();
+    });
+    c.stop();
+}
+
+fn zeros_over_a_snapshot(copies: u8, scrub: bool, dedup: bool) {
+    POOL_COPIES.with(|c| c.set(copies));
+    REFS_FORMAT.with(|f| f.set(dedup));
+    let mut c = Cluster::start_opts(
+        4,
+        1,
+        LEASE,
+        DOWN_AFTER,
+        std::time::Duration::ZERO,
+        if scrub {
+            std::time::Duration::from_millis(300)
+        } else {
+            std::time::Duration::ZERO
+        },
+        DOWN_OUT,
+        std::time::Duration::ZERO,
+        true,
+    );
+    let meta = c.meta_addr;
+    const CHUNKS: u64 = 16;
+    let at = |i: u64, b: u64| i * CHUNK as u64 + b * 4096;
+    let (lineage, id) = with_client(meta, 5, move |cl| async move {
+        let v = cl
+            .create_volume(POOL, CHUNKS * CHUNK as u64, None, "v")
+            .await
+            .unwrap();
+        let a = cl.attach(v.id).await.unwrap();
+        for i in 0..CHUNKS {
+            a.write(at(i, 0), vec![1; 4 * 4096]).await.unwrap();
+        }
+        a.detach().await.unwrap();
+        if dedup {
+            refer_ones(&cl, v.lineage, CHUNKS, v.head_epoch).await;
+        }
+        cl.snapshot(v.id, "s").await.unwrap();
+        // The head's version exists on every copy, block 1 and 2 holes.
+        let a = cl.attach(v.id).await.unwrap();
+        for i in 0..CHUNKS {
+            a.write(at(i, 0), vec![2; 4096]).await.unwrap();
+            a.write(at(i, 3), vec![2; 4096]).await.unwrap();
+        }
+        a.detach().await.unwrap();
+        wait_backfilled(&cl).await;
+        (v.lineage, v.id)
+    });
+    c.kill(3);
+    with_client(meta, 6, move |cl| async move {
+        let a = cl.attach(id).await.unwrap();
+        for i in 0..CHUNKS {
+            a.write(at(i, 1), vec![0; 4096]).await.unwrap();
+            a.zero(at(i, 2), 4096, true).await.unwrap();
+        }
+        for i in 0..CHUNKS {
+            let got = a.read(at(i, 1), 2 * 4096).await.unwrap();
+            assert!(got.iter().all(|x| *x == 0), "before the return");
+        }
+        a.detach().await.unwrap();
+        wait_backfilled(&cl).await;
+    });
+    c.restart(3);
+    let stale = with_client(meta, 7, move |cl| async move {
+        wait_all_up(&cl).await;
+        wait_backfilled(&cl).await;
+        if scrub {
+            hyperstor_reactor::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+        let a = cl.attach(id).await.unwrap();
+        let mut stale = Vec::new();
+        for i in 0..CHUNKS {
+            for b in [1, 2] {
+                let got = a.read(at(i, b), 4096).await.unwrap();
+                if got.iter().any(|x| *x != 0) {
+                    stale.push((i, b, got[0]));
+                }
+            }
+        }
+        a.detach().await.unwrap();
+        stale
+    });
+    let (map, devs) = c.stop();
+    let shards: std::collections::HashMap<u32, hyperstor_engine::Shard> = devs
+        .into_iter()
+        .map(|(id, d)| {
+            let sh = hyperstor_engine::open(&copy(&d)).unwrap().1.pop().unwrap();
+            (id, sh)
+        })
+        .collect();
+    for i in 0..CHUNKS {
+        let pg = pg_of(lineage, i, map.pools[&POOL].pg_count);
+        let acting = &map.pg(POOL, pg).unwrap().acting;
+        let lo = ObjKey::new(POOL, pg, Namespace::Vol, chunk_name(lineage, i), 0);
+        let hi = ObjKey::new(POOL, pg, Namespace::Vol, chunk_name(lineage, i), u64::MAX);
+        for key in shards[&acting[0]].list(&lo, &hi) {
+            let block =
+                |b: u64| -> Vec<bool> { acting.iter().map(|d| shards[d].holds(&key, b)).collect() };
+            let held = block(1);
+            let digests: std::collections::BTreeSet<_> =
+                acting.iter().map(|d| shards[d].digest(&key)).collect();
+            assert_eq!(digests.len(), 1, "chunk {i}: the copies' data differs");
+            for (b, held) in [(1, held), (2, block(2))] {
+                assert!(
+                    held.iter().all(|h| *h),
+                    "chunk {i} block {b} on {acting:?}: {held:?}"
+                );
+            }
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "zeros read as the snapshot's data, as (chunk, block, byte): {stale:?}"
+    );
 }
 
 /// Writes of zeros that reach a primary while a commit is in flight are
@@ -23577,10 +23929,10 @@ fn a_copy_whose_content_is_gone_is_healed_and_fails_no_device() {
     c.stop();
 }
 
-/// #827, D601: scrub's hole repair takes the copy that holds the fewest
-/// blocks as right (D223). If the content that copy names is gone, it
-/// replaces no other: here the one copy that can still be read holds a
-/// block of zeros more. Scrub then heals the others from it.
+/// #827, D601: scrub's hole repair took the copy that holds the fewest
+/// blocks as right (D223, until D602). If the content a copy names is
+/// gone, it replaces no other: here the one copy that can still be read
+/// holds a block of zeros more. Scrub then heals the others from it.
 #[test]
 fn hole_repair_never_replaces_the_last_good_copy() {
     use hyperstor_proto::{Msg, Target, WireKey, WireOp};
@@ -23961,6 +24313,139 @@ fn a_copy_with_references_is_fetched_while_its_device_commits() {
         wait_all_up(&cl).await;
     });
     c.stop();
+}
+
+/// `dedup undo` writes a unit's zeros back as zeros, though an older
+/// version or a parent holds the blocks as references (#835): also when
+/// that one's content can't be read, so that it stays a reference.
+#[test]
+fn undo_keeps_zeros_over_a_parents_references() {
+    use hyperstor_proto::{Msg, Target, WireOp};
+    const UNIT: usize = 16 * 4096;
+    const LEN: usize = CHUNK as usize;
+    REFS_FORMAT.with(|f| f.set(true));
+    for unreadable in [false, true] {
+        let c = Cluster::start(4, 1);
+        let meta = c.meta_addr;
+        let lineage = with_client(meta, 5, move |cl| async move {
+            let size = LEN as u64;
+            let data = pattern(47, LEN);
+            let v = cl.create_volume(POOL, size, None, "base").await.unwrap();
+            let a = cl.attach(v.id).await.unwrap();
+            a.write(0, data.clone()).await.unwrap();
+            let parent = a.volume();
+            a.detach().await.unwrap();
+            let s = cl.snapshot(v.id, "s").await.unwrap();
+            let k = cl.clone_snapshot(v.id, s.epoch, "k", None).await.unwrap();
+            // Zeros over the parent's blocks while those are plain, so
+            // written; in the clone and in the volume itself.
+            let mut heads = Vec::new();
+            for id in [v.id, k.id] {
+                let a = cl.attach(id).await.unwrap();
+                let mut want = data.clone();
+                a.write(UNIT as u64 - 4096, vec![5; 4096]).await.unwrap();
+                want[UNIT - 4096..UNIT].fill(5);
+                a.write(0, want[..UNIT].to_vec()).await.unwrap();
+                a.write(4096, vec![0; 3 * 4096]).await.unwrap();
+                want[4096..4 * 4096].fill(0);
+                heads.push((id, a.volume(), want));
+                a.detach().await.unwrap();
+            }
+            // Every unit then a reference, as passes leave them.
+            let store = |n: u8, unit: Vec<u8>| {
+                let cl = cl.clone();
+                async move {
+                    let name = hyperstor_engine::cas_name(3, &[n; 32]);
+                    cl.write_object(POOL, hyperstor_proto::NS_CAS, &name, 0, &unit, None)
+                        .await
+                        .unwrap();
+                    WireOp::Refer {
+                        off: 0,
+                        domain: 3,
+                        content: [n; 32],
+                        offset: 0,
+                        crcs: hyperstor_proto::block_crcs(&unit),
+                    }
+                }
+            };
+            let op = store(1, data[..UNIT].to_vec()).await;
+            let p = &parent;
+            cl.exec_chunk(POOL, p.lineage, 0, p.branch, p.head_epoch, &[op])
+                .await
+                .unwrap();
+            for (n, (_, h, want)) in heads.iter().enumerate() {
+                let op = store(n as u8 + 2, want[..UNIT].to_vec()).await;
+                cl.exec_chunk(POOL, h.lineage, 0, h.branch, h.head_epoch, &[op])
+                    .await
+                    .unwrap();
+            }
+            if unreadable {
+                let name = hyperstor_engine::cas_name(3, &[1; 32]);
+                cl.exec(POOL, hyperstor_proto::NS_CAS, &name, &[WireOp::Delete])
+                    .await
+                    .unwrap();
+            }
+            let map = cl.map();
+            let pg = pg_of(parent.lineage, 0, map.pools[&POOL].pg_count);
+            let info = map.pg(POOL, pg).unwrap();
+            let addr = map.device_addr(info.acting[0]).unwrap();
+            let conn = cl.conn(addr).await.unwrap();
+            let mut left = 0;
+            for _ in 0..4 {
+                let m = Msg::DedupUndo {
+                    to: Target {
+                        pool: POOL,
+                        pg,
+                        map_epoch: map.epoch,
+                        pg_epoch: info.epoch,
+                        lease: 0,
+                    },
+                    max_bytes: 1 << 30,
+                    pace: None,
+                };
+                let (r, _) = conn.call(&m, &[]).await.unwrap();
+                let Msg::DedupUndoOk { left: l, .. } = r else {
+                    panic!("{r:?}")
+                };
+                left = l;
+            }
+            assert_eq!(left, if unreadable { UNIT as u64 } else { 0 });
+            for (id, _, want) in &heads {
+                let a = cl.attach(*id).await.unwrap();
+                let got = a.read(0, UNIT as u64).await.unwrap();
+                let wrong: Vec<usize> = (0..16)
+                    .filter(|b| got[b * 4096..(b + 1) * 4096] != want[b * 4096..(b + 1) * 4096])
+                    .collect();
+                assert!(wrong.is_empty(), "unreadable {unreadable}: {wrong:?}");
+                a.detach().await.unwrap();
+            }
+            parent.lineage
+        });
+        // Every copy holds the zeros as blocks of its own.
+        let (map, devs) = c.stop();
+        let pg = pg_of(lineage, 0, map.pools[&POOL].pg_count);
+        let acting = &map.pg(POOL, pg).unwrap().acting;
+        assert_eq!(acting.len(), 3);
+        for (d, dev) in devs.iter().filter(|(d, _)| acting.contains(d)) {
+            let sh = hyperstor_engine::open(&copy(dev)).unwrap().1.pop().unwrap();
+            let keys: Vec<_> = sh
+                .list_pg(POOL, pg)
+                .into_iter()
+                .filter(|k| k.ns == Namespace::Vol)
+                .collect();
+            assert_eq!(keys.len(), 3, "device {d}: the parent's and both heads'");
+            let refer = keys
+                .iter()
+                .filter(|k| sh.referenced_blocks(k) != Some(0))
+                .count();
+            assert_eq!(refer, usize::from(unreadable), "device {d}");
+            for key in &keys {
+                for lb in 0..16 {
+                    assert!(sh.holds(key, lb), "device {d}: block {lb} of {key:?}");
+                }
+            }
+        }
+    }
 }
 
 /// Dedup DD3 (34-dedup.md §37.10.5, §37.10.7; D555): a sweep measures
