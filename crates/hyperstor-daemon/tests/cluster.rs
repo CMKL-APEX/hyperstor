@@ -23230,6 +23230,118 @@ fn background_work_backs_off_while_a_device_is_slow() {
     c.stop();
 }
 
+/// A copy that refers to content objects is fetched whole while its
+/// device commits other writes: the node reads that content over the
+/// network, and a commit that begins meanwhile must be waited for before
+/// the shard is used again. Before, the device's thread panicked ("shard
+/// used while a commit is in flight") and its node went down with it, as
+/// one did on the pilot (#827).
+#[test]
+fn a_copy_with_references_is_fetched_while_its_device_commits() {
+    use hyperstor_proto::{Msg, Target, WireKey, WireOp, decode_object};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+    const LEN: usize = 64 * 4096;
+    REFS_FORMAT.with(|f| f.set(true));
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    let delays = c.commit_delays.clone();
+    with_client(meta, 5, move |cl| async move {
+        // Four units, each a reference, so that reading them takes a while.
+        let v = 1u128;
+        let data = pattern(31, LEN);
+        cl.write(POOL, v, 0, data.clone()).await.unwrap();
+        for (u, unit) in data.chunks(16 * 4096).enumerate() {
+            let content = [u as u8 + 1; 32];
+            let name = hyperstor_engine::cas_name(3, &content);
+            cl.write_object(POOL, hyperstor_proto::NS_CAS, &name, 0, unit, None)
+                .await
+                .unwrap();
+            let refer = WireOp::Refer {
+                off: (u * 16 * 4096) as u64,
+                domain: 3,
+                content,
+                offset: 0,
+                crcs: hyperstor_proto::block_crcs(unit),
+            };
+            cl.exec_chunk(POOL, v, 0, 0, 0, &[refer]).await.unwrap();
+        }
+        // Writes to every device all along, each commit taking 3 ms, with
+        // pauses: a fetch first waits for a moment with none queued.
+        for n in 0..4 {
+            delays.set(n * 1000, Duration::from_millis(3));
+        }
+        let stop = Rc::new(Cell::new(false));
+        let writers: Vec<_> = (100..106u128)
+            .map(|w| {
+                let (cl, stop) = (cl.clone(), stop.clone());
+                hyperstor_reactor::spawn(async move {
+                    let mut n = 0u64;
+                    while !stop.get() {
+                        let block = vec![n as u8; 4096];
+                        cl.write(POOL, w, n % 64 * 4096, block).await.unwrap();
+                        n += 1;
+                        let pause = Duration::from_micros(3000 + n * 700 % 9000);
+                        hyperstor_reactor::time::sleep(pause).await;
+                    }
+                    n
+                })
+            })
+            .collect();
+        let map = cl.map();
+        let pg = pg_of(v, 0, map.pools[&POOL].pg_count);
+        let info = map.pg(POOL, pg).unwrap().clone();
+        let to = Target {
+            pool: POOL,
+            pg,
+            map_epoch: map.epoch,
+            pg_epoch: info.epoch,
+            lease: 0,
+        };
+        let key = WireKey {
+            ns: hyperstor_client::NS_VOL,
+            name: chunk_name(v, 0),
+            version: 0,
+        };
+        for round in 0..100 {
+            for d in &info.acting {
+                let conn = cl.conn(map.device_addr(*d).unwrap()).await.unwrap();
+                let part = Msg::FetchPart {
+                    to,
+                    key: key.clone(),
+                    first: true,
+                    kv_from: Vec::new(),
+                };
+                let (m, p) = conn
+                    .call_within(&part, &[], Duration::from_secs(10))
+                    .await
+                    .unwrap_or_else(|e| panic!("round {round}, device {d}: {e}"));
+                assert!(matches!(m, Msg::FetchPartOk { found: true, .. }), "{m:?}");
+                let o = decode_object(&p).unwrap();
+                assert!(o.data == data, "round {round}, device {d}: its data");
+                let whole = Msg::Fetch {
+                    to,
+                    key: key.clone(),
+                };
+                let (m, _) = conn
+                    .call_within(&whole, &[], Duration::from_secs(10))
+                    .await
+                    .unwrap_or_else(|e| panic!("round {round}, device {d}: {e}"));
+                assert!(matches!(m, Msg::FetchOk { found: true }), "{m:?}");
+            }
+        }
+        stop.set(true);
+        let mut written = 0;
+        for w in writers {
+            written += w.await;
+        }
+        assert!(written > 100, "writes went on meanwhile: {written}");
+        wait_all_up(&cl).await;
+    });
+    c.stop();
+}
+
 /// Dedup DD3 (34-dedup.md §37.10.5, §37.10.7; D555): a sweep measures
 /// what dedup saved in the pool, as the leader answers it; `undo` is
 /// refused while dedup is on; with it off, rounds of `undo` give every

@@ -8322,6 +8322,14 @@ impl ShardState {
             (Ok((mut buf, found, pool)), Some((size, mut runs))) => {
                 // Every block the object holds, as data.
                 self.fill_references(pool, 0, &found, &mut buf).await.ok()?;
+                // A commit may have begun while that read went over the
+                // network, and a replacement in parts with it: waited for
+                // again, as the caller uses the shard before its next
+                // `.await` (#827).
+                self.shard.idle().await;
+                if self.half_replaced(key) {
+                    return None;
+                }
                 runs.extend(found.iter().map(|(lb, r)| (*lb, r.crcs.len() as u64)));
                 runs.sort_unstable();
                 let mut merged: Vec<(u64, u64)> = Vec::with_capacity(runs.len());

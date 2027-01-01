@@ -882,6 +882,7 @@ status = "done"
 tests = [
     "cluster::reads_follow_references_to_content_objects",
     "cluster::content_reads_any_copy_and_backfill_carries_references",
+    "cluster::a_copy_with_references_is_fetched_while_its_device_commits",
     "crash::random_crashes_with_references_to_content",
     "engine::a_unit_converted_to_a_reference_reads_through_it_and_frees_its_blocks",
     "engine::references_split_under_writes_and_move_with_layers_and_absorbs",
