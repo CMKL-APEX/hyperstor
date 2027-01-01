@@ -1062,3 +1062,321 @@ fn csi_sanity_passes_on_both_services() {
         eprintln!("csi-sanity, {access}: {summary}");
     }
 }
+
+/// A controller for Kubernetes cluster `kind-1`, its socket, and the
+/// parameters of a StorageClass of project `acme/ml` in pool 1.
+fn controller(c: &Cluster) -> (Driver, std::path::PathBuf, HashMap<String, String>) {
+    let acme = made_id(&c.ctl(&["tenant", "create", "--name", "acme"]).ok());
+    let ml = made_id(
+        &c.ctl(&["project", "create", "--tenant", &acme, "--name", "ml"])
+            .ok(),
+    );
+    let ident = c.identity(hyperstor_pki::Role::Mgmt, "k8s-test", false);
+    let socket = c.scratch.path("csi/csi.sock");
+    let driver = Driver(
+        Command::new(bin_dir().join("hyperstor-csi"))
+            .args([
+                "controller",
+                "--endpoint",
+                &format!("unix://{}", socket.display()),
+                "--api",
+                &c.api,
+                "--identity",
+                ident.to_str().unwrap(),
+                "--cluster-id",
+                "kind-1",
+            ])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for("the CSI socket", 20, || socket.exists().then_some(()));
+    let class = [
+        ("pool".to_string(), "1".to_string()),
+        ("project".to_string(), ml),
+    ]
+    .into();
+    (driver, socket, class)
+}
+
+fn source(snapshot: Option<&str>, volume: Option<&str>) -> Option<pb::VolumeContentSource> {
+    use pb::volume_content_source::{SnapshotSource, Type, VolumeSource};
+    let t = match (snapshot, volume) {
+        (Some(s), _) => Type::Snapshot(SnapshotSource {
+            snapshot_id: s.into(),
+        }),
+        (_, Some(v)) => Type::Volume(VolumeSource {
+            volume_id: v.into(),
+        }),
+        _ => return None,
+    };
+    Some(pb::VolumeContentSource { r#type: Some(t) })
+}
+
+fn of_size(
+    class: &HashMap<String, String>,
+    name: &str,
+    bytes: i64,
+    fs: &str,
+    from: Option<pb::VolumeContentSource>,
+) -> pb::CreateVolumeRequest {
+    pb::CreateVolumeRequest {
+        name: name.into(),
+        capacity_range: Some(pb::CapacityRange {
+            required_bytes: bytes,
+            limit_bytes: 0,
+        }),
+        volume_capabilities: vec![capability(false, fs, false)],
+        parameters: class.clone(),
+        volume_content_source: from,
+        ..Default::default()
+    }
+}
+
+/// Snapshots and clones (31-csi.md §34.5, D398, D600): a retried
+/// `CreateSnapshot` finds the first; volumes are made from snapshots and
+/// from volumes, grown to the size asked; a volume with snapshots isn't
+/// deleted, nor a snapshot a live clone reads; once the clones are in the
+/// trash their sources go there too, and all of it is purged.
+#[test]
+fn snapshots_are_taken_once_and_made_into_volumes() {
+    let c = Cluster::all_in_one("csisnap", 3);
+    let (_driver, socket, class) = controller(&c);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut ctl = ControllerClient::new(hyperstor_csi::connect(&socket).await.unwrap());
+        let snapshot = |volume: &str, name: &str| pb::CreateSnapshotRequest {
+            source_volume_id: volume.into(),
+            name: name.into(),
+            ..Default::default()
+        };
+        let delete = |id: &str| pb::DeleteVolumeRequest {
+            volume_id: id.into(),
+            ..Default::default()
+        };
+        let drop_snapshot = |id: &str| pb::DeleteSnapshotRequest {
+            snapshot_id: id.into(),
+            ..Default::default()
+        };
+        let mut ids = vec![];
+        for name in ["pvc-1", "pvc-2"] {
+            let v = ctl
+                .create_volume(of_size(&class, name, 64 << 20, "ext4", None))
+                .await
+                .unwrap();
+            ids.push(v.into_inner().volume.unwrap().volume_id);
+        }
+        let (v, w) = (&ids[0], &ids[1]);
+
+        // Taken once, with its time; the name is no other volume's.
+        let first = ctl
+            .create_snapshot(snapshot(v, "snapshot-1"))
+            .await
+            .unwrap()
+            .into_inner()
+            .snapshot
+            .unwrap();
+        let again = ctl
+            .create_snapshot(snapshot(v, "snapshot-1"))
+            .await
+            .unwrap()
+            .into_inner()
+            .snapshot
+            .unwrap();
+        assert_eq!(first, again);
+        assert!(first.ready_to_use && first.size_bytes == 64 << 20);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let taken = first.creation_time.unwrap().seconds;
+        assert!((now - taken).abs() < 120, "taken {taken}, now {now}");
+        let e = ctl
+            .create_snapshot(snapshot(w, "snapshot-1"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), Code::AlreadyExists, "{e:?}");
+        let sid = first.snapshot_id.clone();
+        let all = c.ctl(&["snapshot", "list"]).ok();
+        assert!(all.has(v) && all.has("snapshot-1"), "{}", all.out);
+
+        // Restored, and larger; cloned at the source's size.
+        let restore = of_size(&class, "pvc-r", 128 << 20, "ext4", source(Some(&sid), None));
+        let r = ctl
+            .create_volume(restore.clone())
+            .await
+            .unwrap()
+            .into_inner()
+            .volume
+            .unwrap();
+        assert_eq!(r.capacity_bytes, 128 << 20);
+        assert_eq!(r.content_source, restore.volume_content_source);
+        let retried = ctl
+            .create_volume(restore)
+            .await
+            .unwrap()
+            .into_inner()
+            .volume
+            .unwrap();
+        assert_eq!(retried.volume_id, r.volume_id);
+        let k = ctl
+            .create_volume(of_size(&class, "pvc-k", 0, "ext4", source(None, Some(w))))
+            .await
+            .unwrap()
+            .into_inner()
+            .volume
+            .unwrap();
+        assert_eq!(k.capacity_bytes, 64 << 20);
+        // The snapshot it was cloned through is the driver's own.
+        let listed = ctl
+            .list_snapshots(pb::ListSnapshotsRequest::default())
+            .await
+            .unwrap()
+            .into_inner();
+        let listed: Vec<_> = listed
+            .entries
+            .into_iter()
+            .map(|e| e.snapshot.unwrap())
+            .collect();
+        assert_eq!(listed, [first]);
+
+        // Nothing goes under what reads it, and nothing changes.
+        for id in [v, w] {
+            let e = ctl.delete_volume(delete(id)).await.unwrap_err();
+            assert_eq!(e.code(), Code::FailedPrecondition, "{e:?}");
+        }
+        let e = ctl.delete_snapshot(drop_snapshot(&sid)).await.unwrap_err();
+        assert_eq!(e.code(), Code::FailedPrecondition, "{e:?}");
+
+        // The clones in the trash: then their sources may go.
+        for id in [&r.volume_id, &k.volume_id] {
+            ctl.delete_volume(delete(id)).await.unwrap();
+        }
+        let e = ctl.delete_volume(delete(v)).await.unwrap_err();
+        assert!(e.message().contains("1 snapshots"), "{e:?}");
+        for _ in 0..2 {
+            ctl.delete_snapshot(drop_snapshot(&sid)).await.unwrap();
+        }
+        for id in [v, w] {
+            ctl.delete_volume(delete(id)).await.unwrap();
+        }
+    });
+    // Purged, each after what reads it: one of a lineage at each scan, a
+    // minute apart.
+    c.ctl(&["trash", "settings", "--pool", "1", "--grace", "1"])
+        .ok();
+    wait_for("the trash purged", 240, || {
+        (!c.ctl(&["trash", "list"]).ok().has("pvc-")).then_some(())
+    });
+}
+
+/// A restored volume and a clone mounted beside their source on one node:
+/// each has the source's files as they were, in a filesystem grown to its
+/// own size, and is written apart from it.
+#[test]
+fn restored_and_cloned_volumes_mount_beside_their_source() {
+    use pb::node_client::NodeClient;
+    if std::env::var("HS_UBLK").is_err() {
+        eprintln!("skipped: set HS_UBLK=1 (needs sudo -n and the ublk_drv module)");
+        return;
+    }
+    let c = Cluster::all_in_one("csiclone", 3);
+    let (_driver, socket, class) = controller(&c);
+    let n = NodePlugin::start(&c, "n1");
+    let path = |p: &str| c.scratch.path(p).to_str().unwrap().to_string();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut ctl = ControllerClient::new(hyperstor_csi::connect(&socket).await.unwrap());
+        let mut node = NodeClient::new(hyperstor_csi::connect(&n.socket).await.unwrap());
+        for fs in ["ext4", "xfs"] {
+            let mut made = async |name: &str, bytes: i64, from| {
+                let name = format!("pvc-{fs}-{name}");
+                ctl.create_volume(of_size(&class, &name, bytes, fs, from))
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .volume
+                    .unwrap()
+                    .volume_id
+            };
+            let at = |name: &str| path(&format!("staging/{fs}-{name}"));
+            let stage = |id: &str, name: &str| pb::NodeStageVolumeRequest {
+                volume_id: id.into(),
+                staging_target_path: at(name),
+                volume_capability: Some(capability(false, fs, false)),
+                ..Default::default()
+            };
+            let write = |name: &str, what: &str| {
+                let f = format!("{}/f", at(name));
+                must(&["sh", "-c", &format!("echo {what} > {f} && sync")]);
+            };
+            let read = |name: &str| {
+                must(&["cat", &format!("{}/f", at(name))])
+                    .trim()
+                    .to_string()
+            };
+            let mib = |name: &str| {
+                let out = must(&["df", "-BM", "--output=size", &at(name)]);
+                // After its header, `1M-blocks`.
+                let n = out.lines().last().unwrap().trim().trim_end_matches('M');
+                n.parse::<u64>().unwrap()
+            };
+
+            let src = made("src", 512 << 20, None).await;
+            node.node_stage_volume(stage(&src, "src")).await.unwrap();
+            write("src", "before");
+            let sid = ctl
+                .create_snapshot(pb::CreateSnapshotRequest {
+                    source_volume_id: src.clone(),
+                    name: format!("snapshot-{fs}"),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .snapshot
+                .unwrap()
+                .snapshot_id;
+            write("src", "after");
+            let mut made = async |name: &str, bytes: i64, from| {
+                let name = format!("pvc-{fs}-{name}");
+                ctl.create_volume(of_size(&class, &name, bytes, fs, from))
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .volume
+                    .unwrap()
+                    .volume_id
+            };
+            let restored = made("restored", 1 << 30, source(Some(&sid), None)).await;
+            let cloned = made("cloned", 0, source(None, Some(&src))).await;
+            // Twice: a retry is no error.
+            for (id, name) in [(&restored, "restored"), (&cloned, "cloned")] {
+                for _ in 0..2 {
+                    node.node_stage_volume(stage(id, name)).await.unwrap();
+                }
+            }
+            assert_eq!(read("restored"), "before", "{fs}");
+            assert_eq!(read("cloned"), "after", "{fs}");
+            assert!(mib("src") < 513 && mib("cloned") < 513, "{fs}");
+            assert!(mib("restored") > 850, "{fs}: {} MiB", mib("restored"));
+            write("restored", "apart");
+            write("cloned", "too");
+            assert_eq!(read("src"), "after", "{fs}");
+            for (id, name) in [(&cloned, "cloned"), (&restored, "restored"), (&src, "src")] {
+                node.node_unstage_volume(pb::NodeUnstageVolumeRequest {
+                    volume_id: id.clone(),
+                    staging_target_path: at(name),
+                })
+                .await
+                .unwrap();
+            }
+        }
+    });
+}

@@ -152,3 +152,18 @@ fn a_missing_command_is_said() {
     assert_eq!(o.status.code(), Some(2));
     assert!(err(&o).contains("no command given"), "{}", err(&o));
 }
+
+#[test]
+fn a_snapshot_list_takes_a_volume_or_none() {
+    let id = "00000000000000000000000000000001";
+    for args in [&["snapshot", "list"][..], &["snapshot", "list", "--id", id]] {
+        // Nothing listens there: accepted options get as far as asking.
+        let mut all = vec!["--api", "127.0.0.1:1", "--timeout-secs", "1"];
+        all.extend(args);
+        let e = err(&run(&all));
+        assert!(!e.contains("usage:"), "{args:?}: {e}");
+    }
+    let o = run(&["snapshot", "create"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(err(&o).contains("usage:"), "{}", err(&o));
+}

@@ -224,6 +224,9 @@ pub struct Snapshot {
     pub chain: Vec<(u32, u64)>,
     /// When it went to the trash (Unix seconds); 0: it isn't there.
     pub trashed_unix: u64,
+    /// When it was taken (Unix seconds), by the clock of who took it; 0:
+    /// unknown, in a header written before it was recorded.
+    pub taken_unix: u64,
 }
 
 impl Volume {
@@ -318,6 +321,16 @@ fn encode(v: &Volume) -> Vec<u8> {
     // before each.
     e.u32(v.tenant);
     e.u32(v.project);
+    // When each snapshot was taken, by its epoch.
+    let taken: Vec<(u64, u64)> = v
+        .snapshots
+        .iter()
+        .filter(|s| s.taken_unix != 0)
+        .map(|s| (s.epoch, s.taken_unix))
+        .collect();
+    e.seq(&taken, |e, (ep, t)| {
+        e.u64(*ep).u64(*t);
+    });
     e.into_vec()
 }
 
@@ -377,6 +390,7 @@ fn decode(id: u128, l: &Looked) -> Result<Volume, ClientError> {
                     deleting: d.bool()?,
                     chain: d.seq(12, |d| Ok((d.u32()?, d.u64()?)))?,
                     trashed_unix: 0,
+                    taken_unix: 0,
                 })
             })?;
             v.skip = d.seq(16, |d| Ok((d.u64()?, d.u64()?)))?;
@@ -396,6 +410,13 @@ fn decode(id: u128, l: &Looked) -> Result<Volume, ClientError> {
             }
             if d.remaining() > 0 {
                 v.project = d.u32()?;
+            }
+            if d.remaining() > 0 {
+                for (ep, t) in d.seq(16, |d| Ok((d.u64()?, d.u64()?)))? {
+                    if let Some(s) = v.snapshots.iter_mut().find(|s| s.epoch == ep) {
+                        s.taken_unix = t;
+                    }
+                }
             }
         }
         Ok::<_, hyperstor_codec::DecodeError>(v)
@@ -2091,6 +2112,7 @@ mod tests {
                 deleting: false,
                 chain: vec![(0, 3)],
                 trashed_unix: 0,
+                taken_unix: 0,
             }],
             skip: vec![(2, 3)],
             incarnation: 11,
@@ -2118,10 +2140,20 @@ mod tests {
             kv_bytes: None,
         };
         assert_eq!(decode(7, &l).unwrap(), v);
-        // The project comes last (4 bytes), after the tenant (4 bytes),
+        // When snapshots were taken comes last (none here: a 4-byte
+        // count), after the project (4 bytes), after the tenant (4 bytes),
         // after the trash's fields: 8 bytes of the volume's time, then the
         // trashed snapshots (none here: a 4-byte count).
-        let h = encode(&v);
+        let mut h = encode(&v);
+        let mut taken = v.clone();
+        taken.snapshots[0].taken_unix = 1_800_000_000;
+        let mut lk = l.clone();
+        lk.attrs[1].1 = encode(&taken);
+        assert_eq!(decode(7, &lk).unwrap(), taken);
+        // A header from before those times reads with none.
+        h.truncate(h.len() - 4);
+        lk.attrs[1].1 = h.clone();
+        assert_eq!(decode(7, &lk).unwrap(), v);
         let (project_len, trash_len) = (4, 8 + 4);
         let tenant_len = 4 + project_len;
         let v0 = Volume {

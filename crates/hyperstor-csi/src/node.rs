@@ -69,6 +69,8 @@ pub trait Host: Send + Sync + 'static {
     fn size(&self, dev: &Path) -> Result<u64, String>;
     /// The filesystem on a device, `None` if it is blank.
     fn fs_type(&self, dev: &Path) -> Result<Option<String>, String>;
+    /// How many bytes of `dev` the filesystem on it takes up.
+    fn fs_size(&self, dev: &Path) -> Result<u64, String>;
     fn mkfs(&self, dev: &Path, fs: &str) -> Result<(), String>;
     fn mounted(&self, target: &Path) -> Result<bool, String>;
     /// Where a device is mounted, its bind mounts included.
@@ -317,19 +319,28 @@ impl<H: Host> pb::node_server::Node for Node<H> {
                 // Raw block: nothing at the staging path.
                 return Ok(());
             };
-            if host.mounted(&staging).map_err(internal)? {
-                return Ok(());
-            }
-            match host.fs_type(&dev).map_err(internal)? {
-                None => host.mkfs(&dev, &fs).map_err(internal)?,
-                Some(f) if f == fs => {}
-                Some(f) => {
-                    return Err(Status::failed_precondition(format!(
-                        "volume {id:032x} holds {f}, not {fs}"
-                    )));
+            if !host.mounted(&staging).map_err(internal)? {
+                match host.fs_type(&dev).map_err(internal)? {
+                    None => host.mkfs(&dev, &fs).map_err(internal)?,
+                    Some(f) if f == fs => {}
+                    Some(f) => {
+                        return Err(Status::failed_precondition(format!(
+                            "volume {id:032x} holds {f}, not {fs}"
+                        )));
+                    }
                 }
+                host.mount(&dev, &staging, &fs, &flags).map_err(internal)?;
             }
-            host.mount(&dev, &staging, &fs, &flags).map_err(internal)
+            // A restored or cloned volume may be larger than the filesystem
+            // it came with (§34.5), and Kubernetes doesn't ask to grow it.
+            // Only then: growing refuses a filesystem with errors, which
+            // mounts.
+            if !flags.iter().any(|f| f == "ro")
+                && host.fs_size(&dev).map_err(internal)? < host.size(&dev).map_err(internal)?
+            {
+                host.grow(&dev, &staging, &fs).map_err(internal)?;
+            }
+            Ok(())
         })
         .await?;
         Ok(Response::new(pb::NodeStageVolumeResponse {}))

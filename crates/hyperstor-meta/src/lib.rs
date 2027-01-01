@@ -921,6 +921,8 @@ pub enum SnapOp {
     Create {
         id: u128,
         name: String,
+        /// Return the one of this name if there is one (D398).
+        once: bool,
     },
     Delete {
         id: u128,
@@ -1536,7 +1538,12 @@ async fn run_snap_op(
                 .filter(|s| s.trashed_unix == 0)
                 .collect(),
         ),
-        SnapOp::Create { id, name } => SnapDone::Snapshot(c.snapshot(id, &name).await?),
+        SnapOp::Create {
+            id,
+            name,
+            once: false,
+        } => SnapDone::Snapshot(c.snapshot(id, &name).await?),
+        SnapOp::Create { id, name, .. } => SnapDone::Snapshot(c.snapshot_once(id, &name).await?),
         // To the trash (D54); purged later.
         SnapOp::Delete { id, epoch } => {
             let s = c.trash_snapshot(id, epoch).await?;

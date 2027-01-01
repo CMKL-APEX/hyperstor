@@ -337,7 +337,7 @@ measurement, by a recorded run.
 | Feature | Status |
 |---|---|
 | C1: volumes on storage-network nodes: `hyperstor-csi` controller and node, filesystem and raw block, RWO and RWOP, expansion, stats, ids derived from CSI names, node identities, csi-sanity | Done |
-| C2: snapshots and clones: snapshot names unique per volume, volumes from snapshots and from volumes | Planned |
+| C2: snapshots and clones: snapshot names unique per volume, volumes from snapshots and from volumes | Done |
 | C3: node plugin restarts keep their devices: ublk user recovery and the plugin's state file | Planned |
 | C4: ReadOnlyMany: read-only snapshot attachments with no lease, in the client and hyperstor-ublk | Planned |
 | C5: the image on GitHub's registry, the Helm chart, release CI, the Kubernetes suite on kind, the operator guide | In progress |

@@ -1642,10 +1642,16 @@ message Snapshot {
   string group = 3;
   // "active" or "deleting".
   string state = 4;
+  // When it was taken (Unix seconds); 0: unknown, taken before this was
+  // recorded.
+  uint64 taken_unix = 5 [json_name = "taken_unix"];
+  // The volume it belongs to, 32 hexadecimal digits.
+  string volume = 6;
 }
 
 message ListSnapshotsRequest {
-  // The volume, 32 hexadecimal digits.
+  // The volume, 32 hexadecimal digits; empty: every volume the caller
+  // reaches.
   string id = 1;
 }
 
@@ -1656,6 +1662,10 @@ message ListSnapshotsResponse {
 message CreateSnapshotRequest {
   string id = 1;
   string name = 2;
+  // Return the volume's snapshot of this name if it has one, instead of
+  // taking another (D398): a retry after a lost answer finds the first.
+  // Those in the trash don't count. Needs a name.
+  bool once = 3;
 }
 
 message CreateSnapshotResponse {

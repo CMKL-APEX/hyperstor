@@ -93,6 +93,13 @@ spec:
           args: [--csi-address=/csi/csi.sock, --leader-election, --timeout=60s]
           securityContext: *locked
           volumeMounts: *socket
+        {{- if .Values.snapshots.enabled }}
+        - name: csi-snapshotter
+          image: {{ .Values.sidecars.snapshotter }}
+          args: [--csi-address=/csi/csi.sock, --leader-election, --timeout=60s]
+          securityContext: *locked
+          volumeMounts: *socket
+        {{- end }}
         - name: liveness-probe
           image: {{ .Values.sidecars.livenessprobe }}
           args: [--csi-address=/csi/csi.sock, --health-port=9808]

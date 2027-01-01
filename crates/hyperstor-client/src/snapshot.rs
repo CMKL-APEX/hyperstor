@@ -257,24 +257,47 @@ impl Client {
     /// 2 s the snapshot is abandoned (`Busy`).
     pub async fn snapshot(self: &Rc<Self>, id: u128, name: &str) -> Result<Snapshot, ClientError> {
         self.finish_trims(id).await?;
-        self.take_snapshot(id, name, 0, 0).await
+        self.take_snapshot(id, name, 0, 0, false).await
+    }
+
+    /// [`Self::snapshot`], unless the volume has one named `name` that
+    /// isn't in the trash or being deleted: then that one (D398). A retry
+    /// after a lost answer finds the snapshot the first attempt took.
+    pub async fn snapshot_once(
+        self: &Rc<Self>,
+        id: u128,
+        name: &str,
+    ) -> Result<Snapshot, ClientError> {
+        self.finish_trims(id).await?;
+        self.take_snapshot(id, name, 0, 0, true).await
     }
 
     /// A snapshot's compare-and-set through the header's primary: on its
     /// own (`token` 0: the primary quiesces the holder), or under a
-    /// group's hold, tagged with `group`.
+    /// group's hold, tagged with `group`. With `once`, one of that name is
+    /// returned instead, looked for in the header the new one would be
+    /// added to, so two requests racing make one.
     async fn take_snapshot(
         &self,
         id: u128,
         name: &str,
         group: u128,
         token: u64,
+        once: bool,
     ) -> Result<Snapshot, ClientError> {
         let key = header_key(id);
         for _ in 0..10 {
             let v = self.volume(id).await?.ok_or(ClientError::NoVolume(id))?;
             if v.state != VolumeState::Active {
                 return Err(ClientError::NoVolume(id));
+            }
+            if once
+                && let Some(s) = v
+                    .snapshots
+                    .iter()
+                    .find(|s| s.name == name && !s.deleting && s.trashed_unix == 0)
+            {
+                return Ok(s.clone());
             }
             if v.snapshots.len() >= MAX_SNAPSHOTS {
                 return Err(ClientError::Refused(format!(
@@ -289,6 +312,7 @@ impl Client {
                 deleting: false,
                 chain: v.chain.clone(),
                 trashed_unix: 0,
+                taken_unix: crate::trash::now_unix(),
             };
             let mut new = v.clone();
             new.snapshots.push(snap.clone());
@@ -384,7 +408,7 @@ impl Client {
         let mut taken = Vec::new();
         if failed.is_none() {
             for id in ids {
-                match self.take_snapshot(*id, name, gid, token).await {
+                match self.take_snapshot(*id, name, gid, token, false).await {
                     Ok(s) => taken.push((*id, s)),
                     Err(e) => {
                         failed = Some(e);
@@ -476,8 +500,18 @@ impl Client {
             .await
     }
 
+    /// Whether branch `b`'s volume is in the trash, or being deleted from
+    /// it. One without a header is a clone being made: it isn't.
+    pub(crate) async fn in_trash(&self, b: &Branch) -> Result<bool, ClientError> {
+        Ok(self
+            .volume(b.volume)
+            .await?
+            .is_some_and(|v| v.state != VolumeState::Active))
+    }
+
     /// Whether a clone, a rollback or another snapshot of `v` reads
-    /// through snapshot `s`.
+    /// through snapshot `s`. Clones in the trash don't count (D600): its
+    /// purge looks again, and is refused while they are there.
     pub(crate) async fn snapshot_used(
         &self,
         v: &Volume,
@@ -486,11 +520,19 @@ impl Client {
         let branches = self.branches(v.lineage).await?;
         let reading = self.reading(&branches).await?;
         let at = (s.branch, s.epoch);
-        Ok(reading.iter().any(|r| r.chain.contains(&at))
-            || v.chain.contains(&at)
+        if v.chain.contains(&at)
             || v.snapshots
                 .iter()
-                .any(|x| x.epoch != s.epoch && x.chain.contains(&at)))
+                .any(|x| x.epoch != s.epoch && x.chain.contains(&at))
+        {
+            return Ok(true);
+        }
+        for r in reading.iter().filter(|r| r.chain.contains(&at)) {
+            if r.volume == v.id || !self.in_trash(r).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Runs `f` for every chunk a volume of `v`'s size can have, 32 at a
@@ -699,7 +741,13 @@ impl Client {
         new_id: Option<u128>,
         owner: Option<(u32, u32)>,
     ) -> Result<Volume, ClientError> {
-        let v = self.volume(id).await?.ok_or(ClientError::NoVolume(id))?;
+        // Nor of a volume in the trash: its purge would take the clone's
+        // data, or be refused for good.
+        let v = self
+            .volume(id)
+            .await?
+            .filter(|v| v.state == VolumeState::Active)
+            .ok_or(ClientError::NoVolume(id))?;
         let (tenant, project) = owner.unwrap_or((v.tenant, v.project));
         // Not one in the trash (D54).
         let s = v
@@ -728,8 +776,9 @@ impl Client {
         // Recorded first, then the snapshot checked again: a delete that
         // marked it meanwhile wins, and this clone gives up.
         let still = self.volume(id).await?.is_some_and(|v| {
-            v.snapshot(epoch)
-                .is_some_and(|s| !s.deleting && s.trashed_unix == 0)
+            v.state == VolumeState::Active
+                && v.snapshot(epoch)
+                    .is_some_and(|s| !s.deleting && s.trashed_unix == 0)
         });
         if !still {
             self.forget_branch(v.lineage, b).await?;

@@ -6,13 +6,13 @@ glidex VMs, through disks glidex hot-plugs. Part of the hyperstor design;
 sections keep their numbers across documents, so `§N` in one document is
 the same section everywhere (see [README.md](README.md)).
 
-Status: **C1 built, not deployed.** D390–D404 are settled with the owner (05-decision-log.md
-points 354–364, 2026-11-27), and D597–D599 (points 537–539, 2027-01-01). Host checks G70–G72 are to run. Built: the
+Status: **C1 and C2 built, not deployed.** D390–D404 are settled with the owner (05-decision-log.md
+points 354–364, 2026-11-27), and D597–D600 (points 537–540, 2027-01-01). Host checks G70–G72 are to run. Built: the
 controller (§34.1–§34.3; 01-implementation-notes.md I670) and the node
 plugin on ublk devices (§34.4, without restarts: C3; I672), and node
 identities (§34.6; D597, D598; I674, I675); csi-sanity passes on both
 (§34.8, I676). The image, the chart and the kind suite (C5) came ahead of
-C2–C4 (I679), to try C1 on Kubernetes first. Next: C2. Milestone HS21
+C2–C4 (I679), to try C1 on Kubernetes first. Snapshots and clones (C2) are I680. Next: C3. Milestone HS21
 (17-milestones.md §21; #454, #469).
 
 ## 34. Kubernetes CSI driver
@@ -115,16 +115,32 @@ for both kinds of cluster.
 ### 34.5 Snapshots, clones and ReadOnlyMany
 
 - **`CreateSnapshot`:** `ClusterService.CreateSnapshot` with the
-  request's name, unique per volume (D398); the snapshot's CSI id is
-  `<volume id>@<epoch>`. A retry gets the snapshot of that name.
-  `DeleteSnapshot` goes to the trash, as volumes do.
+  request's name, unique per volume (D398, `once`); the snapshot's CSI id
+  is `<volume id>@<epoch>`. A retry gets the snapshot of that name; the
+  name on another volume is `ALREADY_EXISTS`. The header keeps when each
+  snapshot was taken, which CSI asks for. Like one of a running VM's
+  disk, it holds what had reached the device: a filesystem replays its
+  journal when it is mounted. `DeleteSnapshot` goes to the trash, as
+  volumes do.
+- **`ListSnapshots`** lists every reachable volume's with one call
+  (`ListSnapshots` with no volume), those taken with `hsctl` too.
 - **A volume from a snapshot:** `CloneVolume` of that epoch into the
-  StorageClass's project, with the derived id (D397); a clone shares its
-  parent's blocks until flattened (10-volumes.md §10.4).
+  StorageClass's project, with the derived id (D397), then `ExpandVolume`
+  if more was asked; a clone shares its parent's blocks until flattened
+  (10-volumes.md §10.4). It stays in its source's pool: a StorageClass
+  naming another is `INVALID_ARGUMENT`. A node grows its filesystem to
+  the volume as it stages it, and mounts xfs with `nouuid`, as a clone
+  has its source's UUID.
 - **A volume from a volume** (`dataSource: PersistentVolumeClaim`): a
-  snapshot of the source named after the new volume, then its clone. A
-  snapshot with clones can't be deleted (10-volumes.md §10.4), so the driver
-  deletes that snapshot when it deletes the clone.
+  snapshot of the source named after the new volume, then its clone.
+  That snapshot is the driver's own: it isn't listed, and a sweep every
+  10 minutes deletes it once the clone is purged, as until then it is
+  read through.
+- **What is read isn't deleted:** `DeleteVolume` of a volume with
+  snapshots, or read by a live clone, and `DeleteSnapshot` of one read by
+  a live clone are `FAILED_PRECONDITION`, which Kubernetes retries.
+  Clones in the trash don't count (D600), so deleting a restored claim,
+  its snapshot and their source, in that order, goes through at once.
 - **`ReadOnlyMany` (D395):** a volume whose content source is a snapshot
   and whose only access mode is `ReadOnlyMany` is not cloned: it *is*
   the snapshot, attached read-only on each node that stages it. A
@@ -187,8 +203,10 @@ Join tokens are single-use (D57), so a DaemonSet can't share one.
   (`attachRequired: true`, `podInfoOnMount: false`, `fsGroupPolicy:
   File`), the controller Deployment and the node DaemonSet with the
   sidecars at pinned versions, RBAC, and values for the cluster's API
-  addresses, the controller's Secret and StorageClasses; a
-  VolumeSnapshotClass comes with C2. Published beside the image, as
+  addresses, the controller's Secret, StorageClasses and, with
+  `snapshots.enabled`, the snapshotter and VolumeSnapshotClasses
+  (Kubernetes' snapshot CRDs and controller are the cluster's, one for
+  all its drivers). Published beside the image, as
   `oci://ghcr.io/cmkl-apex/charts/hyperstor-csi`.
 - **Nodes' tokens have a namespace of their own**
   (`<release's>-nodes`), so node plugins can't read the controller's
@@ -212,8 +230,10 @@ Join tokens are single-use (D57), so a DaemonSet can't share one.
   authenticated connections and the chart. Covered (I679): ext4 and xfs
   written on one node, read on another and grown online, raw block,
   ReadWriteOncePod, node identities and RBAC, a node killed and its
-  volume taken over, a removed Node's host revoked, the trash. To come
-  with their stages: a snapshot restored and a clone (C2), a node plugin
+  volume taken over, a removed Node's host revoked, the trash; a snapshot
+  restored larger on another node, a clone beside its source, and a
+  snapshot that goes only after what was restored from it (I680). To come
+  with their stages: a node plugin
   restarted under I/O (C3, G70), a ReadOnlyMany volume on two nodes (C4).
 - **A model test** of the controller's idempotency: random retries and
   lost answers of every call against a model of the volumes and
