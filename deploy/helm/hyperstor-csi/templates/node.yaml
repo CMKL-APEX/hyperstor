@@ -1,0 +1,153 @@
+{{- $kubelet := .Values.node.kubeletDir | trimSuffix "/" }}
+{{- $plugin := printf "%s/plugins/%s" $kubelet .Values.driverName }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ .Release.Name }}-node
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "csi.labels" . | nindent 4 }}
+spec:
+  updateStrategy:
+    type: {{ .Values.node.updateStrategy }}
+  selector:
+    matchLabels: {{- include "csi.selector" . | nindent 6 }}
+      app.kubernetes.io/component: node
+  template:
+    metadata:
+      labels: {{- include "csi.labels" . | nindent 8 }}
+        app.kubernetes.io/component: node
+    spec:
+      serviceAccountName: {{ .Release.Name }}-node
+      priorityClassName: system-node-critical
+      # The node's own address, on the storage network.
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.node.loadModule }}
+      initContainers:
+        - name: load-ublk
+          image: {{ include "csi.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [sh, -c, "test -e /dev/ublk-control || modprobe ublk_drv"]
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: dev
+              mountPath: /dev
+            - name: modules
+              mountPath: /lib/modules
+              readOnly: true
+      {{- end }}
+      containers:
+        - name: hyperstor-csi
+          image: {{ include "csi.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - node
+            - --endpoint=unix:///csi/csi.sock
+            - --node-id=$(NODE_NAME)
+            - --meta={{ include "csi.meta" . }}
+            - --hold-outage={{ .Values.node.holdOutageSeconds }}
+            - --driver-name={{ .Values.driverName }}
+            {{- if .Values.nodeIdentities.enabled }}
+            - --identity=/state/identity
+            - --api={{ include "csi.api" . }}
+            - --namespace={{ include "csi.nodeNamespace" . }}
+            {{- end }}
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          # Block devices, mounts the kubelet sees, and io_uring.
+          securityContext:
+            privileged: true
+          {{- with .Values.node.resources }}
+          resources: {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: healthz
+              containerPort: {{ .Values.node.livenessPort }}
+          # A plugin restarted loses its devices: only one that is stuck for
+          # minutes is, and not while it waits for its identity.
+          startupProbe:
+            httpGet:
+              host: 127.0.0.1
+              path: /healthz
+              port: healthz
+            periodSeconds: 5
+            failureThreshold: 120
+          livenessProbe:
+            httpGet:
+              host: 127.0.0.1
+              path: /healthz
+              port: healthz
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 10
+          volumeMounts:
+            - name: socket
+              mountPath: /csi
+            - name: kubelet
+              mountPath: {{ $kubelet }}
+              mountPropagation: Bidirectional
+            - name: dev
+              mountPath: /dev
+            - name: state
+              mountPath: /state
+        - name: node-driver-registrar
+          image: {{ .Values.sidecars.registrar }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --kubelet-registration-path={{ $plugin }}/csi.sock
+          volumeMounts:
+            - name: socket
+              mountPath: /csi
+            - name: registration
+              mountPath: /registration
+        - name: liveness-probe
+          image: {{ .Values.sidecars.livenessprobe }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --http-endpoint=127.0.0.1:{{ .Values.node.livenessPort }}
+          volumeMounts:
+            - name: socket
+              mountPath: /csi
+      volumes:
+        - name: socket
+          hostPath:
+            path: {{ $plugin }}
+            type: DirectoryOrCreate
+        - name: registration
+          hostPath:
+            path: {{ $kubelet }}/plugins_registry
+            type: DirectoryOrCreate
+        - name: kubelet
+          hostPath:
+            path: {{ $kubelet }}
+            type: Directory
+        - name: dev
+          hostPath:
+            path: /dev
+            type: Directory
+        - name: state
+          hostPath:
+            path: {{ .Values.node.stateDir }}
+            type: DirectoryOrCreate
+        {{- if .Values.node.loadModule }}
+        - name: modules
+          hostPath:
+            path: /lib/modules
+            type: Directory
+        {{- end }}
+      {{- with .Values.node.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.node.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.node.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}

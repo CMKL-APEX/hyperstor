@@ -7,7 +7,7 @@ socket, for Kubernetes' sidecars (external-provisioner, -attacher and
 each Kubernetes node, serves the volumes staged there as ublk devices.
 
 ```text
-usage: hyperstor-csi controller --endpoint unix:///PATH --api HOST:PORT --identity DIR [--identity-secret [NS/]NAME] --cluster-id ID [--node-identities] [--namespace NS] [--driver-name NAME] | node --endpoint unix:///PATH --node-id NAME --meta ADDR[,ADDR...] [--identity DIR [--api ADDR[,ADDR...]] [--namespace NS]] [--hold-outage SECS] [--driver-name NAME]
+usage: hyperstor-csi controller --endpoint unix:///PATH --api ADDR[,ADDR...] --identity DIR [--identity-secret [NS/]NAME] --cluster-id ID [--node-identities] [--namespace NS] [--driver-name NAME] | node --endpoint unix:///PATH --node-id NAME --meta ADDR[,ADDR...] [--identity DIR [--api ADDR[,ADDR...]] [--namespace NS]] [--hold-outage SECS] [--driver-name NAME]
 ```
 
 ## controller
@@ -15,7 +15,7 @@ usage: hyperstor-csi controller --endpoint unix:///PATH --api HOST:PORT --identi
 | Option | Default | Meaning |
 |---|---|---|
 | `--endpoint unix:///PATH` | | The Unix socket the sidecars call (`CSI_ENDPOINT` in their manifests) |
-| `--api HOST:PORT` | | The cluster API |
+| `--api ADDR[,ADDR...]` | | The cluster API, `HOST:PORT` of each map service member. A call goes to the one that served the last, and on to the next while one is unreachable or isn't the leader for what only the leader does |
 | `--identity DIR` | | The management client's certificate: `admin.crt`, `admin.key` and `root.crt` in `DIR`, from `hsctl token create --role mgmt` and a join. Bind it to the realms the Kubernetes cluster may use (`hsctl realm client`) |
 | `--identity-secret [NS/]NAME` | none | The Secret `--identity` is mounted from, in the pod's namespace unless `NS/` is given. The controller then renews its certificate, good for 30 days, once past two thirds of its life, and writes it back there; its service account needs `patch` on that Secret. Without it, renew the certificate yourself (`hsctl cert renew`). Changed files are taken in within a minute either way |
 | `--cluster-id ID` | | Names the Kubernetes cluster, such as the UID of its `kube-system` namespace. Volume ids are derived from it and each volume's CSI name, so a retried request finds the volume it made; two Kubernetes clusters sharing one hyperstor cluster need different ids |

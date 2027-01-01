@@ -889,7 +889,8 @@ fn the_controller_renews_its_certificate() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let api = ClusterApi::new(&c.api, &first).unwrap();
+        // Nothing listens on the first: the calls go on to the second.
+        let api = ClusterApi::new(&format!("127.0.0.1:1,{}", c.api), &first).unwrap();
         // Not kept: the old one stays in use, and the next try waits.
         let mut k = Keeper::new(&dir, first.clone(), Some(&store));
         assert!(k.look(&api).await.is_err());
