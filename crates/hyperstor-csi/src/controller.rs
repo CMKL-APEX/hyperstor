@@ -52,8 +52,6 @@ impl Default for Plugin {
 /// The Identity service: the same for the controller and the node.
 pub struct Identity {
     pub plugin: Plugin,
-    /// Whether it serves the Controller service.
-    pub controller: bool,
 }
 
 #[tonic::async_trait]
@@ -74,19 +72,21 @@ impl pb::identity_server::Identity for Identity {
         _: Request<pb::GetPluginCapabilitiesRequest>,
     ) -> Result<Response<pb::GetPluginCapabilitiesResponse>, Status> {
         use pb::plugin_capability::{Service, Type, VolumeExpansion, service, volume_expansion};
-        let mut capabilities = vec![pb::PluginCapability {
-            r#type: Some(Type::VolumeExpansion(VolumeExpansion {
-                r#type: volume_expansion::Type::Online as i32,
-            })),
-        }];
-        if self.controller {
-            // No topology in C1 (D403).
-            capabilities.push(pb::PluginCapability {
+        // What the driver does as a whole, answered alike by both halves:
+        // the node's process has a controller too, on another socket. No
+        // topology in C1 (D403).
+        let capabilities = vec![
+            pb::PluginCapability {
+                r#type: Some(Type::VolumeExpansion(VolumeExpansion {
+                    r#type: volume_expansion::Type::Online as i32,
+                })),
+            },
+            pb::PluginCapability {
                 r#type: Some(Type::Service(Service {
                     r#type: service::Type::ControllerService as i32,
                 })),
-            });
-        }
+            },
+        ];
         Ok(Response::new(pb::GetPluginCapabilitiesResponse {
             capabilities,
         }))
@@ -527,7 +527,13 @@ impl<A: Api> pb::controller_server::Controller for Controller<A> {
         if let Some(c) = &r.volume_capability {
             supported(c).map_err(Status::invalid_argument)?;
         }
-        let size = size_for(r.capacity_range.as_ref())?;
+        // Required here: without one, `size_for` would grow a small volume
+        // to the default size.
+        let range = r
+            .capacity_range
+            .filter(|c| c.required_bytes != 0 || c.limit_bytes != 0)
+            .ok_or_else(|| Status::invalid_argument("no capacity range"))?;
+        let size = size_for(Some(&range))?;
         let Some(v) = self.find(&r.volume_id).await? else {
             return Err(Status::not_found(format!("volume {}", r.volume_id)));
         };

@@ -171,10 +171,18 @@ impl<H: Host> Node<H> {
     }
 }
 
-fn volume_id(s: &str) -> Result<u128, Status> {
+/// A request names a volume. Each call checks that its required fields are
+/// there before it looks at what they name, so a request missing one is
+/// `INVALID_ARGUMENT` whatever its volume is (CSI 1.11).
+fn some_id(s: &str) -> Result<(), Status> {
     if s.is_empty() {
         return Err(Status::invalid_argument("no volume id"));
     }
+    Ok(())
+}
+
+fn volume_id(s: &str) -> Result<u128, Status> {
+    some_id(s)?;
     if !crate::id::is_volume_id(s) {
         return Err(Status::not_found(format!(
             "{s}: not a volume of this driver"
@@ -238,6 +246,14 @@ fn read_only(cap: &pb::VolumeCapability, readonly: bool) -> bool {
             .is_some_and(|m| m.mode() == Mode::SingleNodeReaderOnly)
 }
 
+/// Whether a capability is ReadWriteOncePod's: one pod on the node.
+fn single_writer(cap: &pb::VolumeCapability) -> bool {
+    use pb::volume_capability::access_mode::Mode;
+    cap.access_mode
+        .as_ref()
+        .is_some_and(|m| m.mode() == Mode::SingleNodeSingleWriter)
+}
+
 #[tonic::async_trait]
 impl<H: Host> pb::node_server::Node for Node<H> {
     async fn node_stage_volume(
@@ -245,12 +261,13 @@ impl<H: Host> pb::node_server::Node for Node<H> {
         req: Request<pb::NodeStageVolumeRequest>,
     ) -> Result<Response<pb::NodeStageVolumeResponse>, Status> {
         let r = req.into_inner();
-        let id = volume_id(&r.volume_id)?;
+        some_id(&r.volume_id)?;
         let staging = path_of("staging target path", &r.staging_target_path)?;
         let cap = r
             .volume_capability
             .ok_or_else(|| Status::invalid_argument("no volume capability"))?;
         let (fs, flags) = fs_of(&cap, &r.volume_context)?;
+        let id = volume_id(&r.volume_id)?;
         self.exclusive(id, move |host, staged| {
             // Attached once; a retry goes on from there.
             let dev = {
@@ -323,8 +340,9 @@ impl<H: Host> pb::node_server::Node for Node<H> {
         req: Request<pb::NodeUnstageVolumeRequest>,
     ) -> Result<Response<pb::NodeUnstageVolumeResponse>, Status> {
         let r = req.into_inner();
-        let id = volume_id(&r.volume_id)?;
+        some_id(&r.volume_id)?;
         let staging = path_of("staging target path", &r.staging_target_path)?;
+        let id = volume_id(&r.volume_id)?;
         self.exclusive(id, move |host, staged| {
             let dev = staged.lock().unwrap().get(&id).map(|s| host.path(&s.dev));
             if let Some(dev) = &dev {
@@ -357,14 +375,16 @@ impl<H: Host> pb::node_server::Node for Node<H> {
         req: Request<pb::NodePublishVolumeRequest>,
     ) -> Result<Response<pb::NodePublishVolumeResponse>, Status> {
         let r = req.into_inner();
-        let id = volume_id(&r.volume_id)?;
-        let staging = path_of("staging target path", &r.staging_target_path)?;
+        some_id(&r.volume_id)?;
         let target = path_of("target path", &r.target_path)?;
         let cap = r
             .volume_capability
             .ok_or_else(|| Status::invalid_argument("no volume capability"))?;
         let (fs, _) = fs_of(&cap, &r.volume_context)?;
+        let staging = path_of("staging target path", &r.staging_target_path)?;
+        let id = volume_id(&r.volume_id)?;
         let ro = read_only(&cap, r.readonly);
+        let single = single_writer(&cap);
         self.exclusive(id, move |host, staged| {
             let dev = {
                 let s = staged.lock().unwrap();
@@ -388,6 +408,16 @@ impl<H: Host> pb::node_server::Node for Node<H> {
             if host.mounted(&target).map_err(internal)? {
                 return Ok(());
             }
+            if single {
+                // ReadWriteOncePod: one target at a time.
+                let at = host.mounts_of(&dev).map_err(internal)?;
+                if let Some(m) = at.iter().find(|m| **m != staging) {
+                    return Err(Status::failed_precondition(format!(
+                        "volume {id:032x} is for one pod and is published at {}",
+                        m.display()
+                    )));
+                }
+            }
             match fs {
                 Some(_) => host.bind(&staging, &target, ro, false),
                 None => host.bind(&dev, &target, ro, true),
@@ -403,8 +433,9 @@ impl<H: Host> pb::node_server::Node for Node<H> {
         req: Request<pb::NodeUnpublishVolumeRequest>,
     ) -> Result<Response<pb::NodeUnpublishVolumeResponse>, Status> {
         let r = req.into_inner();
-        let id = volume_id(&r.volume_id)?;
+        some_id(&r.volume_id)?;
         let target = path_of("target path", &r.target_path)?;
+        let id = volume_id(&r.volume_id)?;
         self.exclusive(id, move |host, _| {
             if host.mounted(&target).map_err(internal)? {
                 host.unmount(&target).map_err(internal)?;
@@ -420,8 +451,14 @@ impl<H: Host> pb::node_server::Node for Node<H> {
         req: Request<pb::NodeGetVolumeStatsRequest>,
     ) -> Result<Response<pb::NodeGetVolumeStatsResponse>, Status> {
         let r = req.into_inner();
+        some_id(&r.volume_id)?;
+        if r.volume_path.is_empty() {
+            return Err(Status::invalid_argument("no volume path"));
+        }
         let id = volume_id(&r.volume_id)?;
-        let path = path_of("volume path", &r.volume_path)?;
+        // Nothing is published at a path that isn't absolute.
+        let path = path_of("volume path", &r.volume_path)
+            .map_err(|e| Status::not_found(e.message().to_string()))?;
         let (host, staged) = (self.host.clone(), self.staged.clone());
         // Not exclusive: stats are read while other calls run.
         let (stats, failed) = tokio::task::spawn_blocking(move || {
@@ -470,6 +507,10 @@ impl<H: Host> pb::node_server::Node for Node<H> {
         req: Request<pb::NodeExpandVolumeRequest>,
     ) -> Result<Response<pb::NodeExpandVolumeResponse>, Status> {
         let r = req.into_inner();
+        some_id(&r.volume_id)?;
+        if r.volume_path.is_empty() {
+            return Err(Status::invalid_argument("no volume path"));
+        }
         let id = volume_id(&r.volume_id)?;
         let want = r
             .capacity_range

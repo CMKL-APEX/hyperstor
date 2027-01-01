@@ -106,10 +106,7 @@ fn main() {
             }
             let router = tonic::transport::Server::builder()
                 .add_service(pb::identity_server::IdentityServer::new(
-                    controller::Identity {
-                        plugin,
-                        controller: true,
-                    },
+                    controller::Identity { plugin },
                 ))
                 .add_service(pb::controller_server::ControllerServer::new(
                     controller::Controller { api, cluster },
@@ -190,7 +187,6 @@ fn main() {
                 .add_service(pb::identity_server::IdentityServer::new(
                     controller::Identity {
                         plugin: plugin.clone(),
-                        controller: false,
                     },
                 ))
                 .add_service(pb::node_server::NodeServer::new(node));
