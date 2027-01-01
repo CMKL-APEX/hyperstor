@@ -46,8 +46,102 @@
 use hyperstor_daemon::*;
 use std::path::PathBuf;
 
+/// `hyperstord check-copies` (#827): see [`hyperstor_daemon::check`]. Exits
+/// 0 when every copy was read whole, 1 when some can't be, 2 when it
+/// stopped before its end.
+fn check_copies(args: &[String]) -> ! {
+    let usage = || -> ! {
+        eprintln!(
+            "usage: hyperstord check-copies --node N --meta ADDR --pool P [--from-pg N] [--pgs N] [--rate MIB] [--busy-ms N] [--primaries] [--identity DIR]"
+        );
+        std::process::exit(2)
+    };
+    let known = [
+        "--node",
+        "--meta",
+        "--pool",
+        "--from-pg",
+        "--pgs",
+        "--rate",
+        "--busy-ms",
+        "--identity",
+    ];
+    let mut opts = std::collections::HashMap::new();
+    let mut primaries = false;
+    let mut rest = args.iter();
+    while let Some(a) = rest.next() {
+        if a == "--primaries" {
+            primaries = true;
+        } else if let Some(k) = known.iter().find(|k| *k == a) {
+            opts.insert(*k, rest.next().unwrap_or_else(|| usage()).clone());
+        } else {
+            usage()
+        }
+    }
+    let number = |k: &str| {
+        opts.get(k)
+            .map(|v| v.parse::<u32>().unwrap_or_else(|_| usage()))
+    };
+    let node = number("--node").unwrap_or_else(|| usage());
+    let cfg = check::Config {
+        pool: number("--pool").unwrap_or_else(|| usage()),
+        from_pg: number("--from-pg").unwrap_or(0),
+        pgs: number("--pgs"),
+        rate_mib: number("--rate").unwrap_or(64).max(1),
+        busy: std::time::Duration::from_millis(number("--busy-ms").unwrap_or(100).into()),
+        primaries,
+    };
+    let meta: Vec<std::net::SocketAddr> = opts
+        .get("--meta")
+        .unwrap_or_else(|| usage())
+        .split(',')
+        .map(|a| a.parse().unwrap_or_else(|_| usage()))
+        .collect();
+    // The node's own certificate and key, read where they are, as the
+    // node reads them.
+    if let Some(dir) = opts.get("--identity") {
+        let names = sealing::identity_names(node);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        if let Err(e) = hyperstor_client::load_process_identity(std::path::Path::new(dir), &names) {
+            eprintln!("hyperstord: --identity: {e}");
+            std::process::exit(2)
+        }
+    }
+    let code = hyperstor_reactor::block_on(async move {
+        let client = match hyperstor_client::Client::connect_members(meta, 0).await {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("hyperstord: map service: {e}");
+                return 2;
+            }
+        };
+        let (r, ended) = check::run(&client, &cfg, |line| println!("{line}")).await;
+        println!(
+            "pool {}: {} PG(s) checked, {} copies, {} MiB read, {} can't be read whole; waited {} time(s) for busy devices",
+            cfg.pool,
+            r.pgs,
+            r.copies,
+            r.bytes >> 20,
+            r.bad.len(),
+            r.backed_off
+        );
+        match ended {
+            Err(s) => {
+                println!("stopped: {}; go on with --from-pg {}", s.why, s.pg);
+                2
+            }
+            Ok(()) if r.bad.is_empty() => 0,
+            Ok(()) => 1,
+        }
+    });
+    std::process::exit(code)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "check-copies") {
+        check_copies(&args[2..]);
+    }
     let get = |flag: &str| {
         args.iter()
             .position(|a| a == flag)

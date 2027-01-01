@@ -23145,6 +23145,138 @@ fn background_work_backs_off_while_a_device_is_slow() {
     c.stop();
 }
 
+/// #827: `hyperstord check-copies` finds a copy that refers to content
+/// that is gone, and only that one. It asks each device the way a primary
+/// fetches a copy, so it changes nothing, and the device goes on serving.
+#[test]
+fn the_check_finds_a_copy_whose_content_is_gone_and_changes_nothing() {
+    use hyperstor_daemon::check;
+    use hyperstor_proto::{Msg, Target, WireOp, decode_digests};
+    use std::time::Duration;
+    const UNIT: usize = 16 * 4096;
+    REFS_FORMAT.with(|f| f.set(true));
+    let mut c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    let data = |v: u128| pattern(5200 + v as u64, UNIT);
+    // A volume's first chunk in a PG device 3000 has a copy of, as a
+    // member (`true`) or not at all.
+    let map = c.published();
+    let pick = |member: bool| {
+        (1u128..)
+            .find(|v| {
+                let pg = pg_of(*v, 0, map.pools[&POOL].pg_count);
+                let acting = &map.pg(POOL, pg).unwrap().acting;
+                acting[0] != 3000 && acting.contains(&3000) == member
+            })
+            .unwrap()
+    };
+    let (hit, other) = (pick(true), pick(false));
+    let name = |v: u128| hyperstor_engine::cas_name(3, &[v as u8; 32]);
+    with_client(meta, 5, move |cl| async move {
+        for v in [hit, other] {
+            cl.write(POOL, v, 0, data(v)).await.unwrap();
+            cl.write_object(POOL, hyperstor_proto::NS_CAS, &name(v), 0, &data(v), None)
+                .await
+                .unwrap();
+            let refer = WireOp::Refer {
+                off: 0,
+                domain: 3,
+                content: [v as u8; 32],
+                offset: 0,
+                crcs: hyperstor_proto::block_crcs(&data(v)),
+            };
+            cl.exec_chunk(POOL, v, 0, 0, 0, &[refer]).await.unwrap();
+        }
+    });
+    let config = |primaries| check::Config {
+        pool: POOL,
+        from_pg: 0,
+        pgs: None,
+        rate_mib: 1024,
+        busy: Duration::from_secs(1),
+        primaries,
+    };
+    let checked = |cfg: check::Config| {
+        with_client(meta, 0, move |cl| async move {
+            check::run(&cl, &cfg, |l| println!("{l}")).await
+        })
+    };
+    let (r, ended) = checked(config(true));
+    assert_eq!(ended, Ok(()));
+    assert!(r.bad.is_empty(), "all whole at first: {:?}", r.bad);
+    assert_eq!(r.copies, 6, "three copies of each chunk");
+
+    // With device 3000 away, both are written again with the same data
+    // and their content goes, as sweeps would free it.
+    c.kill(3);
+    with_client(meta, 6, move |cl| async move {
+        wait_map(&cl, "node 3 down", |m| {
+            m.pgs
+                .iter()
+                .all(|((p, _), i)| *p != POOL || !i.acting.contains(&3000))
+        })
+        .await;
+        for v in [hit, other] {
+            cl.write(POOL, v, 0, data(v)).await.unwrap();
+        }
+        // A pool that isn't whole isn't checked.
+        let (r, ended) = check::run(&cl, &config(true), |_| {}).await;
+        assert!(ended.is_err() && r.copies == 0, "{r:?} {ended:?}");
+    });
+    c.restart(3);
+    let digests = move |cl: std::rc::Rc<Client>| async move {
+        let map = cl.map();
+        let mut out = std::collections::BTreeMap::new();
+        for ((pool, pg), i) in map.pgs.iter().filter(|((p, _), _)| *p == POOL) {
+            let to = Target {
+                pool: *pool,
+                pg: *pg,
+                map_epoch: map.epoch,
+                pg_epoch: i.epoch,
+                lease: 0,
+            };
+            for d in &i.acting {
+                let conn = cl.conn(map.device_addr(*d).unwrap()).await.unwrap();
+                let (m, p) = conn
+                    .call(&Msg::Digests { to, deep: false }, &[])
+                    .await
+                    .unwrap();
+                assert!(matches!(m, Msg::DigestsOk), "{m:?}");
+                out.insert((*pg, *d), decode_digests(&p).unwrap());
+            }
+        }
+        out
+    };
+    let before = with_client(meta, 7, move |cl| async move {
+        wait_all_up(&cl).await;
+        wait_backfilled(&cl).await;
+        for v in [hit, other] {
+            cl.exec(POOL, hyperstor_proto::NS_CAS, &name(v), &[WireOp::Delete])
+                .await
+                .unwrap();
+        }
+        digests(cl).await
+    });
+    let pg = pg_of(hit, 0, map.pools[&POOL].pg_count);
+    for primaries in [true, false, true] {
+        let (r, ended) = checked(config(primaries));
+        assert_eq!(ended, Ok(()));
+        assert_eq!(r.bad.len(), 1, "{:?}", r.bad);
+        let bad = &r.bad[0];
+        assert_eq!((bad.pg, bad.device, bad.primary), (pg, 3000, false));
+        assert_eq!(bad.good.len(), 2, "the others are good: {bad:?}");
+    }
+    with_client(meta, 8, move |cl| async move {
+        cl.refresh_map().await.unwrap();
+        assert!(digests(cl.clone()).await == before, "the copies changed");
+        wait_all_up(&cl).await;
+        for v in [hit, other] {
+            assert!(cl.read(POOL, v, 0, UNIT as u64).await.unwrap() == data(v));
+        }
+    });
+    c.stop();
+}
+
 /// Dedup DD3 (34-dedup.md §37.10.5, §37.10.7; D555): a sweep measures
 /// what dedup saved in the pool, as the leader answers it; `undo` is
 /// refused while dedup is on; with it off, rounds of `undo` give every

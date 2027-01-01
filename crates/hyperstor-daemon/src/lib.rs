@@ -24,6 +24,7 @@
 // request: its size costs nothing worth boxing it for.
 #![allow(clippy::result_large_err)]
 
+pub mod check;
 mod dedup;
 pub mod diag;
 pub mod drive;

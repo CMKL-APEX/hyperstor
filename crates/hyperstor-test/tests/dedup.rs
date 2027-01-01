@@ -492,3 +492,62 @@ fn dedup_is_turned_on_and_off_with_hsctl() {
     let none = c.ctl(&["pool", "dedup", "sweep", "--pool", "1"]).expect(1);
     assert!(none.has("nothing to sweep"), "{}", none.out);
 }
+
+/// `hyperstord check-copies` (#827) on a running cluster that requires
+/// authenticated connections: with a storage node's own identity it reads
+/// every copy and finds them whole; without one it is refused, and says
+/// where to go on from.
+#[test]
+fn check_copies_reads_every_copy_as_a_storage_node() {
+    let c = Cluster::all_in_one("checkcopies", 3);
+    c.ctl(&["status", "--wait", "60"]).ok();
+    let r = c
+        .ctl(&["create-volume", "--size", "16M", "--name", "v"])
+        .ok();
+    let id = r.out.split_whitespace().nth(1).unwrap().to_string();
+    let data = c.scratch.path("data.raw");
+    std::fs::write(&data, noise(7, 12 << 20)).unwrap();
+    c.ctl(&[
+        "write-volume",
+        "--id",
+        &id,
+        "--file",
+        data.to_str().unwrap(),
+    ])
+    .ok();
+    c.ctl(&["data-tls", "set", "--mode", "require"]).ok();
+    let node = env_args(&c.root, c.scratch.run(), "node-0.env");
+    let option = |name: &str| {
+        let i = node.iter().position(|a| a == name);
+        node[i.unwrap_or_else(|| panic!("no {name} in {node:?}")) + 1].clone()
+    };
+    let (meta, dir) = (option("--meta"), option("--identity"));
+    let check = |more: &[&str]| {
+        Run::of(
+            std::process::Command::new(c.bin.join("hyperstord"))
+                .args([
+                    "check-copies",
+                    "--node",
+                    "0",
+                    "--meta",
+                    &meta,
+                    "--pool",
+                    "1",
+                ])
+                .args(more)
+                .output()
+                .unwrap(),
+        )
+    };
+    let whole = check(&["--identity", &dir, "--primaries", "--rate", "1024"]).expect(0);
+    // Three chunks of 4 MiB, a copy of each on every node.
+    assert!(
+        whole.has("64 PG(s) checked, 9 copies, 36 MiB read, 0 can't be read whole"),
+        "{}",
+        whole.out
+    );
+    let refused = check(&["--rate", "1024"]).expect(2);
+    assert!(refused.has("certificate"), "{}", refused.out);
+    check(&["--identity", &dir, "--sideways"]).expect(2);
+    c.ctl(&["status", "--wait", "30"]).ok();
+}
