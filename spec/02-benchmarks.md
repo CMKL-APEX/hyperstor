@@ -4387,3 +4387,37 @@ device), timed by step:
 2. A sweep's marks cost a checkpoint what D460's random updates do.
 3. Together that is about 80 to 100 ms; the pilot's holds were 200 to
    280 ms. The difference isn't explained here.
+
+## 2027-01-02: What a sweep's check of the members' references costs (#827, D601, I683)
+
+- **Host:** a storage host in use (load average about 30 of 256 CPUs),
+  AMD EPYC 7742; four nodes in one process on memory devices, size 3, so
+  every index page is cached and the network is loopback.
+- **Load:** one PG of 8,400 chunks, about what a PG of the pilot holds,
+  each with four references: 33,600 content ids. One sweep, nothing else
+  running. A throwaway test with timers (not kept).
+
+| Per PG | Time | Longest poll |
+|---|---|---|
+| The primary's scan, as before | 78 ms | 18.9 ms |
+| A member's answer (one of two for the PG, 804 KiB each) | 23 to 32 ms | 0.7 to 1.5 ms |
+| The whole check at the primary, two members | 196 ms | 2.1 ms |
+| The check of a PG with no references | under 80 ms | under 0.02 ms |
+
+1. The check adds about 0.2 s a PG and holds no reactor for more than
+   about 2 ms. Marking this PG's content took most of the sweep's 20 s.
+2. With index pages to read from a device it takes longer: they are read
+   through the ring, so the reactor isn't held for them. Not measured.
+
+## 2027-01-02: A rolling upgrade from ee97729a and back (#827, D601)
+
+`HS_BIN_DIR=<ee97729a's binaries> HS_NEW_BIN=<this build's>` and
+`dedup::a_rolling_upgrade_heals_copies_and_crashes_no_node -- --ignored`:
+three storage nodes and one map service, two volumes of 24 MiB whose
+copies on one node sweeps had left unreadable, a third volume written all
+the time. The map service, then each node in turn, to this build, with a
+deep scrub asked for after each; then the same back to ee97729a. Three
+runs: no node crashed, no device failed, no write failed, 7 to 9 copies
+replaced, `check-copies` found every copy whole, and the volumes read as
+written after the way back. Single-member map service, files in memory:
+elections and slow devices aren't shown.

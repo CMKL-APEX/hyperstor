@@ -1420,18 +1420,6 @@ impl ShardState {
             }
             self.damaged.borrow_mut().insert(key.clone());
             for d in info.acting.iter().copied().filter(|d| *d != self.me) {
-                // A node from before protocol 34 may crash when asked for a
-                // copy with references while it commits (I684).
-                let fixed = match self.addr_of(&self.map(), d) {
-                    Some(a) => self
-                        .peer(a)
-                        .await
-                        .is_ok_and(|c| c.version() >= hyperstor_proto::REFERRING_VERSION),
-                    None => false,
-                };
-                if !fixed {
-                    continue;
-                }
                 if self
                     .repair_own(to, &key, d, "dedup: its content is gone")
                     .await
@@ -1522,15 +1510,14 @@ impl ShardState {
         )
     }
 
-    /// Of `ours`, a PG's objects here, those a member's copy of which
-    /// refers to content this copy doesn't. None for a member from before
+    /// A PG's objects of which a member's copy refers to content this copy
+    /// doesn't. None for a member from before
     /// [`hyperstor_proto::REFERRING_VERSION`], which can't say: a sweep
     /// doesn't count a PG with such a member ([`Self::even_references`]).
     pub(crate) async fn strays_of(
         &self,
         conn: &hyperstor_client::rpc::Conn,
         to: Target,
-        ours: &[ObjKey],
     ) -> Result<Vec<ObjKey>, String> {
         let mut out = Vec::new();
         if conn.version() < hyperstor_proto::REFERRING_VERSION {
@@ -1549,14 +1536,13 @@ impl ShardState {
             let theirs: Vec<(ObjKey, Named)> = theirs
                 .into_iter()
                 .filter_map(|(k, c)| Some((crate::engine_key(&to, &k).ok()?, c)))
-                .filter(|(k, _)| ours.binary_search(k).is_ok())
                 .collect();
             for part in theirs.chunks(REFERRING_SLICE) {
                 out.extend(
                     self.off_reactor(crate::IndexPath::Dedup, |sh| {
                         part.iter()
                             .filter(|(k, c)| {
-                                // Gone here since: deleted there next.
+                                // One not here is deleted there next.
                                 sh.referenced(k)
                                     .is_some_and(|mine| c.iter().any(|x| !mine.contains(x)))
                             })
@@ -1632,10 +1618,7 @@ impl ShardState {
                 if look > 0 {
                     sleep(Duration::from_millis(200)).await;
                 }
-                let ours = self
-                    .off_reactor(crate::IndexPath::Dedup, |sh| sh.list_pg(pool, pg))
-                    .await;
-                let Ok(now) = self.strays_of(&conn, to, &ours).await else {
+                let Ok(now) = self.strays_of(&conn, to).await else {
                     return false;
                 };
                 let now: BTreeSet<ObjKey> = now.into_iter().collect();

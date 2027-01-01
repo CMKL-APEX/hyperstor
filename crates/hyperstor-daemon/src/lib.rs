@@ -8180,7 +8180,7 @@ impl ShardState {
         }
         // And those whose digests agree, but the target's refers to content
         // this copy doesn't: no sweep marks that content (#827, D601).
-        match self.strays_of(&conn, to, &ours).await {
+        match self.strays_of(&conn, to).await {
             Ok(strays) => {
                 for k in strays {
                     if self.content_whole(&k).await {
@@ -9395,11 +9395,34 @@ impl ShardState {
     /// list reaches it meanwhile, and first waits until every write
     /// accepted for the PG has been answered, so `from` has them all.
     /// Whether it was replaced.
+    ///
+    /// Where this copy is bad because content it refers to is gone, only a
+    /// member of protocol 34 is asked: an older one can crash when asked
+    /// for a copy with references while it commits (I684), and a sweep or
+    /// scrub heals this copy once it is upgraded. For any other damage
+    /// every member is, as before.
     async fn repair_own(&self, to: Target, key: &ObjKey, from: u32, why: &str) -> bool {
         // An EC member holds another shard, not a copy.
         if self.map().pools.get(&to.pool).map(|p| p.kind)
             != Some(hyperstor_meta::PoolKind::Replicated)
         {
+            return false;
+        }
+        let old = match self.map().device_addr(from) {
+            Some(a) => self
+                .peer(a)
+                .await
+                .is_ok_and(|c| c.version() < hyperstor_proto::REFERRING_VERSION),
+            None => false,
+        };
+        if old && !self.content_whole(key).await {
+            eprintln!(
+                "hyperstord: {why}: pool {} PG {}: this primary's copy of object {} is not \
+                 replaced with device {from}'s, whose node must be upgraded first",
+                to.pool,
+                to.pg,
+                object_text(key)
+            );
             return false;
         }
         let t = std::time::Instant::now();

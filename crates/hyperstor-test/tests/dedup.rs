@@ -3,6 +3,7 @@
 //! changing them.
 
 use hyperstor_test::*;
+use std::path::PathBuf;
 
 /// `n` bytes, every 4 KiB block different and incompressible.
 fn noise(seed: u64, n: usize) -> Vec<u8> {
@@ -550,4 +551,237 @@ fn check_copies_reads_every_copy_as_a_storage_node() {
     assert!(refused.has("certificate"), "{}", refused.out);
     check(&["--identity", &dir, "--sideways"]).expect(2);
     c.ctl(&["status", "--wait", "30"]).ok();
+}
+
+/// A rolling upgrade, node by node, from another build's binaries, with
+/// writes going on, of a cluster whose dedup sweeps left copies that
+/// can't be read (#827), and the way back. Not in the suite, as it needs
+/// both builds: `HS_BIN_DIR` the one to start from, `HS_NEW_BIN` the one
+/// to go to.
+#[test]
+#[ignore]
+fn a_rolling_upgrade_heals_copies_and_crashes_no_node() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+    let (old, new) = (
+        bin_dir(),
+        PathBuf::from(std::env::var("HS_NEW_BIN").unwrap()),
+    );
+    let sweeps = [("HS_DEDUP_SWEEP_MS", "2000")];
+    let mut c = Cluster::all_in_one("roll", 3);
+    c.ctl(&["status", "--wait", "60"]).ok();
+    c.ctl(&["device", "upgrade", "--all", "--index", "tree"])
+        .ok();
+    wait_for("the conversion published", 20, || {
+        c.ctl(&["nodes"]).ok().has(">6").then_some(())
+    });
+    for n in 0..3 {
+        c.kill_node(n);
+        c.start_node(n);
+    }
+    let tree = |c: &Cluster| formats(c).iter().all(|d| d.1 >= Some(6));
+    wait_for("every device at format 6", 120, || tree(&c).then_some(()));
+    c.stop_meta();
+    c.start_meta_with_env(&[], &sweeps);
+    wait_for("the formats reported again", 120, || {
+        (c.settled() && tree(&c)).then_some(())
+    });
+    c.ctl(&[
+        "scrub",
+        "set",
+        "--pool",
+        "1",
+        "--hole-repair",
+        "report",
+        "--reason",
+        "test",
+    ]);
+    c.ctl(&[
+        "pool",
+        "set",
+        "--pool",
+        "1",
+        "--dedup",
+        "on",
+        "--cold-after",
+        "0",
+    ])
+    .ok();
+    let make = |c: &Cluster, name: &str| {
+        let r = c
+            .ctl(&["create-volume", "--size", "32M", "--name", name])
+            .ok();
+        r.out.split_whitespace().nth(1).unwrap().to_string()
+    };
+    let same = [make(&c, "a"), make(&c, "b")];
+    let busy = make(&c, "busy");
+    let data = noise(7, 24 << 20);
+    let src = c.scratch.path("data.raw");
+    std::fs::write(&src, &data).unwrap();
+    let write = |c: &Cluster, id: &str| {
+        c.ctl(&["write-volume", "--id", id, "--file", src.to_str().unwrap()])
+    };
+    for id in &same {
+        write(&c, id).ok();
+    }
+    let bytes = |c: &Cluster, k: &str| {
+        let pools = c.ctl(&["pools", "--json"]);
+        let v: serde_json::Value = serde_json::from_str(&pools.out).ok()?;
+        let p = v["pools"]
+            .as_array()?
+            .iter()
+            .find(|p| p["id"] == 1)?
+            .clone();
+        p[k].as_u64()
+            .or_else(|| p[k].as_str().and_then(|s| s.parse().ok()))
+    };
+    wait_for("both volumes deduplicated", 300, || {
+        (bytes(&c, "dedup_referenced_bytes")? >= 48 << 20).then_some(())
+    });
+    c.ctl(&["pool", "set", "--pool", "1", "--dedup", "off"])
+        .ok();
+    // Written again with a node away, then swept until the content is gone.
+    c.kill_node(2);
+    for id in &same {
+        write(&c, id).ok();
+    }
+    c.start_node(2);
+    wait_for("node 2 back", 120, || c.settled().then_some(()));
+    wait_for("the content freed", 300, || {
+        (bytes(&c, "dedup_content_bytes")? < 24 << 20).then_some(())
+    });
+    std::thread::sleep(std::time::Duration::from_secs(10));
+    println!(
+        "ROLL left {:?} bytes of content, {:?} referenced",
+        bytes(&c, "dedup_content_bytes"),
+        bytes(&c, "dedup_referenced_bytes")
+    );
+
+    let (stop, writes, failed) = (AtomicBool::new(false), AtomicU64::new(0), AtomicU64::new(0));
+    let (ctl, api, pki) = (new.clone(), c.api.clone(), c.pki());
+    let hit = |log: &str| {
+        log.lines()
+            .filter(|l| {
+                l.contains("panicked")
+                    || l.contains("shard used while")
+                    || (l.contains("device") && l.contains("failed:"))
+            })
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    let log = |c: &Cluster, n: u32| {
+        std::fs::read_to_string(c.scratch.path(&format!("node-{n}.log"))).unwrap_or_default()
+    };
+    let mut healed = Vec::new();
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            while !stop.load(SeqCst) {
+                let r = ctl_at(
+                    &ctl,
+                    &api,
+                    &pki,
+                    &[
+                        "write-volume",
+                        "--id",
+                        &busy,
+                        "--file",
+                        src.to_str().unwrap(),
+                    ],
+                );
+                writes.fetch_add(1, SeqCst);
+                // The one map service restarted at that moment: not a
+                // write, which never began.
+                if r.code != 0 && r.has("client error (Connect)") {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                } else if r.code != 0 {
+                    println!("ROLL a write failed: {}", r.out);
+                    failed.fetch_add(1, SeqCst);
+                }
+            }
+        });
+        for (way, bin) in [("up", &new), ("back", &old)] {
+            c.bin = bin.clone();
+            c.stop_meta();
+            c.start_meta_with_env(&[], &sweeps);
+            c.meta_serving();
+            for n in 0..3 {
+                for m in 0..3 {
+                    assert!(
+                        hit(&log(&c, m)).is_empty(),
+                        "node {m}: {:?}",
+                        hit(&log(&c, m))
+                    );
+                }
+                let l = log(&c, n);
+                healed.extend(
+                    l.lines()
+                        .filter(|l| l.contains(": replaced "))
+                        .map(String::from),
+                );
+                c.kill_node(n);
+                c.start_node(n);
+                wait_for("the cluster settled", 180, || c.settled().then_some(()));
+                // Deep, so that upgraded primaries find what is gone while
+                // others still run the old build.
+                if way == "up" {
+                    c.ctl(&["scrub", "start", "--pool", "1", "--deep"]);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(12));
+                println!("ROLL {way}: node {n} done, {} writes", writes.load(SeqCst));
+            }
+            if way == "up" {
+                let node = env_args(&c.root, c.scratch.run(), "node-0.env");
+                let option =
+                    |name: &str| node[node.iter().position(|a| a == name).unwrap() + 1].clone();
+                wait_for("every copy whole", 180, || {
+                    let r = Run::of(
+                        std::process::Command::new(new.join("hyperstord"))
+                            .args(["check-copies", "--node", "0", "--pool", "1"])
+                            .args(["--meta", &option("--meta")])
+                            .args(["--identity", &option("--identity")])
+                            .args(["--primaries", "--rate", "1024"])
+                            .output()
+                            .unwrap(),
+                    );
+                    println!(
+                        "ROLL check: {} {}",
+                        r.code,
+                        r.out.lines().last().unwrap_or("")
+                    );
+                    (r.code == 0).then_some(())
+                });
+            }
+        }
+        stop.store(true, SeqCst);
+    });
+    for m in 0..3 {
+        assert!(
+            hit(&log(&c, m)).is_empty(),
+            "node {m}: {:?}",
+            hit(&log(&c, m))
+        );
+        healed.extend(
+            log(&c, m)
+                .lines()
+                .filter(|l| l.contains(": replaced "))
+                .map(String::from),
+        );
+    }
+    println!(
+        "ROLL {} copies replaced, such as {:?}",
+        healed.len(),
+        healed.first()
+    );
+    assert!(
+        !healed.is_empty(),
+        "no copy needed healing: the test shows nothing"
+    );
+    assert_eq!(failed.load(SeqCst), 0, "writes failed");
+    for id in &same {
+        let out = c.scratch.path(&format!("back-{id}.raw"));
+        let o = out.to_str().unwrap();
+        c.ctl(&["read-volume", "--id", id, "--size", "24M", "--out", o])
+            .ok();
+        assert!(std::fs::read(&out).unwrap() == data, "volume {id}");
+    }
+    c.ctl(&["op", "list"]).ok();
 }
