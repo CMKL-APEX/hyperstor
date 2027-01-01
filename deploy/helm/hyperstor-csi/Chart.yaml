@@ -1,0 +1,10 @@
+apiVersion: v2
+name: hyperstor-csi
+description: Hyperstor volumes for Kubernetes
+type: application
+# Both are set from the release tag when the chart is published.
+version: 0.0.0
+appVersion: v0.0.0
+kubeVersion: ">=1.33.0-0"
+home: https://cmkl-apex.github.io/hyperstor/
+sources: [https://github.com/CMKL-APEX/hyperstor]

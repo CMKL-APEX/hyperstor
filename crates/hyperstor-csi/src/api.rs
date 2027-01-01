@@ -2,6 +2,7 @@
 //! a trait, so its idempotency can be tested against a model, and its
 //! implementation over the API's mutual TLS as a management client (D393).
 
+use connectrpc::client::{ClientConfig, HttpClient};
 use std::future::Future;
 
 /// A volume as the controller sees it.
@@ -76,24 +77,70 @@ use hyperstor_api::proto::hyperstor::v1 as pb;
 /// The cluster API over mutual TLS, with a management client's
 /// certificate (19-administration.md §23.12).
 pub struct ClusterApi {
-    uri: http::Uri,
+    /// Each member's API.
+    uris: Vec<http::Uri>,
+    /// The one that served last.
+    at: std::sync::atomic::AtomicUsize,
     /// Replaced as the certificate is renewed (D599).
     tls: std::sync::RwLock<std::sync::Arc<connectrpc::rustls::ClientConfig>>,
     timeout: std::time::Duration,
 }
 
 impl ClusterApi {
-    /// `addr`: the API's address (`host:port`).
-    pub fn new(addr: &str, identity: &crate::client::Files) -> Result<ClusterApi, String> {
+    /// `addrs`: the cluster API's addresses (`host:port`), separated by
+    /// commas: each map service member's.
+    pub fn new(addrs: &str, identity: &crate::client::Files) -> Result<ClusterApi, String> {
         let tls = Self::tls(identity)?;
-        let uri = format!("https://{addr}")
-            .parse()
-            .map_err(|_| format!("{addr}: not an address"))?;
+        let uris = addrs
+            .split(',')
+            .map(|a| {
+                format!("https://{a}")
+                    .parse::<http::Uri>()
+                    .ok()
+                    .filter(|u| u.port().is_some())
+                    .ok_or_else(|| format!("{a:?}: not HOST:PORT"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(ClusterApi {
-            uri,
+            uris,
+            at: std::sync::atomic::AtomicUsize::new(0),
             tls: std::sync::RwLock::new(tls),
             timeout: std::time::Duration::from_secs(30),
         })
+    }
+
+    /// Makes a call on the member that served the last one, going on to
+    /// the next while one is unreachable or isn't the leader for what only
+    /// the leader does (both `unavailable`). A call may so be made twice
+    /// when its first answer was lost, as by Kubernetes' own retries.
+    async fn call<T, F>(
+        &self,
+        f: impl Fn(HttpClient, ClientConfig) -> F,
+    ) -> Result<T, connectrpc::ConnectError>
+    where
+        F: Future<Output = Result<T, connectrpc::ConnectError>>,
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        let first = self.at.load(Relaxed);
+        let mut tried = 0;
+        loop {
+            let at = (first + tried) % self.uris.len();
+            let http = HttpClient::with_tls(self.tls.read().unwrap().clone());
+            let config =
+                ClientConfig::new(self.uris[at].clone()).with_default_timeout(self.timeout);
+            let r = f(http, config).await;
+            tried += 1;
+            match r {
+                Err(e)
+                    if e.code == connectrpc::ErrorCode::Unavailable && tried < self.uris.len() => {}
+                r => {
+                    if r.is_ok() {
+                        self.at.store(at, Relaxed);
+                    }
+                    return r;
+                }
+            }
+        }
     }
 
     fn tls(
@@ -112,19 +159,24 @@ impl ClusterApi {
     /// Renews the certificate in use, with itself, for the key that made
     /// `csr`.
     pub async fn renew_certificate(&self, csr: String) -> Result<String, String> {
-        let r = hyperstor_api::CaServiceClient::new(self.http(), self.config())
-            .renew_certificate(pb::RenewCertificateRequest {
+        let r = {
+            let req = pb::RenewCertificateRequest {
                 csr,
                 ..Default::default()
+            };
+            self.call(|h, c| {
+                let req = req.clone();
+                async move {
+                    hyperstor_api::CaServiceClient::new(h, c)
+                        .renew_certificate(req)
+                        .await
+                        .map(|r| r.into_owned())
+                }
             })
             .await
-            .map_err(|e| api_error(e).to_string())?
-            .into_owned();
+        }
+        .map_err(|e| api_error(e).to_string())?;
         Ok(r.certificate)
-    }
-
-    fn client(&self) -> hyperstor_api::ClusterServiceClient<connectrpc::client::HttpClient> {
-        hyperstor_api::ClusterServiceClient::new(self.http(), self.config())
     }
 }
 
@@ -156,9 +208,8 @@ fn vol(v: &pb::Volume) -> Vol {
 
 impl Api for ClusterApi {
     async fn create_volume(&self, v: NewVolume) -> Result<Vol, ApiError> {
-        let r = self
-            .client()
-            .create_volume(pb::CreateVolumeRequest {
+        let r = {
+            let req = pb::CreateVolumeRequest {
                 pool: v.pool,
                 size: v.size,
                 name: v.name,
@@ -166,10 +217,19 @@ impl Api for ClusterApi {
                 project: v.project,
                 directory_project: v.directory_project,
                 ..Default::default()
+            };
+            self.call(|h, c| {
+                let req = req.clone();
+                async move {
+                    hyperstor_api::ClusterServiceClient::new(h, c)
+                        .create_volume(req)
+                        .await
+                        .map(|r| r.into_owned())
+                }
             })
             .await
-            .map_err(api_error)?
-            .into_owned();
+        }
+        .map_err(api_error)?;
         r.volume
             .into_option()
             .map(|v| vol(&v))
@@ -177,28 +237,46 @@ impl Api for ClusterApi {
     }
 
     async fn delete_volume(&self, id: &str) -> Result<(), ApiError> {
-        self.client()
-            .delete_volume(pb::DeleteVolumeRequest {
+        {
+            let req = pb::DeleteVolumeRequest {
                 id: id.to_string(),
                 force: false,
                 ..Default::default()
+            };
+            self.call(|h, c| {
+                let req = req.clone();
+                async move {
+                    hyperstor_api::ClusterServiceClient::new(h, c)
+                        .delete_volume(req)
+                        .await
+                        .map(|r| r.into_owned())
+                }
             })
             .await
-            .map_err(api_error)?;
+        }
+        .map_err(api_error)?;
         Ok(())
     }
 
     async fn expand_volume(&self, id: &str, size: u64) -> Result<Vol, ApiError> {
-        let r = self
-            .client()
-            .expand_volume(pb::ExpandVolumeRequest {
+        let r = {
+            let req = pb::ExpandVolumeRequest {
                 id: id.to_string(),
                 size,
                 ..Default::default()
+            };
+            self.call(|h, c| {
+                let req = req.clone();
+                async move {
+                    hyperstor_api::ClusterServiceClient::new(h, c)
+                        .expand_volume(req)
+                        .await
+                        .map(|r| r.into_owned())
+                }
             })
             .await
-            .map_err(api_error)?
-            .into_owned();
+        }
+        .map_err(api_error)?;
         r.volume
             .into_option()
             .map(|v| vol(&v))
@@ -206,25 +284,41 @@ impl Api for ClusterApi {
     }
 
     async fn list_volumes(&self, pool: u32) -> Result<Vec<Vol>, ApiError> {
-        let r = self
-            .client()
-            .list_volumes(pb::ListVolumesRequest {
+        let r = {
+            let req = pb::ListVolumesRequest {
                 pool,
                 ..Default::default()
+            };
+            self.call(|h, c| {
+                let req = req.clone();
+                async move {
+                    hyperstor_api::ClusterServiceClient::new(h, c)
+                        .list_volumes(req)
+                        .await
+                        .map(|r| r.into_owned())
+                }
             })
             .await
-            .map_err(api_error)?
-            .into_owned();
+        }
+        .map_err(api_error)?;
         Ok(r.volumes.iter().map(vol).collect())
     }
 
     async fn pool_free(&self, pool: u32) -> Result<Option<u64>, ApiError> {
-        let r = self
-            .client()
-            .get_status(pb::GetStatusRequest::default())
+        let r = {
+            let req = pb::GetStatusRequest::default();
+            self.call(|h, c| {
+                let req = req.clone();
+                async move {
+                    hyperstor_api::ClusterServiceClient::new(h, c)
+                        .get_status(req)
+                        .await
+                        .map(|r| r.into_owned())
+                }
+            })
             .await
-            .map_err(api_error)?
-            .into_owned();
+        }
+        .map_err(api_error)?;
         match r.pools.iter().find(|p| p.id == pool) {
             Some(p) => Ok(p.free_bytes),
             None => Err(ApiError::NotFound(format!("pool {pool}"))),
@@ -232,24 +326,23 @@ impl Api for ClusterApi {
     }
 }
 
-impl ClusterApi {
-    fn config(&self) -> connectrpc::client::ClientConfig {
-        connectrpc::client::ClientConfig::new(self.uri.clone()).with_default_timeout(self.timeout)
-    }
-
-    fn http(&self) -> connectrpc::client::HttpClient {
-        connectrpc::client::HttpClient::with_tls(self.tls.read().unwrap().clone())
-    }
-}
-
 /// Node identities through the API (D402, D597, D598).
 impl crate::identities::Hosts for ClusterApi {
     async fn tokens(&self) -> Result<Vec<crate::identities::HostToken>, String> {
-        let r = hyperstor_api::TokenServiceClient::new(self.http(), self.config())
-            .list_tokens(pb::ListTokensRequest::default())
+        let r = {
+            let req = pb::ListTokensRequest::default();
+            self.call(|h, c| {
+                let req = req.clone();
+                async move {
+                    hyperstor_api::TokenServiceClient::new(h, c)
+                        .list_tokens(req)
+                        .await
+                        .map(|r| r.into_owned())
+                }
+            })
             .await
-            .map_err(|e| api_error(e).to_string())?
-            .into_owned();
+        }
+        .map_err(|e| api_error(e).to_string())?;
         Ok(r.tokens
             .iter()
             .filter(|t| t.role == "host")
@@ -264,26 +357,45 @@ impl crate::identities::Hosts for ClusterApi {
     }
 
     async fn create(&self, name: &str) -> Result<String, String> {
-        let r = hyperstor_api::TokenServiceClient::new(self.http(), self.config())
-            .create_token(pb::CreateTokenRequest {
+        let r = {
+            let req = pb::CreateTokenRequest {
                 role: "host".into(),
                 name: name.to_string(),
                 ..Default::default()
+            };
+            self.call(|h, c| {
+                let req = req.clone();
+                async move {
+                    hyperstor_api::TokenServiceClient::new(h, c)
+                        .create_token(req)
+                        .await
+                        .map(|r| r.into_owned())
+                }
             })
             .await
-            .map_err(|e| api_error(e).to_string())?
-            .into_owned();
+        }
+        .map_err(|e| api_error(e).to_string())?;
         Ok(r.token)
     }
 
     async fn revoke(&self, name: &str) -> Result<(), String> {
-        hyperstor_api::CaServiceClient::new(self.http(), self.config())
-            .revoke_host(pb::RevokeHostRequest {
+        {
+            let req = pb::RevokeHostRequest {
                 host: name.to_string(),
                 ..Default::default()
+            };
+            self.call(|h, c| {
+                let req = req.clone();
+                async move {
+                    hyperstor_api::CaServiceClient::new(h, c)
+                        .revoke_host(req)
+                        .await
+                        .map(|r| r.into_owned())
+                }
             })
             .await
-            .map_err(|e| api_error(e).to_string())?;
+        }
+        .map_err(|e| api_error(e).to_string())?;
         Ok(())
     }
 }

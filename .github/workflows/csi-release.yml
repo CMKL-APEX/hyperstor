@@ -1,0 +1,54 @@
+name: CSI release
+
+# At each release tag, the CSI driver's image and Helm chart on GitHub's
+# registry (D396, spec/31-csi.md §34.7):
+#   ghcr.io/cmkl-apex/hyperstor-csi:vX.Y.Z
+#   oci://ghcr.io/cmkl-apex/charts/hyperstor-csi, version X.Y.Z
+# Nothing else can start it, and a version already there isn't replaced.
+on:
+  push:
+    tags: [ "v*" ]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+    - uses: actions/checkout@v7
+    # On the image's own Ubuntu: the binary links its C library.
+    - name: Build the driver
+      run: cargo build --release -p hyperstor-csi
+    - name: Log in to the registry
+      env:
+        TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+        echo "$TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+    - name: The image
+      run: |
+        image="ghcr.io/cmkl-apex/hyperstor-csi:$GITHUB_REF_NAME"
+        if docker manifest inspect "$image" >/dev/null 2>&1; then
+          echo "$image is there already"; exit 0
+        fi
+        mkdir image && cp target/release/hyperstor-csi image/
+        docker build -t "$image" \
+          --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+          --label "org.opencontainers.image.version=$GITHUB_REF_NAME" \
+          -f deploy/images/hyperstor-csi/Dockerfile image
+        docker push "$image"
+    - name: The chart
+      run: |
+        version="${GITHUB_REF_NAME#v}"
+        if helm show chart oci://ghcr.io/cmkl-apex/charts/hyperstor-csi --version "$version" >/dev/null 2>&1; then
+          echo "chart $version is there already"; exit 0
+        fi
+        helm package deploy/helm/hyperstor-csi --version "$version" --app-version "$GITHUB_REF_NAME"
+        helm push "hyperstor-csi-$version.tgz" oci://ghcr.io/cmkl-apex/charts

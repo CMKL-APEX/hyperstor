@@ -1,9 +1,9 @@
-//! `hyperstor-csi controller --endpoint unix:///PATH --api HOST:PORT --identity DIR [--identity-secret [NS/]NAME] --cluster-id ID [--node-identities] [--namespace NS] [--driver-name NAME]`
+//! `hyperstor-csi controller --endpoint unix:///PATH --api ADDR[,ADDR...] --identity DIR [--identity-secret [NS/]NAME] --cluster-id ID [--node-identities] [--namespace NS] [--driver-name NAME]`
 //! `hyperstor-csi node --endpoint unix:///PATH --node-id NAME --meta ADDR[,ADDR...] [--identity DIR [--api ADDR[,ADDR...]] [--namespace NS]] [--hold-outage SECS] [--driver-name NAME]`
 //!
 //! The Kubernetes CSI driver (31-csi.md §34). `controller` serves CSI's
 //! Identity and Controller services on `--endpoint` for Kubernetes'
-//! sidecars, and calls the cluster API at `--api` with the management
+//! sidecars, and calls the cluster API at `--api` (each map service member's) with the management
 //! client's certificate in `--identity` (`admin.crt`, `admin.key`,
 //! `root.crt`, D393), taken in again when the files change. With
 //! `--identity-secret` it renews the certificate and writes it back to that
@@ -29,7 +29,7 @@
 use hyperstor_csi::{api, client, controller, node, pb};
 use std::sync::Arc;
 
-const USAGE: &str = "usage: hyperstor-csi controller --endpoint unix:///PATH --api HOST:PORT --identity DIR [--identity-secret [NS/]NAME] --cluster-id ID [--node-identities] [--namespace NS] [--driver-name NAME] | node --endpoint unix:///PATH --node-id NAME --meta ADDR[,ADDR...] [--identity DIR [--api ADDR[,ADDR...]] [--namespace NS]] [--hold-outage SECS] [--driver-name NAME]";
+const USAGE: &str = "usage: hyperstor-csi controller --endpoint unix:///PATH --api ADDR[,ADDR...] --identity DIR [--identity-secret [NS/]NAME] --cluster-id ID [--node-identities] [--namespace NS] [--driver-name NAME] | node --endpoint unix:///PATH --node-id NAME --meta ADDR[,ADDR...] [--identity DIR [--api ADDR[,ADDR...]] [--namespace NS]] [--hold-outage SECS] [--driver-name NAME]";
 
 fn fail(msg: &str) -> ! {
     eprintln!("hyperstor-csi: {msg}");

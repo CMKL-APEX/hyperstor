@@ -21,6 +21,7 @@
   - [Pools and devices](admin-guide/pools-and-devices.md)
   - [The map service](admin-guide/map-service.md)
   - [Storage nodes](admin-guide/storage-nodes.md)
+  - [Kubernetes](admin-guide/kubernetes.md)
   - [Failures and recovery](admin-guide/failures.md)
   - [Measuring performance](admin-guide/benchmarking.md)
   - [Troubleshooting](admin-guide/troubleshooting.md)
