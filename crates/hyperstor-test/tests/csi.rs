@@ -1264,10 +1264,11 @@ fn snapshots_are_taken_once_and_made_into_volumes() {
             ctl.delete_volume(delete(id)).await.unwrap();
         }
     });
-    // Purged, each after what reads it.
+    // Purged, each after what reads it: one of a lineage at each scan, a
+    // minute apart.
     c.ctl(&["trash", "settings", "--pool", "1", "--grace", "1"])
         .ok();
-    wait_for("the trash purged", 120, || {
+    wait_for("the trash purged", 240, || {
         (!c.ctl(&["trash", "list"]).ok().has("pvc-")).then_some(())
     });
 }
