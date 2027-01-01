@@ -1420,6 +1420,18 @@ impl ShardState {
             }
             self.damaged.borrow_mut().insert(key.clone());
             for d in info.acting.iter().copied().filter(|d| *d != self.me) {
+                // A node from before protocol 34 may crash when asked for a
+                // copy with references while it commits (I684).
+                let fixed = match self.addr_of(&self.map(), d) {
+                    Some(a) => self
+                        .peer(a)
+                        .await
+                        .is_ok_and(|c| c.version() >= hyperstor_proto::REFERRING_VERSION),
+                    None => false,
+                };
+                if !fixed {
+                    continue;
+                }
                 if self
                     .repair_own(to, &key, d, "dedup: its content is gone")
                     .await
@@ -1636,10 +1648,9 @@ impl ShardState {
                 }
             }
             for key in strays.unwrap_or_default() {
-                if !self.content_whole(&key).await
-                    || !self
-                        .push_to(to, &key, &[d], "dedup: refers to content no sweep marks")
-                        .await
+                if !self
+                    .push_to(to, &key, &[d], "dedup: refers to content no sweep marks")
+                    .await
                 {
                     return false;
                 }

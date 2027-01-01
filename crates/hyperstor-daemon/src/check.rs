@@ -1,6 +1,5 @@
 //! `hyperstord check-copies` (#827): reads every copy of a pool's volume
-//! chunks and says which can't be read whole, whatever the builds the
-//! cluster runs.
+//! chunks and says which can't be read whole.
 //!
 //! A copy can refer to deduplicated content a sweep has freed, and nothing
 //! else finds it: deep scrub ignores such a read's error, and digests are
@@ -8,9 +7,12 @@
 //! [`Msg::FetchPart`], as a primary fetches one, which answers a copy it
 //! can't read with an error; [`Msg::ReadCopy`] must not be used for this,
 //! as a member takes missing content there for a failed device (#827).
+//!
+//! It asks no node from before protocol 34: one can exit when asked for a
+//! copy with references while it commits (I684), as one did on the pilot.
 
 use hyperstor_client::{Client, ClientError, NS_VOL};
-use hyperstor_proto::{Code, Msg, Target, WireKey, decode_digests};
+use hyperstor_proto::{Code, Msg, REFERRING_VERSION, Target, WireKey, decode_digests};
 use hyperstor_reactor::time::sleep;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -307,6 +309,13 @@ impl Check<'_> {
                 .ok_or_else(|| format!("device {device} has no address"))?;
             let asked = async {
                 let c = self.client.conn(addr).await?;
+                if c.version() < REFERRING_VERSION {
+                    return Err(ClientError::OldPeer {
+                        addr,
+                        has: c.version(),
+                        needs: REFERRING_VERSION,
+                    });
+                }
                 Ok::<_, ClientError>(c.call_within(&make(to), &[], within).await?)
             };
             match asked.await {
@@ -329,6 +338,9 @@ impl Check<'_> {
                 }
                 Ok((Msg::Error { code, detail, .. }, _)) => last = format!("{code:?}: {detail}"),
                 Ok((m, p)) => return Ok((m, p.to_vec())),
+                Err(e @ ClientError::OldPeer { .. }) => {
+                    return Err(format!("device {device}: {e}"));
+                }
                 Err(e) => last = e.to_string(),
             }
         }

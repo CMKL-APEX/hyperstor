@@ -120,13 +120,17 @@ Not released yet: this lists what `main` changes since v0.0.9.
   ([#827](https://github.com/CMKL-APEX/hyperstor/issues/827)). In v0.0.9,
   a device that was away while deduplicated data was written again can
   keep a copy that a later sweep makes unreadable. This release stops
-  that, and replaces such copies from good ones. The upgrade itself
-  restarts storage nodes, so on a cluster that has used dedup:
-  - check every copy first, with this release's `hyperstord`
-    ([Checking copies](../reference/hyperstord.md#check-copies)), and
-    don't restart a host while it lists a copy;
+  that, and replaces such copies from good ones. On a cluster that has
+  used dedup:
+  - before the upgrade, set those pools to `hsctl scrub set --pool P
+    --hole-repair report`. In v0.0.9 that repair can replace a good copy
+    with one that can't be read;
   - upgrade every storage node soon after the first. Sweeps don't
-    complete, and give no space back, until all are upgraded.
+    complete, and give no space back, until all are upgraded;
+  - then check every copy
+    ([Checking copies](../reference/hyperstord.md#check-copies)). Only
+    upgraded nodes can be checked safely. Once it lists none, set
+    `--hole-repair repair` again.
 - **The storage protocol goes from version 30 to 34.** Each connection
   uses the older end's version, so upgraded hosts and hosts on v0.0.9
   are meant to serve each other during the upgrade.

@@ -8345,6 +8345,14 @@ impl ShardState {
             (Ok((mut buf, found, pool)), Some((size, mut runs))) => {
                 // Every block the object holds, as data.
                 self.fill_references(pool, 0, &found, &mut buf).await.ok()?;
+                // A commit may have begun while that read went over the
+                // network, and a replacement in parts with it: waited for
+                // again, as the caller uses the shard before its next
+                // `.await` (#827).
+                self.shard.idle().await;
+                if self.half_replaced(key) {
+                    return None;
+                }
                 runs.extend(found.iter().map(|(lb, r)| (*lb, r.crcs.len() as u64)));
                 runs.sort_unstable();
                 let mut merged: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
@@ -9143,7 +9151,24 @@ impl ShardState {
 
     /// Pushes this device's copy of `key` to each of `devices`; whether
     /// every push landed. Each is logged with `why` (#546).
+    ///
+    /// Not pushed at all if content this copy refers to is gone: another's
+    /// may be the last that can be read, and the digests don't show it
+    /// (#827, D601).
     async fn push_to(&self, to: Target, key: &ObjKey, devices: &[u32], why: &str) -> bool {
+        if devices.is_empty() {
+            return true;
+        }
+        if !self.content_whole(key).await {
+            eprintln!(
+                "hyperstord: {why}: pool {} PG {}: this primary's copy of object {} replaces no \
+                 other: content it refers to is gone, or can't be asked for now",
+                to.pool,
+                to.pg,
+                object_text(key)
+            );
+            return false;
+        }
         let map = self.map();
         let mut ok = true;
         for d in devices {

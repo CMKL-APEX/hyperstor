@@ -38,8 +38,11 @@ below its copies; run ordinary builds otherwise.
 data and lists those that can't be read whole. It finds copies that refer
 to deduplicated content that is gone
 ([#827](https://github.com/CMKL-APEX/hyperstor/issues/827)), which scrub
-doesn't report. It only reads, and needs nothing from the cluster's
-version: run a newer `hyperstord` binary beside the installed one.
+doesn't report. It only reads.
+
+**Every storage node must run this release or later.** An older node can
+crash when it is asked for a copy while it is written to, so the check
+refuses to ask one.
 
 Run it on a storage host, as `root`, with that host's node number and
 identity, which it reads where they are, as the node does:
