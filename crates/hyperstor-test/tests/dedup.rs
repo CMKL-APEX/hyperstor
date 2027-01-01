@@ -553,9 +553,64 @@ fn check_copies_reads_every_copy_as_a_storage_node() {
     c.ctl(&["status", "--wait", "30"]).ok();
 }
 
+/// A volume with a snapshot, or a clone of one, whose head writes zeros
+/// over the older data while a storage node is down (#833), and what it
+/// must read.
+struct Zeroed {
+    id: String,
+    model: Vec<u8>,
+}
+
+/// Blocks zeroed in each chunk in one round, each round its own.
+const ZEROED: usize = 2;
+
+impl Zeroed {
+    /// Writes `bytes` at `at`, in the volume and in the model.
+    fn write(&mut self, c: &Cluster, at: usize, bytes: &[u8]) {
+        let f = c.scratch.path("part.raw");
+        std::fs::write(&f, bytes).unwrap();
+        let (f, offset) = (f.to_str().unwrap().to_string(), at.to_string());
+        c.ctl(&[
+            "write-volume",
+            "--id",
+            &self.id,
+            "--offset",
+            &offset,
+            "--file",
+            &f,
+        ])
+        .ok();
+        self.model[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// Zeros round `n`'s blocks of every chunk.
+    fn zero(&mut self, c: &Cluster, n: usize) {
+        for chunk in 0..self.model.len() >> 22 {
+            let at = (chunk << 22) + (64 + 8 * n) * 4096;
+            self.write(c, at, &[0; ZEROED * 4096]);
+        }
+    }
+
+    /// Blocks that read other than they must now.
+    fn wrong(&self, c: &Cluster) -> usize {
+        let out = c.scratch.path("zeroed.raw");
+        let size = self.model.len().to_string();
+        let o = out.to_str().unwrap();
+        c.ctl(&["read-volume", "--id", &self.id, "--size", &size, "--out", o])
+            .ok();
+        std::fs::read(&out)
+            .unwrap()
+            .chunks(4096)
+            .zip(self.model.chunks(4096))
+            .filter(|(a, b)| a != b)
+            .count()
+    }
+}
+
 /// A rolling upgrade, node by node, from another build's binaries, with
 /// writes going on, of a cluster whose dedup sweeps left copies that
-/// can't be read (#827), and the way back. Not in the suite, as it needs
+/// can't be read (#827), and where zeros were written over a snapshot's
+/// and a parent's data while nodes were down (#833), and the way back. Not in the suite, as it needs
 /// both builds: `HS_BIN_DIR` the one to start from, `HS_NEW_BIN` the one
 /// to go to.
 #[test]
@@ -656,6 +711,60 @@ fn a_rolling_upgrade_heals_copies_and_crashes_no_node() {
         bytes(&c, "dedup_referenced_bytes")
     );
 
+    // A snapshot's volume and a clone of it, each with a version of its
+    // own in every chunk, and zeros written over the older data while each
+    // node in turn is down.
+    let base = make(&c, "base");
+    write(&c, &base).ok();
+    c.ctl(&["snapshot", "create", "--id", &base, "--name", "s"])
+        .ok();
+    let list = c.ctl(&["snapshot", "list", "--id", &base, "--json"]).ok();
+    let v: serde_json::Value = serde_json::from_str(&list.out).unwrap();
+    let epoch = &v["snapshots"][0]["epoch"];
+    let epoch = epoch
+        .as_u64()
+        .or_else(|| epoch.as_str().and_then(|s| s.parse().ok()))
+        .unwrap()
+        .to_string();
+    let clone = |c: &Cluster, name: &str| {
+        let r = c
+            .ctl(&[
+                "clone-volume",
+                "--id",
+                &base,
+                "--epoch",
+                &epoch,
+                "--name",
+                name,
+            ])
+            .ok();
+        r.out.split_whitespace().nth(1).unwrap().to_string()
+    };
+    let mut zeroed: Vec<Zeroed> = [base.clone(), clone(&c, "k")]
+        .into_iter()
+        .map(|id| Zeroed {
+            id,
+            model: data.clone(),
+        })
+        .collect();
+    for z in &mut zeroed {
+        // The last block, so that zeros before it change no version's size,
+        // which digests tell.
+        for chunk in 1..=data.len() >> 22 {
+            z.write(&c, (chunk << 22) - 4096, &[5; 4096]);
+        }
+    }
+    for n in 0..3 {
+        c.kill_node(n);
+        for z in &mut zeroed {
+            z.zero(&c, n as usize);
+        }
+        c.start_node(n);
+        wait_for("the node back", 120, || c.settled().then_some(()));
+    }
+    let wrong: Vec<usize> = zeroed.iter().map(|z| z.wrong(&c)).collect();
+    println!("ROLL blocks that read old data before the upgrade: {wrong:?}");
+
     let (stop, writes, failed) = (AtomicBool::new(false), AtomicU64::new(0), AtomicU64::new(0));
     let (ctl, api, pki) = (new.clone(), c.api.clone(), c.pki());
     let hit = |log: &str| {
@@ -671,7 +780,17 @@ fn a_rolling_upgrade_heals_copies_and_crashes_no_node() {
     let log = |c: &Cluster, n: u32| {
         std::fs::read_to_string(c.scratch.path(&format!("node-{n}.log"))).unwrap_or_default()
     };
-    let mut healed = Vec::new();
+    let (mut healed, mut wrongs) = (Vec::new(), Vec::new());
+    // Before a node is stopped, as its log starts anew with it.
+    let harvest = |c: &Cluster, n: u32, healed: &mut Vec<String>| {
+        let l = log(c, n);
+        assert!(hit(&l).is_empty(), "node {n}: {:?}", hit(&l));
+        healed.extend(
+            l.lines()
+                .filter(|l| l.contains(": replaced "))
+                .map(String::from),
+        );
+    };
     std::thread::scope(|sc| {
         sc.spawn(|| {
             while !stop.load(SeqCst) {
@@ -704,20 +823,14 @@ fn a_rolling_upgrade_heals_copies_and_crashes_no_node() {
             c.start_meta_with_env(&[], &sweeps);
             c.meta_serving();
             for n in 0..3 {
-                for m in 0..3 {
-                    assert!(
-                        hit(&log(&c, m)).is_empty(),
-                        "node {m}: {:?}",
-                        hit(&log(&c, m))
-                    );
-                }
-                let l = log(&c, n);
-                healed.extend(
-                    l.lines()
-                        .filter(|l| l.contains(": replaced "))
-                        .map(String::from),
-                );
+                harvest(&c, n, &mut healed);
                 c.kill_node(n);
+                // Not on the way back: the older build leaves such copies.
+                if way == "up" {
+                    for z in &mut zeroed {
+                        z.zero(&c, 3 + n as usize);
+                    }
+                }
                 c.start_node(n);
                 wait_for("the cluster settled", 180, || c.settled().then_some(()));
                 // Deep, so that upgraded primaries find what is gone while
@@ -749,22 +862,38 @@ fn a_rolling_upgrade_heals_copies_and_crashes_no_node() {
                     );
                     (r.code == 0).then_some(())
                 });
+                // Copies uneven from before, or from while nodes of both
+                // builds ran, are settled by a scrub.
+                c.ctl(&["scrub", "set", "--pool", "1", "--hole-repair", "repair"])
+                    .ok();
+                // A PG asked for a scrub is asked again only 10 minutes
+                // later; a map service that starts has asked none.
+                c.stop_meta();
+                c.start_meta_with_env(&[], &sweeps);
+                c.meta_serving();
+                wait_for("the map service back", 120, || c.settled().then_some(()));
+                c.ctl(&["scrub", "start", "--pool", "1", "--wait", "120"])
+                    .ok();
+            }
+            // As each node's absence has the other copies read.
+            for n in 0..4 {
+                if n < 3 {
+                    harvest(&c, n, &mut healed);
+                    c.kill_node(n);
+                }
+                let wrong: Vec<usize> = zeroed.iter().map(|z| z.wrong(&c)).collect();
+                println!("ROLL {way}: with node {n} down (3: none), wrong: {wrong:?}");
+                wrongs.extend(wrong);
+                if n < 3 {
+                    c.start_node(n);
+                    wait_for("the node back", 120, || c.settled().then_some(()));
+                }
             }
         }
         stop.store(true, SeqCst);
     });
-    for m in 0..3 {
-        assert!(
-            hit(&log(&c, m)).is_empty(),
-            "node {m}: {:?}",
-            hit(&log(&c, m))
-        );
-        healed.extend(
-            log(&c, m)
-                .lines()
-                .filter(|l| l.contains(": replaced "))
-                .map(String::from),
-        );
+    for n in 0..3 {
+        harvest(&c, n, &mut healed);
     }
     println!(
         "ROLL {} copies replaced, such as {:?}",
@@ -776,6 +905,20 @@ fn a_rolling_upgrade_heals_copies_and_crashes_no_node() {
         "no copy needed healing: the test shows nothing"
     );
     assert_eq!(failed.load(SeqCst), 0, "writes failed");
+    assert!(
+        wrong.iter().sum::<usize>() > 0,
+        "no stale block before the upgrade: the test shows nothing"
+    );
+    assert!(
+        wrongs.iter().all(|w| *w == 0),
+        "blocks that read old data: {wrongs:?}"
+    );
+    // The snapshot still reads its own data.
+    let snap = Zeroed {
+        id: clone(&c, "k2"),
+        model: data.clone(),
+    };
+    assert_eq!(snap.wrong(&c), 0, "the snapshot changed");
     for id in &same {
         let out = c.scratch.path(&format!("back-{id}.raw"));
         let o = out.to_str().unwrap();
