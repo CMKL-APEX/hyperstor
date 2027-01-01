@@ -1180,14 +1180,31 @@ pub fn volume_space_text(r: &pb::GetSpaceResponse) -> String {
     out
 }
 
-/// A volume's snapshots: epoch, name, group and state.
-pub fn snapshots_text(r: &pb::ListSnapshotsResponse) -> String {
-    let mut out = format!("{:>8}  {:<20} {:<32}  STATE\n", "EPOCH", "NAME", "GROUP");
+/// Snapshots: epoch, name, when taken (UTC), group and state; with `all`,
+/// of every volume, each one's volume first.
+pub fn snapshots_text(r: &pb::ListSnapshotsResponse, all: bool) -> String {
+    let volume = |v: &str| match all {
+        true => format!("{v:<32}  "),
+        false => String::new(),
+    };
+    let mut out = format!(
+        "{}{:>8}  {:<20} {:<16}  {:<32}  STATE\n",
+        volume("VOLUME"),
+        "EPOCH",
+        "NAME",
+        "TAKEN",
+        "GROUP"
+    );
     for s in &r.snapshots {
         out.push_str(&format!(
-            "{:>8}  {:<20} {:<32}  {}\n",
+            "{}{:>8}  {:<20} {:<16}  {:<32}  {}\n",
+            volume(&s.volume),
             s.epoch,
             s.name,
+            match s.taken_unix {
+                0 => "-".into(),
+                t => utc(t),
+            },
             if s.group.is_empty() { "-" } else { &s.group },
             s.state
         ));

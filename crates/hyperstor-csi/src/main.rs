@@ -126,12 +126,14 @@ fn main() {
                     identities(k, hosts).await
                 });
             }
+            let controller = Arc::new(controller::Controller::new(api, cluster));
+            rt.spawn(sweep(controller.clone()));
             let router = tonic::transport::Server::builder()
                 .add_service(pb::identity_server::IdentityServer::new(
                     controller::Identity { plugin },
                 ))
-                .add_service(pb::controller_server::ControllerServer::new(
-                    controller::Controller { api, cluster },
+                .add_service(pb::controller_server::ControllerServer::from_arc(
+                    controller,
                 ));
             if let Err(e) = rt.block_on(hyperstor_csi::serve(router, &path)) {
                 fail(&e);
@@ -220,6 +222,33 @@ fn main() {
         }
         "-h" | "--help" => println!("{USAGE}"),
         m => fail(&format!("{m}: unknown mode\n{USAGE}")),
+    }
+}
+
+/// How often the snapshots left by deleted clones are looked for.
+const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Deletes the snapshots volumes were cloned through once the clones are
+/// gone (31-csi.md §34.5), saying each error once until it changes.
+async fn sweep(c: Arc<controller::Controller<api::ClusterApi>>) {
+    let mut failing = String::new();
+    loop {
+        match c.sweep().await {
+            Ok(n) => {
+                if n > 0 {
+                    eprintln!("hyperstor-csi: {n} snapshots of deleted clones to the trash");
+                }
+                failing.clear();
+            }
+            Err(e) => {
+                let e = e.message().to_string();
+                if e != failing {
+                    eprintln!("hyperstor-csi: snapshots of deleted clones: {e}");
+                    failing = e;
+                }
+            }
+        }
+        tokio::time::sleep(SWEEP_EVERY).await;
     }
 }
 

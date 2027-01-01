@@ -36,6 +36,8 @@ struct State {
     fs: HashMap<u128, String>,
     made: HashMap<u128, u32>,
     size: HashMap<u128, u64>,
+    /// How much of the volume its filesystem takes up.
+    fs_size: HashMap<u128, u64>,
     /// Volumes held by something other than a node plugin.
     foreign: BTreeSet<u128>,
     mounts: BTreeMap<PathBuf, M>,
@@ -116,6 +118,13 @@ impl Host for Fake {
         Ok(s.fs.get(&v).cloned())
     }
 
+    fn fs_size(&self, dev: &Path) -> Result<u64, String> {
+        self.fail("blkid")?;
+        let s = self.0.lock().unwrap();
+        let v = Fake::volume_of(&s, dev).ok_or("no such device")?;
+        Ok(s.fs_size[&v])
+    }
+
     fn mkfs(&self, dev: &Path, fs: &str) -> Result<(), String> {
         self.fail("mkfs")?;
         let mut s = self.0.lock().unwrap();
@@ -125,6 +134,8 @@ impl Host for Fake {
             "mkfs on a mounted device"
         );
         s.fs.insert(v, fs.into());
+        let size = s.size[&v];
+        s.fs_size.insert(v, size);
         *s.made.entry(v).or_default() += 1;
         Ok(())
     }
@@ -198,10 +209,13 @@ impl Host for Fake {
         Ok(())
     }
 
-    fn grow(&self, _: &Path, at: &Path, _: &str) -> Result<(), String> {
+    fn grow(&self, dev: &Path, at: &Path, _: &str) -> Result<(), String> {
         self.fail("grow")?;
-        let s = self.0.lock().unwrap();
+        let mut s = self.0.lock().unwrap();
         assert!(s.mounts.contains_key(at), "grown while not mounted");
+        let v = Fake::volume_of(&s, dev).ok_or("no such device")?;
+        let size = s.size[&v];
+        s.fs_size.insert(v, size);
         Ok(())
     }
 
@@ -367,6 +381,12 @@ async fn run(seed: u64, faults: u32) {
                 }
                 model[v].staged = true;
                 model[v].block = block;
+                // Grown while it was nowhere, its filesystem follows as it
+                // is staged (a restored volume's, 31-csi.md §34.5).
+                if !block {
+                    let s = fake.0.lock().unwrap();
+                    assert_eq!(s.fs_size[&ids[v]], s.size[&ids[v]], "seed {seed}");
+                }
             }
             // Unstage: refused while published.
             1 => {
@@ -445,6 +465,9 @@ async fn run(seed: u64, faults: u32) {
             // Grown by the controller, then on the node.
             _ => {
                 if !m.staged {
+                    if let Some(z) = fake.0.lock().unwrap().size.get_mut(&ids[v]) {
+                        *z += 1 << 30;
+                    }
                     continue;
                 }
                 let size = {
@@ -517,6 +540,9 @@ async fn a_second_call_for_a_volume_in_flight_is_aborted() {
         }
         fn mkfs(&self, d: &Path, f: &str) -> Result<(), String> {
             self.0.mkfs(d, f)
+        }
+        fn fs_size(&self, d: &Path) -> Result<u64, String> {
+            self.0.fs_size(d)
         }
         fn mounted(&self, t: &Path) -> Result<bool, String> {
             self.0.mounted(t)

@@ -53,6 +53,13 @@ impl Trashed {
         }
     }
 
+    /// What a volume shares with its clones.
+    pub fn lineage(&self) -> u128 {
+        match self {
+            Trashed::Volume(v) | Trashed::Snapshot(v, _) => v.lineage,
+        }
+    }
+
     pub fn tenant(&self) -> u32 {
         match self {
             Trashed::Volume(v) | Trashed::Snapshot(v, _) => v.tenant,
@@ -129,11 +136,13 @@ impl Client {
                 return Err(ClientError::VolumeAttached(id));
             }
             // As a delete: not while another volume's branch reads one of
-            // its branches, so the purge can always go on.
+            // its branches, unless that volume is in the trash too (D600):
+            // the purge looks again, and waits for it to go.
             let (own, branches) = self.own_branches(&v).await?;
             for b in branches.iter().filter(|b| b.volume != id) {
                 if let Some((_, e)) = b.chain.iter().find(|(x, _)| own.contains(x))
                     && self.branch_reads(b).await?
+                    && !self.in_trash(b).await?
                 {
                     return Err(ClientError::SnapshotInUse(*e));
                 }
@@ -230,7 +239,7 @@ impl Client {
     }
 
     /// Moves the snapshot at `epoch` of volume `id` to the trash. Refused
-    /// while a clone or rollback depends on it, as a delete is.
+    /// while a live clone or a rollback depends on it (D600).
     pub async fn trash_snapshot(
         self: &Rc<Self>,
         id: u128,

@@ -1,17 +1,18 @@
 //! The controller's CSI services: Identity and Controller (31-csi.md
-//! §34.1–§34.3, D390–D393, D397, D400, D403).
+//! §34.1–§34.3, §34.5, D390–D393, D397, D398, D400, D403).
 //!
 //! Every call is idempotent as CSI asks: Kubernetes' sidecars retry after
 //! a lost answer, and a retry must find what the first call did. Volume
 //! ids are derived from CSI names (D397), so a retried `CreateVolume`
 //! looks for its id before making one.
 
-use crate::api::{Api, ApiError, NewVolume, Vol};
+use crate::api::{Api, ApiError, NewClone, NewVolume, Snap, Vol};
+use crate::id;
 use crate::pb;
 use pb::volume_capability::AccessType;
 use pb::volume_capability::access_mode::Mode;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use tonic::{Request, Response, Status};
 
 /// The volumes' block size: sizes are rounded up to it.
@@ -106,6 +107,9 @@ pub struct Controller<A> {
     /// The Kubernetes cluster's id, which volume ids are derived with
     /// (D397).
     pub cluster: String,
+    /// Held per volume by what takes, clones or deletes its snapshots, or
+    /// deletes it: a volume isn't deleted under a snapshot being taken.
+    busy: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 fn status(e: ApiError) -> Status {
@@ -207,16 +211,220 @@ fn parse_u32(params: &HashMap<String, String>, key: &str) -> Result<u32, Status>
     }
 }
 
+/// What a volume is made from.
+enum Source {
+    Snapshot(String, u64),
+    Volume(String),
+}
+
+impl Source {
+    fn of(s: &pb::VolumeContentSource) -> Result<Source, Status> {
+        use pb::volume_content_source::Type;
+        match &s.r#type {
+            None => Err(Status::invalid_argument("a content source of no kind")),
+            Some(Type::Snapshot(s)) if s.snapshot_id.is_empty() => {
+                Err(Status::invalid_argument("no source snapshot id"))
+            }
+            Some(Type::Volume(v)) if v.volume_id.is_empty() => {
+                Err(Status::invalid_argument("no source volume id"))
+            }
+            Some(Type::Snapshot(s)) => id::parse_snapshot_id(&s.snapshot_id)
+                .map(|(v, e)| Source::Snapshot(v.to_string(), e))
+                .ok_or_else(|| Status::not_found(format!("snapshot {:?}", s.snapshot_id))),
+            Some(Type::Volume(v)) => Ok(Source::Volume(v.volume_id.clone())),
+        }
+    }
+
+    fn volume(&self) -> &str {
+        match self {
+            Source::Snapshot(v, _) | Source::Volume(v) => v,
+        }
+    }
+}
+
+/// A snapshot as CSI has it: cut at once, so ready. `size` is its volume's
+/// now, which is what a clone of it gets.
+fn snapshot_pb(s: &Snap, size: u64) -> pb::Snapshot {
+    pb::Snapshot {
+        size_bytes: size as i64,
+        snapshot_id: id::snapshot_id(&s.volume, s.epoch),
+        source_volume_id: s.volume.clone(),
+        creation_time: Some(prost_types::Timestamp {
+            seconds: s.taken_unix as i64,
+            nanos: 0,
+        }),
+        ready_to_use: true,
+        group_snapshot_id: String::new(),
+    }
+}
+
 impl<A: Api> Controller<A> {
+    pub fn new(api: Arc<A>, cluster: String) -> Self {
+        Controller {
+            api,
+            cluster,
+            busy: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Volume `id`, kept from the other calls that hold it.
+    async fn hold(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut busy = self.busy.lock().unwrap();
+            busy.retain(|_, l| l.strong_count() > 0);
+            match busy.get(id).and_then(Weak::upgrade) {
+                Some(l) => l,
+                None => {
+                    let l = Arc::new(tokio::sync::Mutex::new(()));
+                    busy.insert(id.to_string(), Arc::downgrade(&l));
+                    l
+                }
+            }
+        };
+        lock.lock_owned().await
+    }
+
+    /// Makes volume `new` from `source`, of at least `size` bytes, or goes
+    /// on with the one a call before this made (§34.5). A clone is made in
+    /// its source's pool and of its size, then grown.
+    async fn create_from(
+        &self,
+        source: &Source,
+        new: NewVolume,
+        range: Option<&pb::CapacityRange>,
+    ) -> Result<Vol, Status> {
+        // No size asked: the source's. (`size_for` would give the default.)
+        let asked = range
+            .filter(|r| r.required_bytes > 0)
+            .map_or(0, |_| new.size);
+        let _held = self.hold(source.volume()).await;
+        let v = match self.find(&new.id).await? {
+            Some(v) => v,
+            None => {
+                let Some(from) = self.find(source.volume()).await? else {
+                    return Err(Status::not_found(format!("volume {}", source.volume())));
+                };
+                if new.pool != 0 && new.pool != from.pool {
+                    return Err(Status::invalid_argument(format!(
+                        "the source is in pool {}, where a clone stays; the StorageClass names pool {}",
+                        from.pool, new.pool
+                    )));
+                }
+                if !fits(from.size.max(asked), range) {
+                    return Err(Status::out_of_range(format!(
+                        "the source has {} bytes, over the limit",
+                        from.size
+                    )));
+                }
+                let epoch = match source {
+                    Source::Snapshot(v, epoch) => {
+                        let snaps = self.api.list_snapshots(Some(v)).await.map_err(status)?;
+                        if !snaps.iter().any(|s| s.epoch == *epoch) {
+                            return Err(Status::not_found(format!(
+                                "snapshot {}",
+                                id::snapshot_id(v, *epoch)
+                            )));
+                        }
+                        *epoch
+                    }
+                    // The sweep deletes it once the clone is gone.
+                    Source::Volume(v) => {
+                        let name = id::clone_snapshot(&self.cluster, &new.id);
+                        self.api
+                            .create_snapshot(v, &name)
+                            .await
+                            .map_err(status)?
+                            .epoch
+                    }
+                };
+                let made = self
+                    .api
+                    .clone_volume(NewClone {
+                        volume: from.id,
+                        epoch,
+                        id: new.id.clone(),
+                        name: new.name.clone(),
+                        project: new.project,
+                        directory_project: new.directory_project,
+                    })
+                    .await;
+                match made {
+                    Ok(v) => v,
+                    // Made by a call whose answer was lost.
+                    Err(ApiError::AlreadyExists(m)) => self
+                        .find(&new.id)
+                        .await?
+                        .ok_or_else(|| Status::aborted(m))?,
+                    Err(e) => return Err(status(e)),
+                }
+            }
+        };
+        if new.pool != 0 && v.pool != new.pool {
+            return Err(Status::already_exists(format!(
+                "volume {:?} exists in pool {}",
+                new.name, v.pool
+            )));
+        }
+        // Not grown yet: the call that made it stopped there.
+        let v = if v.size < asked {
+            self.api.expand_volume(&v.id, asked).await.map_err(status)?
+        } else {
+            v
+        };
+        if !fits(v.size, range) {
+            return Err(Status::already_exists(format!(
+                "volume {:?} exists with {} bytes",
+                new.name, v.size
+            )));
+        }
+        Ok(v)
+    }
+
+    /// Deletes the snapshots this driver took to clone volumes whose
+    /// clones are gone, from the trash too: until then they are read
+    /// through. Returns how many.
+    pub async fn sweep(&self) -> Result<usize, Status> {
+        let ours = |s: &Snap| id::cloned_for(&self.cluster, &s.name).map(str::to_string);
+        let snaps = self.api.list_snapshots(None).await.map_err(status)?;
+        let mut swept = 0;
+        for s in &snaps {
+            let Some(clone) = ours(s) else { continue };
+            // Held: no clone is being made of it. The trash is read after
+            // the volumes, so one on its way there isn't missed.
+            let _held = self.hold(&s.volume).await;
+            if self.find(&clone).await?.is_some()
+                || self
+                    .api
+                    .list_trashed()
+                    .await
+                    .map_err(status)?
+                    .contains(&clone)
+            {
+                continue;
+            }
+            match self.api.delete_snapshot(&s.volume, s.epoch).await {
+                Ok(()) => swept += 1,
+                // Another's clone of it, or already gone.
+                Err(ApiError::Precondition(_) | ApiError::NotFound(_)) => {}
+                Err(e) => return Err(status(e)),
+            }
+        }
+        Ok(swept)
+    }
+
     async fn find(&self, id: &str) -> Result<Option<Vol>, Status> {
-        if !crate::id::is_volume_id(id) {
+        if !id::is_volume_id(id) {
             return Ok(None);
         }
         let vols = self.api.list_volumes(0).await.map_err(status)?;
         Ok(vols.into_iter().find(|v| v.id == id))
     }
 
-    fn created(v: &Vol, params: &HashMap<String, String>) -> pb::CreateVolumeResponse {
+    fn created(
+        v: &Vol,
+        params: &HashMap<String, String>,
+        source: Option<pb::VolumeContentSource>,
+    ) -> pb::CreateVolumeResponse {
         let mut context = HashMap::new();
         context.insert(param::POOL.to_string(), v.pool.to_string());
         if let Some(f) = params.get(param::FS_TYPE) {
@@ -227,7 +435,7 @@ impl<A: Api> Controller<A> {
                 capacity_bytes: v.size as i64,
                 volume_id: v.id.clone(),
                 volume_context: context,
-                content_source: None,
+                content_source: source,
                 accessible_topology: vec![],
             }),
         }
@@ -245,12 +453,11 @@ impl<A: Api> pb::controller_server::Controller for Controller<A> {
             return Err(Status::invalid_argument("no name"));
         }
         check_all(&r.volume_capabilities)?;
-        if r.volume_content_source.is_some() {
-            // C2 (31-csi.md §34.5).
-            return Err(Status::invalid_argument(
-                "volumes from snapshots and from volumes are not served yet",
-            ));
-        }
+        let source = r
+            .volume_content_source
+            .as_ref()
+            .map(Source::of)
+            .transpose()?;
         let size = size_for(r.capacity_range.as_ref())?;
         let pool = parse_u32(&r.parameters, param::POOL)?;
         let project = parse_u32(&r.parameters, param::PROJECT)?;
@@ -267,7 +474,25 @@ impl<A: Api> pb::controller_server::Controller for Controller<A> {
                 param::FS_TYPE
             )));
         }
-        let id = crate::id::volume_id(&self.cluster, &r.name);
+        let id = id::volume_id(&self.cluster, &r.name);
+        let new = NewVolume {
+            id: id.clone(),
+            pool,
+            size,
+            name: r.name.clone(),
+            project,
+            directory_project,
+        };
+        if let Some(source) = source {
+            let v = self
+                .create_from(&source, new, r.capacity_range.as_ref())
+                .await?;
+            return Ok(Response::new(Self::created(
+                &v,
+                &r.parameters,
+                r.volume_content_source,
+            )));
+        }
         // A retry finds what the first call made (D397).
         let same = |v: &Vol| -> Result<(), Status> {
             if !fits(v.size, r.capacity_range.as_ref()) || (pool != 0 && v.pool != pool) {
@@ -280,20 +505,9 @@ impl<A: Api> pb::controller_server::Controller for Controller<A> {
         };
         if let Some(v) = self.find(&id).await? {
             same(&v)?;
-            return Ok(Response::new(Self::created(&v, &r.parameters)));
+            return Ok(Response::new(Self::created(&v, &r.parameters, None)));
         }
-        let made = self
-            .api
-            .create_volume(NewVolume {
-                id: id.clone(),
-                pool,
-                size,
-                name: r.name.clone(),
-                project,
-                directory_project,
-            })
-            .await;
-        let v = match made {
+        let v = match self.api.create_volume(new).await {
             Ok(v) => v,
             // Made by a call whose answer was lost, or by one racing it.
             Err(ApiError::AlreadyExists(m)) => match self.find(&id).await? {
@@ -303,7 +517,7 @@ impl<A: Api> pb::controller_server::Controller for Controller<A> {
             Err(e) => return Err(status(e)),
         };
         same(&v)?;
-        Ok(Response::new(Self::created(&v, &r.parameters)))
+        Ok(Response::new(Self::created(&v, &r.parameters, None)))
     }
 
     async fn delete_volume(
@@ -315,8 +529,27 @@ impl<A: Api> pb::controller_server::Controller for Controller<A> {
             return Err(Status::invalid_argument("no volume id"));
         }
         // An id that isn't ours, or a volume already gone, is deleted.
-        if !crate::id::is_volume_id(&id) {
+        if !id::is_volume_id(&id) {
             return Ok(Response::new(pb::DeleteVolumeResponse {}));
+        }
+        // Its snapshots would go to the trash with it, and CSI has them
+        // outlive it: refused, unchanged, while it has any. Those it was
+        // cloned through don't count: the cluster refuses while the clones
+        // read them.
+        let _held = self.hold(&id).await;
+        match self.api.list_snapshots(Some(&id)).await {
+            Ok(s) => {
+                let n = s.iter().filter(|s| !id::is_clone_snapshot(&s.name)).count();
+                if n > 0 {
+                    return Err(Status::failed_precondition(format!(
+                        "volume {id} has {n} snapshots: delete them first"
+                    )));
+                }
+            }
+            Err(ApiError::NotFound(_)) => {
+                return Ok(Response::new(pb::DeleteVolumeResponse {}));
+            }
+            Err(e) => return Err(status(e)),
         }
         match self.api.delete_volume(&id).await {
             Ok(()) | Err(ApiError::NotFound(_)) => Ok(Response::new(pb::DeleteVolumeResponse {})),
@@ -414,7 +647,7 @@ impl<A: Api> pb::controller_server::Controller for Controller<A> {
         let start = if r.starting_token.is_empty() {
             0
         } else {
-            if !crate::id::is_volume_id(&r.starting_token) {
+            if !id::is_volume_id(&r.starting_token) {
                 return Err(Status::aborted(format!(
                     "starting token {:?}",
                     r.starting_token
@@ -484,6 +717,9 @@ impl<A: Api> pb::controller_server::Controller for Controller<A> {
             rpc::Type::GetCapacity,
             rpc::Type::ExpandVolume,
             rpc::Type::SingleNodeMultiWriter,
+            rpc::Type::CreateDeleteSnapshot,
+            rpc::Type::ListSnapshots,
+            rpc::Type::CloneVolume,
         ];
         Ok(Response::new(pb::ControllerGetCapabilitiesResponse {
             capabilities: rpcs
@@ -497,23 +733,140 @@ impl<A: Api> pb::controller_server::Controller for Controller<A> {
 
     async fn create_snapshot(
         &self,
-        _: Request<pb::CreateSnapshotRequest>,
+        req: Request<pb::CreateSnapshotRequest>,
     ) -> Result<Response<pb::CreateSnapshotResponse>, Status> {
-        Err(Status::unimplemented("snapshots come in C2"))
+        let r = req.into_inner();
+        if r.source_volume_id.is_empty() {
+            return Err(Status::invalid_argument("no source volume id"));
+        }
+        if r.name.is_empty() {
+            return Err(Status::invalid_argument("no name"));
+        }
+        if id::is_clone_snapshot(&r.name) {
+            return Err(Status::invalid_argument(format!(
+                "{:?}: a name the driver keeps for its own",
+                r.name
+            )));
+        }
+        let _held = self.hold(&r.source_volume_id).await;
+        let Some(v) = self.find(&r.source_volume_id).await? else {
+            return Err(Status::not_found(format!("volume {}", r.source_volume_id)));
+        };
+        // The cluster keeps a name unique within its volume (D398); CSI,
+        // across them.
+        let all = self.api.list_snapshots(None).await.map_err(status)?;
+        if let Some(s) = all.iter().find(|s| s.name == r.name && s.volume != v.id) {
+            return Err(Status::already_exists(format!(
+                "snapshot {:?} is of volume {}",
+                r.name, s.volume
+            )));
+        }
+        let s = self
+            .api
+            .create_snapshot(&v.id, &r.name)
+            .await
+            .map_err(status)?;
+        Ok(Response::new(pb::CreateSnapshotResponse {
+            snapshot: Some(snapshot_pb(&s, v.size)),
+        }))
     }
 
     async fn delete_snapshot(
         &self,
-        _: Request<pb::DeleteSnapshotRequest>,
+        req: Request<pb::DeleteSnapshotRequest>,
     ) -> Result<Response<pb::DeleteSnapshotResponse>, Status> {
-        Err(Status::unimplemented("snapshots come in C2"))
+        let sid = req.into_inner().snapshot_id;
+        if sid.is_empty() {
+            return Err(Status::invalid_argument("no snapshot id"));
+        }
+        // An id that isn't ours, or a snapshot already gone, is deleted.
+        let Some((volume, epoch)) = id::parse_snapshot_id(&sid) else {
+            return Ok(Response::new(pb::DeleteSnapshotResponse {}));
+        };
+        let _held = self.hold(volume).await;
+        match self.api.delete_snapshot(volume, epoch).await {
+            Ok(()) | Err(ApiError::NotFound(_)) => Ok(Response::new(pb::DeleteSnapshotResponse {})),
+            Err(e) => Err(status(e)),
+        }
     }
 
     async fn list_snapshots(
         &self,
-        _: Request<pb::ListSnapshotsRequest>,
+        req: Request<pb::ListSnapshotsRequest>,
     ) -> Result<Response<pb::ListSnapshotsResponse>, Status> {
-        Err(Status::unimplemented("snapshots come in C2"))
+        let r = req.into_inner();
+        if r.max_entries < 0 {
+            return Err(Status::invalid_argument("negative max_entries"));
+        }
+        // As the volumes' pages: the token is the last id given.
+        let after = match r.starting_token.as_str() {
+            "" => None,
+            t => Some(
+                id::parse_snapshot_id(t)
+                    .ok_or_else(|| Status::aborted(format!("starting token {t:?}")))?,
+            ),
+        };
+        // One snapshot, one volume's, or all; an id that isn't one names
+        // none.
+        let one = match r.snapshot_id.as_str() {
+            "" => None,
+            s => match id::parse_snapshot_id(s) {
+                Some(s) => Some(s),
+                None => return Ok(Response::new(Default::default())),
+            },
+        };
+        let volume = match (one, r.source_volume_id.as_str()) {
+            (Some((v, _)), s) if !s.is_empty() && s != v => {
+                return Ok(Response::new(Default::default()));
+            }
+            (Some((v, _)), _) => Some(v),
+            (None, "") => None,
+            (None, s) if !id::is_volume_id(s) => {
+                return Ok(Response::new(Default::default()));
+            }
+            (None, s) => Some(s),
+        };
+        let mut snaps = match self.api.list_snapshots(volume).await {
+            Ok(s) => s,
+            Err(ApiError::NotFound(_)) => vec![],
+            Err(e) => return Err(status(e)),
+        };
+        let sizes: HashMap<String, u64> = self
+            .api
+            .list_volumes(0)
+            .await
+            .map_err(status)?
+            .into_iter()
+            .map(|v| (v.id, v.size))
+            .collect();
+        // One whose volume went between the two calls is gone too.
+        snaps.retain(|s| {
+            let at = (s.volume.as_str(), s.epoch);
+            one.is_none_or(|o| o == at)
+                && after.is_none_or(|a| at > a)
+                && !id::is_clone_snapshot(&s.name)
+                && sizes.contains_key(&s.volume)
+        });
+        snaps.sort_by(|a, b| (&a.volume, a.epoch).cmp(&(&b.volume, b.epoch)));
+        let max = match r.max_entries {
+            0 => usize::MAX,
+            n => n as usize,
+        };
+        let more = snaps.len() > max;
+        snaps.truncate(max);
+        let next_token = match snaps.last() {
+            Some(s) if more => id::snapshot_id(&s.volume, s.epoch),
+            _ => String::new(),
+        };
+        Ok(Response::new(pb::ListSnapshotsResponse {
+            entries: snaps
+                .iter()
+                .map(|s| pb::list_snapshots_response::Entry {
+                    snapshot: Some(snapshot_pb(s, sizes[&s.volume])),
+                })
+                .collect(),
+            next_token,
+        }))
     }
 
     async fn controller_expand_volume(
