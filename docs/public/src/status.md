@@ -339,7 +339,7 @@ measurement, by a recorded run.
 | C2: snapshots and clones: snapshot names unique per volume, volumes from snapshots and from volumes | Planned |
 | C3: node plugin restarts keep their devices: ublk user recovery and the plugin's state file | Planned |
 | C4: ReadOnlyMany: read-only snapshot attachments with no lease, in the client and hyperstor-ublk | Planned |
-| C5: the image on GitHub's registry, the Helm chart, release CI, the Kubernetes suite on kind, the operator guide | Planned |
+| C5: the image on GitHub's registry, the Helm chart, release CI, the Kubernetes suite on kind, the operator guide | In progress |
 | C6: Kubernetes on glidex VMs: the controller through glidex's API, hot-plugged disks found by serial | Planned |
 
 ## HS22: The on-device index

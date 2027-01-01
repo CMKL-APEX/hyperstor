@@ -11,7 +11,8 @@ points 354–364, 2026-11-27), and D597–D599 (points 537–539, 2027-01-01). H
 controller (§34.1–§34.3; 01-implementation-notes.md I670) and the node
 plugin on ublk devices (§34.4, without restarts: C3; I672), and node
 identities (§34.6; D597, D598; I674, I675); csi-sanity passes on both
-(§34.8, I676). Next: C2. Milestone HS21
+(§34.8, I676). The image, the chart and the kind suite (C5) came ahead of
+C2–C4 (I678), to try C1 on Kubernetes first. Next: C2. Milestone HS21
 (17-milestones.md §21; #454, #469).
 
 ## 34. Kubernetes CSI driver

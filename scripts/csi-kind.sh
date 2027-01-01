@@ -197,7 +197,8 @@ pod one-a one hs-worker; ready one-a
 
 step "a lost node's volume is taken over"
 pvname=$(kubectl get pvc data-ext4 -o jsonpath='{.spec.volumeName}')
-docker stop -t 1 hs-worker2
+# Killed, not stopped: nothing there lets go of its volumes.
+docker kill hs-worker2
 kubectl wait --for=condition=Ready=false node/hs-worker2 --timeout=180s ||
   kubectl wait --for=condition=Ready=unknown node/hs-worker2 --timeout=60s
 kubectl taint node hs-worker2 node.kubernetes.io/out-of-service=nodeshutdown:NoExecute

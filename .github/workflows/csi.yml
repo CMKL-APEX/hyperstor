@@ -6,7 +6,7 @@ name: CSI on Kubernetes
 # (G71) and are thrown away after.
 on:
   push:
-    branches: [ "main", "feat/csi-packaging" ]
+    branches: [ "main" ]
   pull_request:
     branches: [ "main", "feature/**" ]
     paths:
