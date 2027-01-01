@@ -86,12 +86,16 @@ vhost-user-blk for VMs, the NVMe-oF target, the host read cache, and later front
   hypervisor copies a running guest's memory to another host, every
   guest page a request writes (read data, the status byte) and the used
   ring's pages are marked in the dirty-page log it gives (one bit per
-  4 KiB page). A ring stopped by `GET_VRING_BASE` first finishes the
+  4 KiB page). A ring stopped by `GET_VRING_BASE`, or turned off by
+  `SET_VRING_ENABLE` (how Cloud Hypervisor pauses a disk, I681), first finishes the
   requests it has taken, up to 35 s, so their data and completions are
   in the guest's memory, and logged, before the hypervisor reads the
   ring's state. Why: a read finishing during the copy writes guest
   memory the target would otherwise never receive, and a request in
-  flight at the stop would be lost.
+  flight at the stop would be lost. On the target, a ring with no
+  in-flight record starts at the used ring's index, not at the base it is
+  given when that is further on: Cloud Hypervisor gives the available
+  index, past requests the source never took (I681).
 - **Who opens a disk** (D355, I430). Each volume's socket belongs
   to the user whose `attach` made it, the control socket's peer, or to
   the user root names with `attach --for USER`: mode 0660, that user's

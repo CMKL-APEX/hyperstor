@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use vhost::vhost_user::message::{
-    VhostUserConfigFlags, VhostUserInflight, VhostUserProtocolFeatures,
+    VhostUserConfigFlags, VhostUserHeaderFlag, VhostUserInflight, VhostUserProtocolFeatures,
 };
 use vhost::vhost_user::{Frontend, VhostUserFrontend};
 use vhost::{VhostBackend, VhostUserDirtyLogRegion, VhostUserMemoryRegionInfo, VringConfigData};
@@ -469,6 +469,13 @@ impl Guest {
     /// guest does: the ring's next available index.
     pub fn stop_ring(&mut self) -> u32 {
         self.front.get_vring_base(0).unwrap()
+    }
+
+    /// Turns queue 0 off (`SET_VRING_ENABLE`), as Cloud Hypervisor pausing
+    /// the guest does; returns once the device has answered.
+    pub fn disable_ring(&mut self) {
+        self.front.set_hdr_flags(VhostUserHeaderFlag::NEED_REPLY);
+        self.front.set_vring_enable(0, false).unwrap();
     }
 
     /// Waits until the device has taken every request made available
