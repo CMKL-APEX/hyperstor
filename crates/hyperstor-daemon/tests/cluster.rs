@@ -23963,6 +23963,139 @@ fn a_copy_with_references_is_fetched_while_its_device_commits() {
     c.stop();
 }
 
+/// `dedup undo` writes a unit's zeros back as zeros, though an older
+/// version or a parent holds the blocks as references (#835): also when
+/// that one's content can't be read, so that it stays a reference.
+#[test]
+fn undo_keeps_zeros_over_a_parents_references() {
+    use hyperstor_proto::{Msg, Target, WireOp};
+    const UNIT: usize = 16 * 4096;
+    const LEN: usize = CHUNK as usize;
+    REFS_FORMAT.with(|f| f.set(true));
+    for unreadable in [false, true] {
+        let c = Cluster::start(4, 1);
+        let meta = c.meta_addr;
+        let lineage = with_client(meta, 5, move |cl| async move {
+            let size = LEN as u64;
+            let data = pattern(47, LEN);
+            let v = cl.create_volume(POOL, size, None, "base").await.unwrap();
+            let a = cl.attach(v.id).await.unwrap();
+            a.write(0, data.clone()).await.unwrap();
+            let parent = a.volume();
+            a.detach().await.unwrap();
+            let s = cl.snapshot(v.id, "s").await.unwrap();
+            let k = cl.clone_snapshot(v.id, s.epoch, "k", None).await.unwrap();
+            // Zeros over the parent's blocks while those are plain, so
+            // written; in the clone and in the volume itself.
+            let mut heads = Vec::new();
+            for id in [v.id, k.id] {
+                let a = cl.attach(id).await.unwrap();
+                let mut want = data.clone();
+                a.write(UNIT as u64 - 4096, vec![5; 4096]).await.unwrap();
+                want[UNIT - 4096..UNIT].fill(5);
+                a.write(0, want[..UNIT].to_vec()).await.unwrap();
+                a.write(4096, vec![0; 3 * 4096]).await.unwrap();
+                want[4096..4 * 4096].fill(0);
+                heads.push((id, a.volume(), want));
+                a.detach().await.unwrap();
+            }
+            // Every unit then a reference, as passes leave them.
+            let store = |n: u8, unit: Vec<u8>| {
+                let cl = cl.clone();
+                async move {
+                    let name = hyperstor_engine::cas_name(3, &[n; 32]);
+                    cl.write_object(POOL, hyperstor_proto::NS_CAS, &name, 0, &unit, None)
+                        .await
+                        .unwrap();
+                    WireOp::Refer {
+                        off: 0,
+                        domain: 3,
+                        content: [n; 32],
+                        offset: 0,
+                        crcs: hyperstor_proto::block_crcs(&unit),
+                    }
+                }
+            };
+            let op = store(1, data[..UNIT].to_vec()).await;
+            let p = &parent;
+            cl.exec_chunk(POOL, p.lineage, 0, p.branch, p.head_epoch, &[op])
+                .await
+                .unwrap();
+            for (n, (_, h, want)) in heads.iter().enumerate() {
+                let op = store(n as u8 + 2, want[..UNIT].to_vec()).await;
+                cl.exec_chunk(POOL, h.lineage, 0, h.branch, h.head_epoch, &[op])
+                    .await
+                    .unwrap();
+            }
+            if unreadable {
+                let name = hyperstor_engine::cas_name(3, &[1; 32]);
+                cl.exec(POOL, hyperstor_proto::NS_CAS, &name, &[WireOp::Delete])
+                    .await
+                    .unwrap();
+            }
+            let map = cl.map();
+            let pg = pg_of(parent.lineage, 0, map.pools[&POOL].pg_count);
+            let info = map.pg(POOL, pg).unwrap();
+            let addr = map.device_addr(info.acting[0]).unwrap();
+            let conn = cl.conn(addr).await.unwrap();
+            let mut left = 0;
+            for _ in 0..4 {
+                let m = Msg::DedupUndo {
+                    to: Target {
+                        pool: POOL,
+                        pg,
+                        map_epoch: map.epoch,
+                        pg_epoch: info.epoch,
+                        lease: 0,
+                    },
+                    max_bytes: 1 << 30,
+                    pace: None,
+                };
+                let (r, _) = conn.call(&m, &[]).await.unwrap();
+                let Msg::DedupUndoOk { left: l, .. } = r else {
+                    panic!("{r:?}")
+                };
+                left = l;
+            }
+            assert_eq!(left, if unreadable { UNIT as u64 } else { 0 });
+            for (id, _, want) in &heads {
+                let a = cl.attach(*id).await.unwrap();
+                let got = a.read(0, UNIT as u64).await.unwrap();
+                let wrong: Vec<usize> = (0..16)
+                    .filter(|b| got[b * 4096..(b + 1) * 4096] != want[b * 4096..(b + 1) * 4096])
+                    .collect();
+                assert!(wrong.is_empty(), "unreadable {unreadable}: {wrong:?}");
+                a.detach().await.unwrap();
+            }
+            parent.lineage
+        });
+        // Every copy holds the zeros as blocks of its own.
+        let (map, devs) = c.stop();
+        let pg = pg_of(lineage, 0, map.pools[&POOL].pg_count);
+        let acting = &map.pg(POOL, pg).unwrap().acting;
+        assert_eq!(acting.len(), 3);
+        for (d, dev) in devs.iter().filter(|(d, _)| acting.contains(d)) {
+            let sh = hyperstor_engine::open(&copy(dev)).unwrap().1.pop().unwrap();
+            let keys: Vec<_> = sh
+                .list_pg(POOL, pg)
+                .into_iter()
+                .filter(|k| k.ns == Namespace::Vol)
+                .collect();
+            assert_eq!(keys.len(), 3, "device {d}: the parent's and both heads'");
+            let refer = keys
+                .iter()
+                .filter(|k| sh.referenced_blocks(k) != Some(0))
+                .count();
+            assert_eq!(refer, usize::from(unreadable), "device {d}");
+            for key in &keys {
+                for lb in 0..16 {
+                    assert!(sh.holds(key, lb), "device {d}: block {lb} of {key:?}");
+                }
+            }
+        }
+    }
+}
+
 /// Dedup DD3 (34-dedup.md §37.10.5, §37.10.7; D555): a sweep measures
 /// what dedup saved in the pool, as the leader answers it; `undo` is
 /// refused while dedup is on; with it off, rounds of `undo` give every
