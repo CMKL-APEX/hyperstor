@@ -58,6 +58,7 @@ measurement, by a recorded run.
 | Reads wait for the device in the background, with freed extents held for them and a read timeout served by a member (second stage) | Done |
 | Slow reads make a device slow, not failed: the map service fails one slow alone after 10 s, and none while most devices are slow (the storage underneath) | Done |
 | A held reactor logs where the time went: on a CPU, waiting for one or off it, and its longest task poll by where the task was spawned | Done |
+| A held reactor's log line also says what the time went on: CPU time in the program and in the kernel, page faults, and the engine's work on the index (#793) | Done |
 | Recovery, backfill, repair and deep scrub read on the ring, with a share of reads of their own; a push whose object is written meanwhile is read again | Done |
 | A flatten reads its parents on the ring, holding the chunk; writes racing it win | Done |
 | The connection writer joins only small frames, up to 256 KiB a send, and sends a push uncopied | Done |
