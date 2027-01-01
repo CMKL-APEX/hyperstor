@@ -138,14 +138,26 @@ Not released yet: this lists what `main` changes since v0.0.9.
   older data, and scrub's hole repair can copy it over the good copies.
   This release settles such blocks as zeros by itself. On a cluster with
   snapshots or clones:
+  - if their pool has used dedup, upgrade soon. In v0.0.9, zeros a guest
+    writes over a deduplicated block of its snapshot or parent are lost
+    at once, and the older data shows, with every device up. Each
+    placement group is safe once the storage node that leads it is
+    upgraded;
   - before the upgrade, set those pools to `--hole-repair report`, as
     above, whether or not they use dedup;
   - after the last storage node, set `--hole-repair repair` again and
     start a scrub of those pools (`hsctl scrub start`). Until it has run,
-    copies that already differed can still serve older data;
-  - where v0.0.9 already replaced every copy, the zeros can't be brought
-    back. Its log names those objects: `hold blocks of zeros where`,
-    ending in `repairing from it`;
+    copies that already differed can still serve older data. While hosts
+    of both builds run, scrub skips this check (`holes not checked`) and
+    health may warn of it. A placement
+    group asked for a scrub less than 10 minutes ago, or scrubbed after
+    recovery, isn't asked again until then, so the scrub may stand still
+    for a while;
+  - zeros already lost, in every copy or over deduplicated data, can't
+    be brought back or told from blocks never written. Check such
+    guests' filesystems, or compare them with a backup. For repairs,
+    v0.0.9's log names the objects: `hold blocks of zeros where`, ending
+    in `repairing from it`;
   - a cluster first installed before v0.0.7 needs one scrub with
     `--hole-repair repair` on v0.0.7 to v0.0.9 first, if it never had
     one: its oldest clones may hold zeros that hide their parent's data,

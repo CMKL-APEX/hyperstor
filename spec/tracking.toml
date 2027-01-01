@@ -618,7 +618,7 @@ tests = [
 
 [[milestone.item]]
 what = "Scrub"
-spec = ["09-replication.md §8.5", "I58", "I60", "I104", "I105", "D223", "D602", "I249", "I253", "I500", "I506", "I685"]
+spec = ["09-replication.md §8.5", "I58", "I60", "I104", "I105", "D223", "D602", "I249", "I253", "I500", "I506", "I685", "I686"]
 status = "done"
 tests = [
     "cluster::scrub_repairs_a_copy_the_others_outvote",
@@ -630,6 +630,9 @@ tests = [
     "cluster::scrub_keeps_zeros_written_over_a_snapshot_while_a_node_is_away",
     "cluster::zeros_over_a_snapshot_stay_zeros_in_a_pool_of_two_copies",
     "cluster::scrub_settles_copies_that_hold_different_zeros",
+    "cluster::zeros_over_deduplicated_data_read_as_zeros",
+    "cluster::zeros_over_deduplicated_data_written_while_a_node_is_away_stay_zeros",
+    "cluster::scrub_keeps_zeros_written_over_deduplicated_data",
     "hyperstor_daemon::tests::uneven_zeros_are_found_whichever_copy_holds_them",
     "hyperstor_daemon::tests::held_zeros_follow_the_runs",
     "cluster::scrub_repairs_an_outvoted_primary_and_reports_what_it_cant",

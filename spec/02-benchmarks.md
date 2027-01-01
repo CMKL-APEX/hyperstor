@@ -4421,3 +4421,22 @@ runs: no node crashed, no device failed, no write failed, 7 to 9 copies
 replaced, `check-copies` found every copy whole, and the volumes read as
 written after the way back. Single-member map service, files in memory:
 elections and slow devices aren't shown.
+
+## 2027-01-03: What backfill's comparison of held blocks costs (#833, D602, I685)
+
+- **Host:** a storage host in use (load average about 9 of 256 CPUs),
+  AMD EPYC 7742; four nodes in one process on memory devices, size 3, so
+  every index page is cached and the network is loopback.
+- **Load:** one PG of 8,402 chunks of one block each, and 40 full
+  chunks of 1 MiB, each with one block of zeros the returned device
+  missed. A throwaway test with timers (not kept).
+
+| | Time |
+|---|---|
+| Comparing the PG of 8,402 chunks with the target's `Holds` (two backfills) | 4 and 12 ms |
+| Settling one chunk of 1 MiB, with three copies | 9 to 10 ms |
+
+1. The comparison is small beside the rest of a backfill.
+2. Settling fetches and pushes whole chunks with writes to that chunk
+   held, so a chunk of 4 MiB takes longer. Not measured, nor are index
+   pages read from a device.

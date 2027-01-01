@@ -8234,7 +8234,11 @@ impl ShardState {
         // up to [`SETTLE_TRIES`]; then it is left to scrub, as the rest of
         // the PG needs the target. So is all of it while a member is from
         // before protocol 34, which settling can't ask.
-        let uneven = self.uneven_with(&conn, to).await;
+        // Only copies of a replicated pool can be settled.
+        let uneven = match self.map().pools.get(&pool).map(|p| p.kind) {
+            Some(hyperstor_meta::PoolKind::Replicated) => self.uneven_with(&conn, to).await,
+            _ => Vec::new(),
+        };
         for k in uneven.iter().filter(|k| !keys.contains(k)) {
             let Some(info) = self.map().pg(pool, pg).cloned() else {
                 return false;
@@ -9054,6 +9058,11 @@ impl ShardState {
                 .peer(addr)
                 .await
                 .map_err(|e| format!("device {d} can't be reached: {e}"))?;
+            // Before then, its answer leaves out blocks held as references
+            // (dedup), and it can't be asked for its copy either.
+            if conn.version() < hyperstor_proto::REFERRING_VERSION {
+                return Err(format!("device {d}'s node must be upgraded first"));
+            }
             match conn
                 .call_within(&Msg::Holds { to }, &[], CALL_TIMEOUT)
                 .await
@@ -9467,6 +9476,9 @@ impl ShardState {
     /// digests agree, one holds zeros where the other has a hole (#833).
     /// None are named if it can't say: scrub looks later.
     async fn uneven_with(&self, conn: &Conn, to: Target) -> Vec<ObjKey> {
+        if conn.version() < hyperstor_proto::REFERRING_VERSION {
+            return Vec::new();
+        }
         let theirs: HashMap<ObjKey, HeldBlocks> = match conn
             .call_within(&Msg::Holds { to }, &[], CALL_TIMEOUT)
             .await

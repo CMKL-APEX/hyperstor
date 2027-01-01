@@ -11081,7 +11081,7 @@ fn zeros_dropped_while_a_node_is_away_read_the_same_from_its_copy() {
 /// (#833, D602). Before, 8 of 32 such blocks read the old data.
 #[test]
 fn zeros_over_a_snapshot_written_while_a_node_is_away_stay_zeros() {
-    zeros_over_a_snapshot(3, false);
+    zeros_over_a_snapshot(3, false, false);
 }
 
 /// The same with scrub's hole repair going on, which took the copy with
@@ -11089,18 +11089,102 @@ fn zeros_over_a_snapshot_written_while_a_node_is_away_stay_zeros() {
 /// stale one: 22 of 32 blocks read the old data.
 #[test]
 fn scrub_keeps_zeros_written_over_a_snapshot_while_a_node_is_away() {
-    zeros_over_a_snapshot(3, true);
+    zeros_over_a_snapshot(3, true, false);
 }
 
 /// In a pool of two copies, where the one good copy has no other beside it.
 #[test]
 fn zeros_over_a_snapshot_stay_zeros_in_a_pool_of_two_copies() {
-    zeros_over_a_snapshot(2, false);
-    zeros_over_a_snapshot(2, true);
+    zeros_over_a_snapshot(2, false, false);
+    zeros_over_a_snapshot(2, true, false);
 }
 
-fn zeros_over_a_snapshot(copies: u8, scrub: bool) {
+/// The same where dedup made the snapshot's blocks references.
+#[test]
+fn zeros_over_deduplicated_data_written_while_a_node_is_away_stay_zeros() {
+    zeros_over_a_snapshot(3, false, true);
+    zeros_over_a_snapshot(2, false, true);
+}
+
+#[test]
+fn scrub_keeps_zeros_written_over_deduplicated_data() {
+    zeros_over_a_snapshot(3, true, true);
+    zeros_over_a_snapshot(2, true, true);
+}
+
+/// Makes the first four blocks of each chunk, all ones, references to one
+/// content object, as dedup's passes do.
+async fn refer_ones(cl: &std::rc::Rc<Client>, lineage: u128, chunks: u64, epoch: u64) {
+    use hyperstor_proto::WireOp;
+    let (domain, content) = (3u64, [0x11; 32]);
+    let unit = vec![1u8; 16 * 4096];
+    let name = hyperstor_engine::cas_name(domain, &content);
+    cl.write_object(POOL, hyperstor_proto::NS_CAS, &name, 0, &unit, None)
+        .await
+        .unwrap();
+    for i in 0..chunks {
+        let refer = WireOp::Refer {
+            off: 0,
+            domain,
+            content,
+            offset: 0,
+            crcs: hyperstor_proto::block_crcs(&unit[..4 * 4096]),
+        };
+        cl.exec_chunk(POOL, lineage, i, 0, epoch, &[refer])
+            .await
+            .unwrap();
+    }
+}
+
+/// Zeros a guest writes over a snapshot's or a parent's block that dedup
+/// made a reference, with no device away: they read as zeros, whether
+/// written or sent as a write-zeroes. Before, the primary took the block
+/// for one nothing else holds and dropped the zeros, so the older data
+/// showed at once.
+#[test]
+fn zeros_over_deduplicated_data_read_as_zeros() {
+    REFS_FORMAT.with(|f| f.set(true));
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    with_client(meta, 5, move |cl| async move {
+        let v = cl
+            .create_volume(POOL, CHUNK as u64, None, "v")
+            .await
+            .unwrap();
+        let a = cl.attach(v.id).await.unwrap();
+        a.write(0, vec![1; 4 * 4096]).await.unwrap();
+        a.detach().await.unwrap();
+        refer_ones(&cl, v.lineage, 1, v.head_epoch).await;
+        let s = cl.snapshot(v.id, "s").await.unwrap();
+        let k = cl.clone_snapshot(v.id, s.epoch, "k", None).await.unwrap();
+        let mut wrong = Vec::new();
+        for (who, id) in [("head", v.id), ("clone", k.id)] {
+            let a = cl.attach(id).await.unwrap();
+            a.write(4096, vec![0; 4096]).await.unwrap();
+            a.zero(2 * 4096, 4096, true).await.unwrap();
+            let got = a.read(0, 4 * 4096).await.unwrap();
+            for (b, want) in [1u8, 0, 0, 1].into_iter().enumerate() {
+                if got[b * 4096..(b + 1) * 4096].iter().any(|x| *x != want) {
+                    wrong.push((who, b, got[b * 4096]));
+                }
+            }
+            a.detach().await.unwrap();
+        }
+        assert!(wrong.is_empty(), "(volume, block, byte read): {wrong:?}");
+        // Flattened, the clone keeps its zeros and the parent's data.
+        cl.flatten(k.id).await.unwrap();
+        let a = cl.attach(k.id).await.unwrap();
+        let got = a.read(0, 4 * 4096).await.unwrap();
+        let want = [vec![1u8; 4096], vec![0; 8192], vec![1; 4096]].concat();
+        assert!(got[..] == want[..], "the flattened clone");
+        a.detach().await.unwrap();
+    });
+    c.stop();
+}
+
+fn zeros_over_a_snapshot(copies: u8, scrub: bool, dedup: bool) {
     POOL_COPIES.with(|c| c.set(copies));
+    REFS_FORMAT.with(|f| f.set(dedup));
     let mut c = Cluster::start_opts(
         4,
         1,
@@ -11129,6 +11213,9 @@ fn zeros_over_a_snapshot(copies: u8, scrub: bool) {
             a.write(at(i, 0), vec![1; 4 * 4096]).await.unwrap();
         }
         a.detach().await.unwrap();
+        if dedup {
+            refer_ones(&cl, v.lineage, CHUNKS, v.head_epoch).await;
+        }
         cl.snapshot(v.id, "s").await.unwrap();
         // The head's version exists on every copy, block 1 and 2 holes.
         let a = cl.attach(v.id).await.unwrap();
