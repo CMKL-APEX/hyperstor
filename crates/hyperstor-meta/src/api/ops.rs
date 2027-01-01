@@ -1416,14 +1416,26 @@ impl Runner {
     /// The trash's purger (D54): a purge operation for each volume or
     /// snapshot past its pool's grace that has none running, and none that
     /// failed in the last hour (so a purge that can't finish doesn't add an
-    /// operation every scan).
+    /// operation every scan). Of a volume, its clones and their snapshots
+    /// one at a time, the first trashed first: what a trashed clone reads
+    /// through can't be purged before it (D600), nor two snapshots of a
+    /// volume at once.
     async fn purge_expired(&self, settings: Option<&Arc<crate::settings::Settings>>) {
-        let Some(items) = self.trash().await else {
+        let Some(mut items) = self.trash().await else {
             return;
         };
+        items.sort_by_key(|i| i.trashed_unix());
         let now = now_unix();
         let (running, failed) = self.purges(now).await;
-        let busy: HashSet<String> = running.union(&failed).cloned().collect();
+        let target_of = |i: &hyperstor_client::trash::Trashed| {
+            let (volume, epoch) = purged(i);
+            purge_target(volume, epoch)
+        };
+        let mut busy: HashSet<u128> = items
+            .iter()
+            .filter(|i| running.contains(&target_of(i)))
+            .map(|i| i.lineage())
+            .collect();
         for item in items {
             let grace = settings
                 .and_then(|s| s.trash(item.pool()).ok())
@@ -1434,7 +1446,7 @@ impl Runner {
             }
             let (volume, epoch) = purged(&item);
             let target = purge_target(volume, epoch);
-            if busy.contains(&target) {
+            if failed.contains(&target) || !busy.insert(item.lineage()) {
                 continue;
             }
             let _ = self

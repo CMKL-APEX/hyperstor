@@ -93,5 +93,26 @@ Volumes are read-write on one node (ReadWriteOnce, ReadWriteOncePod), as
 a filesystem or a raw block device. A ReadWriteOncePod volume is
 published to one pod at a time. Sizes are rounded up to 4 KiB; a
 claim naming no size gets 1 GiB. Deleting a PersistentVolume moves its
-volume to the trash, with the pool's grace (`hsctl trash`). Snapshots
-and clones come in a later stage.
+volume to the trash, with the pool's grace (`hsctl trash`).
+
+## Snapshots and clones
+
+A VolumeSnapshot is a snapshot of its volume, cut while the volume is in
+use. It holds what had reached the device, as after a power cut: a
+filesystem replays its journal when a copy is mounted, and a program that
+needs more should flush first. A claim whose `dataSource` is a
+VolumeSnapshot or another claim is a clone: it is ready at once, shares
+its source's blocks, and takes space only for what is written to it. It
+may be larger than its source, and its filesystem is grown when it is
+first mounted. It stays in its source's pool, so its StorageClass must
+name the same one, or none.
+
+- **A PersistentVolume with snapshots isn't deleted** until they are,
+  those taken with `hsctl` included; nor is one, or a snapshot, that a
+  claim cloned from it still reads. Kubernetes keeps trying, and it goes
+  through once the snapshots and clones are deleted. To keep the clone and
+  let its source go, flatten it: `hsctl flatten-volume --id VOLUME`, the
+  id being the PersistentVolume's `volumeHandle`.
+- **Cloning a claim** takes a snapshot named `csi-clone-...`, which
+  `hsctl snapshot list` shows and Kubernetes doesn't. The controller
+  deletes it within 10 minutes of the clone's purge: leave it alone.

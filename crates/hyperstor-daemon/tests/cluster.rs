@@ -11565,6 +11565,91 @@ fn the_trash_keeps_what_it_holds_until_purged() {
     c.stop();
 }
 
+/// A source whose only clones are in the trash goes there too (D600), and
+/// its data stays for them: its purge is refused while they are there, and
+/// a clone taken back from the trash reads as it did.
+#[test]
+fn a_source_read_only_by_trashed_clones_goes_to_the_trash() {
+    use hyperstor_client::ClientError;
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    with_client(meta, 5, move |cl| async move {
+        let v = cl
+            .create_volume(POOL, CHUNK as u64, None, "v")
+            .await
+            .unwrap();
+        let va = cl.attach(v.id).await.unwrap();
+        va.write(0, pattern(7, 8192)).await.unwrap();
+        let s = cl.snapshot(v.id, "s").await.unwrap();
+        va.write(0, pattern(8, 8192)).await.unwrap();
+        va.detach().await.unwrap();
+        let k = cl.clone_snapshot(v.id, s.epoch, "k", None).await.unwrap();
+        let in_use = |e: ClientError| assert!(matches!(e, ClientError::SnapshotInUse(_)), "{e:?}");
+        in_use(cl.trash_snapshot(v.id, s.epoch).await.unwrap_err());
+        in_use(cl.trash_volume(v.id, false).await.unwrap_err());
+
+        // The clone in the trash: its snapshot may go there, then the
+        // volume; neither is purged under it.
+        cl.trash_volume(k.id, false).await.unwrap();
+        cl.trash_snapshot(v.id, s.epoch).await.unwrap();
+        in_use(cl.purge_snapshot(v.id, s.epoch).await.unwrap_err());
+        cl.trash_volume(v.id, false).await.unwrap();
+        in_use(cl.purge_volume(v.id).await.unwrap_err());
+        assert!(
+            matches!(
+                cl.clone_snapshot(v.id, s.epoch, "l", None).await,
+                Err(ClientError::NoVolume(_))
+            ),
+            "no clone of a volume in the trash"
+        );
+
+        // Back from the trash, the clone reads what it did, and its source
+        // stays while it does.
+        cl.restore_volume(k.id, None).await.unwrap();
+        let ka = cl.attach(k.id).await.unwrap();
+        assert!(ka.read(0, 8192).await.unwrap() == pattern(7, 8192));
+        in_use(cl.purge_volume(v.id).await.unwrap_err());
+        ka.detach().await.unwrap();
+
+        // Purged in turn.
+        cl.trash_volume(k.id, false).await.unwrap();
+        cl.purge_volume(k.id).await.unwrap();
+        cl.purge_volume(v.id).await.unwrap();
+        assert!(cl.volume(v.id).await.unwrap().is_none());
+    });
+    c.stop();
+}
+
+/// A snapshot asked for once by name (D398): a retry, or two requests
+/// racing, get one snapshot, with the time it was taken; one in the trash
+/// doesn't count, and a plain request still takes another.
+#[test]
+fn a_snapshot_taken_once_is_found_by_its_name() {
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    with_client(meta, 5, move |cl| async move {
+        let v = cl
+            .create_volume(POOL, CHUNK as u64, None, "v")
+            .await
+            .unwrap();
+        let other = Client::connect(meta, 6).await.unwrap();
+        let id = v.id;
+        let racing = spawn(async move { other.snapshot_once(id, "s").await.unwrap() });
+        let a = cl.snapshot_once(v.id, "s").await.unwrap();
+        assert_eq!(racing.await.epoch, a.epoch);
+        assert!(a.taken_unix > 1_700_000_000);
+        assert_eq!(cl.snapshot_once(v.id, "s").await.unwrap(), a);
+        let t = cl.snapshot_once(v.id, "t").await.unwrap();
+        assert_ne!(t.epoch, a.epoch);
+        cl.trash_snapshot(v.id, a.epoch).await.unwrap();
+        let b = cl.snapshot_once(v.id, "s").await.unwrap();
+        assert!(b.epoch > t.epoch, "one in the trash isn't it");
+        let again = cl.snapshot(v.id, "s").await.unwrap();
+        assert!(again.epoch > b.epoch, "not asked for once");
+    });
+    c.stop();
+}
+
 /// A forced trash (D54, D80) of an attached volume preempts its holder and
 /// leaves no lease on the trashed header, so it purges (I252: the lease
 /// taken to preempt used to stay, and every purge was refused).

@@ -94,7 +94,7 @@
 //! - `volumes [--pool P]`: the pool's volumes; `create-volume --size S
 //!   [--pool P] [--name N] [--id ID]` (S in bytes, or with K, M, G or T)
 //!   and `delete-volume --id ID [--force]` (04-decisions.md D77, D80);
-//! - `snapshot list --id ID`, `snapshot create --id ID [--name N]`,
+//! - `snapshot list [--id ID]`, `snapshot create --id ID [--name N]`,
 //!   `snapshot delete --id ID --epoch E`: a volume's snapshots
 //!   (10-volumes.md §10.3); `snapshot group --ids ID,ID... [--name N]` takes
 //!   them at one moment (a consistency group), `snapshot group-delete
@@ -1596,7 +1596,6 @@ fn main() {
             | "op cancel"
             | "member add"
             | "member remove"
-            | "snapshot list"
             | "snapshot create"
             | "snapshot delete"
             | "clone-volume"
@@ -1737,7 +1736,7 @@ fn main() {
         usage();
     }
     // create-volume, expand-volume and read-volume need a size;
-    // delete-volume an id, which only these two take.
+    // delete-volume an id, which these and the commands that need one take.
     if matches!(
         cmd.as_str(),
         "create-volume" | "expand-volume" | "read-volume"
@@ -1746,7 +1745,7 @@ fn main() {
         || (a.id.is_some()
             && !matches!(
                 cmd.as_str(),
-                "create-volume" | "delete-volume" | "dedup-estimate"
+                "create-volume" | "delete-volume" | "dedup-estimate" | "snapshot list"
             )
             && !needs_id)
         || (a.force
@@ -5309,7 +5308,7 @@ where
                 })
                 .await?
                 .into_owned();
-            show(a, &r, || snapshots_text(&r));
+            show(a, &r, || snapshots_text(&r, a.id.is_none()));
             Next::Exit(0)
         }
         "snapshot create" => {

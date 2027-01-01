@@ -119,22 +119,17 @@ impl Host for Ublk {
     }
 
     fn fs_type(&self, dev: &Path) -> Result<Option<String>, String> {
-        // `-p`: the device itself, not the cache; exit 2 when it finds
-        // nothing.
-        let o = Command::new("blkid")
-            .args(["-p", "-s", "TYPE", "-o", "value"])
-            .arg(dev)
-            .output()
-            .map_err(|e| format!("blkid: {e}"))?;
-        match o.status.code() {
-            Some(0) => Ok(Some(String::from_utf8_lossy(&o.stdout).trim().to_string())),
-            Some(2) => Ok(None),
-            _ => Err(format!(
-                "blkid {}: {}",
-                dev.display(),
-                String::from_utf8_lossy(&o.stderr).trim()
-            )),
-        }
+        probe(dev, "TYPE")
+    }
+
+    fn fs_size(&self, dev: &Path) -> Result<u64, String> {
+        // util-linux 2.39 and later tell both, of ext4 and xfs.
+        let number = |tag: &str| {
+            probe(dev, tag)?
+                .and_then(|v| v.parse::<u64>().ok())
+                .ok_or_else(|| format!("blkid {}: no {tag}", dev.display()))
+        };
+        Ok(number("FSLASTBLOCK")? * number("FSBLOCKSIZE")?)
     }
 
     fn mkfs(&self, dev: &Path, fs: &str) -> Result<(), String> {
@@ -167,6 +162,12 @@ impl Host for Ublk {
         std::fs::create_dir_all(target).map_err(|e| format!("{}: {e}", target.display()))?;
         let mut c = Command::new("mount");
         c.args(["-t", fs]);
+        let mut flags = flags.to_vec();
+        // XFS refuses a second filesystem of one UUID on a host, which a
+        // clone beside its source is (§34.5).
+        if fs == "xfs" && !flags.iter().any(|f| f == "nouuid") {
+            flags.push("nouuid".into());
+        }
         if !flags.is_empty() {
             c.arg("-o").arg(flags.join(","));
         }
@@ -252,6 +253,25 @@ impl Host for Ublk {
             inodes_free: s.f_ffree,
             inodes_used: s.f_files - s.f_ffree,
         }))
+    }
+}
+
+/// What blkid finds on `dev` for `tag`, if anything.
+fn probe(dev: &Path, tag: &str) -> Result<Option<String>, String> {
+    // `-p`: the device itself, not the cache; exit 2 when it finds nothing.
+    let o = Command::new("blkid")
+        .args(["-p", "-s", tag, "-o", "value"])
+        .arg(dev)
+        .output()
+        .map_err(|e| format!("blkid: {e}"))?;
+    match o.status.code() {
+        Some(0) => Ok(Some(String::from_utf8_lossy(&o.stdout).trim().to_string())),
+        Some(2) => Ok(None),
+        _ => Err(format!(
+            "blkid {}: {}",
+            dev.display(),
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
     }
 }
 

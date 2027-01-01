@@ -4083,31 +4083,8 @@ impl ClusterService for Api {
         let (_, reach) =
             self.authorize_in(&ctx, "ListVolumes", &format!("pool {}", req.pool), false)?;
         let scope = self.scope(reach).await?;
-        // Pool 0 (`.meta`, which holds no volumes): every pool's, so a
-        // tenant's people, and glidex's server on their behalf, need not
-        // know the pools (D314, I401). Each row names its pool.
-        let pools: Vec<u32> = if req.pool == hyperstor_map::META_POOL {
-            let (map, ..) = self.published().await?;
-            map.pools
-                .keys()
-                .copied()
-                .filter(|&p| p != hyperstor_map::META_POOL)
-                .collect()
-        } else {
-            vec![req.pool]
-        };
-        let mut vols = Vec::new();
-        for pool in pools {
-            let (reply, rx) = oneshot();
-            self.tx
-                .send(Admin::ListVolumes {
-                    pool,
-                    trash: false,
-                    reply,
-                })
-                .map_err(|_| ConnectError::unavailable("map service stopped"))?;
-            vols.extend(volume_result(rx.recv().await)?);
-        }
+        // Each row names its pool.
+        let vols = self.volumes_in_pool(req.pool).await?;
         let names = self.realm_names(&scope).await;
         let tenancy = self.tenancy_names(&scope).await;
         // The space each uses, from the leader (D335); another member
@@ -4413,6 +4390,25 @@ impl ClusterService for Api {
         ctx: RequestContext,
         req: ServiceRequest<'_, pb::ListSnapshotsRequest>,
     ) -> ServiceResult<pb::ListSnapshotsResponse> {
+        // Every volume's, as ListVolumes lists the volumes: those in the
+        // trash aren't (D54).
+        if req.id.is_empty() {
+            let (_, reach) = self.authorize_in(&ctx, "ListSnapshots", "every volume", false)?;
+            let scope = self.scope(reach).await?;
+            let vols = self.volumes_in_pool(hyperstor_map::META_POOL).await?;
+            return Ok(pb::ListSnapshotsResponse {
+                snapshots: vols
+                    .iter()
+                    .filter(|v| v.state == crate::VolumeState::Active)
+                    .filter(|v| scope.container(v.tenant, v.project))
+                    .flat_map(|v| v.snapshots.iter().map(|s| (v.id, s)))
+                    .filter(|(_, s)| s.trashed_unix == 0)
+                    .map(|(id, s)| snapshot_pb(id, s))
+                    .collect(),
+                ..Default::default()
+            }
+            .into());
+        }
         let id = parse_volume_id(req.id)?;
         let op = crate::SnapOp::List { id };
         match self
@@ -4426,7 +4422,7 @@ impl ClusterService for Api {
             .await?
         {
             crate::SnapDone::Snapshots(v) => Ok(pb::ListSnapshotsResponse {
-                snapshots: v.iter().map(snapshot_pb).collect(),
+                snapshots: v.iter().map(|s| snapshot_pb(id, s)).collect(),
                 ..Default::default()
             }
             .into()),
@@ -4440,9 +4436,16 @@ impl ClusterService for Api {
         req: ServiceRequest<'_, pb::CreateSnapshotRequest>,
     ) -> ServiceResult<pb::CreateSnapshotResponse> {
         let id = parse_volume_id(req.id)?;
+        if req.once && req.name.is_empty() {
+            return Err(with_reason(
+                ConnectError::invalid_argument("once needs a name"),
+                "invalid_argument",
+            ));
+        }
         let op = crate::SnapOp::Create {
             id,
             name: req.name.to_string(),
+            once: req.once,
         };
         match self
             .snap(
@@ -4455,7 +4458,7 @@ impl ClusterService for Api {
             .await?
         {
             crate::SnapDone::Snapshot(s) => Ok(pb::CreateSnapshotResponse {
-                snapshot: Some(snapshot_pb(&s)).into(),
+                snapshot: Some(snapshot_pb(id, &s)).into(),
                 ..Default::default()
             }
             .into()),
@@ -4780,7 +4783,7 @@ impl ClusterService for Api {
                     .iter()
                     .map(|(id, s)| pb::GroupMember {
                         id: format!("{id:032x}"),
-                        snapshot: Some(snapshot_pb(s)).into(),
+                        snapshot: Some(snapshot_pb(*id, s)).into(),
                         ..Default::default()
                     })
                     .collect(),
@@ -4815,8 +4818,10 @@ impl ClusterService for Api {
     }
 }
 
-fn snapshot_pb(s: &crate::Snapshot) -> pb::Snapshot {
+fn snapshot_pb(volume: u128, s: &crate::Snapshot) -> pb::Snapshot {
     pb::Snapshot {
+        volume: format!("{volume:032x}"),
+        taken_unix: s.taken_unix,
         epoch: s.epoch,
         name: s.name.clone(),
         group: if s.group == 0 {
@@ -4830,6 +4835,35 @@ fn snapshot_pb(s: &crate::Snapshot) -> pb::Snapshot {
 }
 
 impl Api {
+    /// The volumes of `pool` that aren't in the trash; of pool 0 (`.meta`,
+    /// which holds none): every pool's, so a tenant's people, and glidex's
+    /// server on their behalf, need not know the pools (D314, I401).
+    async fn volumes_in_pool(&self, pool: u32) -> Result<Vec<crate::Volume>, ConnectError> {
+        let pools: Vec<u32> = if pool == hyperstor_map::META_POOL {
+            let (map, ..) = self.published().await?;
+            map.pools
+                .keys()
+                .copied()
+                .filter(|&p| p != hyperstor_map::META_POOL)
+                .collect()
+        } else {
+            vec![pool]
+        };
+        let mut vols = Vec::new();
+        for pool in pools {
+            let (reply, rx) = oneshot();
+            self.tx
+                .send(Admin::ListVolumes {
+                    pool,
+                    trash: false,
+                    reply,
+                })
+                .map_err(|_| ConnectError::unavailable("map service stopped"))?;
+            vols.extend(volume_result(rx.recv().await)?);
+        }
+        Ok(vols)
+    }
+
     /// The pools now full (D27), each with why, from the leader's view of
     /// the devices' space; none when the leader can't be asked, so a lost
     /// leader doesn't stop creations.

@@ -27,6 +27,29 @@ pub struct NewVolume {
     pub directory_project: String,
 }
 
+/// A snapshot of a volume (§34.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snap {
+    /// Its volume's id.
+    pub volume: String,
+    pub epoch: u64,
+    pub name: String,
+    /// Unix seconds; 0: taken before the cluster recorded it.
+    pub taken_unix: u64,
+}
+
+/// What `CloneVolume` asks for: a volume sharing a snapshot's blocks, in
+/// its pool and of its volume's size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewClone {
+    pub volume: String,
+    pub epoch: u64,
+    pub id: String,
+    pub name: String,
+    pub project: u32,
+    pub directory_project: String,
+}
+
 /// A refusal or failure of the API, by what CSI makes of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiError {
@@ -67,6 +90,26 @@ pub trait Api: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vol, ApiError>> + Send;
     /// Every volume the client reaches; `pool` 0: in every pool.
     fn list_volumes(&self, pool: u32) -> impl Future<Output = Result<Vec<Vol>, ApiError>> + Send;
+    /// The ids of the volumes in the trash the client reaches.
+    fn list_trashed(&self) -> impl Future<Output = Result<Vec<String>, ApiError>> + Send;
+    /// Takes a snapshot, or finds the volume's of that name (D398).
+    fn create_snapshot(
+        &self,
+        volume: &str,
+        name: &str,
+    ) -> impl Future<Output = Result<Snap, ApiError>> + Send;
+    /// To the trash; refused while a clone reads through it.
+    fn delete_snapshot(
+        &self,
+        volume: &str,
+        epoch: u64,
+    ) -> impl Future<Output = Result<(), ApiError>> + Send;
+    /// A volume's snapshots, or with None every volume's, less the trash's.
+    fn list_snapshots(
+        &self,
+        volume: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<Snap>, ApiError>> + Send;
+    fn clone_volume(&self, c: NewClone) -> impl Future<Output = Result<Vol, ApiError>> + Send;
     /// Bytes `pool` can still take, counting its copies; None while the
     /// map service doesn't know yet.
     fn pool_free(&self, pool: u32) -> impl Future<Output = Result<Option<u64>, ApiError>> + Send;
@@ -206,6 +249,15 @@ fn vol(v: &pb::Volume) -> Vol {
     }
 }
 
+fn snap(s: &pb::Snapshot) -> Snap {
+    Snap {
+        volume: s.volume.clone(),
+        epoch: s.epoch,
+        name: s.name.clone(),
+        taken_unix: s.taken_unix,
+    }
+}
+
 impl Api for ClusterApi {
     async fn create_volume(&self, v: NewVolume) -> Result<Vol, ApiError> {
         let r = {
@@ -302,6 +354,120 @@ impl Api for ClusterApi {
         }
         .map_err(api_error)?;
         Ok(r.volumes.iter().map(vol).collect())
+    }
+
+    async fn list_trashed(&self) -> Result<Vec<String>, ApiError> {
+        let r = self
+            .call(|h, c| async move {
+                hyperstor_api::TrashServiceClient::new(h, c)
+                    .list_trash(pb::ListTrashRequest::default())
+                    .await
+                    .map(|r| r.into_owned())
+            })
+            .await
+            .map_err(api_error)?;
+        Ok(r.items
+            .iter()
+            .filter(|t| t.kind == "volume")
+            .map(|t| t.id.clone())
+            .collect())
+    }
+
+    async fn create_snapshot(&self, volume: &str, name: &str) -> Result<Snap, ApiError> {
+        let req = pb::CreateSnapshotRequest {
+            id: volume.to_string(),
+            name: name.to_string(),
+            once: true,
+            ..Default::default()
+        };
+        let r = self
+            .call(|h, c| {
+                let req = req.clone();
+                async move {
+                    hyperstor_api::ClusterServiceClient::new(h, c)
+                        .create_snapshot(req)
+                        .await
+                        .map(|r| r.into_owned())
+                }
+            })
+            .await
+            .map_err(api_error)?;
+        r.snapshot
+            .into_option()
+            .map(|s| snap(&s))
+            .ok_or_else(|| ApiError::Other("CreateSnapshot answered no snapshot".into()))
+    }
+
+    async fn delete_snapshot(&self, volume: &str, epoch: u64) -> Result<(), ApiError> {
+        let req = pb::DeleteSnapshotRequest {
+            id: volume.to_string(),
+            epoch,
+            ..Default::default()
+        };
+        self.call(|h, c| {
+            let req = req.clone();
+            async move {
+                hyperstor_api::ClusterServiceClient::new(h, c)
+                    .delete_snapshot(req)
+                    .await
+                    .map(|r| r.into_owned())
+            }
+        })
+        .await
+        .map_err(api_error)?;
+        Ok(())
+    }
+
+    async fn list_snapshots(&self, volume: Option<&str>) -> Result<Vec<Snap>, ApiError> {
+        let req = pb::ListSnapshotsRequest {
+            id: volume.unwrap_or_default().to_string(),
+            ..Default::default()
+        };
+        let r = self
+            .call(|h, c| {
+                let req = req.clone();
+                async move {
+                    hyperstor_api::ClusterServiceClient::new(h, c)
+                        .list_snapshots(req)
+                        .await
+                        .map(|r| r.into_owned())
+                }
+            })
+            .await
+            .map_err(api_error)?;
+        Ok(r.snapshots
+            .iter()
+            .filter(|s| s.state == "active")
+            .map(snap)
+            .collect())
+    }
+
+    async fn clone_volume(&self, n: NewClone) -> Result<Vol, ApiError> {
+        let req = pb::CloneVolumeRequest {
+            id: n.volume,
+            epoch: n.epoch,
+            name: n.name,
+            new_id: n.id,
+            project: n.project,
+            directory_project: n.directory_project,
+            ..Default::default()
+        };
+        let r = self
+            .call(|h, c| {
+                let req = req.clone();
+                async move {
+                    hyperstor_api::ClusterServiceClient::new(h, c)
+                        .clone_volume(req)
+                        .await
+                        .map(|r| r.into_owned())
+                }
+            })
+            .await
+            .map_err(api_error)?;
+        r.volume
+            .into_option()
+            .map(|v| vol(&v))
+            .ok_or_else(|| ApiError::Other("CloneVolume answered no volume".into()))
     }
 
     async fn pool_free(&self, pool: u32) -> Result<Option<u64>, ApiError> {

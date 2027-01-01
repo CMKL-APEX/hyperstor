@@ -93,7 +93,8 @@ Client I/O, create/expand/delete, snapshots, clones, space and QoS. Part of the 
   ring, holding the chunk: a write to it meanwhile is refused and retried,
   then wins over the copy (I286).
 - A snapshot with clones can't be deleted until its clones are flattened
-  or deleted.
+  or deleted. One whose only clones are in the trash goes to the trash
+  too, and its purge waits for theirs (D600).
 
 ### 10.5 Space and QoS
 
