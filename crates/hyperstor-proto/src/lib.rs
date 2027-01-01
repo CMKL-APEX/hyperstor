@@ -63,7 +63,12 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// owners of ids ([`Msg::FsOwner`]; 29-hsfs.md §32.13, D591). 32:
 /// [`Msg::StartRdma`]'s and [`Msg::StartRdmaOk`]'s `mtu` (D581). 33:
 /// [`Msg::DedupSweep`]'s `freed` and [`SweptPool`]'s `free_held` (D588).
-pub const VERSION: u16 = 33;
+/// 34: [`Msg::Referring`] (D601).
+pub const VERSION: u16 = 34;
+/// The first version that lists the content a copy refers to
+/// ([`Msg::Referring`], D601): what a sweep wants of every member of a PG
+/// before the PG is reported.
+pub const REFERRING_VERSION: u16 = 34;
 /// The first version whose nodes say which PGs they freed after a sweep
 /// ([`Msg::DedupSweep`]'s `freed`) and stop when it is cancelled
 /// ([`SweptPool`]'s `free_held`; 34-dedup.md §37.10.6, D588): what the map
@@ -862,6 +867,19 @@ pub enum Msg {
     },
     /// The blocks held, in the payload ([`encode_holds`]).
     HoldsOk,
+    /// Primary to a member, for dedup (34-dedup.md §37.10.6, D601): which
+    /// content objects your copies of the PG's objects refer to, from the
+    /// first object after `after`. Copies whose digests agree may differ
+    /// here: a digest counts a referenced block as the data it reads as.
+    Referring {
+        to: Target,
+        after: Option<WireKey>,
+    },
+    /// The objects that refer to any, in the payload
+    /// ([`encode_referring`]); with `next`, more may follow it.
+    ReferringOk {
+        next: Option<WireKey>,
+    },
     /// Primary to map service: `device` now has every object of the PG and
     /// may join its acting set.
     BackfillDone {
@@ -1482,6 +1500,8 @@ mod kind {
     pub const FS_OWNER_OK: u16 = 141;
     pub const FS_IDMAP: u16 = 142;
     pub const FS_IDMAP_OK: u16 = 143;
+    pub const REFERRING: u16 = 144;
+    pub const REFERRING_OK: u16 = 145;
 }
 
 /// A pool's sweeps as [`Msg::DedupSweepOk`] describes them to a node of
@@ -1639,6 +1659,7 @@ impl Msg {
             | Msg::PushOk
             | Msg::DigestsOk
             | Msg::HoldsOk
+            | Msg::ReferringOk { .. }
             | Msg::BackfillOk { .. }
             | Msg::LeaseOk { .. }
             | Msg::LeaseHeld { .. }
@@ -1710,6 +1731,7 @@ impl Msg {
             | Msg::PushKv { .. }
             | Msg::Fetch { .. }
             | Msg::FetchPart { .. }
+            | Msg::Referring { .. }
             | Msg::ReadCopy { .. }
             | Msg::Heartbeat { .. }
             | Msg::PeerDown { .. }
@@ -1814,6 +1836,7 @@ impl Msg {
             | Msg::Exec { to, .. }
             | Msg::Fetch { to, .. }
             | Msg::FetchPart { to, .. }
+            | Msg::Referring { to, .. }
             | Msg::Flatten { to, .. }
             | Msg::Lease { to, .. }
             | Msg::LeaseDelegates { to, .. }
@@ -1930,6 +1953,8 @@ impl Msg {
             Msg::ReadCopy { .. } => READ_COPY,
             Msg::Holds { .. } => HOLDS,
             Msg::HoldsOk => HOLDS_OK,
+            Msg::Referring { .. } => REFERRING,
+            Msg::ReferringOk { .. } => REFERRING_OK,
             Msg::LeaderState => LEADER_STATE,
             Msg::LeaderStateOk { .. } => LEADER_STATE_OK,
             Msg::MemberSlow { .. } => MEMBER_SLOW,
@@ -1998,6 +2023,7 @@ impl Msg {
                 | Msg::PushOk
                 | Msg::DigestsOk
                 | Msg::HoldsOk
+                | Msg::ReferringOk { .. }
                 | Msg::HeartbeatOk { .. }
                 | Msg::FenceOk
                 | Msg::MapPushOk
@@ -2139,6 +2165,11 @@ impl Msg {
                 e.bytes(answers);
             }
             Msg::Holds { to } => to.enc(e),
+            Msg::Referring { to, after } => {
+                to.enc(e);
+                enc_after(e, after);
+            }
+            Msg::ReferringOk { next } => enc_after(e, next),
             Msg::Heartbeat { node } => {
                 e.u32(*node);
             }
@@ -2899,6 +2930,13 @@ impl Msg {
                 to: Target::dec(&mut d)?,
             },
             HOLDS_OK => Msg::HoldsOk,
+            REFERRING => Msg::Referring {
+                to: Target::dec(&mut d)?,
+                after: dec_after(&mut d)?,
+            },
+            REFERRING_OK => Msg::ReferringOk {
+                next: dec_after(&mut d)?,
+            },
             HEARTBEAT => Msg::Heartbeat { node: d.u32()? },
             HEARTBEAT_OK => Msg::HeartbeatOk {
                 map_epoch: d.u64()?,
@@ -3403,6 +3441,52 @@ pub fn decode_digests(payload: &[u8]) -> Result<Vec<(WireKey, u64)>, DecodeError
 pub struct HeldBlocks {
     pub digest: u64,
     pub blocks: u64,
+}
+
+fn enc_after(e: &mut Enc, k: &Option<WireKey>) {
+    e.bool(k.is_some());
+    if let Some(k) = k {
+        k.enc(e);
+    }
+}
+
+fn dec_after(d: &mut Dec<'_>) -> Result<Option<WireKey>, DecodeError> {
+    Ok(if d.bool()? {
+        Some(WireKey::dec(d)?)
+    } else {
+        None
+    })
+}
+
+/// The content objects an object refers to: each one's domain and id.
+pub type Contents = Vec<(u64, [u8; 32])>;
+
+/// The payload of [`Msg::ReferringOk`]: each object that refers to content
+/// objects, and those.
+pub fn encode_referring(entries: &[(WireKey, Contents)]) -> Vec<u8> {
+    let mut e = Enc::new();
+    e.seq(entries, |e, (k, c)| {
+        k.enc(e);
+        e.seq(c, |e, (domain, id)| {
+            e.u64(*domain).raw(id);
+        });
+    });
+    e.into_vec()
+}
+
+pub fn decode_referring(payload: &[u8]) -> Result<Vec<(WireKey, Contents)>, DecodeError> {
+    let mut d = Dec::new(payload);
+    let v = d.seq(1 + 4 + 8 + 4, |d| {
+        let k = WireKey::dec(d)?;
+        Ok((
+            k,
+            d.seq(8 + 32, |d| {
+                Ok((d.u64()?, d.raw(32)?.try_into().expect("32 bytes")))
+            })?,
+        ))
+    })?;
+    d.finish()?;
+    Ok(v)
 }
 
 /// The payload of [`Msg::HoldsOk`]: each object's key and what it holds.
@@ -4387,6 +4471,16 @@ mod tests {
             Msg::DigestsOk,
             Msg::Holds { to },
             Msg::HoldsOk,
+            Msg::Referring { to, after: None },
+            Msg::Referring {
+                to,
+                after: Some(WireKey {
+                    ns: 1,
+                    name: b"k".to_vec(),
+                    version: 3,
+                }),
+            },
+            Msg::ReferringOk { next: None },
             Msg::Heartbeat { node: 3 },
             Msg::HeartbeatOk {
                 map_epoch: 4,

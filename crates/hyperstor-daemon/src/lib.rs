@@ -4132,6 +4132,16 @@ impl ShardState {
                         let _ = tx.send(Frame::owned(req, &m, p));
                     });
                 }
+                Msg::Referring { to, after } => {
+                    let (me, tx, req) = (self.clone(), tx.clone(), h.req);
+                    spawn(async move {
+                        let (m, p) = match me.answer_turn().await {
+                            Some(_turn) => me.referring(to, after).await,
+                            None => (me.gave_up(), Vec::new()),
+                        };
+                        let _ = tx.send(Frame::owned(req, &m, p));
+                    });
+                }
                 Msg::Push { to, key, crcs } => {
                     metrics::ShardMetrics::add(&self.metrics.pushes, 1);
                     metrics::ShardMetrics::add(&self.metrics.push_bytes, payload.len() as u64);
@@ -8168,6 +8178,18 @@ impl ShardState {
             }
             pacer.pace().await;
         }
+        // And those whose digests agree, but the target's refers to content
+        // this copy doesn't: no sweep marks that content (#827, D601).
+        match self.strays_of(&conn, to, &ours).await {
+            Ok(strays) => {
+                for k in strays {
+                    if self.content_whole(&k).await {
+                        keys.insert(k);
+                    }
+                }
+            }
+            Err(_) => return false,
+        }
         crate::diag!("keys {}.{} {}", pool, pg, target; "backfill of PG {pool}.{pg} to device {target}: {} objects differ (compared in {:?})", keys.len(), listed.elapsed());
         let sent = keys.len();
         let mut inflight = Vec::new();
@@ -9978,11 +10000,7 @@ impl ShardState {
                     n as u64 * 4096,
                 )
                 .await
-                .map_err(|e| {
-                    EngineError::Io(std::io::Error::other(format!(
-                        "content object of block {lb}: {e}"
-                    )))
-                })?;
+                .map_err(|e| content_unread(*lb, e))?;
             for i in 0..n {
                 let blk = &data[i * 4096..(i + 1) * 4096];
                 if hyperstor_proto::block_crcs(blk)[0] != r.crcs[i] {
@@ -10197,6 +10215,26 @@ fn held_doing(
         );
     }
     out
+}
+
+/// Why the content object of block `lb` couldn't be read, as this device's
+/// read fails for it (#827, D601). Content that is gone, or isn't what the
+/// reference names, makes this copy a damaged one, which a member's
+/// replaces. Anything else is the content's PG or the way to it, and says
+/// nothing of this device: as a read that timed out, which alone doesn't
+/// fail it. Taken for an I/O error of the device's, either failed it.
+fn content_unread(lb: u64, e: ClientError) -> EngineError {
+    match e {
+        ClientError::Checksum
+        | ClientError::Server {
+            code: Code::NotFound | Code::Checksum,
+            ..
+        } => EngineError::Checksum { lblock: lb },
+        e => EngineError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("content object of block {lb}: {e}"),
+        )),
+    }
 }
 
 /// Whether a read was abandoned on the read timeout (D190), which alone

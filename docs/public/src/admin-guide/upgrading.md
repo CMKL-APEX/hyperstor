@@ -116,7 +116,18 @@ Not released yet: this lists what `main` changes since v0.0.9.
   member on v0.0.9 doesn't list them, and doesn't move them on while it
   leads; the sweeps themselves go on. `dedup-free` operations start once
   every storage node is upgraded; content is freed before that too.
-- **The storage protocol goes from version 30 to 33.** Each connection
+- **Dedup: copies that a sweep left unreadable**
+  ([#827](https://github.com/CMKL-APEX/hyperstor/issues/827)). In v0.0.9,
+  a device that was away while deduplicated data was written again can
+  keep a copy that a later sweep makes unreadable. This release stops
+  that, and replaces such copies from good ones. The upgrade itself
+  restarts storage nodes, so on a cluster that has used dedup:
+  - check every copy first, with this release's `hyperstord`
+    ([Checking copies](../reference/hyperstord.md#check-copies)), and
+    don't restart a host while it lists a copy;
+  - upgrade every storage node soon after the first. Sweeps don't
+    complete, and give no space back, until all are upgraded.
+- **The storage protocol goes from version 30 to 34.** Each connection
   uses the older end's version, so upgraded hosts and hosts on v0.0.9
   are meant to serve each other during the upgrade.
 

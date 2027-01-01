@@ -29,13 +29,23 @@
 
 use crate::{ReadKind, ShardState, Spans};
 use hyperstor_engine::{EngineError, Namespace, ObjKey};
-use hyperstor_meta::DedupSettings;
-use hyperstor_proto::{DEDUP_NEW, DEDUP_PRESENT, DEDUP_SEEN, Msg, Target, UndoPace, WireOp};
+use hyperstor_meta::{DedupSettings, PgInfo};
+use hyperstor_proto::{
+    Code, Contents as Named, DEDUP_NEW, DEDUP_PRESENT, DEDUP_SEEN, Msg, Target, UndoPace, WireKey,
+    WireOp,
+};
 use hyperstor_reactor::time::sleep;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+/// Objects whose references are listed or compared in one call on the
+/// shard, the reactor given up after each (D601).
+const REFERRING_SLICE: usize = 64;
+/// Content ids past which an answer to [`Msg::Referring`] ends, 40 bytes
+/// each.
+const REFERRING_ANSWER: usize = 16 * 1024;
 
 /// How often a node sends its reports for a pool's running sweep again
 /// (#779, I655): a new leader waits for them at most this long.
@@ -1363,6 +1373,7 @@ impl ShardState {
         })
         .await;
         let (ids, bytes) = self.scan_pg(pool, pg).await;
+        let mut gone = BTreeSet::new();
         for (domain, id) in ids {
             let name = hyperstor_engine::cas_name(domain, &id);
             match self.mark(pool, &name, sweep).await {
@@ -1374,12 +1385,267 @@ impl ShardState {
                         self.me,
                         hex(&name)
                     );
+                    gone.insert((domain, id));
                 }
                 // Not reported: scanned again at the next pass.
                 Marked::Unknown => return None,
             }
         }
+        if !gone.is_empty() {
+            self.heal_gone(pool, pg, &info, &gone).await;
+        }
+        // The members' copies name nothing else, or the content only they
+        // name would be freed under them (#827, D601).
+        if !self.even_references(pool, pg, &info).await {
+            return None;
+        }
         self.still_primary(pool, pg, epoch).then_some(bytes)
+    }
+
+    /// Replaces this copy of each object of a PG that refers to any of
+    /// `gone`, content that doesn't exist, with a member's that can be read
+    /// whole (#827). Where there is none now, it stays marked damaged, for
+    /// scrub.
+    async fn heal_gone(&self, pool: u32, pg: u32, info: &PgInfo, gone: &BTreeSet<(u64, [u8; 32])>) {
+        let to = Target {
+            pool,
+            pg,
+            map_epoch: self.map().epoch,
+            pg_epoch: info.epoch,
+            lease: 0,
+        };
+        for (key, contents) in self.referring_here(pool, pg).await {
+            if !contents.iter().any(|c| gone.contains(c)) {
+                continue;
+            }
+            self.damaged.borrow_mut().insert(key.clone());
+            for d in info.acting.iter().copied().filter(|d| *d != self.me) {
+                if self
+                    .repair_own(to, &key, d, "dedup: its content is gone")
+                    .await
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Every object of a PG here that refers to content objects, and those.
+    async fn referring_here(&self, pool: u32, pg: u32) -> Vec<(ObjKey, Named)> {
+        let mut out = Vec::new();
+        let mut after = None;
+        loop {
+            let (part, next) = self.referring_slice(pool, pg, after).await;
+            out.extend(part);
+            match next {
+                Some(k) => after = Some(k),
+                None => return out,
+            }
+            hyperstor_reactor::yield_now().await;
+        }
+    }
+
+    /// The next [`REFERRING_SLICE`] objects of a PG after `after`: those
+    /// that refer to content objects, and the last looked at if more may
+    /// follow.
+    async fn referring_slice(
+        &self,
+        pool: u32,
+        pg: u32,
+        after: Option<ObjKey>,
+    ) -> (Vec<(ObjKey, Named)>, Option<ObjKey>) {
+        self.off_reactor(crate::IndexPath::Dedup, |sh| {
+            let keys = sh.list_pg_slice(pool, pg, None, after.as_ref(), REFERRING_SLICE);
+            let next = (keys.len() == REFERRING_SLICE)
+                .then(|| keys.last().cloned())
+                .flatten();
+            let found = keys
+                .into_iter()
+                .filter(|k| k.ns != Namespace::Cas)
+                .filter_map(|k| {
+                    let c = sh.referenced(&k).filter(|c| !c.is_empty())?;
+                    Some((k, c))
+                })
+                .collect();
+            (found, next)
+        })
+        .await
+    }
+
+    /// This member's answer to [`Msg::Referring`]: from the index, once
+    /// every commit queued so far is done.
+    pub(crate) async fn referring(&self, to: Target, after: Option<WireKey>) -> (Msg, Vec<u8>) {
+        if let Err(m) = self.check(&to, false).await {
+            return (m, Vec::new());
+        }
+        let after = match after.map(|k| crate::engine_key(&to, &k)).transpose() {
+            Ok(k) => k,
+            Err(_) => {
+                return (
+                    crate::err(Code::Invalid, &self.map(), "bad namespace"),
+                    Vec::new(),
+                );
+            }
+        };
+        self.drained().await;
+        let (mut out, mut at) = (Vec::new(), after);
+        let mut named = 0;
+        loop {
+            let (part, next) = self.referring_slice(to.pool, to.pg, at).await;
+            for (k, c) in part {
+                named += c.len();
+                out.push((crate::wire_key(&k), c));
+            }
+            at = next;
+            if at.is_none() || named >= REFERRING_ANSWER {
+                break;
+            }
+            hyperstor_reactor::yield_now().await;
+        }
+        (
+            Msg::ReferringOk {
+                next: at.as_ref().map(crate::wire_key),
+            },
+            hyperstor_proto::encode_referring(&out),
+        )
+    }
+
+    /// Of `ours`, a PG's objects here, those a member's copy of which
+    /// refers to content this copy doesn't. None for a member from before
+    /// [`hyperstor_proto::REFERRING_VERSION`], which can't say: a sweep
+    /// doesn't count a PG with such a member ([`Self::even_references`]).
+    pub(crate) async fn strays_of(
+        &self,
+        conn: &hyperstor_client::rpc::Conn,
+        to: Target,
+        ours: &[ObjKey],
+    ) -> Result<Vec<ObjKey>, String> {
+        let mut out = Vec::new();
+        if conn.version() < hyperstor_proto::REFERRING_VERSION {
+            return Ok(out);
+        }
+        let mut after = None;
+        loop {
+            let (m, p) = conn
+                .call_within(&Msg::Referring { to, after }, &[], crate::CALL_TIMEOUT)
+                .await
+                .map_err(|e| e.to_string())?;
+            let Msg::ReferringOk { next } = m else {
+                return Err(format!("answered {m:?}"));
+            };
+            let theirs = hyperstor_proto::decode_referring(&p).map_err(|e| e.to_string())?;
+            let theirs: Vec<(ObjKey, Named)> = theirs
+                .into_iter()
+                .filter_map(|(k, c)| Some((crate::engine_key(&to, &k).ok()?, c)))
+                .filter(|(k, _)| ours.binary_search(k).is_ok())
+                .collect();
+            for part in theirs.chunks(REFERRING_SLICE) {
+                out.extend(
+                    self.off_reactor(crate::IndexPath::Dedup, |sh| {
+                        part.iter()
+                            .filter(|(k, c)| {
+                                // Gone here since: deleted there next.
+                                sh.referenced(k)
+                                    .is_some_and(|mine| c.iter().any(|x| !mine.contains(x)))
+                            })
+                            .map(|(k, _)| k.clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .await,
+                );
+                hyperstor_reactor::yield_now().await;
+            }
+            match next {
+                Some(k) => after = Some(k),
+                None => return Ok(out),
+            }
+        }
+    }
+
+    /// Whether every content object this copy of `key` refers to exists.
+    /// If one doesn't, the copy is marked damaged: it must not replace a
+    /// member's, which may be the last that can be read (#827). A content
+    /// object that can't be asked for now answers false, and marks nothing.
+    pub(crate) async fn content_whole(&self, key: &ObjKey) -> bool {
+        let named = self
+            .off_reactor(crate::IndexPath::Dedup, |sh| sh.referenced(key))
+            .await;
+        for (domain, id) in named.unwrap_or_default() {
+            let name = hyperstor_engine::cas_name(domain, &id);
+            match self
+                .client
+                .lookup(key.pool, hyperstor_proto::NS_CAS, &name, b"", None, 0)
+                .await
+            {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    self.damaged.borrow_mut().insert(key.clone());
+                    return false;
+                }
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    /// Makes sure that no acting member's copy in a PG this device is
+    /// primary of refers to content this copy doesn't, by replacing such a
+    /// copy with this one (#827, D601). A device that was away while
+    /// referenced blocks were written again with the same data has such
+    /// copies, and digests agree. Looked at twice, as writes and passes go
+    /// on. Whether it is so for every member: false too where one can't say
+    /// (a build from before protocol 34) or couldn't be asked, so a sweep
+    /// waits for it rather than free what that member may need.
+    async fn even_references(&self, pool: u32, pg: u32, info: &PgInfo) -> bool {
+        let map = self.map();
+        let to = Target {
+            pool,
+            pg,
+            map_epoch: map.epoch,
+            pg_epoch: info.epoch,
+            lease: 0,
+        };
+        for d in info.acting.iter().copied().filter(|d| *d != self.me) {
+            let Some(addr) = self.addr_of(&map, d) else {
+                return false;
+            };
+            let Ok(conn) = self.peer(addr).await else {
+                return false;
+            };
+            if conn.version() < hyperstor_proto::REFERRING_VERSION {
+                return false;
+            }
+            let mut strays: Option<BTreeSet<ObjKey>> = None;
+            for look in 0..2 {
+                if look > 0 {
+                    sleep(Duration::from_millis(200)).await;
+                }
+                let ours = self
+                    .off_reactor(crate::IndexPath::Dedup, |sh| sh.list_pg(pool, pg))
+                    .await;
+                let Ok(now) = self.strays_of(&conn, to, &ours).await else {
+                    return false;
+                };
+                let now: BTreeSet<ObjKey> = now.into_iter().collect();
+                strays = Some(match strays {
+                    None => now,
+                    Some(before) => before.intersection(&now).cloned().collect(),
+                });
+                if strays.as_ref().is_some_and(BTreeSet::is_empty) {
+                    break;
+                }
+            }
+            for key in strays.unwrap_or_default() {
+                if !self.content_whole(&key).await
+                    || !self
+                        .push_to(to, &key, &[d], "dedup: refers to content no sweep marks")
+                        .await
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// PG `pg`'s scan for a sweep: the content ids its reference runs
