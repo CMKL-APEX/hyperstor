@@ -1,11 +1,13 @@
-//! `hyperstor-csi controller --endpoint unix:///PATH --api HOST:PORT --identity DIR --cluster-id ID [--node-identities] [--namespace NS] [--driver-name NAME]`
+//! `hyperstor-csi controller --endpoint unix:///PATH --api HOST:PORT --identity DIR [--identity-secret [NS/]NAME] --cluster-id ID [--node-identities] [--namespace NS] [--driver-name NAME]`
 //! `hyperstor-csi node --endpoint unix:///PATH --node-id NAME --meta ADDR[,ADDR...] [--identity DIR [--api ADDR[,ADDR...]] [--namespace NS]] [--hold-outage SECS] [--driver-name NAME]`
 //!
 //! The Kubernetes CSI driver (31-csi.md §34). `controller` serves CSI's
 //! Identity and Controller services on `--endpoint` for Kubernetes'
 //! sidecars, and calls the cluster API at `--api` with the management
 //! client's certificate in `--identity` (`admin.crt`, `admin.key`,
-//! `root.crt`, D393). `--cluster-id` names the Kubernetes cluster: volume
+//! `root.crt`, D393), taken in again when the files change. With
+//! `--identity-secret` it renews the certificate and writes it back to that
+//! Secret (of the pod's namespace by default; D599). `--cluster-id` names the Kubernetes cluster: volume
 //! ids are derived from it and the volume's CSI name (D397). With
 //! `--node-identities` it also gives each Kubernetes Node a `host` token
 //! in Secret `hyperstor-csi-host-<node>` of `--namespace` (the pod's by
@@ -24,10 +26,10 @@
 //! seconds (300 by default), as `hyperstor-ublk` does. Needs root and the
 //! `ublk_drv` module.
 
-use hyperstor_csi::{api, controller, node, pb};
+use hyperstor_csi::{api, client, controller, node, pb};
 use std::sync::Arc;
 
-const USAGE: &str = "usage: hyperstor-csi controller --endpoint unix:///PATH --api HOST:PORT --identity DIR --cluster-id ID [--node-identities] [--namespace NS] [--driver-name NAME] | node --endpoint unix:///PATH --node-id NAME --meta ADDR[,ADDR...] [--identity DIR [--api ADDR[,ADDR...]] [--namespace NS]] [--hold-outage SECS] [--driver-name NAME]";
+const USAGE: &str = "usage: hyperstor-csi controller --endpoint unix:///PATH --api HOST:PORT --identity DIR [--identity-secret [NS/]NAME] --cluster-id ID [--node-identities] [--namespace NS] [--driver-name NAME] | node --endpoint unix:///PATH --node-id NAME --meta ADDR[,ADDR...] [--identity DIR [--api ADDR[,ADDR...]] [--namespace NS]] [--hold-outage SECS] [--driver-name NAME]";
 
 fn fail(msg: &str) -> ! {
     eprintln!("hyperstor-csi: {msg}");
@@ -45,7 +47,7 @@ fn main() {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--endpoint" | "--api" | "--identity" | "--cluster-id" | "--driver-name"
-            | "--node-id" | "--meta" | "--hold-outage" | "--namespace" => {
+            | "--node-id" | "--meta" | "--hold-outage" | "--namespace" | "--identity-secret" => {
                 let Some(v) = it.next() else {
                     fail(&format!("{a}: needs a value\n{USAGE}"))
                 };
@@ -77,8 +79,21 @@ fn main() {
     match mode.as_str() {
         "controller" => {
             let path = hyperstor_csi::socket_path(&get("--endpoint")).unwrap_or_else(|e| fail(&e));
-            let api = api::ClusterApi::new(&get("--api"), std::path::Path::new(&get("--identity")))
-                .unwrap_or_else(|e| fail(&e));
+            let dir = std::path::PathBuf::from(get("--identity"));
+            let files = client::Files::read(&dir).unwrap_or_else(|e| fail(&e));
+            let api = api::ClusterApi::new(&get("--api"), &files)
+                .unwrap_or_else(|e| fail(&format!("{}: {e}", dir.display())));
+            let secret = flags
+                .get("--identity-secret")
+                .map(|s| match s.split_once('/') {
+                    Some((ns, n)) => (ns.to_string(), n.to_string()),
+                    None => (
+                        hyperstor_csi::kube::pod_namespace().unwrap_or_else(|| {
+                            fail("--identity-secret: NS/NAME is needed outside a pod")
+                        }),
+                        s.clone(),
+                    ),
+                });
             let mut plugin = controller::Plugin::default();
             if let Some(n) = flags.get("--driver-name") {
                 plugin.name = n.clone();
@@ -93,6 +108,13 @@ fn main() {
                 .build()
                 .unwrap_or_else(|e| fail(&e.to_string()));
             let api = Arc::new(api);
+            let store = secret.map(|(ns, name)| {
+                let cluster = rt
+                    .block_on(hyperstor_csi::kube::Cluster::new(&ns))
+                    .unwrap_or_else(|e| fail(&e));
+                hyperstor_csi::kube::SecretStore { cluster, name }
+            });
+            rt.spawn(client::Keeper::new(&dir, files, store).run(api.clone()));
             if flags.contains_key("--node-identities") {
                 let ns = namespace();
                 let hosts = api.clone();

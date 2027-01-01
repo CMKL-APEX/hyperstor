@@ -44,6 +44,32 @@ impl Cluster {
     }
 }
 
+/// One Secret that isn't the driver's own making: the controller's
+/// certificate (D599). Only the keys it is given are replaced.
+pub struct SecretStore {
+    pub cluster: Cluster,
+    pub name: String,
+}
+
+impl crate::client::Store for SecretStore {
+    async fn put(&self, data: BTreeMap<String, String>) -> Result<(), String> {
+        let s = Secret {
+            data: Some(
+                data.into_iter()
+                    .map(|(k, v)| (k, ByteString(v.into_bytes())))
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        self.cluster
+            .secrets_api()
+            .patch(&self.name, &PatchParams::default(), &Patch::Merge(&s))
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+}
+
 fn err(e: kube::Error) -> String {
     format!("Kubernetes: {e}")
 }

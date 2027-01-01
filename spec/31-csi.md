@@ -7,7 +7,7 @@ sections keep their numbers across documents, so `§N` in one document is
 the same section everywhere (see [README.md](README.md)).
 
 Status: **C1 built, not deployed.** D390–D404 are settled with the owner (05-decision-log.md
-points 354–364, 2026-11-27), and D597–D598 (points 537–538, 2027-01-01). Host checks G70–G72 are to run. Built: the
+points 354–364, 2026-11-27), and D597–D599 (points 537–539, 2027-01-01). Host checks G70–G72 are to run. Built: the
 controller (§34.1–§34.3; 01-implementation-notes.md I670) and the node
 plugin on ublk devices (§34.4, without restarts: C3; I672), and node
 identities (§34.6; D597, D598; I674, I675); csi-sanity passes on both
@@ -57,6 +57,10 @@ for both kinds of cluster.
   realms the Kubernetes cluster may use (`hsctl realm client`,
   D327); bound, it reaches only their tenants and projects
   (`outside_realm` otherwise). Each Kubernetes cluster gets its own.
+- **The controller renews that certificate itself** (D599), past two
+  thirds of its 30 days, and writes it with its new key back to the
+  Secret (`--identity-secret`) before using it. A Secret replaced by
+  hand is taken in without a restart (I677).
 - **A StorageClass names where volumes go:** `project` (a hyperstor
   project id, or `directoryProject`, glidex's id, as D311) and `pool`, and
   optionally `fsType` (`ext4` default, `xfs`). One cluster can serve
