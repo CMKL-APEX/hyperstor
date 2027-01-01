@@ -959,6 +959,26 @@ tests = [
 ]
 
 [[milestone.item]]
+what = "`hyperstord check-copies`: a read-only check of every copy of a pool's volume data, for copies that refer to deduplicated content that is gone (#827)"
+spec = ["I682"]
+status = "done"
+tests = [
+    "cluster::the_check_finds_a_copy_whose_content_is_gone_and_changes_nothing",
+    "dedup::check_copies_reads_every_copy_as_a_storage_node",
+]
+
+[[milestone.item]]
+what = "Copies refer only to content their primary's does: compared when a device returns and before a sweep counts a PG; a copy whose content is gone is damaged, and healed from a good one (#827)"
+spec = ["D601", "I683"]
+status = "done"
+tests = [
+    "cluster::sweeps_keep_content_only_a_returned_copy_refers_to",
+    "cluster::a_returned_copy_that_refers_to_other_content_is_replaced",
+    "cluster::a_copy_whose_content_is_gone_is_healed_and_fails_no_device",
+    "cluster::hole_repair_never_replaces_the_last_good_copy",
+]
+
+[[milestone.item]]
 what = "Expand signalled to the guest (the config-change event)"
 spec = ["11-frontends.md §11.1", "I159", "I434"]
 status = "planned"

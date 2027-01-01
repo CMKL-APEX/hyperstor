@@ -605,6 +605,20 @@ map service's leader, frees those nothing refers to.
 - **Why safe:** a reference is made only after a `present` or `store`
   (which marks with the running sweep), or before a sweep starts (its
   PG's scan finds it). Content made after `s` started is marked `s`.
+- **Every copy, not only the primary's** (D601, #827, I683): the scan
+  reads the primary's copy, so a member's may name no content the
+  primary's doesn't. Equal digests don't show it, since a digest counts
+  a referenced block as its data. So:
+  - when a device returns, backfill asks it what its copies refer to
+    (`Referring`, protocol 34) and sends the primary's copy of each
+    object that names other content;
+  - a PG is reported only once the same holds for each acting member. A
+    member from before protocol 34 can't say, so no sweep completes until
+    every storage node is upgraded;
+  - a copy whose content is gone is a damaged copy. The primary checks
+    that the content its own copy names exists before it replaces a
+    member's with it, and replaces its own from a member where it
+    doesn't.
 
 #### 37.10.7 Turning it on and off
 

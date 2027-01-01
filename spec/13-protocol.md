@@ -169,6 +169,11 @@ Messages, and TCP, RoCEv2 and InfiniBand transports. Part of the hyperstor desig
   of what the PG's reference runs name into blocks of their own;
   answered `DedupUndoOk { rewritten, left }` (kind 137), `left` the
   bytes its reference runs still name.
+  From version 34 (D601, I683), `Referring { to, after }` (kind 144), a
+  PG's primary to a member: the content objects its copies refer to,
+  from the first object after `after`; answered `ReferringOk { next }`
+  (kind 145), its payload each object's key and its content as (domain,
+  id), with `next` the object to go on from if there may be more.
 - **hsfs quotas** (version 29, D558, D561, D569, I640; 29-hsfs.md
   §32.12). The map's format 33 carries the filesystems over a `quota` or
   `refquota`, by id, only while there are any. `FsBeat { id, addr,

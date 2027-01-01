@@ -142,6 +142,8 @@ measurement, by a recorded run.
 | Dedup DD1: content objects, lookup/store/convert, the pass over cold data | In progress |
 | Dedup DD2: the sweep frees unreferenced content, per pool, two sweeps after the last reference goes; candidates trimmed | Done |
 | Dedup DD3: logical usage with savings apart, hsctl, web UI, metrics, undo | In progress |
+| `hyperstord check-copies`: a read-only check of every copy of a pool's volume data, for copies that refer to deduplicated content that is gone (#827) | Done |
+| Copies refer only to content their primary's does: compared when a device returns and before a sweep counts a PG; a copy whose content is gone is damaged, and healed from a good one (#827) | Done |
 | Expand signalled to the guest (the config-change event) | Planned |
 | Fencing one volume of a shared client: a lease identity per attached volume, with delegates acting under it | Done |
 | Client readahead | Planned |

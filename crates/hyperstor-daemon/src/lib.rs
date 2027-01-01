@@ -24,6 +24,7 @@
 // request: its size costs nothing worth boxing it for.
 #![allow(clippy::result_large_err)]
 
+pub mod check;
 mod dedup;
 pub mod diag;
 pub mod drive;
@@ -4131,6 +4132,16 @@ impl ShardState {
                         let _ = tx.send(Frame::owned(req, &m, p));
                     });
                 }
+                Msg::Referring { to, after } => {
+                    let (me, tx, req) = (self.clone(), tx.clone(), h.req);
+                    spawn(async move {
+                        let (m, p) = match me.answer_turn().await {
+                            Some(_turn) => me.referring(to, after).await,
+                            None => (me.gave_up(), Vec::new()),
+                        };
+                        let _ = tx.send(Frame::owned(req, &m, p));
+                    });
+                }
                 Msg::Push { to, key, crcs } => {
                     metrics::ShardMetrics::add(&self.metrics.pushes, 1);
                     metrics::ShardMetrics::add(&self.metrics.push_bytes, payload.len() as u64);
@@ -8167,6 +8178,18 @@ impl ShardState {
             }
             pacer.pace().await;
         }
+        // And those whose digests agree, but the target's refers to content
+        // this copy doesn't: no sweep marks that content (#827, D601).
+        match self.strays_of(&conn, to).await {
+            Ok(strays) => {
+                for k in strays {
+                    if self.content_whole(&k).await {
+                        keys.insert(k);
+                    }
+                }
+            }
+            Err(_) => return false,
+        }
         crate::diag!("keys {}.{} {}", pool, pg, target; "backfill of PG {pool}.{pg} to device {target}: {} objects differ (compared in {:?})", keys.len(), listed.elapsed());
         let sent = keys.len();
         let mut inflight = Vec::new();
@@ -9128,7 +9151,24 @@ impl ShardState {
 
     /// Pushes this device's copy of `key` to each of `devices`; whether
     /// every push landed. Each is logged with `why` (#546).
+    ///
+    /// Not pushed at all if content this copy refers to is gone: another's
+    /// may be the last that can be read, and the digests don't show it
+    /// (#827, D601).
     async fn push_to(&self, to: Target, key: &ObjKey, devices: &[u32], why: &str) -> bool {
+        if devices.is_empty() {
+            return true;
+        }
+        if !self.content_whole(key).await {
+            eprintln!(
+                "hyperstord: {why}: pool {} PG {}: this primary's copy of object {} replaces no \
+                 other: content it refers to is gone, or can't be asked for now",
+                to.pool,
+                to.pg,
+                object_text(key)
+            );
+            return false;
+        }
         let map = self.map();
         let mut ok = true;
         for d in devices {
@@ -9355,11 +9395,34 @@ impl ShardState {
     /// list reaches it meanwhile, and first waits until every write
     /// accepted for the PG has been answered, so `from` has them all.
     /// Whether it was replaced.
+    ///
+    /// Where this copy is bad because content it refers to is gone, only a
+    /// member of protocol 34 is asked: an older one can crash when asked
+    /// for a copy with references while it commits (I684), and a sweep or
+    /// scrub heals this copy once it is upgraded. For any other damage
+    /// every member is, as before.
     async fn repair_own(&self, to: Target, key: &ObjKey, from: u32, why: &str) -> bool {
         // An EC member holds another shard, not a copy.
         if self.map().pools.get(&to.pool).map(|p| p.kind)
             != Some(hyperstor_meta::PoolKind::Replicated)
         {
+            return false;
+        }
+        let old = match self.map().device_addr(from) {
+            Some(a) => self
+                .peer(a)
+                .await
+                .is_ok_and(|c| c.version() < hyperstor_proto::REFERRING_VERSION),
+            None => false,
+        };
+        if old && !self.content_whole(key).await {
+            eprintln!(
+                "hyperstord: {why}: pool {} PG {}: this primary's copy of object {} is not \
+                 replaced with device {from}'s, whose node must be upgraded first",
+                to.pool,
+                to.pg,
+                object_text(key)
+            );
             return false;
         }
         let t = std::time::Instant::now();
@@ -9985,11 +10048,7 @@ impl ShardState {
                     n as u64 * 4096,
                 )
                 .await
-                .map_err(|e| {
-                    EngineError::Io(std::io::Error::other(format!(
-                        "content object of block {lb}: {e}"
-                    )))
-                })?;
+                .map_err(|e| content_unread(*lb, e))?;
             for i in 0..n {
                 let blk = &data[i * 4096..(i + 1) * 4096];
                 if hyperstor_proto::block_crcs(blk)[0] != r.crcs[i] {
@@ -10204,6 +10263,26 @@ fn held_doing(
         );
     }
     out
+}
+
+/// Why the content object of block `lb` couldn't be read, as this device's
+/// read fails for it (#827, D601). Content that is gone, or isn't what the
+/// reference names, makes this copy a damaged one, which a member's
+/// replaces. Anything else is the content's PG or the way to it, and says
+/// nothing of this device: as a read that timed out, which alone doesn't
+/// fail it. Taken for an I/O error of the device's, either failed it.
+fn content_unread(lb: u64, e: ClientError) -> EngineError {
+    match e {
+        ClientError::Checksum
+        | ClientError::Server {
+            code: Code::NotFound | Code::Checksum,
+            ..
+        } => EngineError::Checksum { lblock: lb },
+        e => EngineError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("content object of block {lb}: {e}"),
+        )),
+    }
 }
 
 /// Whether a read was abandoned on the read timeout (D190), which alone

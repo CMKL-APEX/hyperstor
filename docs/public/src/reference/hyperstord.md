@@ -32,6 +32,47 @@ attempts that run long, and waits for queued writes; each kind of line at
 most once every 10 s. Use it to find out why a placement group stays
 below its copies; run ordinary builds otherwise.
 
+## Checking copies {#check-copies}
+
+`hyperstord check-copies` reads every copy of a replicated pool's volume
+data and lists those that can't be read whole. It finds copies that refer
+to deduplicated content that is gone
+([#827](https://github.com/CMKL-APEX/hyperstor/issues/827)), which scrub
+doesn't report. It only reads.
+
+**Every storage node must run this release or later.** An older node can
+crash when it is asked for a copy while it is written to, so the check
+refuses to ask one.
+
+Run it on a storage host, as `root`, with that host's node number and
+identity, which it reads where they are, as the node does:
+
+```console
+# hyperstord check-copies --node 1 --meta 192.0.2.10:8849 --pool 3 \
+    --identity /etc/hyperstor/pki
+```
+
+- `--pool P`: the pool. `--from-pg N` and `--pgs N` check part of it.
+- `--rate MIB`: read at most this many MiB a second in all, 64 by
+  default.
+- `--busy-ms N`: when a read takes longer than this, 100 by default, wait
+  ten times as long before the next.
+- `--primaries`: check each placement group's primary copy too, not only
+  the others.
+
+It reads one copy at a time. It stops, saying where to go on from, when a
+copy of the pool is missing or being filled, and it can be stopped at any
+time with Ctrl-C. A copy is listed only after two failed reads, with the
+devices whose copy of the same object is good.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | Every copy checked was read whole |
+| 1 | Some copies can't be read whole. Don't restart storage hosts or complete a dedup sweep before they are repaired |
+| 2 | A wrong option, or it stopped before its end |
+
+## Starting and stopping
+
 Devices without Hyperstor's format are formatted on first start. The node
 runs until `SIGINT` or `SIGTERM`, and recovers on the next start.
 
