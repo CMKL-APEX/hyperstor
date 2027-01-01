@@ -181,14 +181,35 @@ members, as long as there are at least `min_size` of them. Below
   it is sent again once that node is upgraded.
 - **Scrub checks held blocks** (D223, I249). For objects whose digests
   agree, scrub also compares which blocks each copy holds. Copies that
-  differ there hold zeros where another has holes, from a dense copy made
-  before I243, or because the copy's node was away while the others
-  dropped the zeros (I658); the copy with the fewest blocks replaces them, whatever the
-  majority, unless the pool's hole repair is `report` (D225). Then scrub
+  differ there hold zeros where others have holes, because a copy's node
+  was away while the others dropped the zeros (I658) or wrote them over a
+  block another version holds (#833). Scrub settles them as the next
+  point says, unless the pool's hole repair is `report` (D225). Then it
   only logs and counts them. A PG whose check is skipped (a member doesn't answer
   or is from before `Holds`, or the PG changes while checking) is logged
   with the reason and counted (I253), so a pass that found nothing can be
   told from one that didn't look.
+
+- **Blocks of zeros are settled one by one** (D602, I685). A digest
+  counts a block of zeros as a hole, so copies that differ only there
+  compare equal. For each block some copies hold as zeros and others
+  don't, the primary looks at the chunk's other versions and branches:
+
+  | Another holds the block | Every copy gets | Why |
+  |---|---|---|
+  | No | a hole | both read as zeros |
+  | Yes | zeros | the hole would show the other's older data; zeros are what a write of zeros left, and a discard promises nothing (D358) |
+
+  The primary holds the object against writes, changes its own copy, and
+  replaces each member's that differs. Neither a majority nor the number
+  of blocks matters, so nothing is left for a person to decide.
+  - **Backfill** does this before the target joins the acting set, in
+    `report` mode too: the target may lead the PG next, and would read
+    older data where a guest wrote zeros.
+  - **Peering doesn't.** Every acting member has every acknowledged
+    write, so what is left there is a write of zeros that was never
+    acknowledged and reached only some copies. Until the next scrub, a
+    read may then give the zeros or the older data, by which copy leads.
 
 ### 8.6 Erasure-coded pools (D6)
 

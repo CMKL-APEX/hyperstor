@@ -213,23 +213,21 @@ in the pool's PG grid and press **List objects**.
 
 Scrub also checks that copies hold the same blocks. A copy may hold
 blocks of zeros where another holds nothing (a hole), with the same
-data digest, in two ways:
+data digest, when a device was away while a guest wrote zeros or
+discarded blocks. Scrub decides each such block by itself, whichever
+copies hold it:
 
-- **A node was away while blocks of zeros were dropped,** by a discard
-  or a write of zeros. The other copies let the blocks go, and its copy
-  still has them. A write of zeros drops a block only where no snapshot
-  or clone's parent holds it, so both copies read as zeros. What a
-  discarded block reads isn't promised. A few of these after a restart
-  are expected.
-- **Recovery before the fix for issue #158** (November 2026) copied an
-  object with zeros in its unwritten blocks. For a clone or a
-  snapshotted volume, those zeros hide the parent's or the older
-  version's data, which the unwritten blocks should read.
+| A snapshot, or the clone's parent, holds the block | Every copy gets |
+|---|---|
+| No | a hole: it reads as zeros either way |
+| Yes | zeros: the hole would show the snapshot's or parent's data |
 
-Scrub logs each object
-whose copies differ only this way, with the device whose copy keeps its
-holes, and counts it under `kind="holes"`, and by default replaces the other
-copies with that one, whatever the majority (`kind="holes_repaired"`).
+Scrub logs each object whose copies differ only this way, with the
+blocks each device holds, and counts it under `kind="holes"`, and under
+`kind="holes_repaired"` once its copies are the same. A device that comes
+back is checked the same way before it serves reads. A few of these
+after a restart are expected.
+
 To see first how many objects would change, set the pool's hole repair
 to `report`.
 
@@ -249,7 +247,7 @@ traced:
 | `peering: pool P PG N` | A copy that differed from the primary's when the PG peered was replaced with the primary's: one line per object, with both digests |
 | `backfill: pool P PG N` | A device was brought up to date: one line per pass, with how many objects were sent and deleted |
 | `scrub: majority` | Scrub replaced a copy outvoted by the others |
-| `scrub: hole repair` | Scrub replaced a copy with zeros where another has holes |
+| `scrub: hole repair`, `backfill: ... of N block(s) of zeros` | Copies that held different blocks of zeros were made the same |
 | `read: a block failed its checksum` | The primary replaced its own copy after a read failed |
 
 Each per-object line names the object, its volume chunk, and the device
@@ -346,7 +344,7 @@ a change needs no restart:
 |---|---|---|---|
 | hours | 24 | `--hours` | Every placement group is compared once in this many hours; 0 turns scrub off |
 | deep every | 7 | `--deep-every` | A PG is scrubbed deep once every N scrubs, and the first time, reading every block |
-| hole repair | `repair` | `--hole-repair` | Replace copies holding zeros where another has holes, or only `report` them |
+| hole repair | `repair` | `--hole-repair` | Make copies that hold different blocks of zeros the same, or only `report` them |
 | deep rate | 64 MiB/s | `--deep-rate` | The most a deep scrub reads per device |
 
 ```

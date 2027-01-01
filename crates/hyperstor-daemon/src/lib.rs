@@ -533,6 +533,9 @@ fn backfill_retry_after(failures: u32) -> Duration {
         .saturating_mul(1 << failures.min(8))
         .min(BACKFILL_RETRY_MAX)
 }
+/// Failed attempts of a backfill after which copies whose blocks of zeros
+/// can't be evened out no longer hold it back (D602): about 6 s.
+const SETTLE_TRIES: u32 = 5;
 /// How often a reactor sizes its index's leaves again.
 const LEAF_EVERY: Duration = Duration::from_secs(3600);
 
@@ -1812,6 +1815,39 @@ fn zero_write_effects(
         i += n;
     }
     Some((out, dropped))
+}
+
+/// The blocks an object's copy holds, each with whether it is all zeros.
+fn held_zeros(o: &WireObject) -> BTreeMap<u64, bool> {
+    let dense = [(0, (o.data.len() / 4096) as u64)];
+    let runs = o.runs.as_deref().unwrap_or(&dense);
+    runs.iter()
+        .flat_map(|(lb, n)| *lb..*lb + *n)
+        .zip(o.data.chunks(4096))
+        .map(|(lb, b)| (lb, b.iter().all(|x| *x == 0)))
+        .collect()
+}
+
+/// The blocks that some of an object's copies hold as zeros and others
+/// don't hold, from what each holds ([`held_zeros`]); None if a block is
+/// data in one copy and not in another, which isn't for holes to settle.
+fn uneven_zeros(
+    mine: &BTreeMap<u64, bool>,
+    theirs: &[&BTreeMap<u64, bool>],
+) -> Option<BTreeSet<u64>> {
+    let mut out = BTreeSet::new();
+    for t in theirs {
+        for lb in mine.keys().chain(t.keys()) {
+            match (mine.get(lb), t.get(lb)) {
+                (a, b) if a == b => {}
+                (Some(true), None) | (None, Some(true)) => {
+                    out.insert(*lb);
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(out)
 }
 
 /// The engine operation of an operation list's effect (assertions have
@@ -8190,6 +8226,44 @@ impl ShardState {
             }
             Err(_) => return false,
         }
+        // And those whose digests agree, but that hold blocks of zeros on
+        // one side only: zeros written over a snapshot's block while the
+        // target was away are a hole in its copy, which shows the
+        // snapshot's data (#833, D602). The target may lead the PG once it
+        // is backfilled, so one that can't be settled fails this attempt,
+        // up to [`SETTLE_TRIES`]; then it is left to scrub, as the rest of
+        // the PG needs the target. So is all of it while a member is from
+        // before protocol 34, which settling can't ask.
+        let uneven = self.uneven_with(&conn, to).await;
+        for k in uneven.iter().filter(|k| !keys.contains(k)) {
+            let Some(info) = self.map().pg(pool, pg).cloned() else {
+                return false;
+            };
+            if info.epoch != pg_epoch {
+                return false;
+            }
+            let mut members: Vec<u32> = info.acting.clone();
+            members.push(target);
+            members.retain(|d| *d != self.me);
+            members.sort_unstable();
+            members.dedup();
+            if self.settle_zeros(to, k, &members, "backfill").await {
+                continue;
+            }
+            let failures = self
+                .backfill_retry
+                .borrow()
+                .get(&(pool, pg, target))
+                .map_or(0, |(n, _)| *n);
+            if failures < SETTLE_TRIES && !self.older_member(&members).await {
+                return false;
+            }
+            eprintln!(
+                "hyperstord: backfill: pool {pool} PG {pg}: copies of object {} still hold \
+                 blocks of zeros where others have holes; left to scrub",
+                object_text(k)
+            );
+        }
         crate::diag!("keys {}.{} {}", pool, pg, target; "backfill of PG {pool}.{pg} to device {target}: {} objects differ (compared in {:?})", keys.len(), listed.elapsed());
         let sent = keys.len();
         let mut inflight = Vec::new();
@@ -9202,16 +9276,228 @@ impl ShardState {
         ok
     }
 
+    /// Makes the copies of `key` here and on `members`, whose digests
+    /// agree, hold the same blocks of zeros (#833, D602). A digest counts a
+    /// block of zeros as a hole, but a volume's version reads through a
+    /// hole. Each block that some copies hold as zeros and others don't
+    /// becomes zeros in every copy where another
+    /// version or branch of the chunk holds it, as the hole would show that
+    /// one's older data; else a hole in every copy, which reads the same.
+    /// So no zeros a guest wrote are lost, however many copies missed them.
+    ///
+    /// This copy is changed, with the key held against writes, and then
+    /// replaces each member's that differs. One whose content is gone is
+    /// first replaced by a member's that can be read, and a member's copy
+    /// that can't be read decides nothing. Whether every copy is now the
+    /// same; false changes no copy but this one.
+    async fn settle_zeros(&self, to: Target, key: &ObjKey, members: &[u32], why: &str) -> bool {
+        if self.map().pools.get(&to.pool).map(|p| p.kind)
+            != Some(hyperstor_meta::PoolKind::Replicated)
+        {
+            return false;
+        }
+        let mut conns = Vec::new();
+        for d in members {
+            let Some(addr) = self.addr_of(&self.map(), *d) else {
+                return false;
+            };
+            match self.peer(addr).await {
+                // An older node can crash when asked for a copy with
+                // references while it commits (I684).
+                Ok(c) if c.version() >= hyperstor_proto::REFERRING_VERSION => conns.push((*d, c)),
+                _ => return false,
+            }
+        }
+        if !self.content_whole(key).await {
+            let mut healed = false;
+            for d in members {
+                if self.repair_own(to, key, *d, why).await {
+                    healed = true;
+                    break;
+                }
+            }
+            if !healed {
+                return false;
+            }
+        }
+        let Some(held) = self.hold_key(key).await else {
+            return false;
+        };
+        // Every write accepted before is in every copy, and none comes
+        // while the key is held.
+        self.writes_answered(to.pool, to.pg).await;
+        if self
+            .pg_inflight
+            .borrow()
+            .get(&(to.pool, to.pg))
+            .is_some_and(|n| *n > 0)
+        {
+            return false;
+        }
+        self.drained().await;
+        let mine = match self.push_of(to, key, false).await {
+            Some((Msg::PushObject { .. }, p)) => match decode_object(&p) {
+                Ok(o) => o,
+                Err(_) => return false,
+            },
+            _ => return false,
+        };
+        let size = mine.size;
+        let mine = held_zeros(&mine);
+        let mut theirs: Vec<(u32, Option<BTreeMap<u64, bool>>)> = Vec::new();
+        for (d, conn) in &conns {
+            let m = Msg::FetchPart {
+                to,
+                key: wire_key(key),
+                first: true,
+                kv_from: Vec::new(),
+            };
+            match conn.call_within(&m, &[], CALL_TIMEOUT).await {
+                Ok((Msg::FetchPartOk { found: true, .. }, p)) => match decode_object(&p) {
+                    Ok(o) => theirs.push((*d, Some(held_zeros(&o)))),
+                    Err(_) => return false,
+                },
+                // It can't be read: replaced, and asked nothing.
+                Ok((
+                    Msg::Error {
+                        code: Code::Checksum,
+                        ..
+                    },
+                    _,
+                )) => theirs.push((*d, None)),
+                _ => return false,
+            }
+        }
+        let sound: Vec<&BTreeMap<u64, bool>> =
+            theirs.iter().filter_map(|(_, h)| h.as_ref()).collect();
+        let Some(uneven) = uneven_zeros(&mine, &sound) else {
+            // They differ in more than zeros: a write since, or scrub's.
+            return false;
+        };
+        // Blocks that show through a hole: another version's or branch's
+        // of the volume chunk. What lies under any other object isn't known
+        // here, so its zeros stay, which read right whatever it is.
+        let under: BTreeSet<u64> = if key.ns == Namespace::Vol && key.name.len() >= CHUNK_NAME_LEN {
+            match (uneven.first(), uneven.last()) {
+                (Some(a), Some(b)) => {
+                    let (a, n) = (*a, *b - *a + 1);
+                    self.off_reactor(IndexPath::Background, |sh| {
+                        sh.held_elsewhere(key, CHUNK_NAME_LEN, a, n)
+                    })
+                    .await
+                    .into_iter()
+                    .flat_map(|(lb, n)| lb..lb + n)
+                    .collect()
+                }
+                _ => BTreeSet::new(),
+            }
+        } else {
+            uneven.clone()
+        };
+        let mut want = mine.clone();
+        let mut ops = Vec::new();
+        for lb in &uneven {
+            match (under.contains(lb), mine.contains_key(lb)) {
+                (true, false) => {
+                    want.insert(*lb, true);
+                    ops.push(Op::Write {
+                        off: lb * 4096,
+                        data: vec![0; 4096].into(),
+                        crcs: None,
+                    });
+                }
+                (false, true) => {
+                    want.remove(lb);
+                    ops.push(Op::Zero {
+                        off: lb * 4096,
+                        len: 4096,
+                    });
+                }
+                _ => {}
+            }
+        }
+        if !ops.is_empty() {
+            // The size stays as it was, should it end within a block.
+            ops.push(Op::Truncate(size));
+            self.shard.idle().await;
+            let done = self.enqueue(OpList {
+                key: key.clone(),
+                ops,
+            });
+            if done.await.is_err() {
+                return false;
+            }
+        }
+        drop(held);
+        let push: Vec<u32> = theirs
+            .iter()
+            .filter(|(_, h)| h.as_ref() != Some(&want))
+            .map(|(d, _)| *d)
+            .collect();
+        eprintln!(
+            "hyperstord: {why}: pool {} PG {}: object {}: of {} block(s) of zeros some copies \
+             lacked, {} hide another version's and are in every copy, {} are holes; replacing \
+             the copies on {push:?}",
+            to.pool,
+            to.pg,
+            object_text(key),
+            uneven.len(),
+            uneven.iter().filter(|lb| under.contains(lb)).count(),
+            uneven.iter().filter(|lb| !under.contains(lb)).count(),
+        );
+        self.push_to(to, key, &push, why).await
+    }
+
+    /// Whether any of `members` runs a build from before protocol 34.
+    async fn older_member(&self, members: &[u32]) -> bool {
+        let map = self.map();
+        for d in members {
+            if let Some(addr) = self.addr_of(&map, *d)
+                && let Ok(c) = self.peer(addr).await
+                && c.version() < hyperstor_proto::REFERRING_VERSION
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The objects of a PG that `conn`'s device, a backfill's target, and
+    /// this one hold different blocks of ([`Msg::Holds`]); of those whose
+    /// digests agree, one holds zeros where the other has a hole (#833).
+    /// None are named if it can't say: scrub looks later.
+    async fn uneven_with(&self, conn: &Conn, to: Target) -> Vec<ObjKey> {
+        let theirs: HashMap<ObjKey, HeldBlocks> = match conn
+            .call_within(&Msg::Holds { to }, &[], CALL_TIMEOUT)
+            .await
+        {
+            Ok((Msg::HoldsOk, p)) => match decode_holds(&p) {
+                Ok(v) => v
+                    .into_iter()
+                    .filter_map(|(k, h)| Some((engine_key(&to, &k).ok()?, h)))
+                    .collect(),
+                Err(_) => return Vec::new(),
+            },
+            _ => return Vec::new(),
+        };
+        self.drained().await;
+        self.local_holds(to.pool, to.pg)
+            .await
+            .into_iter()
+            .filter(|(k, h)| theirs.get(k).is_some_and(|t| t.digest != h.digest))
+            .map(|(k, _)| k)
+            .collect()
+    }
+
     /// Scrub's check of holes (D223), on the objects whose copies' digests
     /// agree: they hold the same data, but a copy may hold blocks of zeros
     /// where another has holes, which a volume's version reads through to
-    /// its older versions and its parent (issue #158). Either the copy is
-    /// dense, as pushes made before I243, or its node was away while the
-    /// others dropped the zeros (I658: a write of zeros drops them only
-    /// with nothing under them, so they read the same). The copy holding the fewest blocks is right in both,
-    /// whatever the vote. Checked again after a
-    /// pause, as [`Self::scrub_pg`] does. Reported, and repaired only with
-    /// the pool's hole repair (D225).
+    /// its older versions and its parent (issue #158). A node was away
+    /// while the others dropped the zeros (I658), or while they wrote them
+    /// over a block another version holds (#833). Evened out block by
+    /// block, whichever copies hold them ([`Self::settle_zeros`], D602).
+    /// Checked again after a pause, as [`Self::scrub_pg`] does. Reported,
+    /// and repaired only with the pool's hole repair (D225).
     async fn scrub_holes(
         &self,
         pool: u32,
@@ -9286,40 +9572,19 @@ impl ShardState {
             metrics::ShardMetrics::add(&self.metrics.scrub_holes, 1);
             out.found += 1;
             let held: Vec<HeldBlocks> = second.iter().map(|m| m[&key]).collect();
-            let win = (0..held.len()).min_by_key(|i| held[*i].blocks).unwrap_or(0);
-            let device = |i: usize| if i == 0 { self.me } else { others[i - 1] };
-            // Copies holding as few blocks, but others: neither is a dense
-            // copy of the other, so don't guess.
-            if held
-                .iter()
-                .any(|h| h.blocks == held[win].blocks && h.digest != held[win].digest)
-            {
-                metrics::ShardMetrics::add(&self.metrics.scrub_unresolved, 1);
-                out.undecided += 1;
-                eprintln!(
-                    "hyperstord: scrub: pool {pool} PG {pg}: copies of object {} version {} \
-                     hold as many blocks but different ones; left as is",
-                    hex(&key.name),
-                    key.version
-                );
-                continue;
-            }
-            let fix: Vec<usize> = (0..held.len())
-                .filter(|i| held[*i].digest != held[win].digest)
+            let blocks: Vec<(u32, u64)> = std::iter::once(&self.me)
+                .chain(&others)
+                .copied()
+                .zip(held.iter().map(|h| h.blocks))
                 .collect();
             eprintln!(
                 "hyperstord: scrub: pool {pool} PG {pg}: copies of object {} version {} \
-                 hold blocks of zeros where device {}'s copy has holes ({} blocks against \
-                 {:?}); {}",
+                 hold blocks of zeros where others have holes (device, blocks held: \
+                 {blocks:?}); {}",
                 hex(&key.name),
                 key.version,
-                device(win),
-                held[win].blocks,
-                fix.iter()
-                    .map(|i| (device(*i), held[*i].blocks))
-                    .collect::<Vec<_>>(),
                 if repair {
-                    "repairing from it"
+                    "evening them out"
                 } else {
                     "report only (the pool's hole repair is off)"
                 }
@@ -9327,22 +9592,17 @@ impl ShardState {
             if !repair {
                 continue;
             }
-            // Pull the copy with the holes first; then it is this copy.
-            if win != 0
-                && !self
-                    .repair_own(to, &key, device(win), "scrub: hole repair")
-                    .await
+            if self
+                .settle_zeros(to, &key, &others, "scrub: hole repair")
+                .await
             {
-                continue;
-            }
-            let push: Vec<u32> = fix
-                .into_iter()
-                .filter(|i| *i != 0 && *i != win)
-                .map(device)
-                .collect();
-            if self.push_to(to, &key, &push, "scrub: hole repair").await {
                 metrics::ShardMetrics::add(&self.metrics.scrub_holes_repaired, 1);
                 out.repaired += 1;
+            } else {
+                // Not settled now (a member away or older, a copy written
+                // meanwhile): the next scrub tries again.
+                metrics::ShardMetrics::add(&self.metrics.scrub_unresolved, 1);
+                out.undecided += 1;
             }
         }
         out
@@ -10634,6 +10894,46 @@ async fn push_all(conn: &Conn, p: Parts) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Which blocks of zeros copies hold unevenly (D602), whichever copy
+    /// holds them; none of it where the copies differ in data.
+    #[test]
+    fn uneven_zeros_are_found_whichever_copy_holds_them() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let held = |b: &[(u64, bool)]| b.iter().copied().collect::<BTreeMap<u64, bool>>();
+        // Tied: as many blocks each, but others.
+        let a = held(&[(0, false), (3, true)]);
+        let b = held(&[(0, false), (4, true)]);
+        let c = held(&[(0, false)]);
+        let of = |m, t: &[&BTreeMap<u64, bool>]| super::uneven_zeros(m, t);
+        assert_eq!(of(&a, &[&b]), Some(BTreeSet::from([3, 4])));
+        assert_eq!(of(&c, &[&a, &b]), Some(BTreeSet::from([3, 4])));
+        assert_eq!(of(&a, &[&a]), Some(BTreeSet::new()));
+        assert_eq!(of(&a, &[]), Some(BTreeSet::new()));
+        // Data on one side only, or over zeros: not for this.
+        assert_eq!(of(&a, &[&held(&[(3, true)])]), None);
+        assert_eq!(of(&c, &[&held(&[(0, false), (5, false)])]), None);
+        assert_eq!(of(&a, &[&held(&[(0, true), (3, true)])]), None);
+    }
+
+    /// An object's held blocks, where its runs put them.
+    #[test]
+    fn held_zeros_follow_the_runs() {
+        let mut data = vec![0u8; 3 * 4096];
+        data[4096 + 7] = 1;
+        let mut o = hyperstor_proto::WireObject {
+            size: 12 * 4096,
+            data,
+            attrs: Vec::new(),
+            kv: Vec::new(),
+            runs: Some(vec![(2, 1), (9, 2)]),
+            refs: Vec::new(),
+        };
+        let got: Vec<_> = super::held_zeros(&o).into_iter().collect();
+        assert_eq!(got, [(2, true), (9, false), (10, true)]);
+        o.runs = None;
+        let got: Vec<_> = super::held_zeros(&o).into_iter().collect();
+        assert_eq!(got, [(0, true), (1, false), (2, true)]);
+    }
 
     /// A write's blocks of zeros are those whose CRC is the zero block's
     /// and whose bytes are zeros; a short last block never is.

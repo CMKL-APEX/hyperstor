@@ -131,6 +131,25 @@ Not released yet: this lists what `main` changes since v0.0.9.
     ([Checking copies](../reference/hyperstord.md#check-copies)). Only
     upgraded nodes can be checked safely. Once it lists none, set
     `--hole-repair repair` again.
+- **Zeros written while a device was away**
+  ([#833](https://github.com/CMKL-APEX/hyperstor/issues/833)). In v0.0.9,
+  a device that was away while a guest wrote zeros over data that a
+  snapshot or a clone's parent still holds can come back and serve that
+  older data, and scrub's hole repair can copy it over the good copies.
+  This release settles such blocks as zeros by itself. On a cluster with
+  snapshots or clones:
+  - before the upgrade, set those pools to `--hole-repair report`, as
+    above, whether or not they use dedup;
+  - after the last storage node, set `--hole-repair repair` again and
+    start a scrub of those pools (`hsctl scrub start`). Until it has run,
+    copies that already differed can still serve older data;
+  - where v0.0.9 already replaced every copy, the zeros can't be brought
+    back. Its log names those objects: `hold blocks of zeros where`,
+    ending in `repairing from it`;
+  - a cluster first installed before v0.0.7 needs one scrub with
+    `--hole-repair repair` on v0.0.7 to v0.0.9 first, if it never had
+    one: its oldest clones may hold zeros that hide their parent's data,
+    and this release would keep them.
 - **The storage protocol goes from version 30 to 34.** Each connection
   uses the older end's version, so upgraded hosts and hosts on v0.0.9
   are meant to serve each other during the upgrade.

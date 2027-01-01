@@ -1647,8 +1647,8 @@ export type ScrubSettings = Message<"hyperstor.v1.ScrubSettings"> & {
   deepEvery: number;
 
   /**
-   * "repair": copies holding zeros where another has holes are replaced
-   * from it (D223, D225); "report": only reported.
+   * "repair": copies holding zeros where others have holes are evened out
+   * (D225, D602); "report": only reported.
    *
    * @generated from field: string hole_repair = 3 [json_name = "hole_repair"];
    */
@@ -1693,8 +1693,8 @@ export type ScrubSettingsJson = {
   deep_every?: number;
 
   /**
-   * "repair": copies holding zeros where another has holes are replaced
-   * from it (D223, D225); "report": only reported.
+   * "repair": copies holding zeros where others have holes are evened out
+   * (D225, D602); "report": only reported.
    *
    * @generated from field: string hole_repair = 3 [json_name = "hole_repair"];
    */
