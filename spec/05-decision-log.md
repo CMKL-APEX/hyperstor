@@ -2603,3 +2603,4 @@ recommended:
 |---|---|---|---|
 | 537 | How the CSI controller revokes a removed node's `host` identity: a client allowed `host` tokens revokes the hosts it joined with its own tokens, and only those (recommended); an administrator revokes, the controller only reports | Revokes its own hosts | D597 |
 | 538 | How a node's token Secret goes once the plugin joined: the client lists the tokens it made, and the controller deletes the Secret once its token is used (recommended); the plugin deletes its own Secret, so the DaemonSet may delete Secrets | The controller, from its own tokens | D598 |
+| 539 | How the CSI controller's management certificate, good for 30 days, is renewed: the controller renews it and writes it back to its Secret (recommended); the operator does from a timer outside Kubernetes, the controller only rereading the files; a join token once and the identity on a host path, as node plugins have | The controller renews it | D599 |

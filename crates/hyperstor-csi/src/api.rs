@@ -77,41 +77,54 @@ use hyperstor_api::proto::hyperstor::v1 as pb;
 /// certificate (19-administration.md §23.12).
 pub struct ClusterApi {
     uri: http::Uri,
-    tls: std::sync::Arc<connectrpc::rustls::ClientConfig>,
+    /// Replaced as the certificate is renewed (D599).
+    tls: std::sync::RwLock<std::sync::Arc<connectrpc::rustls::ClientConfig>>,
     timeout: std::time::Duration,
 }
 
 impl ClusterApi {
-    /// `addr`: the API's address (`host:port`); `dir` holds the client's
-    /// `admin.crt`, `admin.key` and `root.crt`, as `hsctl`'s do.
-    pub fn new(addr: &str, dir: &std::path::Path) -> Result<ClusterApi, String> {
-        let read = |f: &str| {
-            std::fs::read_to_string(dir.join(f))
-                .map_err(|e| format!("{}: {e}", dir.join(f).display()))
-        };
-        let tls = hyperstor_pki::client_config(
-            &read("admin.crt")?,
-            &read("admin.key")?,
-            &read("root.crt")?,
-        )
-        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    /// `addr`: the API's address (`host:port`).
+    pub fn new(addr: &str, identity: &crate::client::Files) -> Result<ClusterApi, String> {
+        let tls = Self::tls(identity)?;
         let uri = format!("https://{addr}")
             .parse()
             .map_err(|_| format!("{addr}: not an address"))?;
         Ok(ClusterApi {
             uri,
-            tls: std::sync::Arc::new(tls),
+            tls: std::sync::RwLock::new(tls),
             timeout: std::time::Duration::from_secs(30),
         })
     }
 
+    fn tls(
+        f: &crate::client::Files,
+    ) -> Result<std::sync::Arc<connectrpc::rustls::ClientConfig>, String> {
+        hyperstor_pki::client_config(&f.cert, &f.key, &f.root).map(std::sync::Arc::new)
+    }
+
+    /// Calls from now on are made with this certificate.
+    pub fn use_identity(&self, f: &crate::client::Files) -> Result<(), String> {
+        let tls = Self::tls(f)?;
+        *self.tls.write().unwrap() = tls;
+        Ok(())
+    }
+
+    /// Renews the certificate in use, with itself, for the key that made
+    /// `csr`.
+    pub async fn renew_certificate(&self, csr: String) -> Result<String, String> {
+        let r = hyperstor_api::CaServiceClient::new(self.http(), self.config())
+            .renew_certificate(pb::RenewCertificateRequest {
+                csr,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| api_error(e).to_string())?
+            .into_owned();
+        Ok(r.certificate)
+    }
+
     fn client(&self) -> hyperstor_api::ClusterServiceClient<connectrpc::client::HttpClient> {
-        let config = connectrpc::client::ClientConfig::new(self.uri.clone())
-            .with_default_timeout(self.timeout);
-        hyperstor_api::ClusterServiceClient::new(
-            connectrpc::client::HttpClient::with_tls(self.tls.clone()),
-            config,
-        )
+        hyperstor_api::ClusterServiceClient::new(self.http(), self.config())
     }
 }
 
@@ -225,7 +238,7 @@ impl ClusterApi {
     }
 
     fn http(&self) -> connectrpc::client::HttpClient {
-        connectrpc::client::HttpClient::with_tls(self.tls.clone())
+        connectrpc::client::HttpClient::with_tls(self.tls.read().unwrap().clone())
     }
 }
 
