@@ -253,8 +253,8 @@ fn must(args: &[&str]) -> String {
     out
 }
 
-/// A node plugin, run as root: stopped, and whatever is still mounted
-/// under the scratch root unmounted, when dropped, so a failed test leaves
+/// A node plugin, run as root: whatever is still mounted under the scratch
+/// root is unmounted, and the plugin stopped, when dropped, so a failed test leaves
 /// nothing behind.
 struct NodePlugin {
     child: Child,
@@ -295,10 +295,8 @@ impl NodePlugin {
 
 impl Drop for NodePlugin {
     fn drop(&mut self) {
-        // To the plugin, not to sudo: sudo relays no signal sent from its
-        // command's process group, which this test's `sudo kill` is in.
-        let _ = sudo(&["pkill", "-TERM", "-P", &self.child.id().to_string()]);
-        let _ = self.child.wait();
+        // Unmounted first: the plugin, stopping, waits for its devices to
+        // be closed.
         let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
         let mut under: Vec<_> = hyperstor_csi::host::parse_mountinfo(&info)
             .into_iter()
@@ -309,6 +307,10 @@ impl Drop for NodePlugin {
         for t in under.iter().rev() {
             let _ = sudo(&["umount", "-l", t.to_str().unwrap()]);
         }
+        // To the plugin, not to sudo: sudo relays no signal sent from its
+        // command's process group, which this test's `sudo kill` is in.
+        let _ = sudo(&["pkill", "-TERM", "-P", &self.child.id().to_string()]);
+        let _ = self.child.wait();
     }
 }
 
@@ -685,4 +687,294 @@ fn the_node_plugin_stages_publishes_grows_and_hands_over_volumes() {
     );
     drop(n1);
     drop(n2);
+}
+
+type Data = std::collections::BTreeMap<String, String>;
+/// Nodes (name to uid), and Secrets (name to data).
+type KubeState = (Data, std::collections::BTreeMap<String, Data>);
+
+/// Kubernetes as the controller's node identities see it (D402): Nodes
+/// and one namespace's Secrets, in memory.
+#[derive(Clone, Default)]
+struct FakeKube(std::sync::Arc<std::sync::Mutex<KubeState>>);
+
+impl hyperstor_csi::identities::Kube for FakeKube {
+    async fn nodes(&self) -> Result<Vec<(String, String)>, String> {
+        Ok(self.0.lock().unwrap().0.clone().into_iter().collect())
+    }
+    async fn node_uid(&self, name: &str) -> Result<Option<String>, String> {
+        Ok(self.0.lock().unwrap().0.get(name).cloned())
+    }
+    async fn secrets(&self) -> Result<std::collections::BTreeMap<String, Data>, String> {
+        Ok(self.0.lock().unwrap().1.clone())
+    }
+    async fn secret(&self, name: &str) -> Result<Option<Data>, String> {
+        Ok(self.0.lock().unwrap().1.get(name).cloned())
+    }
+    async fn put_secret(&self, name: &str, data: Data) -> Result<(), String> {
+        self.0.lock().unwrap().1.insert(name.to_string(), data);
+        Ok(())
+    }
+    async fn delete_secret(&self, name: &str) -> Result<(), String> {
+        self.0.lock().unwrap().1.remove(name);
+        Ok(())
+    }
+}
+
+/// D402, D597, D598 (31-csi.md §34.6): the controller, as a management
+/// client bound to a realm and let make host tokens, gives each Node a
+/// token in its Secret; a node's plugin joins with it as a host bound to
+/// the controller's realm; the controller then takes the token out of
+/// the Secret, leaving the Node's uid. A Node gone has its host revoked
+/// and its Secret deleted; made again under the same name, it joins anew
+/// with a certificate issued after the revocation.
+#[test]
+fn the_controller_gives_each_node_its_own_host_identity() {
+    use hyperstor_csi::identities::{TOKEN_KEY, UID_KEY, reconcile, secret_name};
+    let c = Cluster::all_in_one("csiids", 1);
+    c.ctl(&["status", "--wait", "60"]).ok();
+    c.ctl(&["realm", "create", "--name", "acme"]).ok();
+    let ident = c.identity(hyperstor_pki::Role::Mgmt, "k8s-ids", false);
+    c.ctl(&["realm", "client", "--client", "k8s-ids", "--realm", "acme"])
+        .ok();
+    c.ctl(&[
+        "realm",
+        "client-tokens",
+        "--client",
+        "k8s-ids",
+        "--role",
+        "host",
+    ])
+    .ok();
+    let api = hyperstor_csi::api::ClusterApi::new(&c.api, &ident).unwrap();
+    let k = FakeKube::default();
+    let set_node = |n: &str, uid: Option<&str>| {
+        let mut g = k.0.lock().unwrap();
+        match uid {
+            Some(u) => g.0.insert(n.to_string(), u.to_string()),
+            None => g.0.remove(n),
+        };
+    };
+    let secret = |n: &str| k.0.lock().unwrap().1.get(&secret_name(n)).cloned();
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let hosts_of_acme = || {
+        let l: serde_json::Value =
+            serde_json::from_str(&c.ctl(&["realm", "list", "--json"]).ok().out).unwrap();
+        l["realms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "acme")
+            .map(|r| r["hosts"].to_string())
+            .unwrap_or_default()
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let apis = vec![c.api.clone()];
+    set_node("node-a", Some("uid-1"));
+    set_node("node-b", Some("uid-2"));
+    rt.block_on(async {
+        let p = reconcile(&k, &api, now()).await.unwrap();
+        assert_eq!(p.tokens, ["node-a", "node-b"], "{p:?}");
+        // A second pass leaves live tokens be.
+        let p = reconcile(&k, &api, now()).await.unwrap();
+        assert!(p.tokens.is_empty(), "{p:?}");
+        assert_eq!(secret("node-a").unwrap()[UID_KEY], "uid-1");
+
+        let dir = c.scratch.path("node-a/pki");
+        hyperstor_csi::join::ensure(&dir, "node-a", &apis, &k)
+            .await
+            .unwrap();
+        let cert = std::fs::read_to_string(dir.join("host.crt")).unwrap();
+        let who = hyperstor_pki::identity_in(&cert).unwrap();
+        assert_eq!(
+            (who.role, who.id.as_str()),
+            (hyperstor_pki::Role::Host, "node-a")
+        );
+        assert!(hosts_of_acme().contains("node-a"), "{}", hosts_of_acme());
+        // Not yet due.
+        assert!(!hyperstor_csi::join::renew(&dir, &apis).await.unwrap());
+
+        let p = reconcile(&k, &api, now()).await.unwrap();
+        assert_eq!(p.deleted, ["node-a"], "{p:?}");
+        assert_eq!(
+            secret("node-a").unwrap(),
+            std::collections::BTreeMap::from([(UID_KEY.to_string(), "uid-1".to_string())])
+        );
+        assert!(secret("node-b").unwrap().contains_key(TOKEN_KEY));
+
+        // node-a goes: its host is revoked and its Secret deleted.
+        set_node("node-a", None);
+        let p = reconcile(&k, &api, now()).await.unwrap();
+        assert_eq!(p.revoked, ["node-a"], "{p:?}");
+        assert!(secret("node-a").is_none());
+        let certs: serde_json::Value =
+            serde_json::from_str(&c.ctl(&["cert", "list", "--json"]).ok().out).unwrap();
+        let revoked_at = certs["revoked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["serial"].as_str().unwrap().ends_with("/host/node-a"))
+            .map(|x| x["revoked_unix"].as_str().unwrap().parse::<u64>().unwrap())
+            .expect("node-a's host isn't on the revocation list");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+
+        // Made again under the same name: a new machine joins anew.
+        set_node("node-a", Some("uid-3"));
+        let p = reconcile(&k, &api, now()).await.unwrap();
+        assert_eq!(p.tokens, ["node-a"], "{p:?}");
+        assert_eq!(secret("node-a").unwrap()[UID_KEY], "uid-3");
+        let dir = c.scratch.path("node-a2/pki");
+        hyperstor_csi::join::ensure(&dir, "node-a", &apis, &k)
+            .await
+            .unwrap();
+        let cert = std::fs::read_to_string(dir.join("host.crt")).unwrap();
+        let end = hyperstor_pki::not_after(&cert)
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let issued = end - u64::from(hyperstor_pki::LEAF_DAYS) * 86400;
+        assert!(issued > revoked_at, "issued {issued}, revoked {revoked_at}");
+        let p = reconcile(&k, &api, now()).await.unwrap();
+        assert_eq!(p.deleted, ["node-a"], "{p:?}");
+        assert!(p.revoked.is_empty(), "{p:?}");
+    });
+}
+
+/// The specs of csi-sanity the driver doesn't meet, and why.
+const SANITY_SKIPPED: [&str; 1] = [
+    // The controller publishes without asking Kubernetes for the Node: the
+    // attach is the node plugin's (31-csi.md §34.4).
+    "should fail when the node does not exist",
+];
+
+/// The specs that stage a volume, which need ublk devices.
+const SANITY_UBLK: [&str; 6] = [
+    "volume lifecycle",
+    "Node Service should (work|be idempotent)",
+    "should remove target path",
+    "should fail when volume does not exist on the specified path",
+    "should work if node-expand is called after node-publish",
+    "already mounted at a different target path",
+];
+
+/// Kubernetes' own conformance suite for CSI drivers (csi-test's
+/// `csi-sanity`, 31-csi.md §34.8) against the controller and a node
+/// plugin, for filesystem and raw block volumes. `HS_CSI_SANITY` is the
+/// suite's binary; `HS_CSI_SANITY_REQUIRED` refuses to go without. What
+/// stages volumes runs only with `HS_UBLK=1`, as root.
+#[test]
+fn csi_sanity_passes_on_both_services() {
+    let Ok(sanity) = std::env::var("HS_CSI_SANITY") else {
+        assert!(
+            std::env::var("HS_CSI_SANITY_REQUIRED").is_err(),
+            "HS_CSI_SANITY isn't set"
+        );
+        eprintln!("skipped: set HS_CSI_SANITY to csi-test's csi-sanity");
+        return;
+    };
+    let ublk = std::env::var("HS_UBLK").is_ok();
+    let c = Cluster::all_in_one("csisanity", 3);
+    let acme = made_id(&c.ctl(&["tenant", "create", "--name", "acme"]).ok());
+    let ml = made_id(
+        &c.ctl(&["project", "create", "--tenant", &acme, "--name", "ml"])
+            .ok(),
+    );
+    let ident = c.identity(hyperstor_pki::Role::Mgmt, "k8s-test", false);
+    let path = |p: &str| c.scratch.path(p).to_str().unwrap().to_string();
+    let ctl_socket = c.scratch.path("csi/csi.sock");
+    let _driver = Driver(
+        Command::new(bin_dir().join("hyperstor-csi"))
+            .args([
+                "controller",
+                "--endpoint",
+                &format!("unix://{}", ctl_socket.display()),
+                "--api",
+                &c.api,
+                "--identity",
+                ident.to_str().unwrap(),
+                "--cluster-id",
+                "kind-1",
+            ])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for("the CSI socket", 20, || ctl_socket.exists().then_some(()));
+    // Root's plugin with ublk; else one that only answers.
+    let (_root, _plain, node_socket) = if ublk {
+        let n = NodePlugin::start(&c, "n1");
+        let s = n.socket.clone();
+        (Some(n), None, s)
+    } else {
+        let s = c.scratch.path("csi-n1/csi.sock");
+        let d = Driver(
+            Command::new(bin_dir().join("hyperstor-csi"))
+                .args(["node", "--endpoint", &format!("unix://{}", s.display())])
+                .args(["--node-id", "n1", "--meta", &c.map])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        wait_for("the node plugin's socket", 20, || s.exists().then_some(()));
+        (None, Some(d), s)
+    };
+    let params = c.scratch.path("sanity.yaml");
+    std::fs::write(&params, format!("pool: \"1\"\nproject: \"{ml}\"\n")).unwrap();
+    let mut skip = SANITY_SKIPPED.to_vec();
+    if !ublk {
+        skip.extend(SANITY_UBLK);
+    }
+    for access in ["mount", "block"] {
+        let mut cmd = if ublk {
+            let mut s = Command::new("sudo");
+            s.args(["-n", &sanity]);
+            s
+        } else {
+            Command::new(&sanity)
+        };
+        let o = cmd
+            .arg(format!("--csi.endpoint=unix://{}", node_socket.display()))
+            .arg(format!(
+                "--csi.controllerendpoint=unix://{}",
+                ctl_socket.display()
+            ))
+            .arg(format!("--csi.testvolumeparameters={}", params.display()))
+            .arg(format!("--csi.testvolumeaccesstype={access}"))
+            .arg(format!("--csi.testvolumesize={}", 64 << 20))
+            .arg(format!("--csi.testvolumeexpandsize={}", 128 << 20))
+            .arg(format!("--csi.mountdir={}", path("sanity-mount")))
+            .arg(format!("--csi.stagingdir={}", path("sanity-staging")))
+            .arg("--ginkgo.no-color")
+            .arg(format!("--ginkgo.skip={}", skip.join("|")))
+            .output()
+            .expect("csi-sanity");
+        let out = String::from_utf8_lossy(&o.stdout);
+        let summary = out
+            .lines()
+            .find(|l| l.contains(" Passed") && l.contains(" Failed"))
+            .unwrap_or_default();
+        assert!(
+            o.status.success(),
+            "{access}: {out}\n{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        // A suite that skipped everything passes too.
+        let passed: usize = summary
+            .split('|')
+            .find(|p| p.contains("Passed"))
+            .and_then(|p| p.split_whitespace().rev().nth(1))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{access}: no summary: {out}"));
+        assert!(passed >= 30, "{access}: {summary}");
+        eprintln!("csi-sanity, {access}: {summary}");
+    }
 }

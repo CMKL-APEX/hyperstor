@@ -336,7 +336,7 @@ measurement, by a recorded run.
 
 | Feature | Status |
 |---|---|
-| C1: volumes on storage-network nodes: `hyperstor-csi` controller and node, filesystem and raw block, RWO and RWOP, expansion, stats, ids derived from CSI names, node identities, csi-sanity | In progress |
+| C1: volumes on storage-network nodes: `hyperstor-csi` controller and node, filesystem and raw block, RWO and RWOP, expansion, stats, ids derived from CSI names, node identities, csi-sanity | Done |
 | C2: snapshots and clones: snapshot names unique per volume, volumes from snapshots and from volumes | Planned |
 | C3: node plugin restarts keep their devices: ublk user recovery and the plugin's state file | Planned |
 | C4: ReadOnlyMany: read-only snapshot attachments with no lease, in the client and hyperstor-ublk | Planned |
@@ -450,6 +450,7 @@ measurement, by a recorded run.
 | glidex's driver, a management client, bound to realms (realm client) and naming a disk's project by glidex's id; only hyperstor-mgmt's own identity acts for people (D311) | Done |
 | A bound management client makes VM hosts' join tokens once an administrator lets it (realm client-tokens), so that glidex's servers can join their nodes (D382) | Done |
 | A host that joins with a bound management client's token is bound to that client's realms, so its certificate opens no other realm's volumes (D383) | Done |
+| A bound management client allowed host tokens lists the tokens it made and revokes the hosts it joined, every certificate of the name (hsctl cert revoke --host), and no other host (D597, D598) | Done |
 
 ## AD4: A tenant's storage in glidex's UI
 

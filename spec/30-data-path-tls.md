@@ -5,8 +5,8 @@ end, with certificates of the cluster CA. Part of the hyperstor design;
 sections keep their numbers across documents, so `§N` in one document is
 the same section everywhere (see [README.md](README.md)).
 
-Status: **built, stages T0–T3, but for refusing `mgmt` certificates on the data path, which waits for glidex to pass `--identity` (D385).** D372–D380, D382–D386 and D405–D407 are settled with the owner, and D414 is open for review
-(05-decision-log.md points 335–347, 349, 350 and 365–367, 2026-11-25 to 27). G67 and G68
+Status: **built, stages T0–T3, but for refusing `mgmt` certificates on the data path, which waits for glidex to pass `--identity` (D385).** D372–D380, D382–D386, D405–D407 and D597–D598 are settled with the owner, and D414 is open for review
+(05-decision-log.md points 335–347, 349, 350 and 365–367, 2026-11-25 to 27; 537–538, 2027-01-01). G67 and G68
 hold on one host (I445, I460); G69 is measured (I462). Stages T0
 and T1 are built (01-implementation-notes.md I444, I445): connections
 authenticate in mode `allow`. Of T2, revoked certificates are refused (D384, I450),
@@ -189,6 +189,11 @@ Once a connection is authenticated, and for every connection in
   realms, whatever limited the names it may ask for.
 - **Why a token for VM hosts:** the same path storage hosts use, with no
   dependency on glidex for a standalone host.
+- **Such a client revokes the hosts it joined** (D597), and lists the
+  tokens it made (D598): `RevokeHost` revokes every certificate of a
+  host's name, renewals included, and marks the tokens it joined with
+  revoked. It may name only a host that joined with one of its own
+  tokens; an administrator may name any.
 
 ### 33.7 Pings (D379)
 

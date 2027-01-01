@@ -65,6 +65,16 @@ enum MetaCmd {
         bool,
         std::sync::mpsc::Sender<Result<hyperstor_meta::SweepProgress, String>>,
     ),
+    /// The PGs of a pool freed for a sweep (D588), cancelling that first
+    /// if asked: pool, sweep, whether to cancel.
+    FreeProgress(
+        u32,
+        u64,
+        bool,
+        std::sync::mpsc::Sender<Result<hyperstor_meta::FreeProgress, String>>,
+    ),
+    /// The pools due a `dedup-free` operation (D588).
+    FreesDue(std::sync::mpsc::Sender<Vec<(u32, u64)>>),
     /// Holds every sweep back from completing, or lets them (#779).
     HoldSweeps(bool),
     /// The PGs of a pool reported for its running sweep.
@@ -657,6 +667,16 @@ impl Cluster {
                                 let _ = tx.send(r);
                             });
                         }
+                        MetaCmd::FreeProgress(pool, sweep, cancel, tx) => {
+                            let meta = meta.clone();
+                            spawn(async move {
+                                let r = meta.dedup_free_progress(pool, sweep, cancel).await;
+                                let _ = tx.send(r);
+                            });
+                        }
+                        MetaCmd::FreesDue(tx) => {
+                            let _ = tx.send(meta.dedup_frees_due());
+                        }
                         MetaCmd::HoldSweeps(held) => meta.hold_sweeps(held),
                         MetaCmd::SweepReports(pool, tx) => {
                             let _ = tx.send(meta.sweep_reports(pool));
@@ -1098,6 +1118,22 @@ impl Cluster {
         let ask = MetaCmd::SweepProgress(pool, sweep, abandon, tx);
         assert!(self.meta_tx.send(ask).is_ok());
         rx.recv().unwrap().unwrap()
+    }
+
+    /// The PGs of `pool` freed for sweep `sweep` (D588), cancelled first
+    /// if `cancel`.
+    fn free_progress(&self, pool: u32, sweep: u64, cancel: bool) -> hyperstor_meta::FreeProgress {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ask = MetaCmd::FreeProgress(pool, sweep, cancel, tx);
+        assert!(self.meta_tx.send(ask).is_ok());
+        rx.recv().unwrap().unwrap()
+    }
+
+    /// The pools due a `dedup-free` operation (D588), each with its sweep.
+    fn frees_due(&self) -> Vec<(u32, u64)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(self.meta_tx.send(MetaCmd::FreesDue(tx)).is_ok());
+        rx.recv().unwrap()
     }
 
     /// Holds every dedup sweep back from completing, or lets them (#779).
@@ -23191,7 +23227,10 @@ fn sweeps_measure_savings_and_undo_gives_blocks_back() {
     with_client(meta, 102, move |cl| async move {
         let t = Instant::now();
         loop {
-            let (_, _, info) = cl.dedup_sweep(POOL, Vec::new(), Vec::new()).await.unwrap();
+            let (_, _, info) = cl
+                .dedup_sweep(POOL, Vec::new(), Vec::new(), Vec::new())
+                .await
+                .unwrap();
             let info = info.expect("a leader of this version answers what it measured");
             if info.measured == Some((referenced, content)) {
                 assert!(!info.swept_off, "dedup is on");
@@ -23314,7 +23353,10 @@ fn sweeps_measure_savings_and_undo_gives_blocks_back() {
         // pool measured empty, then no longer swept.
         let t = Instant::now();
         loop {
-            let (_, _, info) = cl.dedup_sweep(POOL, Vec::new(), Vec::new()).await.unwrap();
+            let (_, _, info) = cl
+                .dedup_sweep(POOL, Vec::new(), Vec::new(), Vec::new())
+                .await
+                .unwrap();
             let info = info.unwrap();
             let mut left = 0;
             for name in &names2 {
@@ -23525,6 +23567,60 @@ fn an_abandoned_dedup_sweep_never_completes_and_the_next_does() {
     assert_eq!(c.sweep_progress(POOL, 1, true).sweep.complete, 1);
 }
 
+/// D588: every PG says it freed for a complete sweep, and says so again to
+/// a new lead that lost it; once cancelled for a sweep, no PG is freed for
+/// it, and the next completed sweep frees them all.
+#[test]
+fn freeing_is_counted_and_a_cancel_holds_it_until_the_next_sweep() {
+    use std::time::{Duration, Instant};
+    TREE_FORMAT.with(|f| f.set(true));
+    hyperstor_daemon::faults::REPORT_AGAIN_MS.store(500, std::sync::atomic::Ordering::Relaxed);
+    let c = Cluster::start(4, 1);
+    let until = |what: &str, ok: &dyn Fn() -> bool| {
+        let t = Instant::now();
+        while !ok() {
+            assert!(t.elapsed().as_secs() < 60, "{what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    until("dedup on", &|| c.dedup(POOL, Some(0)).is_ok());
+    let sweep = |n: u64| {
+        until("sweep started", &|| c.sweep_now(POOL) == Ok((n, true)));
+        until("sweep complete", &|| {
+            c.sweeps().get(&POOL).is_some_and(|s| s.complete == n)
+        });
+    };
+    sweep(1);
+    assert_eq!(c.frees_due(), [], "the first sweep frees nothing");
+    sweep(2);
+    until("due after the second", &|| c.frees_due() == [(POOL, 2)]);
+    until("every PG freed for 2", &|| {
+        c.free_progress(POOL, 2, false).done
+    });
+    assert_eq!(c.frees_due(), [], "ended");
+
+    // Cancelled before it completes, so no PG can have freed for it yet.
+    let p = c.free_progress(POOL, 3, true);
+    assert!(p.cancelled && !p.done && p.freed == 0, "{p:?}");
+    sweep(3);
+    // Longer than a node takes to look again.
+    std::thread::sleep(Duration::from_secs(4));
+    let p = c.free_progress(POOL, 3, false);
+    assert!(p.cancelled && p.freed == 0, "{p:?}");
+    assert_eq!(c.frees_due(), [], "not started again");
+
+    sweep(4);
+    until("every PG freed for 4", &|| {
+        let p = c.free_progress(POOL, 4, false);
+        p.freed == p.pgs
+    });
+    c.drop_sweep_reports();
+    until("told again", &|| {
+        let p = c.free_progress(POOL, 4, false);
+        p.done && p.freed == p.pgs
+    });
+}
+
 #[test]
 fn sweeps_free_unreferenced_content_and_never_referenced_content() {
     let seeds: u64 = std::env::var("HS_SWEEP_SEEDS")
@@ -23564,7 +23660,7 @@ fn sweep_round(seed: u64) {
     let size = (UNITS * UNIT) as u64;
     // The sweeps complete, as the leader has them.
     let complete = |cl: std::rc::Rc<Client>| async move {
-        cl.dedup_sweep(POOL, Vec::new(), Vec::new())
+        cl.dedup_sweep(POOL, Vec::new(), Vec::new(), Vec::new())
             .await
             .map_or(0, |s| s.1)
     };

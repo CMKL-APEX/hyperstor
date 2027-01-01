@@ -61,8 +61,15 @@ pub const MAGIC: u32 = 0x4853_5452; // "HSTR"
 /// map's format 33 with the filesystems over a quota. 30: the map's
 /// format 34, with the sweep rates of pools with dedup off (D570). 31:
 /// owners of ids ([`Msg::FsOwner`]; 29-hsfs.md §32.13, D591). 32:
-/// [`Msg::StartRdma`]'s and [`Msg::StartRdmaOk`]'s `mtu` (D581).
-pub const VERSION: u16 = 32;
+/// [`Msg::StartRdma`]'s and [`Msg::StartRdmaOk`]'s `mtu` (D581). 33:
+/// [`Msg::DedupSweep`]'s `freed` and [`SweptPool`]'s `free_held` (D588).
+pub const VERSION: u16 = 33;
+/// The first version whose nodes say which PGs they freed after a sweep
+/// ([`Msg::DedupSweep`]'s `freed`) and stop when it is cancelled
+/// ([`SweptPool`]'s `free_held`; 34-dedup.md §37.10.6, D588): what the map
+/// service wants of every storage node that is up before it starts a
+/// `dedup-free` operation.
+pub const FREED_VERSION: u16 = 33;
 /// The first version that says its port's path MTU in
 /// [`Msg::StartRdma`] and [`Msg::StartRdmaOk`], so both ends use the
 /// smaller (D581): what the map service wants of every storage node that
@@ -791,10 +798,16 @@ pub enum Msg {
     /// always, empty for an ask), gives per PG of `pgs`, in order, the
     /// bytes its reference runs name and the bytes of its own content
     /// objects, as its scan found them (§37.10.5, D555).
+    ///
+    /// `freed`, sent only to a member of [`FREED_VERSION`] and with
+    /// `bytes` (and then always, empty for none): the PGs whose content
+    /// objects this primary freed, each with the complete sweep it freed
+    /// for (D588).
     DedupSweep {
         pool: u32,
         pgs: Vec<(u32, u64, u32, u64)>,
         bytes: Option<Vec<(u64, u64)>>,
+        freed: Option<Vec<(u32, u64)>>,
     },
     /// The pool's running sweep and the last one complete: `running` is
     /// `complete` while none runs. Content objects marked neither
@@ -1481,6 +1494,10 @@ pub struct SweptPool {
     /// Whether the pool is swept although dedup is off: it still holds
     /// content objects, or hasn't been measured since it had dedup on.
     pub swept_off: bool,
+    /// Whether freeing after sweep `complete` was cancelled (D588): nodes
+    /// free no further PG until the next completes. Only answering an ask
+    /// that carried `freed` ([`FREED_VERSION`]).
+    pub free_held: Option<bool>,
 }
 
 /// [`Msg::DedupLookupOk`]'s answers.
@@ -2486,7 +2503,13 @@ impl Msg {
             Msg::SafePointOk { ts, collect } => {
                 e.u64(*ts).u64(*collect);
             }
-            Msg::DedupSweep { pool, pgs, bytes } => {
+            Msg::DedupSweep {
+                pool,
+                pgs,
+                bytes,
+                freed,
+            } => {
+                debug_assert!(freed.is_none() || bytes.is_some());
                 e.u32(*pool).seq(pgs, |e, (g, ep, n, s)| {
                     e.u32(*g).u64(*ep).u32(*n).u64(*s);
                 });
@@ -2495,6 +2518,11 @@ impl Msg {
                     e.seq(b, |e, (r, c)| {
                         e.u64(*r).u64(*c);
                     });
+                    if let Some(f) = freed {
+                        e.seq(f, |e, (g, s)| {
+                            e.u32(*g).u64(*s);
+                        });
+                    }
                 }
             }
             Msg::DedupSweepOk {
@@ -2509,6 +2537,9 @@ impl Msg {
                         None => e.bool(false),
                     };
                     e.bool(p.swept_off);
+                    if let Some(h) = p.free_held {
+                        e.bool(h);
+                    }
                 }
             }
             Msg::KvHold { name, ts } => {
@@ -3148,6 +3179,11 @@ impl Msg {
                 } else {
                     None
                 },
+                freed: if d.remaining() > 0 {
+                    Some(d.seq(12, |d| Ok((d.u32()?, d.u64()?)))?)
+                } else {
+                    None
+                },
             },
             DEDUP_SWEEP_OK => Msg::DedupSweepOk {
                 running: d.u64()?,
@@ -3161,6 +3197,11 @@ impl Msg {
                     Some(SweptPool {
                         measured,
                         swept_off: d.bool()?,
+                        free_held: if d.remaining() > 0 {
+                            Some(d.bool()?)
+                        } else {
+                            None
+                        },
                     })
                 } else {
                     None
@@ -4545,16 +4586,25 @@ mod tests {
                 pool: 3,
                 pgs: vec![(1, 9, 128, 4), (2, 1 << 40, 64, 5)],
                 bytes: None,
+                freed: None,
             },
             Msg::DedupSweep {
                 pool: 3,
                 pgs: vec![(1, 9, 128, 4), (2, 1 << 40, 64, 5)],
                 bytes: Some(vec![(1 << 30, 1 << 20), (0, 0)]),
+                freed: None,
             },
             Msg::DedupSweep {
                 pool: 3,
                 pgs: vec![],
                 bytes: Some(vec![]),
+                freed: Some(vec![(7, 1 << 40), (8, 3)]),
+            },
+            Msg::DedupSweep {
+                pool: 3,
+                pgs: vec![],
+                bytes: Some(vec![]),
+                freed: Some(vec![]),
             },
             Msg::DedupSweepOk {
                 running: 5,
@@ -4567,6 +4617,7 @@ mod tests {
                 pool: Some(SweptPool {
                     measured: Some((1 << 33, 1 << 31)),
                     swept_off: true,
+                    free_held: None,
                 }),
             },
             Msg::DedupSweepOk {
@@ -4575,6 +4626,7 @@ mod tests {
                 pool: Some(SweptPool {
                     measured: None,
                     swept_off: false,
+                    free_held: Some(true),
                 }),
             },
             Msg::KvHold {

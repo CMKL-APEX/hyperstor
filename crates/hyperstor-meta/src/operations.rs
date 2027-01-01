@@ -134,6 +134,10 @@ pub enum Work {
     /// A pool's dedup sweep `sweep` (34-dedup.md §37.10.6, D586): done
     /// when it completes; cancelled, it is abandoned (D587).
     DedupSweep { pool: u32, sweep: u64 },
+    /// Freeing after `pool`'s sweep `sweep` completed (D588): done once
+    /// every PG freed for it or a later one; cancelled, each node stops
+    /// after the PG it is on.
+    DedupFree { pool: u32, sweep: u64 },
 }
 
 /// Volume ids as 32 hex digits: serde can't buffer a `u128` in a tagged
@@ -196,6 +200,7 @@ impl Work {
             Work::FlattenFilesystem { .. } => "flatten-filesystem",
             Work::DedupUndo { .. } => "dedup-undo",
             Work::DedupSweep { .. } => "dedup-sweep",
+            Work::DedupFree { .. } => "dedup-free",
         }
     }
 }

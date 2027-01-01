@@ -437,6 +437,9 @@ impl Runner {
                     }
                     me.follow_undo(&op, pool, rate_mib).await;
                 }
+                Work::DedupFree { pool, sweep } => {
+                    me.follow_free(&op, pool, sweep).await;
+                }
                 Work::DedupSweep { pool, sweep } => {
                     me.follow_sweep(&op, pool, sweep).await;
                 }
@@ -868,6 +871,110 @@ impl Runner {
     }
 }
 
+impl Runner {
+    /// A `dedup-free` operation for each pool whose last complete sweep is
+    /// due one and has none (D588).
+    async fn free_ops(&self, all: &[Op]) {
+        let (reply, rx) = oneshot();
+        if self.tx.send(Admin::DedupFreesDue(reply)).is_err() {
+            return;
+        }
+        for (pool, sweep) in rx.recv().await.unwrap_or_default() {
+            let work = Work::DedupFree { pool, sweep };
+            if all.iter().any(|o| o.spec.work == work) {
+                continue;
+            }
+            let _ = self
+                .create(
+                    work,
+                    format!("pool {pool} dedup free"),
+                    0,
+                    format!("sweep {sweep} completed"),
+                    "map-service/sweeps".into(),
+                    None,
+                )
+                .await;
+        }
+    }
+
+    /// Follows pool `pool`'s freeing after sweep `sweep` (D588): the PGs
+    /// freed as progress, done when all are. Cancelled, it ends once the
+    /// leader keeps that; each node stops after the PG it is on. A new
+    /// leader resumes it, counting the PGs again as nodes send them.
+    async fn follow_free(&self, op: &Op, pool: u32, sweep: u64) {
+        loop {
+            let id = op.meta.id.clone();
+            let cancelling = match self.store(move |s| s.get(&id)).await {
+                Ok(Some(o)) if o.cancelling() => true,
+                Ok(Some(o)) if o.running() => false,
+                _ => return,
+            };
+            let (reply, rx) = oneshot();
+            let ask = Admin::DedupFreeProgress {
+                pool,
+                sweep,
+                cancel: cancelling,
+                reply,
+            };
+            if self.tx.send(ask).is_err() {
+                return;
+            }
+            let p = match rx.recv().await {
+                Some(Ok(p)) => p,
+                Some(Err(_)) | None if !self.leads().await => return,
+                Some(Err(e)) if e.starts_with("no pool") => {
+                    let e = format!("{e}: the pool was deleted");
+                    self.finish(op, Some(Err((crate::VolumeFault::InUse, e))), String::new())
+                        .await;
+                    return;
+                }
+                Some(Err(_)) | None => {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+            };
+            let of = format!("{} of {} PG(s)", p.freed, p.pgs);
+            if p.cancelled {
+                let m = format!(
+                    "cancelled with {of} freed for sweep {sweep}: each node stops after the                      PG it is on, and the next completed sweep frees the rest"
+                );
+                self.end_cancelled(op, m).await;
+                return;
+            }
+            if p.done {
+                let m = if p.freed == p.pgs {
+                    format!("pool {pool}: {of} freed for sweep {sweep}")
+                } else {
+                    format!("pool {pool}: no content objects left to free")
+                };
+                self.finish(op, Some(Ok(())), m).await;
+                return;
+            }
+            let id = op.meta.id.clone();
+            let _ = self
+                .store(move |s| {
+                    s.update(&id, |o| {
+                        if o.running() {
+                            o.status.done = p.freed.into();
+                            o.status.total = p.pgs.into();
+                            o.status.message = format!("sweep {sweep}: {of} freed");
+                        }
+                    })
+                })
+                .await;
+            // As for a sweep: a cancel is looked for sooner than progress.
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let id = op.meta.id.clone();
+                match self.store(move |s| s.get(&id)).await {
+                    Ok(Some(o)) if o.running() && !o.cancelling() => {}
+                    _ => break,
+                }
+            }
+        }
+    }
+}
+
 /// A pool's sweep operations' target (D586), as `StartDedupSweep` audits.
 pub(super) fn sweep_target(pool: u32) -> String {
     format!("pool {pool} dedup sweep")
@@ -980,7 +1087,8 @@ impl Runner {
             Work::CloneFilesystem { .. } => "CloneFilesystem",
             Work::FlattenFilesystem { .. } => "FlattenFilesystem",
             Work::DedupUndo { .. } => "UndoDedup",
-            Work::DedupSweep { .. } => "StartDedupSweep",
+            // A sweep's freeing: audited with the sweeps.
+            Work::DedupSweep { .. } | Work::DedupFree { .. } => "StartDedupSweep",
         };
         let (id, m) = (&o.meta.id, &o.status.message);
         audit(
@@ -1287,6 +1395,7 @@ impl Runner {
             }
             if let Ok(all) = self.store(|s| s.list()).await {
                 self.sweep_ops(&all).await;
+                self.free_ops(&all).await;
                 for o in all.into_iter().filter(Op::running) {
                     self.start(o, true);
                 }

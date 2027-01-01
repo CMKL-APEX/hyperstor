@@ -566,3 +566,58 @@ async fn a_second_call_for_a_volume_in_flight_is_aborted() {
     node.node_stage_volume(Request::new(req())).await.unwrap();
     assert_eq!(node.staged().len(), 1);
 }
+
+/// A ReadWriteOncePod volume (`SINGLE_NODE_SINGLE_WRITER`) is published at
+/// one target at a time (CSI 1.11), a retry of that one being fine; a
+/// ReadWriteOnce volume at several.
+#[tokio::test]
+async fn a_volume_for_one_pod_is_published_once() {
+    use pb::volume_capability::access_mode::Mode;
+    for block in [false, true] {
+        for (mode, several) in [
+            (Mode::SingleNodeSingleWriter, false),
+            (Mode::SingleNodeWriter, true),
+        ] {
+            let fake = Fake(Mutex::new(State {
+                rng: Some(StdRng::seed_from_u64(1)),
+                ..State::default()
+            }));
+            let node = Node::new(Plugin::default(), "n1".into(), fake);
+            let id = hyperstor_csi::id::volume_id("k", "a");
+            let mut c = cap(block, false);
+            c.access_mode.as_mut().unwrap().mode = mode as i32;
+            node.node_stage_volume(Request::new(pb::NodeStageVolumeRequest {
+                volume_id: id.clone(),
+                staging_target_path: "/s".into(),
+                volume_capability: Some(c.clone()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+            let publish = |t: &str| {
+                node.node_publish_volume(Request::new(pb::NodePublishVolumeRequest {
+                    volume_id: id.clone(),
+                    staging_target_path: "/s".into(),
+                    target_path: t.into(),
+                    volume_capability: Some(c.clone()),
+                    ..Default::default()
+                }))
+            };
+            publish("/pod-1").await.unwrap();
+            publish("/pod-1").await.unwrap();
+            let second = publish("/pod-2").await;
+            if several {
+                second.unwrap();
+                continue;
+            }
+            assert_eq!(second.unwrap_err().code(), Code::FailedPrecondition);
+            node.node_unpublish_volume(Request::new(pb::NodeUnpublishVolumeRequest {
+                volume_id: id.clone(),
+                target_path: "/pod-1".into(),
+            }))
+            .await
+            .unwrap();
+            publish("/pod-2").await.unwrap();
+        }
+    }
+}

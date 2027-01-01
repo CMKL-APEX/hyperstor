@@ -6,11 +6,12 @@ glidex VMs, through disks glidex hot-plugs. Part of the hyperstor design;
 sections keep their numbers across documents, so `§N` in one document is
 the same section everywhere (see [README.md](README.md)).
 
-Status: **C1 under way.** D390–D404 are settled with the owner (05-decision-log.md
-points 354–364, 2026-11-27). Host checks G70–G72 are to run. Built: the
+Status: **C1 built, not deployed.** D390–D404 are settled with the owner (05-decision-log.md
+points 354–364, 2026-11-27), and D597–D598 (points 537–538, 2027-01-01). Host checks G70–G72 are to run. Built: the
 controller (§34.1–§34.3; 01-implementation-notes.md I670) and the node
-plugin on ublk devices (§34.4, without restarts: C3; I672). Next: node
-identities (§34.6), csi-sanity. Milestone HS21
+plugin on ublk devices (§34.4, without restarts: C3; I672), and node
+identities (§34.6; D597, D598; I674, I675); csi-sanity passes on both
+(§34.8, I676). Next: C2. Milestone HS21
 (17-milestones.md §21; #454, #469).
 
 ## 34. Kubernetes CSI driver
@@ -72,7 +73,7 @@ for both kinds of cluster.
 | `DeleteVolume` | `DeleteVolume`: to the trash, with the pool's grace (D400). A volume already gone is success. |
 | `ControllerPublishVolume` | Checks the volume and returns `{"host": <node>}`; the attach itself happens on the node (§34.4). `attachRequired: true`, so Kubernetes' attach/detach controller keeps an RWO volume on one node at a time. |
 | `ControllerUnpublishVolume` | Nothing to undo on the cluster: the node's unstage released the lease. |
-| `ControllerExpandVolume` | `ExpandVolume`; `NodeExpansionRequired` for a filesystem. |
+| `ControllerExpandVolume` | `ExpandVolume`; `NodeExpansionRequired` for a filesystem. A request naming no size is refused. |
 | `GetCapacity` | The pool's free space as `GetStatus` gives it, divided by its copies. |
 | `ListVolumes` | The project's volumes the client reaches, paged. |
 
@@ -89,7 +90,9 @@ for both kinds of cluster.
   (`vhost:`, `hsctl`) is refused, `FAILED_PRECONDITION`, naming
   it.
 - **`NodePublishVolume`:** a bind mount of the staging path (filesystem)
-  or of the device (raw block), read-only where asked.
+  or of the device (raw block), read-only where asked. A
+  `ReadWriteOncePod` volume (`SINGLE_NODE_SINGLE_WRITER`) published at
+  one target is refused at another, `FAILED_PRECONDITION`.
 - **`NodeUnstageVolume`:** unmount, stop the device, release the lease.
 - **`NodeExpandVolume`:** the device's new size from the header, then
   `resize2fs` or `xfs_growfs`.
@@ -133,23 +136,41 @@ Each node plugin needs a `host` certificate: the storage nodes serve it by
 that role (D377) and check its realm binding on the name in it (D259).
 Join tokens are single-use (D57), so a DaemonSet can't share one.
 
-- **The controller makes one per node.** It watches Kubernetes Nodes; for
+- **The controller makes one per node.** Every 10 s it reads the Nodes
+  (name and uid), the Secrets it made and the tokens it made (D598); for
   a node with no identity yet it makes a single-use `host` token named
-  after the node and binds that host to its own realms (D327), then
-  writes the token to a Secret named for the node
-  (`hyperstor-csi-host-<node>`).
+  after the node, bound at the join to its own realms (D383), and writes
+  it with the Node's uid to a Secret named for the node
+  (`hyperstor-csi-host-<node>`). It keeps no state of its own, so a pass
+  cut short is finished by the next (01-implementation-notes.md I675).
 - **The node's plugin joins once** with its Secret's token, making its
-  key on the node (D57), and keeps the identity under its host path; the
-  controller deletes the Secret once the join is done. A plugin with an
-  identity never reads a Secret again; its certificate renews over the
-  API as every host's does.
+  key on the node (D57), and keeps the identity under its host path; its
+  certificate renews over the API as every host's does. It takes a token
+  only from a Secret naming its own Node's uid: one made for an earlier
+  Node of the same name is another machine's.
+- **The controller knows a join from its own tokens** (D598): a node has
+  an identity when a token the controller made for its name is used and
+  not revoked. It then takes the token out of the node's Secret, leaving
+  the Node's uid as the record of which Node the host joined as. A token
+  that expired, or was revoked unused, is replaced.
 - **A node removed from Kubernetes** has its host's identity revoked by
-  the controller (D384), so a node name reused later gets a new one.
+  the controller (`RevokeHost`, D597, D384), which also marks the token
+  it joined with revoked, and its Secret deleted, so a node name reused
+  later gets a new one. A Node made again under the same name before the
+  controller saw it go is known by its uid: the host that joined as the
+  old one is revoked the same way. A joined node whose Secret is gone
+  keeps its identity, and its uid is written again.
+- **A join whose answer was lost** leaves a used token and a plugin with
+  no certificate; an operator revokes the host (`hsctl cert revoke
+  --host`), and the controller makes a new token.
 - **What it needs:** a `mgmt` client may make `host` tokens and bind the
-  hosts they make to realms it is bound to, and no others. The
-  DaemonSet's service account can read every node's Secret while it
-  exists; a token is single-use and short-lived (1 h), and the Secret
-  goes once used.
+  hosts they make to realms it is bound to, and no others (an
+  administrator's `hsctl realm client-tokens --role host`, D382); it
+  lists its own tokens and revokes the hosts it joined (D597, D598). The
+  controller's service account lists Nodes and reads, writes and deletes
+  Secrets in its namespace; the DaemonSet's reads Nodes and the Secrets
+  there, so it can read every node's token while it is there; a token is
+  single-use and short-lived (1 h), and leaves the Secret once used.
 
 ### 34.7 Packaging (D396)
 
@@ -168,7 +189,11 @@ Join tokens are single-use (D57), so a DaemonSet can't share one.
 ### 34.8 Tests
 
 - **csi-sanity** (kubernetes-csi/csi-test) against the driver on an
-  all-in-one test cluster, in CI.
+  all-in-one test cluster, in CI, for filesystem and raw block volumes.
+  What stages a volume needs ublk, so CI runs the rest and a host with
+  `HS_UBLK=1` all of it. One spec is left out: publishing to a node that
+  doesn't exist must be `NOT_FOUND`, and the controller doesn't look the
+  Node up (I676).
 - **End to end on Kubernetes:** kind, its nodes privileged containers on
   the host's kernel, where `ublk_drv` loads (as the ublk tests,
   `HS_UBLK=1`; in CI only if its runners can load it, G71): a PVC written and read by a pod, the pod moved to another node, a

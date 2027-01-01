@@ -252,3 +252,35 @@ async fn retries_with_lost_answers_keep_one_volume_per_name() {
         run(seed, 20, 30).await;
     }
 }
+
+/// An expansion names the size it wants (CSI 1.11): without one a small
+/// volume isn't grown to the default size.
+#[tokio::test]
+async fn an_expansion_without_a_size_is_refused() {
+    let fake = Arc::new(Fake {
+        vols: Mutex::new(BTreeMap::new()),
+        rng: Mutex::new(rand::rngs::StdRng::seed_from_u64(1)),
+        fail_before: 0,
+        lose_after: 0,
+    });
+    let c = Controller {
+        api: fake.clone(),
+        cluster: "k8s-model".into(),
+    };
+    c.create_volume(Request::new(create("pvc-1", 4 << 20)))
+        .await
+        .unwrap();
+    for range in [None, Some(pb::CapacityRange::default())] {
+        let e = c
+            .controller_expand_volume(Request::new(pb::ControllerExpandVolumeRequest {
+                volume_id: hyperstor_csi::id::volume_id("k8s-model", "pvc-1"),
+                capacity_range: range,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), Code::InvalidArgument, "{e}");
+    }
+    let vols = fake.vols.lock().unwrap();
+    assert!(vols.values().all(|v| v.size == 4 << 20));
+}

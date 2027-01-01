@@ -557,6 +557,18 @@ measured. Cancelled, the sweep is abandoned (D587): the leader puts
 `running` back to `complete` and drops its reports, nodes forget theirs,
 and the next sweep takes the same number, so that "marked at most
 `complete` − 2" still means missed by two complete sweeps.
+Freeing after a complete sweep is an operation `dedup-free` (D588, #778),
+from a pool's second sweep on: its progress is the PGs freed for that
+sweep or a later one, and it is done when all are, or when the pool, with
+dedup off, holds no content objects any more. Nodes say which PGs they
+freed when they ask for the pool's sweeps (`DedupSweep`'s `freed`,
+protocol 33), before each PG they free, and all of them again at most
+once a minute, for a new leader. Cancelled, the leader answers those asks
+`free_held` until the next sweep completes: each node stops after the PG
+it is on. How each pool's freeing ended is a row `dedup/free/…` beside
+the sweeps', so a new leader neither starts it again nor lets a cancelled
+one go on. The operation starts once every storage node that is up
+speaks protocol 33; freeing itself doesn't wait for that.
 Since I659 (#792), a device does its part in every pool's sweeps before
 its passes, and again every 10 seconds between two chunk versions of a
 pass: a pass lasts as long as there is cold data to read, and before, a

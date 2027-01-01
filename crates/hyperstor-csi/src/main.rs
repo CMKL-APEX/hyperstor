@@ -1,18 +1,25 @@
-//! `hyperstor-csi controller --endpoint unix:///PATH --api HOST:PORT --identity DIR --cluster-id ID [--driver-name NAME]`
-//! `hyperstor-csi node --endpoint unix:///PATH --node-id NAME --meta ADDR[,ADDR...] [--identity DIR] [--hold-outage SECS] [--driver-name NAME]`
+//! `hyperstor-csi controller --endpoint unix:///PATH --api HOST:PORT --identity DIR --cluster-id ID [--node-identities] [--namespace NS] [--driver-name NAME]`
+//! `hyperstor-csi node --endpoint unix:///PATH --node-id NAME --meta ADDR[,ADDR...] [--identity DIR [--api ADDR[,ADDR...]] [--namespace NS]] [--hold-outage SECS] [--driver-name NAME]`
 //!
 //! The Kubernetes CSI driver (31-csi.md §34). `controller` serves CSI's
 //! Identity and Controller services on `--endpoint` for Kubernetes'
 //! sidecars, and calls the cluster API at `--api` with the management
 //! client's certificate in `--identity` (`admin.crt`, `admin.key`,
 //! `root.crt`, D393). `--cluster-id` names the Kubernetes cluster: volume
-//! ids are derived from it and the volume's CSI name (D397).
+//! ids are derived from it and the volume's CSI name (D397). With
+//! `--node-identities` it also gives each Kubernetes Node a `host` token
+//! in Secret `hyperstor-csi-host-<node>` of `--namespace` (the pod's by
+//! default), deletes the Secret once the node joined, and revokes the
+//! host when its Node is gone (D402, D597, D598).
 //!
 //! `node` serves CSI's Identity and Node services: it attaches the volumes
 //! staged on Kubernetes node `--node-id` (leases labelled `csi:<node>`)
 //! and serves them as ublk devices, reaching the map service at `--meta`
 //! and the storage nodes directly, with the host certificate in
-//! `--identity` (`host.crt`, `host.key`, `root.crt`; D402) if given. A
+//! `--identity` (`host.crt`, `host.key`, `root.crt`; D402) if given. With
+//! `--api`, a node with no identity there waits for its Secret, joins the
+//! cluster through those addresses with the token in it, and renews its
+//! certificate through them after. A
 //! request the cluster can't serve is held for up to `--hold-outage`
 //! seconds (300 by default), as `hyperstor-ublk` does. Needs root and the
 //! `ublk_drv` module.
@@ -20,7 +27,7 @@
 use hyperstor_csi::{api, controller, node, pb};
 use std::sync::Arc;
 
-const USAGE: &str = "usage: hyperstor-csi controller --endpoint unix:///PATH --api HOST:PORT --identity DIR --cluster-id ID [--driver-name NAME] | node --endpoint unix:///PATH --node-id NAME --meta ADDR[,ADDR...] [--identity DIR] [--hold-outage SECS] [--driver-name NAME]";
+const USAGE: &str = "usage: hyperstor-csi controller --endpoint unix:///PATH --api HOST:PORT --identity DIR --cluster-id ID [--node-identities] [--namespace NS] [--driver-name NAME] | node --endpoint unix:///PATH --node-id NAME --meta ADDR[,ADDR...] [--identity DIR [--api ADDR[,ADDR...]] [--namespace NS]] [--hold-outage SECS] [--driver-name NAME]";
 
 fn fail(msg: &str) -> ! {
     eprintln!("hyperstor-csi: {msg}");
@@ -38,11 +45,14 @@ fn main() {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--endpoint" | "--api" | "--identity" | "--cluster-id" | "--driver-name"
-            | "--node-id" | "--meta" | "--hold-outage" => {
+            | "--node-id" | "--meta" | "--hold-outage" | "--namespace" => {
                 let Some(v) = it.next() else {
                     fail(&format!("{a}: needs a value\n{USAGE}"))
                 };
                 flags.insert(a.clone(), v.clone());
+            }
+            "--node-identities" => {
+                flags.insert(a.clone(), String::new());
             }
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -56,6 +66,13 @@ fn main() {
             .get(k)
             .cloned()
             .unwrap_or_else(|| fail(&format!("{k} is needed\n{USAGE}")))
+    };
+    let namespace = || {
+        flags
+            .get("--namespace")
+            .cloned()
+            .or_else(hyperstor_csi::kube::pod_namespace)
+            .unwrap_or_else(|| fail("--namespace is needed outside a pod"))
     };
     match mode.as_str() {
         "controller" => {
@@ -75,18 +92,24 @@ fn main() {
                 .enable_all()
                 .build()
                 .unwrap_or_else(|e| fail(&e.to_string()));
+            let api = Arc::new(api);
+            if flags.contains_key("--node-identities") {
+                let ns = namespace();
+                let hosts = api.clone();
+                rt.spawn(async move {
+                    let k = match hyperstor_csi::kube::Cluster::new(&ns).await {
+                        Ok(k) => k,
+                        Err(e) => fail(&e),
+                    };
+                    identities(k, hosts).await
+                });
+            }
             let router = tonic::transport::Server::builder()
                 .add_service(pb::identity_server::IdentityServer::new(
-                    controller::Identity {
-                        plugin,
-                        controller: true,
-                    },
+                    controller::Identity { plugin },
                 ))
                 .add_service(pb::controller_server::ControllerServer::new(
-                    controller::Controller {
-                        api: Arc::new(api),
-                        cluster,
-                    },
+                    controller::Controller { api, cluster },
                 ));
             if let Err(e) = rt.block_on(hyperstor_csi::serve(router, &path)) {
                 fail(&e);
@@ -114,6 +137,27 @@ fn main() {
                     .filter(|s| *s <= MAX_HOLD_OUTAGE)
                     .unwrap_or_else(|| fail(&format!("--hold-outage: 0 to {MAX_HOLD_OUTAGE}"))),
             };
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap_or_else(|e| fail(&e.to_string()));
+            // Joined with the controller's token (D402) and renewed here.
+            if let Some(api) = flags.get("--api") {
+                let api: Vec<String> = api.split(',').map(str::to_string).collect();
+                let dir = std::path::PathBuf::from(get("--identity"));
+                let ns = namespace();
+                rt.block_on(async {
+                    let k = hyperstor_csi::kube::Cluster::new(&ns)
+                        .await
+                        .unwrap_or_else(|e| fail(&e));
+                    hyperstor_csi::join::ensure(&dir, &node, &api, &k).await
+                })
+                .unwrap_or_else(|e| fail(&e));
+                rt.spawn(hyperstor_csi::join::keep_renewed(dir, api));
+            } else if flags.contains_key("--namespace") {
+                fail(&format!("--namespace is for --api\n{USAGE}"));
+            }
             // The node's identity on the data path (D373, D402), taken in
             // again as it is renewed (D56).
             if let Some(dir) = flags.get("--identity") {
@@ -137,18 +181,12 @@ fn main() {
                 hold_outage: std::time::Duration::from_secs(hold),
                 depth: 64,
             };
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .unwrap_or_else(|e| fail(&e.to_string()));
             let node = node::Node::new(plugin.clone(), node, host);
             let stop = node.stopper();
             let router = tonic::transport::Server::builder()
                 .add_service(pb::identity_server::IdentityServer::new(
                     controller::Identity {
                         plugin: plugin.clone(),
-                        controller: false,
                     },
                 ))
                 .add_service(pb::node_server::NodeServer::new(node));
@@ -160,5 +198,40 @@ fn main() {
         }
         "-h" | "--help" => println!("{USAGE}"),
         m => fail(&format!("{m}: unknown mode\n{USAGE}")),
+    }
+}
+
+/// The controller's node identities (D402): a pass every 10 s, saying
+/// what each did and each error once until it changes.
+async fn identities(k: hyperstor_csi::kube::Cluster, h: Arc<api::ClusterApi>) {
+    let mut failing = String::new();
+    loop {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        match hyperstor_csi::identities::reconcile(&k, &*h, now).await {
+            Ok(p) => {
+                for n in &p.tokens {
+                    eprintln!("hyperstor-csi: node {n}: a host token in its Secret");
+                }
+                for n in &p.deleted {
+                    eprintln!("hyperstor-csi: node {n}: its Secret deleted");
+                }
+                for n in &p.revoked {
+                    eprintln!("hyperstor-csi: node {n} is gone: its host revoked");
+                }
+                if !failing.is_empty() {
+                    eprintln!("hyperstor-csi: node identities: passes again");
+                    failing.clear();
+                }
+            }
+            Err(e) => {
+                if e != failing {
+                    eprintln!("hyperstor-csi: node identities: {e}");
+                    failing = e;
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
     }
 }

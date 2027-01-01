@@ -29,8 +29,9 @@ a client certificate issued by the cluster's CA, whose identity
 | `metrics` | Read `GET /metrics` (below) and renew its own certificate; nothing else |
 
 A certificate of another cluster is refused, and so is a revoked one:
-`RevokeCertificate` (`hsctl cert revoke`) puts its serial on a
-list every map service member checks, on the API and between members,
+`RevokeCertificate` (`hsctl cert revoke`) puts its serial, and
+`RevokeHost` (`hsctl cert revoke --host H`) every certificate of a host
+issued until then, on a list every map service member checks, on the API and between members,
 until the certificate would have expired. Where the data path's TLS
 mode isn't `off`, the cluster map carries the list and storage nodes
 refuse the certificate too (the answer's `data_path`). `hyperstor-install` makes

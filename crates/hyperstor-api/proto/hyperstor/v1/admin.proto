@@ -10,7 +10,9 @@ service TokenService {
   // Makes a single-use join token for one role. Write: admin or mgmt.
   rpc CreateToken(CreateTokenRequest) returns (CreateTokenResponse);
 
-  // The tokens this member has made, without their secrets. Read.
+  // The tokens this member has made, without their secrets. Read; a
+  // management client bound to realms gets only the tokens it made
+  // (04-decisions.md D598).
   rpc ListTokens(ListTokensRequest) returns (ListTokensResponse);
 
   // Makes a token unusable. Write.
@@ -144,6 +146,14 @@ service CaService {
   // the data path once storage nodes hold the cluster map that lists it
   // (D384). Write.
   rpc RevokeCertificate(RevokeCertificateRequest) returns (RevokeCertificateResponse);
+  // Refuses every certificate of a `host` identity issued until now,
+  // renewals through any member included, as RevokeCertificate does a
+  // serial's, and marks the tokens it joined with revoked (04-decisions.md
+  // D597): how the CSI controller retires a removed Kubernetes Node. A
+  // certificate issued after, from a new token, is good. Write; a
+  // management client bound to realms only for a host it joined with a
+  // token of its own, once let make `host` tokens (D382).
+  rpc RevokeHost(RevokeHostRequest) returns (RevokeHostResponse);
 
   // The cluster key (04-decisions.md D162), for a map service member
   // that has none, such as one that joined before the key existed.
@@ -465,6 +475,21 @@ message RevokeCertificateResponse {
   // not yet, as a storage node runs a build from before the list or
   // hasn't said which it runs.
   string data_path = 2 [json_name = "data_path"];
+}
+
+message RevokeHostRequest {
+  // The name a host token gave it: 1-64 of letters, digits, -, . and _.
+  string host = 1;
+}
+
+message RevokeHostResponse {
+  // The identity's entry in the revocation list: its `serial` is
+  // `id:hyperstor://<cluster>/host/<host>`.
+  RevokedSerial revoked = 1;
+  // As RevokeCertificateResponse's.
+  string data_path = 2 [json_name = "data_path"];
+  // The tokens marked revoked, by id.
+  repeated string tokens = 3;
 }
 
 message GetMapBackupRequest {}
