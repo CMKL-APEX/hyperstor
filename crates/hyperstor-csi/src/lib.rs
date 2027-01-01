@@ -6,6 +6,7 @@
 //! socket (D401).
 
 pub mod api;
+pub mod client;
 pub mod controller;
 pub mod host;
 pub mod id;

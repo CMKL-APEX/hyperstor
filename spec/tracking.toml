@@ -2449,7 +2449,7 @@ title = "Kubernetes CSI driver"
 
 [[milestone.item]]
 what = "C1: volumes on storage-network nodes: `hyperstor-csi` controller and node, filesystem and raw block, RWO and RWOP, expansion, stats, ids derived from CSI names, node identities, csi-sanity"
-spec = ["31-csi.md §34.3", "31-csi.md §34.4", "31-csi.md §34.6", "D390", "D391", "D392", "D393", "D397", "D399", "D400", "D401", "D402", "D403", "D404", "I670", "I672", "I674", "I676"]
+spec = ["31-csi.md §34.3", "31-csi.md §34.4", "31-csi.md §34.6", "D390", "D391", "D392", "D393", "D397", "D399", "D400", "D401", "D402", "D403", "D404", "D599", "I670", "I672", "I674", "I676", "I677"]
 status = "done"
 tests = [
     "hyperstor_csi::id::tests::ids_are_stable_and_kept_apart_by_cluster",
@@ -2464,6 +2464,7 @@ tests = [
     "csi::the_node_plugin_stages_publishes_grows_and_hands_over_volumes",
     "csi::the_controller_gives_each_node_its_own_host_identity",
     "csi::csi_sanity_passes_on_both_services",
+    "csi::the_controller_renews_its_certificate",
     "identities_model::node_identities_follow_nodes_through_failures_and_restarts",
     "hyperstor_csi::identities::tests::host_names_follow_d261",
     "hyperstor_csi::identities::tests::a_tokens_id_is_its_secrets_hash",
