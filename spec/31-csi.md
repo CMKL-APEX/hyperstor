@@ -12,7 +12,7 @@ controller (§34.1–§34.3; 01-implementation-notes.md I670) and the node
 plugin on ublk devices (§34.4, without restarts: C3; I672), and node
 identities (§34.6; D597, D598; I674, I675); csi-sanity passes on both
 (§34.8, I676). The image, the chart and the kind suite (C5) came ahead of
-C2–C4 (I678), to try C1 on Kubernetes first. Next: C2. Milestone HS21
+C2–C4 (I679), to try C1 on Kubernetes first. Next: C2. Milestone HS21
 (17-milestones.md §21; #454, #469).
 
 ## 34. Kubernetes CSI driver
@@ -209,7 +209,7 @@ Join tokens are single-use (D57), so a DaemonSet can't share one.
 - **End to end on Kubernetes:** kind, its nodes privileged containers on
   the host's kernel, on GitHub's runners, which load `ublk_drv` (G71);
   `scripts/csi-kind.sh`, `csi.yml`. It installs a cluster that requires
-  authenticated connections and the chart. Covered (I678): ext4 and xfs
+  authenticated connections and the chart. Covered (I679): ext4 and xfs
   written on one node, read on another and grown online, raw block,
   ReadWriteOncePod, node identities and RBAC, a node killed and its
   volume taken over, a removed Node's host revoked, the trash. To come
@@ -258,7 +258,7 @@ Join tokens are single-use (D57), so a DaemonSet can't share one.
   the host's `/dev` adds a ublk device, the kubelet mounts it into
   another pod, and the device survives the pod being replaced, on
   containerd with cgroup v2; and whether CI's runners can load
-  `ublk_drv` for the kind suite. **Answered 2027-01-01** (I678) but for
+  `ublk_drv` for the kind suite. **Answered 2027-01-01** (I679) but for
   the pod being replaced, which waits for C3: GitHub's `ubuntu-26.04`
   runners (Linux 7.0) load it, and it works from a kind node with the
   host's `/dev` mounted.
