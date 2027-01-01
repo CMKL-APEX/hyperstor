@@ -232,7 +232,7 @@ usage: hsctl [--api ADDR] [--tls DIR] [--identity DIR] [--socket PATH] [--mgmt U
 | `--dedup-rate MIB` | 64 | `pool set --dedup on`: the most a pass reads per device, in MiB/s (1 to 1024), and what its sweeps write; `--dedup off`: what its sweeps write while content objects are left, the rate it had kept if not given |
 | `--hours N` | 24 | `scrub set`: every placement group is compared once in this many hours; 1 to 720, or 0 to turn scrub off |
 | `--deep-every N` | 7 | `scrub set`: a PG is scrubbed deep, every block read and its checksum checked, once every N scrubs and the first time; 1 to 28 |
-| `--hole-repair repair\|report` | `repair` | `scrub set`: replace copies that hold zeros where another copy has holes, or only report them |
+| `--hole-repair repair\|report` | `repair` | `scrub set`: make copies that hold different blocks of zeros the same, or only report them |
 | `--deep-rate MIB` | 64 | `scrub set`: the most a deep scrub reads, per device, in MiB a second; 8 to 1024 |
 | `--reason TEXT` | | `scrub set`: why, to weaken scrub; kept in the audit log |
 | `--overdue` | | `scrub pgs`: only the PGs overdue |

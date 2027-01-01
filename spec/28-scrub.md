@@ -43,7 +43,7 @@ Each pool carries its scrub settings in the map:
 |---|---|---|---|
 | `scrub_hours` | 24 | 1–720, or 0 (off) | Every PG of the pool is light-scrubbed once in this many hours |
 | `deep_every` | 7 | 1–28 | Every *n*-th pass is deep: every block is read and its CRC checked; each device also reads its checkpoint pages and directory once per the shortest deep period of its pools, and rewrites a damaged one (D269, I321), and its index's pages, each checked against the checksum its parent records; a damaged one is written back from the node's page cache where it holds it, and otherwise fails the shard (D452, D453, I520) |
-| `hole_repair` | `repair` | `repair`, `report` | Whether copies holding zeros where another has holes (D223) are replaced, or only reported |
+| `hole_repair` | `repair` | `repair`, `report` | Whether copies holding zeros where others have holes (D223) are evened out (D602), or only reported |
 | `deep_rate` | 64 MiB/s | 8–1024 MiB/s | The most a deep scrub reads per second, per device |
 
 - **Per pool:** pools differ. A pool on hard disks may need a slower
@@ -56,8 +56,10 @@ Each pool carries its scrub settings in the map:
   defaults, as `cache_grace` did (D189).
 - **Defaults are safe:** hole repair defaults to `repair`. The pilot
   showed why (point 184): 292 copies replaced, no copy changed back in
-  four passes since, and the copy with the holes is right by
-  construction (D223). The dry run stays possible with `report`.
+  four passes since. The rule then, that the copy with the holes is
+  right, was wrong where a guest wrote zeros while a node was away
+  (#833); since D602 each block is settled by what lies under it, which
+  loses no write. The dry run stays possible with `report`.
 - **The flags go:** `hyperstord --scrub-hours` and `--hole-repair` are
   removed, and a node started with either logs that the map now decides.
   The tests set the map instead. On the pilot, the `scrub.conf` drop-in
