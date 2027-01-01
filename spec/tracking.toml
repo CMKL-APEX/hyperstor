@@ -821,6 +821,10 @@ status = "done"
 tests = [
     "hyperstor_vhost::device::dirty::tests::written_pages_are_marked_and_only_they",
     "vhost::a_migrating_guests_writes_are_logged_and_a_stop_finishes_its_requests",
+    "vhost::a_ring_turned_off_finishes_its_requests",
+    "vhost::a_migrations_target_serves_requests_its_base_passes_over",
+    "hyperstor_vhost::device::tests::a_base_past_the_used_index_goes_back_to_it",
+    "hyperstor_vhost::device::tests::a_ring_is_stopped_by_its_base_asked_or_by_turning_it_off",
 ]
 
 [[milestone.item]]

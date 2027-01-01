@@ -5,7 +5,7 @@
 
 use hyperstor_test::Cluster;
 use hyperstor_test::vhost::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn volume(c: &Cluster, size: &str) -> String {
     let made = c
@@ -1283,6 +1283,71 @@ fn a_host_bound_to_a_realm_attaches_only_its_volumes() {
     c.ctl(&["realm", "host", "--host", "bad host", "--realm", "acme"])
         .expect(1);
     svc.stop();
+}
+
+/// A ring turned off with requests in flight (`SET_VRING_ENABLE`, how
+/// Cloud Hypervisor pauses a disk) answers only once they are done (#826):
+/// a migration's target has no record of them.
+#[test]
+fn a_ring_turned_off_finishes_its_requests() {
+    let c = Cluster::all_in_one("vhost-off", 3);
+    let id = volume(&c, "64M");
+    let svc = Service::start(&c, "vhost-off", &[]);
+    let r = svc.attach(&id, "attach");
+    let socket = PathBuf::from(r["ok"]["socket"].as_str().unwrap_or_else(|| panic!("{r}")));
+    let mut g = Guest::connect(&socket, true);
+    g.write(0, &pattern(7, 64 << 10));
+    g.post_reads(16, 0, 1 << 20);
+    g.wait_taken();
+    g.disable_ring();
+    assert_eq!(
+        g.used_idx(),
+        g.avail_idx(),
+        "every request taken completed before the ring was off"
+    );
+}
+
+/// A migration's target whose hypervisor gives it the available index as
+/// its base, as Cloud Hypervisor does, still serves the requests the
+/// source never took (#826), each once.
+#[test]
+fn a_migrations_target_serves_requests_its_base_passes_over() {
+    let c = Cluster::all_in_one("vhost-base", 3);
+    let v = volume(&c, "16M");
+    let src = Service::start(&c, "base-src", &[]);
+    let dst = Service::start(&c, "base-dst", &[]);
+    let ctl = |s: &Service, op: &str, args: serde_json::Value| {
+        let r = s.ctl(serde_json::json!({"id": 9, "op": op, "args": args}));
+        assert!(r.get("ok").is_some(), "{op}: {r}");
+        r["ok"].clone()
+    };
+    let at = ctl(
+        &src,
+        "attach",
+        serde_json::json!({"volume": v, "holder": "n1"}),
+    );
+    let mut gs = Guest::connect(Path::new(at["socket"].as_str().unwrap()), true);
+    let data = pattern(3, 64 << 10);
+    gs.write(0, &data);
+    let d = ctl(&src, "delegate", serde_json::json!({"volume": v}));
+    let at = ctl(
+        &dst,
+        "attach",
+        serde_json::json!({"volume": v, "delegate": d["delegate"], "holder": "n2"}),
+    );
+    // Made available once the source's ring is off: no one has taken them.
+    gs.disable_ring();
+    gs.post_reads(5, 0, 64 << 10);
+    assert_eq!(gs.avail_idx().wrapping_sub(gs.used_idx()), 5);
+    let mut gt = Guest::connect_migrated(Path::new(at["socket"].as_str().unwrap()), &gs);
+    drop(gs);
+    ctl(&dst, "promote", serde_json::json!({"volume": v}));
+    gt.wait = std::time::Duration::from_secs(10);
+    assert_eq!(gt.wait_reads(5), vec![(64 << 10) + 1; 5]);
+    assert_eq!(gt.used_idx(), gt.avail_idx(), "answered once each");
+    assert!(gt.read(0, 64 << 10) == data, "and it goes on");
+    drop(gt);
+    ctl(&src, "detach", serde_json::json!({"volume": v}));
 }
 
 /// A guest migrating live (D349): once the hypervisor turns logging on,

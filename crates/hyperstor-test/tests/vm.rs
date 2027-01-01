@@ -7,7 +7,8 @@
 //! under it (D143, host check G6). Last, a guest's write held while the
 //! cluster is full (D183, host check G46): the guest writes a file on
 //! ext4 while new blocks are refused, space is freed after a while, and
-//! the write lands.
+//! the write lands. Also, a guest with a busy disk migrated live back and
+//! forth between two services, as between two hosts (#826).
 //!
 //! Needs `HS_VM=1`, `/dev/kvm` (directly, or through `sg kvm`), a kernel
 //! image the test can read (`HS_VM_KERNEL`, default
@@ -50,6 +51,24 @@ if [ "$mode" = restart ]; then
   wait
   echo "HS wrote"
   echo "HS big $(dd if=/dev/vda bs=64k skip=128 count=256 iflag=direct 2>/dev/null | md5sum | cut -d' ' -f1)"
+fi
+if [ "$mode" = migrate ]; then
+  # Until the test ends it: each writer writes a new pattern through the
+  # page cache, with many requests at once, then reads it back past it.
+  echo 60 > /proc/sys/kernel/hung_task_timeout_secs
+  for i in 1 2 3 4; do
+    (n=0; while :; do
+      n=$((n + 1))
+      yes "migrate $i $n" | head -c 2097152 > /tmp/w$i
+      dd if=/tmp/w$i of=/dev/vda bs=64k seek=$((i * 64)) conv=fsync 2>/dev/null
+      if dd if=/dev/vda bs=64k skip=$((i * 64)) count=32 iflag=direct 2>/dev/null | cmp -s - /tmp/w$i; then
+        echo "HS kept $i $n"
+      else
+        echo "HS lost $i $n"
+      fi
+    done) &
+  done
+  wait
 fi
 if [ "$mode" = write ]; then
   for i in 1 2 3 4; do
@@ -887,4 +906,175 @@ fn virtual_machines_boot_through_uefi_firmware() {
     svc.stop();
     assert!(!report.is_empty(), "no firmware found");
     assert!(report.iter().all(|(ok, _)| *ok), "{lines:#?}");
+}
+
+/// A request to a Cloud Hypervisor's API; its answer's status line.
+fn ch_api(socket: &Path, method: &str, call: &str, body: &str) -> Result<(), String> {
+    let o = Command::new("curl")
+        .args(["-sS", "--max-time", "60", "--unix-socket"])
+        .arg(socket)
+        .args(["-X", method, "-H", "content-type: application/json"])
+        .args(["-w", "\n%{http_code}", "-d", body])
+        .arg(format!("http://localhost/api/v1/{call}"))
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    match out.lines().last() {
+        Some("200" | "204") => Ok(()),
+        _ => Err(format!("{out}{}", String::from_utf8_lossy(&o.stderr))),
+    }
+}
+
+/// Cloud Hypervisor, killed when dropped.
+struct Vmm(std::process::Child);
+
+impl Vmm {
+    fn start(api: &Path, args: &[String], log: &Path) -> Vmm {
+        let _ = std::fs::remove_file(api);
+        let mut all = vec!["--api-socket".to_string(), api.display().to_string()];
+        all.extend_from_slice(args);
+        let child = Command::new("cloud-hypervisor")
+            .args(&all)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(log).unwrap())
+            .spawn()
+            .unwrap();
+        let t = Instant::now();
+        while ch_api(api, "GET", "vmm.ping", "").is_err() {
+            assert!(t.elapsed() < Duration::from_secs(20), "no API at {api:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Vmm(child)
+    }
+}
+
+impl Drop for Vmm {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A guest with a busy disk, moved back and forth between two hosts'
+/// services as glidex moves it (D350, D351), keeps its disk after every
+/// move (#826): each of its writers goes on, and reads back what it wrote.
+/// `HS_MOVES` sets how many (8).
+#[test]
+fn a_migrated_guests_busy_disk_goes_on() {
+    if std::env::var("HS_VM").is_err() {
+        eprintln!("skipped: set HS_VM=1");
+        return;
+    }
+    let kernel = kernel().expect("a readable kernel image (HS_VM_KERNEL)");
+    let moves: usize = std::env::var("HS_MOVES").map_or(8, |m| m.parse().unwrap());
+    let c = Cluster::all_in_one("vm-move", 3);
+    let made = c
+        .ctl(&["create-volume", "--size", "64M", "--name", "move"])
+        .ok();
+    let vol = made.out.split_whitespace().nth(1).unwrap().to_string();
+    let svc = [
+        Service::start(&c, "move-a", &[]),
+        Service::start(&c, "move-b", &[]),
+    ];
+    let ctl = |s: &Service, op: &str, args: serde_json::Value| {
+        let r = s.ctl(serde_json::json!({"id": 1, "op": op, "args": args}));
+        assert!(r.get("ok").is_some(), "{op}: {r}");
+        r["ok"].clone()
+    };
+    // The VM's configuration names one socket path on both hosts.
+    let disk = c.scratch.path("disk.sock");
+    let point = |to: &str| {
+        let _ = std::fs::remove_file(&disk);
+        std::os::unix::fs::symlink(to, &disk).unwrap();
+    };
+    let at = ctl(
+        &svc[0],
+        "attach",
+        serde_json::json!({"volume": vol, "holder": "h0"}),
+    );
+    point(at["socket"].as_str().unwrap());
+    let initrd = c.scratch.path("initrd.cpio");
+    initramfs(&initrd);
+    let console = c.scratch.path("console.log");
+    let mut args = machine(
+        "cloud-hypervisor",
+        kernel.to_str().unwrap(),
+        initrd.to_str().unwrap(),
+        disk.to_str().unwrap(),
+        "migrate",
+    )[1..]
+        .to_vec();
+    for a in args.iter_mut() {
+        *a = a.replace("num_queues=2", "num_queues=1");
+        if a == "tty" {
+            *a = format!("file={}", console.display());
+        }
+    }
+    let api = |n: usize| c.scratch.path(&format!("ch{}.api", n % 2));
+    let log = |n: usize| c.scratch.path(&format!("ch-{n}.log"));
+    let mut vmm = Vmm::start(&api(0), &args, &log(0));
+    // Each writer's rounds on this host's console (a new file at each move).
+    let rounds = || -> [u64; 4] {
+        let t = String::from_utf8_lossy(&std::fs::read(&console).unwrap_or_default()).into_owned();
+        assert!(!t.contains("HS lost"), "a write read back wrong\n{t}");
+        std::array::from_fn(|i| {
+            let tag = format!("HS kept {} ", i + 1);
+            t.lines().filter(|l| l.contains(&tag)).count() as u64
+        })
+    };
+    let goes_on = |what: &str| {
+        let from = rounds();
+        let t = Instant::now();
+        while rounds().iter().zip(from).any(|(now, was)| *now < was + 3) {
+            if t.elapsed() > Duration::from_secs(20) {
+                let all = String::from_utf8_lossy(&std::fs::read(&console).unwrap_or_default())
+                    .into_owned();
+                let lists: Vec<_> = svc
+                    .iter()
+                    .map(|s| s.ctl(serde_json::json!({"id": 1, "op": "list"})))
+                    .collect();
+                panic!(
+                    "{what}: the disk hung: {from:?}, then {:?}\n{}\n{lists:?}",
+                    rounds(),
+                    all.lines().rev().take(12).collect::<Vec<_>>().join("\n")
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    goes_on("before any move");
+    for n in 1..=moves {
+        let (src, dst) = (&svc[(n - 1) % 2], &svc[n % 2]);
+        let d = ctl(src, "delegate", serde_json::json!({"volume": vol}));
+        let at = ctl(
+            dst,
+            "attach",
+            serde_json::json!({"volume": vol, "delegate": d["delegate"], "holder": format!("h{}", n % 2)}),
+        );
+        point(at["socket"].as_str().unwrap());
+        let stream = c.scratch.path(&format!("move-{n}.sock"));
+        let to = Vmm::start(&api(n), &[], &log(n));
+        let url = format!("unix:{}", stream.display());
+        std::thread::scope(|s| {
+            let (ours, theirs) = (api(n), api(n - 1));
+            let receive = serde_json::json!({"receiver_url": url}).to_string();
+            let got = s.spawn(move || ch_api(&ours, "PUT", "vm.receive-migration", &receive));
+            let t = Instant::now();
+            while !stream.exists() && t.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let send = serde_json::json!({"destination_url": url}).to_string();
+            ch_api(&theirs, "PUT", "vm.send-migration", &send).unwrap();
+            got.join().unwrap().unwrap();
+        });
+        // glidex promotes once it sees the guest run on the target.
+        std::thread::sleep(Duration::from_millis(500));
+        ctl(dst, "promote", serde_json::json!({"volume": vol}));
+        ctl(src, "detach", serde_json::json!({"volume": vol}));
+        vmm = to;
+        goes_on(&format!("move {n}"));
+        eprintln!("move {n}: {:?}", rounds());
+    }
+    drop(vmm);
 }
