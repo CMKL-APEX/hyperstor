@@ -1736,7 +1736,7 @@ fn main() {
         usage();
     }
     // create-volume, expand-volume and read-volume need a size;
-    // delete-volume an id, which only these two take.
+    // delete-volume an id, which these and the commands that need one take.
     if matches!(
         cmd.as_str(),
         "create-volume" | "expand-volume" | "read-volume"
@@ -1745,7 +1745,7 @@ fn main() {
         || (a.id.is_some()
             && !matches!(
                 cmd.as_str(),
-                "create-volume" | "delete-volume" | "dedup-estimate"
+                "create-volume" | "delete-volume" | "dedup-estimate" | "snapshot list"
             )
             && !needs_id)
         || (a.force
