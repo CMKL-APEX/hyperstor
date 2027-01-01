@@ -1323,7 +1323,8 @@ fn restored_and_cloned_volumes_mount_beside_their_source() {
             };
             let mib = |name: &str| {
                 let out = must(&["df", "-BM", "--output=size", &at(name)]);
-                let n: String = out.chars().filter(char::is_ascii_digit).collect();
+                // After its header, `1M-blocks`.
+                let n = out.lines().last().unwrap().trim().trim_end_matches('M');
                 n.parse::<u64>().unwrap()
             };
 
