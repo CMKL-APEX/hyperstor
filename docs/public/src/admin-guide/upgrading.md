@@ -140,7 +140,8 @@ Not released yet: this lists what `main` changes since v0.0.9.
   snapshots or clones:
   - if their pool has used dedup, upgrade soon. In v0.0.9, zeros a guest
     writes over a deduplicated block of its snapshot or parent are lost
-    at once, and the older data shows, with every device up. Each
+    at once, and the older data shows, with every device up
+    ([#835](https://github.com/CMKL-APEX/hyperstor/issues/835)). Each
     placement group is safe once the storage node that leads it is
     upgraded;
   - before the upgrade, set those pools to `--hole-repair report`, as

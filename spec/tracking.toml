@@ -633,6 +633,7 @@ tests = [
     "cluster::zeros_over_deduplicated_data_read_as_zeros",
     "cluster::zeros_over_deduplicated_data_written_while_a_node_is_away_stay_zeros",
     "cluster::scrub_keeps_zeros_written_over_deduplicated_data",
+    "cluster::undo_keeps_zeros_over_a_parents_references",
     "hyperstor_daemon::tests::uneven_zeros_are_found_whichever_copy_holds_them",
     "hyperstor_daemon::tests::held_zeros_follow_the_runs",
     "cluster::scrub_repairs_an_outvoted_primary_and_reports_what_it_cant",
