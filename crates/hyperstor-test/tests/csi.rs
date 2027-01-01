@@ -746,7 +746,11 @@ fn the_controller_gives_each_node_its_own_host_identity() {
         "host",
     ])
     .ok();
-    let api = hyperstor_csi::api::ClusterApi::new(&c.api, &ident).unwrap();
+    let api = hyperstor_csi::api::ClusterApi::new(
+        &c.api,
+        &hyperstor_csi::client::Files::read(&ident).unwrap(),
+    )
+    .unwrap();
     let k = FakeKube::default();
     let set_node = |n: &str, uid: Option<&str>| {
         let mut g = k.0.lock().unwrap();
@@ -846,6 +850,85 @@ fn the_controller_gives_each_node_its_own_host_identity() {
         let p = reconcile(&k, &api, now()).await.unwrap();
         assert_eq!(p.deleted, ["node-a"], "{p:?}");
         assert!(p.revoked.is_empty(), "{p:?}");
+    });
+}
+
+struct MemStore {
+    put: std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>>,
+    fails: std::sync::atomic::AtomicBool,
+}
+
+impl hyperstor_csi::client::Store for &MemStore {
+    async fn put(&self, data: std::collections::BTreeMap<String, String>) -> Result<(), String> {
+        if self.fails.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("no store".into());
+        }
+        self.put.lock().unwrap().push(data);
+        Ok(())
+    }
+}
+
+/// The controller renews its management certificate and keeps the new one
+/// in its Secret before it uses it (D599), and takes in files another put
+/// there.
+#[test]
+fn the_controller_renews_its_certificate() {
+    use hyperstor_csi::api::{Api as _, ClusterApi};
+    use hyperstor_csi::client::{Did, Files, Keeper};
+    use std::sync::atomic::Ordering::Relaxed;
+    let c = Cluster::all_in_one("csirenew", 1);
+    // Issued for a day, so due at once.
+    let dir = c.identity(hyperstor_pki::Role::Mgmt, "k8s-test", false);
+    let first = Files::read(&dir).unwrap();
+    let store = MemStore {
+        put: Default::default(),
+        fails: true.into(),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let api = ClusterApi::new(&c.api, &first).unwrap();
+        // Not kept: the old one stays in use, and the next try waits.
+        let mut k = Keeper::new(&dir, first.clone(), Some(&store));
+        assert!(k.look(&api).await.is_err());
+        api.list_volumes(0).await.unwrap();
+        assert_eq!(k.look(&api).await, Ok(Did::Nothing));
+
+        store.fails.store(false, Relaxed);
+        let mut k = Keeper::new(&dir, first.clone(), Some(&store));
+        assert_eq!(k.look(&api).await, Ok(Did::Renewed));
+        api.list_volumes(0).await.unwrap();
+        let kept = store.put.lock().unwrap().pop().unwrap();
+        assert!(kept["admin.crt"] != first.cert && kept["admin.key"] != first.key);
+        assert!(kept["root.crt"] == first.root);
+        assert!(!hyperstor_pki::due_for_renewal(
+            &kept["admin.crt"],
+            hyperstor_pki::LEAF_DAYS
+        ));
+        let who = hyperstor_pki::identity_in(&kept["admin.crt"]).unwrap();
+        assert!(who.role == hyperstor_pki::Role::Mgmt && who.id == "k8s-test");
+        // The mounted files are still the old ones: the new stays in use.
+        assert_eq!(k.look(&api).await, Ok(Did::Nothing));
+
+        // Half replaced: refused, the one in use kept. Then the Secret as
+        // it was kept: nothing new.
+        std::fs::write(dir.join("admin.crt"), &kept["admin.crt"]).unwrap();
+        assert!(k.look(&api).await.is_err());
+        api.list_volumes(0).await.unwrap();
+        std::fs::write(dir.join("admin.key"), &kept["admin.key"]).unwrap();
+        assert_eq!(k.look(&api).await, Ok(Did::Nothing));
+
+        // Another certificate put there by hand; no store renews it.
+        let other = c.identity(hyperstor_pki::Role::Mgmt, "k8s-other", false);
+        for f in ["admin.crt", "admin.key"] {
+            std::fs::copy(other.join(f), dir.join(f)).unwrap();
+        }
+        let mut k: Keeper<&MemStore> = Keeper::new(&dir, first.clone(), None);
+        assert_eq!(k.look(&api).await, Ok(Did::Reread));
+        api.list_volumes(0).await.unwrap();
+        assert_eq!(k.look(&api).await, Ok(Did::Nothing));
     });
 }
 
