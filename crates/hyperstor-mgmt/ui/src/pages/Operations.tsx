@@ -9,7 +9,7 @@ import { ActionDialog, Card, Cli, ErrorText, Pill, Table, fmtTime, realmOf, td, 
 
 // The kinds that stop part way when cancelled, as the map service
 // allows (D121, D555); the others run to their end.
-const CANCELLABLE = new Set(["drain", "remove-device", "copy", "move", "scrub", "dedup-undo", "dedup-sweep"]);
+const CANCELLABLE = new Set(["drain", "remove-device", "copy", "move", "scrub", "dedup-undo", "dedup-sweep", "dedup-free"]);
 
 const STATE: Record<number, [string, "ok" | "warn" | "error" | "muted"]> = {
   [OperationState.RUNNING]: ["running", "warn"],
@@ -84,7 +84,9 @@ export default function Operations() {
                 ? "What it rewrote stays; started again, it goes on from what is left."
                 : cancel.kind === "dedup-sweep"
                   ? "The sweep is abandoned: it never completes, and the next starts at its usual time or with Sweep now. Freeing still waits for two complete sweeps."
-                  : "It stops part way, undoing what it can."}
+                  : cancel.kind === "dedup-free"
+                    ? "Each node stops after the PG it is on. The pool's next completed sweep frees the rest."
+                    : "It stops part way, undoing what it can."}
           </p>
         </ActionDialog>
       )}

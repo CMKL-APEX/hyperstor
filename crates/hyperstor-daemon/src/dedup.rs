@@ -241,6 +241,10 @@ pub(crate) struct State {
     reported_again: RefCell<HashMap<u32, Instant>>,
     /// The last sweep complete each PG's content was freed after.
     freed: RefCell<HashMap<(u32, u32), u64>>,
+    /// Of those, what the leader was told (D588), and when each pool's
+    /// were last all sent again, as a new leader starts without them.
+    freed_told: RefCell<HashMap<(u32, u32), u64>>,
+    freed_again: RefCell<HashMap<u32, Instant>>,
     /// Content objects marked, freed, and found missing for a reference
     /// (which must never happen), by this node's sweeps.
     pub marked: Cell<u64>,
@@ -686,7 +690,7 @@ impl ShardState {
         // node's own PGs report a sweep only after this list is done.
         let Ok((sweep, ..)) = self
             .client
-            .dedup_sweep(key.pool, Vec::new(), Vec::new())
+            .dedup_sweep(key.pool, Vec::new(), Vec::new(), Vec::new())
             .await
         else {
             return false;
@@ -1136,9 +1140,7 @@ impl ShardState {
             .pools
             .get(&pool)
             .is_some_and(|p| p.dedup.is_some());
-        let Ok((running, complete, info)) =
-            self.client.dedup_sweep(pool, Vec::new(), Vec::new()).await
-        else {
+        let Some((running, complete, info)) = self.ask_sweeps(pool).await else {
             return false;
         };
         if !on && !info.is_some_and(|i| i.swept_off) {
@@ -1192,7 +1194,7 @@ impl ShardState {
             if !done.is_empty() {
                 let Ok((r, c, _)) = self
                     .client
-                    .dedup_sweep(pool, done.clone(), bytes.clone())
+                    .dedup_sweep(pool, done.clone(), bytes.clone(), Vec::new())
                     .await
                 else {
                     return true;
@@ -1215,9 +1217,22 @@ impl ShardState {
             if self.dedup.freed.borrow().get(&(pool, pg)) >= Some(&complete) {
                 continue;
             }
+            // Asked before each PG, which also tells the leader of the last
+            // one: a cancel stops this after the PG it is on (D588), and
+            // the next complete sweep frees the rest. Unanswered, the rest
+            // waits for the next look.
+            let Some((_, now, info)) = self.ask_sweeps(pool).await else {
+                break;
+            };
+            if info.is_some_and(|i| i.free_held == Some(true)) && now == complete {
+                break;
+            }
             if self.free_pg(pool, pg, max).await {
                 self.dedup.freed.borrow_mut().insert((pool, pg), complete);
             }
+        }
+        if !self.freed_to_tell(pool, false).is_empty() {
+            self.ask_sweeps(pool).await;
         }
         // Candidates no lookup refreshed in the last two sweeps, nor in
         // two of the pool's rounds (§37.10.3, D563): a unit is looked up
@@ -1251,6 +1266,51 @@ impl ShardState {
             .dedup_candidates
             .store(n as u64, std::sync::atomic::Ordering::Relaxed);
         true
+    }
+
+    /// The PGs of `pool` this device freed, each with the complete sweep it
+    /// freed for (D588): those the leader wasn't told, or `all`.
+    fn freed_to_tell(&self, pool: u32, all: bool) -> Vec<(u32, u64)> {
+        let told = self.dedup.freed_told.borrow();
+        self.dedup
+            .freed
+            .borrow()
+            .iter()
+            .filter(|(k, s)| k.0 == pool && (all || told.get(k) != Some(s)))
+            .map(|(k, s)| (k.1, *s))
+            .collect()
+    }
+
+    /// Asks the leader for `pool`'s sweeps, telling it the PGs freed since
+    /// the last ask (D588), and every [`report_again`] all of them: a new
+    /// leader starts without them, as without the sweeps' reports (I655).
+    async fn ask_sweeps(
+        &self,
+        pool: u32,
+    ) -> Option<(u64, u64, Option<hyperstor_proto::SweptPool>)> {
+        let again = self
+            .dedup
+            .freed_again
+            .borrow()
+            .get(&pool)
+            .is_none_or(|t| t.elapsed() >= report_again());
+        let freed = self.freed_to_tell(pool, again);
+        let answer = self
+            .client
+            .dedup_sweep(pool, Vec::new(), Vec::new(), freed.clone())
+            .await
+            .ok()?;
+        if again {
+            self.dedup
+                .freed_again
+                .borrow_mut()
+                .insert(pool, Instant::now());
+        }
+        let mut told = self.dedup.freed_told.borrow_mut();
+        for (pg, sweep) in freed {
+            told.insert((pool, pg), sweep);
+        }
+        Some(answer)
     }
 
     /// The PGs of `pool` this device is primary of, with each one's epoch

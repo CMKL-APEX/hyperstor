@@ -460,6 +460,16 @@ fn dedup_is_turned_on_and_off_with_hsctl() {
         s.out
     );
     assert!(c.ctl(&["op", "list"]).ok().has("dedup-sweep"));
+    // Freeing after a completed sweep is an operation that ends (D588).
+    wait_for("a dedup-free operation done", 120, || {
+        let l = c.ctl(&["op", "list", "-o", "json"]).ok();
+        let v: serde_json::Value = serde_json::from_str(&l.out).ok()?;
+        v["operations"]
+            .as_array()?
+            .iter()
+            .any(|o| o["kind"] == "dedup-free" && o["state"] == "OPERATION_STATE_DONE")
+            .then_some(())
+    });
     let meta = c.ctl(&["pool", "dedup", "sweep", "--pool", "0"]).expect(1);
     assert!(meta.has(".meta has no dedup"), "{}", meta.out);
     wait_for("sweep in the audit log", 20, || {

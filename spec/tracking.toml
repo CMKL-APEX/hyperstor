@@ -939,6 +939,8 @@ tests = [
     "cluster::an_abandoned_dedup_sweep_never_completes_and_the_next_does",
     "hyperstor_meta::sweeps::tests::an_abandoned_sweep_never_completes_and_the_next_takes_its_number",
     "cluster::a_long_pass_holds_no_pools_sweep_back",
+    "cluster::freeing_is_counted_and_a_cancel_holds_it_until_the_next_sweep",
+    "hyperstor_meta::sweeps::tests::freeing_is_due_once_a_sweep_and_a_cancel_holds_only_its_own",
 ]
 
 [[milestone.item]]

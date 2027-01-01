@@ -179,6 +179,106 @@ pub fn free_at_most(complete: u64) -> Option<u64> {
     complete.checked_sub(2)
 }
 
+/// How freeing after a pool's sweeps last ended (D588), kept so that a new
+/// leader neither starts the operation again nor lets a cancelled one go
+/// on: the complete sweep it was for, and whether it was cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FreeEnd {
+    pub sweep: u64,
+    pub cancelled: bool,
+}
+
+impl FreeEnd {
+    /// Whether nodes free nothing more after sweep `complete`: its freeing
+    /// was cancelled. A later sweep's isn't.
+    pub fn holds(&self, complete: u64) -> bool {
+        self.cancelled && self.sweep == complete
+    }
+}
+
+/// PGs' last freeing: (pool, PG) → the complete sweep it was for (D588).
+pub type Freed = HashMap<(u32, u32), u64>;
+
+/// Notes the PGs of `pool` freed, each for a sweep: the latest is kept.
+pub fn note_freed(freed: &mut Freed, pool: u32, pgs: &[(u32, u64)]) {
+    for &(pg, sweep) in pgs {
+        let e = freed.entry((pool, pg)).or_default();
+        *e = sweep.max(*e);
+    }
+}
+
+/// How many of the `pgs` PGs of `pool` freed for `sweep` or a later one,
+/// which frees all that `sweep` would.
+pub fn freed_for(freed: &Freed, pool: u32, pgs: u32, sweep: u64) -> u32 {
+    (0..pgs)
+        .filter(|pg| freed.get(&(pool, *pg)).is_some_and(|s| *s >= sweep))
+        .count() as u32
+}
+
+/// The sweep a pool's next `dedup-free` operation is for (D588): the last
+/// complete, unless its freeing ended, or it frees nothing (the first).
+pub fn free_due(s: Sweep, on: bool, ended: FreeEnd) -> Option<u64> {
+    ((on || s.swept_off()) && free_at_most(s.complete).is_some() && s.complete > ended.sweep)
+        .then_some(s.complete)
+}
+
+const FREE_PREFIX: &str = "dedup/free/";
+const FREE_END: &str = "dedup/free0";
+
+/// How each pool's freeing last ended, in this member's copy of the store.
+pub fn load_ends(db: &Db) -> Result<BTreeMap<u32, FreeEnd>, String> {
+    let txn = db.begin_read().map_err(|e| e.to_string())?;
+    let Ok(t) = txn.open_table(definition::<store::MapSchema>(Table::Settings)) else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    for row in t.range(FREE_PREFIX..FREE_END).map_err(|e| e.to_string())? {
+        let (k, v) = row.map_err(|e| e.to_string())?;
+        let pool = k
+            .value()
+            .strip_prefix(FREE_PREFIX)
+            .and_then(|p| u32::from_str_radix(p, 16).ok());
+        if let (Some(pool), Ok(e)) = (pool, decode_end(v.value())) {
+            out.insert(pool, e);
+        }
+    }
+    Ok(out)
+}
+
+fn encode_end(f: &FreeEnd) -> Vec<u8> {
+    let mut e = Enc::new();
+    e.u8(1).u64(f.sweep).bool(f.cancelled);
+    e.into_vec()
+}
+
+fn decode_end(b: &[u8]) -> Result<FreeEnd, DecodeError> {
+    let mut d = Dec::new(b);
+    match d.u8()? {
+        1 => Ok(FreeEnd {
+            sweep: d.u64()?,
+            cancelled: d.bool()?,
+        }),
+        v => Err(DecodeError::Invalid {
+            field: "dedup free record format",
+            value: v.into(),
+        }),
+    }
+}
+
+/// Writes how a pool's freeing ended. Only the leader; it waits for the
+/// group to commit.
+pub fn write_end(db: &Db, pool: u32, f: &FreeEnd) -> Result<(), String> {
+    db.write(Origin::Leader, |tx| -> Result<(), StoreError> {
+        let mut t = tx.open_table(definition::<store::MapSchema>(Table::Settings))?;
+        t.insert(
+            format!("{FREE_PREFIX}{pool:08x}").as_str(),
+            encode_end(f).as_slice(),
+        )?;
+        Ok(())
+    })
+    .map_err(|e| e.to_string())
+}
+
 const PREFIX: &str = "dedup/sweep/";
 /// Just past every row of [`PREFIX`] ('0' follows '/').
 const END: &str = "dedup/sweep0";
@@ -412,6 +512,52 @@ mod tests {
         assert_eq!(step(a, false, every, every), Some(s4), "at its time");
         assert_eq!(start_now(a, true), Ok(Some(s4)), "or now");
         assert_eq!(free_at_most(a.complete), free_at_most(s4.complete));
+    }
+
+    /// D588: freeing is due once per complete sweep from the second on,
+    /// never after it ended; a cancel holds its own sweep's alone; a PG
+    /// that freed for a later sweep freed for this one.
+    #[test]
+    fn freeing_is_due_once_a_sweep_and_a_cancel_holds_only_its_own() {
+        let at = |n: u64| Sweep {
+            running: n,
+            complete: n,
+            measured: Some((8, 2)),
+        };
+        let none = FreeEnd::default();
+        assert_eq!(free_due(at(0), true, none), None);
+        assert_eq!(free_due(at(1), true, none), None, "the first frees nothing");
+        assert_eq!(free_due(at(2), true, none), Some(2));
+        assert_eq!(free_due(at(2), false, none), Some(2), "off, content left");
+        let empty = Sweep {
+            measured: Some((0, 0)),
+            ..at(2)
+        };
+        assert_eq!(free_due(empty, false, none), None, "off, nothing left");
+        let cancelled = FreeEnd {
+            sweep: 2,
+            cancelled: true,
+        };
+        assert_eq!(free_due(at(2), true, cancelled), None);
+        assert_eq!(free_due(at(3), true, cancelled), Some(3));
+        assert!(cancelled.holds(2) && !cancelled.holds(3));
+        let done = FreeEnd {
+            cancelled: false,
+            ..cancelled
+        };
+        assert!(!done.holds(2));
+        for f in [done, cancelled] {
+            assert_eq!(decode_end(&encode_end(&f)).unwrap(), f);
+        }
+        assert!(decode_end(&[2, 0]).is_err());
+
+        let mut f = Freed::new();
+        note_freed(&mut f, 1, &[(0, 3), (1, 2), (2, 1), (9, 3)]);
+        assert_eq!(freed_for(&f, 1, 4, 2), 2);
+        note_freed(&mut f, 1, &[(0, 1), (2, 2), (3, 2)]);
+        assert_eq!(freed_for(&f, 1, 4, 2), 4, "an older report undoes nothing");
+        assert_eq!(freed_for(&f, 1, 4, 3), 1);
+        assert_eq!(freed_for(&f, 2, 4, 1), 0, "another pool");
     }
 
     #[test]
