@@ -11,7 +11,8 @@ points 354–364, 2026-11-27), and D597–D599 (points 537–539, 2027-01-01). H
 controller (§34.1–§34.3; 01-implementation-notes.md I670) and the node
 plugin on ublk devices (§34.4, without restarts: C3; I672), and node
 identities (§34.6; D597, D598; I674, I675); csi-sanity passes on both
-(§34.8, I676). Next: C2. Milestone HS21
+(§34.8, I676). The image, the chart and the kind suite (C5) came ahead of
+C2–C4 (I679), to try C1 on Kubernetes first. Next: C2. Milestone HS21
 (17-milestones.md §21; #454, #469).
 
 ## 34. Kubernetes CSI driver
@@ -179,14 +180,21 @@ Join tokens are single-use (D57), so a DaemonSet can't share one.
 ### 34.7 Packaging (D396)
 
 - **The image:** `ghcr.io/cmkl-apex/hyperstor-csi:<release>`, from CI at
-  each release tag; one static binary and the filesystem tools
-  (`mkfs.ext4`, `mkfs.xfs`, `resize2fs`, `xfs_growfs`).
+  each release tag (`csi-release.yml`): the binary, on the Ubuntu it is
+  built on, and the filesystem tools (`mkfs.ext4`, `mkfs.xfs`,
+  `resize2fs`, `xfs_growfs`); `deploy/images/hyperstor-csi`.
 - **The chart** (`deploy/helm/hyperstor-csi`): the CSIDriver object
   (`attachRequired: true`, `podInfoOnMount: false`, `fsGroupPolicy:
   File`), the controller Deployment and the node DaemonSet with the
   sidecars at pinned versions, RBAC, and values for the cluster's API
-  addresses, the controller's Secret and example StorageClasses and a
-  VolumeSnapshotClass.
+  addresses, the controller's Secret and StorageClasses; a
+  VolumeSnapshotClass comes with C2. Published beside the image, as
+  `oci://ghcr.io/cmkl-apex/charts/hyperstor-csi`.
+- **Nodes' tokens have a namespace of their own**
+  (`<release's>-nodes`), so node plugins can't read the controller's
+  certificate; a node plugin may `get` Secrets there, not list them.
+- **A node's plugin is replaced only when its pod is deleted**
+  (`OnDelete`), until C3: stopping it stops its volumes.
 - **Docs:** a page in the operator guide, from token to first PVC,
   saying C1 is for trusted storage networks (D404).
 
@@ -199,11 +207,14 @@ Join tokens are single-use (D57), so a DaemonSet can't share one.
   doesn't exist must be `NOT_FOUND`, and the controller doesn't look the
   Node up (I676).
 - **End to end on Kubernetes:** kind, its nodes privileged containers on
-  the host's kernel, where `ublk_drv` loads (as the ublk tests,
-  `HS_UBLK=1`; in CI only if its runners can load it, G71): a PVC written and read by a pod, the pod moved to another node, a
-  snapshot restored, a clone, an expansion, a ReadOnlyMany volume read on
-  two nodes, a node plugin restarted under I/O (G70), and a node killed
-  and its volume taken over by another.
+  the host's kernel, on GitHub's runners, which load `ublk_drv` (G71);
+  `scripts/csi-kind.sh`, `csi.yml`. It installs a cluster that requires
+  authenticated connections and the chart. Covered (I679): ext4 and xfs
+  written on one node, read on another and grown online, raw block,
+  ReadWriteOncePod, node identities and RBAC, a node killed and its
+  volume taken over, a removed Node's host revoked, the trash. To come
+  with their stages: a snapshot restored and a clone (C2), a node plugin
+  restarted under I/O (C3, G70), a ReadOnlyMany volume on two nodes (C4).
 - **A model test** of the controller's idempotency: random retries and
   lost answers of every call against a model of the volumes and
   snapshots.
@@ -247,7 +258,10 @@ Join tokens are single-use (D57), so a DaemonSet can't share one.
   the host's `/dev` adds a ublk device, the kubelet mounts it into
   another pod, and the device survives the pod being replaced, on
   containerd with cgroup v2; and whether CI's runners can load
-  `ublk_drv` for the kind suite.
+  `ublk_drv` for the kind suite. **Answered 2027-01-01** (I679) but for
+  the pod being replaced, which waits for C3: GitHub's `ubuntu-26.04`
+  runners (Linux 7.0) load it, and it works from a kind node with the
+  host's `/dev` mounted.
 - **G72. Disk hot-plug under Kubernetes in a glidex VM** (C6). A
   vhost-user-blk disk hot-plugged into a running Cloud Hypervisor and
   QEMU guest appears with its serial under `/dev/disk/by-id`, and

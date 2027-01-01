@@ -1,0 +1,52 @@
+name: CSI on Kubernetes
+
+# The CSI driver's image and Helm chart on a kind cluster, against a
+# hyperstor cluster installed on the runner (scripts/csi-kind.sh;
+# spec/31-csi.md §34.8). On GitHub's runners, which can load ublk_drv
+# (G71) and are thrown away after.
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main", "feature/**" ]
+    paths:
+      - ".github/workflows/csi.yml"
+      - "crates/hyperstor-client/**"
+      - "crates/hyperstor-csi/**"
+      - "crates/hyperstor-ublk/**"
+      - "deploy/helm/hyperstor-csi/**"
+      - "deploy/images/hyperstor-csi/**"
+      - "scripts/csi-kind.sh"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  kind:
+
+    runs-on: ubuntu-26.04
+    timeout-minutes: 75
+
+    steps:
+    - uses: actions/checkout@v7
+    - name: Lint the chart
+      run: >-
+        helm lint deploy/helm/hyperstor-csi --strict --set clusterId=lint
+        --set 'cluster.api={192.0.2.1:8850}' --set 'cluster.meta={192.0.2.1:8849}'
+    # The driver, and what hyperstor-install installs.
+    - name: Build
+      run: >-
+        cargo build --release -p hyperstor-csi -p hyperstor-install -p hyperstor-meta
+        -p hyperstor-daemon -p hyperstor-ctl -p hyperstor-mgmt -p hyperstor-authd
+        -p hyperstor-vhost -p hyperstor-smart -p hyperstor-s3 -p hyperstor-fsmeta
+        -p hyperstor-fuse
+    - name: The driver on kind
+      run: scripts/csi-kind.sh target/release
