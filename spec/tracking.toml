@@ -628,6 +628,7 @@ tests = [
     "cluster::zeros_dropped_while_a_node_is_away_read_the_same_from_its_copy",
     "cluster::zeros_over_a_snapshot_written_while_a_node_is_away_stay_zeros",
     "cluster::scrub_keeps_zeros_written_over_a_snapshot_while_a_node_is_away",
+    "cluster::zeros_over_a_snapshot_stay_zeros_in_a_pool_of_two_copies",
     "cluster::scrub_settles_copies_that_hold_different_zeros",
     "hyperstor_daemon::tests::uneven_zeros_are_found_whichever_copy_holds_them",
     "hyperstor_daemon::tests::held_zeros_follow_the_runs",

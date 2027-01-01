@@ -11081,7 +11081,7 @@ fn zeros_dropped_while_a_node_is_away_read_the_same_from_its_copy() {
 /// (#833, D602). Before, 8 of 32 such blocks read the old data.
 #[test]
 fn zeros_over_a_snapshot_written_while_a_node_is_away_stay_zeros() {
-    zeros_over_a_snapshot(false);
+    zeros_over_a_snapshot(3, false);
 }
 
 /// The same with scrub's hole repair going on, which took the copy with
@@ -11089,10 +11089,18 @@ fn zeros_over_a_snapshot_written_while_a_node_is_away_stay_zeros() {
 /// stale one: 22 of 32 blocks read the old data.
 #[test]
 fn scrub_keeps_zeros_written_over_a_snapshot_while_a_node_is_away() {
-    zeros_over_a_snapshot(true);
+    zeros_over_a_snapshot(3, true);
 }
 
-fn zeros_over_a_snapshot(scrub: bool) {
+/// In a pool of two copies, where the one good copy has no other beside it.
+#[test]
+fn zeros_over_a_snapshot_stay_zeros_in_a_pool_of_two_copies() {
+    zeros_over_a_snapshot(2, false);
+    zeros_over_a_snapshot(2, true);
+}
+
+fn zeros_over_a_snapshot(copies: u8, scrub: bool) {
+    POOL_COPIES.with(|c| c.set(copies));
     let mut c = Cluster::start_opts(
         4,
         1,
