@@ -253,8 +253,8 @@ fn must(args: &[&str]) -> String {
     out
 }
 
-/// A node plugin, run as root: stopped, and whatever is still mounted
-/// under the scratch root unmounted, when dropped, so a failed test leaves
+/// A node plugin, run as root: whatever is still mounted under the scratch
+/// root is unmounted, and the plugin stopped, when dropped, so a failed test leaves
 /// nothing behind.
 struct NodePlugin {
     child: Child,
@@ -295,10 +295,8 @@ impl NodePlugin {
 
 impl Drop for NodePlugin {
     fn drop(&mut self) {
-        // To the plugin, not to sudo: sudo relays no signal sent from its
-        // command's process group, which this test's `sudo kill` is in.
-        let _ = sudo(&["pkill", "-TERM", "-P", &self.child.id().to_string()]);
-        let _ = self.child.wait();
+        // Unmounted first: the plugin, stopping, waits for its devices to
+        // be closed.
         let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
         let mut under: Vec<_> = hyperstor_csi::host::parse_mountinfo(&info)
             .into_iter()
@@ -309,6 +307,10 @@ impl Drop for NodePlugin {
         for t in under.iter().rev() {
             let _ = sudo(&["umount", "-l", t.to_str().unwrap()]);
         }
+        // To the plugin, not to sudo: sudo relays no signal sent from its
+        // command's process group, which this test's `sudo kill` is in.
+        let _ = sudo(&["pkill", "-TERM", "-P", &self.child.id().to_string()]);
+        let _ = self.child.wait();
     }
 }
 
@@ -845,4 +847,134 @@ fn the_controller_gives_each_node_its_own_host_identity() {
         assert_eq!(p.deleted, ["node-a"], "{p:?}");
         assert!(p.revoked.is_empty(), "{p:?}");
     });
+}
+
+/// The specs of csi-sanity the driver doesn't meet, and why.
+const SANITY_SKIPPED: [&str; 1] = [
+    // The controller publishes without asking Kubernetes for the Node: the
+    // attach is the node plugin's (31-csi.md §34.4).
+    "should fail when the node does not exist",
+];
+
+/// The specs that stage a volume, which need ublk devices.
+const SANITY_UBLK: [&str; 6] = [
+    "volume lifecycle",
+    "Node Service should (work|be idempotent)",
+    "should remove target path",
+    "should fail when volume does not exist on the specified path",
+    "should work if node-expand is called after node-publish",
+    "already mounted at a different target path",
+];
+
+/// Kubernetes' own conformance suite for CSI drivers (csi-test's
+/// `csi-sanity`, 31-csi.md §34.8) against the controller and a node
+/// plugin, for filesystem and raw block volumes. `HS_CSI_SANITY` is the
+/// suite's binary; `HS_CSI_SANITY_REQUIRED` refuses to go without. What
+/// stages volumes runs only with `HS_UBLK=1`, as root.
+#[test]
+fn csi_sanity_passes_on_both_services() {
+    let Ok(sanity) = std::env::var("HS_CSI_SANITY") else {
+        assert!(
+            std::env::var("HS_CSI_SANITY_REQUIRED").is_err(),
+            "HS_CSI_SANITY isn't set"
+        );
+        eprintln!("skipped: set HS_CSI_SANITY to csi-test's csi-sanity");
+        return;
+    };
+    let ublk = std::env::var("HS_UBLK").is_ok();
+    let c = Cluster::all_in_one("csisanity", 3);
+    let acme = made_id(&c.ctl(&["tenant", "create", "--name", "acme"]).ok());
+    let ml = made_id(
+        &c.ctl(&["project", "create", "--tenant", &acme, "--name", "ml"])
+            .ok(),
+    );
+    let ident = c.identity(hyperstor_pki::Role::Mgmt, "k8s-test", false);
+    let path = |p: &str| c.scratch.path(p).to_str().unwrap().to_string();
+    let ctl_socket = c.scratch.path("csi/csi.sock");
+    let _driver = Driver(
+        Command::new(bin_dir().join("hyperstor-csi"))
+            .args([
+                "controller",
+                "--endpoint",
+                &format!("unix://{}", ctl_socket.display()),
+                "--api",
+                &c.api,
+                "--identity",
+                ident.to_str().unwrap(),
+                "--cluster-id",
+                "kind-1",
+            ])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for("the CSI socket", 20, || ctl_socket.exists().then_some(()));
+    // Root's plugin with ublk; else one that only answers.
+    let (_root, _plain, node_socket) = if ublk {
+        let n = NodePlugin::start(&c, "n1");
+        let s = n.socket.clone();
+        (Some(n), None, s)
+    } else {
+        let s = c.scratch.path("csi-n1/csi.sock");
+        let d = Driver(
+            Command::new(bin_dir().join("hyperstor-csi"))
+                .args(["node", "--endpoint", &format!("unix://{}", s.display())])
+                .args(["--node-id", "n1", "--meta", &c.map])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        wait_for("the node plugin's socket", 20, || s.exists().then_some(()));
+        (None, Some(d), s)
+    };
+    let params = c.scratch.path("sanity.yaml");
+    std::fs::write(&params, format!("pool: \"1\"\nproject: \"{ml}\"\n")).unwrap();
+    let mut skip = SANITY_SKIPPED.to_vec();
+    if !ublk {
+        skip.extend(SANITY_UBLK);
+    }
+    for access in ["mount", "block"] {
+        let mut cmd = if ublk {
+            let mut s = Command::new("sudo");
+            s.args(["-n", &sanity]);
+            s
+        } else {
+            Command::new(&sanity)
+        };
+        let o = cmd
+            .arg(format!("--csi.endpoint=unix://{}", node_socket.display()))
+            .arg(format!(
+                "--csi.controllerendpoint=unix://{}",
+                ctl_socket.display()
+            ))
+            .arg(format!("--csi.testvolumeparameters={}", params.display()))
+            .arg(format!("--csi.testvolumeaccesstype={access}"))
+            .arg(format!("--csi.testvolumesize={}", 64 << 20))
+            .arg(format!("--csi.testvolumeexpandsize={}", 128 << 20))
+            .arg(format!("--csi.mountdir={}", path("sanity-mount")))
+            .arg(format!("--csi.stagingdir={}", path("sanity-staging")))
+            .arg("--ginkgo.no-color")
+            .arg(format!("--ginkgo.skip={}", skip.join("|")))
+            .output()
+            .expect("csi-sanity");
+        let out = String::from_utf8_lossy(&o.stdout);
+        let summary = out
+            .lines()
+            .find(|l| l.contains(" Passed") && l.contains(" Failed"))
+            .unwrap_or_default();
+        assert!(
+            o.status.success(),
+            "{access}: {out}\n{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        // A suite that skipped everything passes too.
+        let passed: usize = summary
+            .split('|')
+            .find(|p| p.contains("Passed"))
+            .and_then(|p| p.split_whitespace().rev().nth(1))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{access}: no summary: {out}"));
+        assert!(passed >= 30, "{access}: {summary}");
+        eprintln!("csi-sanity, {access}: {summary}");
+    }
 }

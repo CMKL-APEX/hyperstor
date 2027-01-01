@@ -87,7 +87,8 @@ its plugin.
 ## Volumes
 
 Volumes are read-write on one node (ReadWriteOnce, ReadWriteOncePod), as
-a filesystem or a raw block device. Sizes are rounded up to 4 KiB; a
+a filesystem or a raw block device. A ReadWriteOncePod volume is
+published to one pod at a time. Sizes are rounded up to 4 KiB; a
 claim naming no size gets 1 GiB. Deleting a PersistentVolume moves its
 volume to the trash, with the pool's grace (`hsctl trash`). Snapshots
 and clones come in a later stage.
