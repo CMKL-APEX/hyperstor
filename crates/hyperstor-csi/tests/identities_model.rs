@@ -192,9 +192,12 @@ impl Kube for Fake {
             let n = name.strip_prefix(SECRET_PREFIX).unwrap();
             if let Some(t) = data.get(TOKEN_KEY) {
                 let made = w.tokens.iter().find(|x| &x.token == t).unwrap();
-                assert_eq!(made.name, n, "Secret {name} given {}'s token", made.name);
+                assert!(made.name == n, "a Secret given another node's token");
             }
-            assert!(data.contains_key(UID_KEY), "{name}: {data:?}");
+            assert!(
+                data.contains_key(UID_KEY),
+                "a Secret without its Node's uid"
+            );
             w.secrets.insert(name, data);
         })
     }
@@ -246,11 +249,10 @@ impl Hosts for Fake {
         let name = name.to_string();
         self.w().call(&format!("revoke {name}"), move |w| {
             // Never the certificate a present Node's machine holds.
-            if let Some(m) = w.nodes.get(&name) {
+            if w.nodes.contains_key(&name) {
                 assert!(
                     w.live_cert_of(&name).is_none(),
-                    "revoked host {name}, whose machine {} holds a live certificate",
-                    m.uid
+                    "revoked host {name}, whose machine holds a live certificate"
                 );
             }
             w.revoke_host(&name);
@@ -281,13 +283,10 @@ fn run(seed: u64, fault: f64) {
         let now = f.w().now;
         let _ = rt.block_on(reconcile(f, f, now));
     };
+    // The seed replays the run; the state holds tokens, so it isn't shown.
     let dump = |w: &World| {
         format!(
-            "seed {seed} fault {fault}\nnodes {:?}\nsecrets {:?}\ntokens {:?}\ncerts {:?}\nlog tail {:?}",
-            w.nodes,
-            w.secrets,
-            w.tokens,
-            w.certs,
+            "seed {seed} fault {fault}\nlog tail {:?}",
             &w.log[w.log.len().saturating_sub(40)..]
         )
     };
@@ -382,9 +381,9 @@ fn run(seed: u64, fault: f64) {
             "node {n} has no identity\n{}",
             dump(&w)
         );
-        assert_eq!(
-            w.secrets.get(&secret_name(n)),
-            Some(&BTreeMap::from([(UID_KEY.to_string(), m.uid.clone())])),
+        assert!(
+            w.secrets.get(&secret_name(n))
+                == Some(&BTreeMap::from([(UID_KEY.to_string(), m.uid.clone())])),
             "node {n}'s Secret\n{}",
             dump(&w)
         );
@@ -396,7 +395,8 @@ fn run(seed: u64, fault: f64) {
             .is_some_and(|uid| w.nodes.get(&c.host).is_some_and(|m| &m.uid == uid));
         assert!(
             held,
-            "live certificate {c:?} outlives its machine\n{}",
+            "host {}'s live certificate outlives its machine\n{}",
+            c.host,
             dump(&w)
         );
     }
@@ -404,7 +404,7 @@ fn run(seed: u64, fault: f64) {
         let n = s.strip_prefix(SECRET_PREFIX).unwrap();
         assert!(
             w.nodes.contains_key(n),
-            "Secret {s} outlives its Node\n{}",
+            "a Secret outlives its Node\n{}",
             dump(&w)
         );
     }

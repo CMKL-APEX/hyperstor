@@ -126,7 +126,7 @@ pub async fn ensure(dir: &Path, node: &str, api: &[String], k: &impl Kube) -> Re
         };
         let Some(token) = token else {
             say(format!(
-                "no identity in {} yet: waiting for the controller's Secret {name}",
+                "no identity in {} yet: waiting for the controller's token for node {node}",
                 dir.display()
             ));
             tokio::time::sleep(WAIT).await;
@@ -135,7 +135,7 @@ pub async fn ensure(dir: &Path, node: &str, api: &[String], k: &impl Kube) -> Re
         match join(dir, node, api, &token).await {
             Ok(()) => eprintln!("hyperstor-csi: joined as host {node}"),
             Err(e) => {
-                say(format!("joining with Secret {name}: {e}"));
+                say(format!("joining as host {node}: {e}"));
                 tokio::time::sleep(WAIT).await;
             }
         }
