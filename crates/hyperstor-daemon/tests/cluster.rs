@@ -23963,6 +23963,80 @@ fn a_copy_with_references_is_fetched_while_its_device_commits() {
     c.stop();
 }
 
+/// Zeros written over a block that an older version or a clone's parent
+/// holds only as a reference to shared content read as zeros: the block
+/// counts as held there, so they are written, not dropped into a hole
+/// that would show the older data. A plain write and a write-zeroes, over
+/// a volume's own snapshot and in a clone, with every node up.
+#[test]
+fn zeros_over_a_deduplicated_block_read_as_zeros() {
+    use hyperstor_proto::WireOp;
+    const UNIT: usize = 16 * 4096;
+    const LEN: usize = CHUNK as usize;
+    REFS_FORMAT.with(|f| f.set(true));
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    with_client(meta, 5, move |cl| async move {
+        let size = LEN as u64;
+        let data = pattern(47, LEN);
+        let v = cl.create_volume(POOL, size, None, "base").await.unwrap();
+        let a = cl.attach(v.id).await.unwrap();
+        a.write(0, data.clone()).await.unwrap();
+        let h = a.volume();
+        a.detach().await.unwrap();
+        // Two units of the chunk become references, as a pass makes them.
+        for u in 0..2usize {
+            let unit = &data[u * UNIT..(u + 1) * UNIT];
+            let content = [u as u8 + 1; 32];
+            let name = hyperstor_engine::cas_name(3, &content);
+            cl.write_object(POOL, hyperstor_proto::NS_CAS, &name, 0, unit, None)
+                .await
+                .unwrap();
+            let refer = WireOp::Refer {
+                off: (u * UNIT) as u64,
+                domain: 3,
+                content,
+                offset: 0,
+                crcs: hyperstor_proto::block_crcs(unit),
+            };
+            cl.exec_chunk(POOL, h.lineage, 0, h.branch, h.head_epoch, &[refer])
+                .await
+                .unwrap();
+        }
+        let s = cl.snapshot(v.id, "s").await.unwrap();
+        let k = cl.clone_snapshot(v.id, s.epoch, "k", None).await.unwrap();
+        for (what, id) in [("the snapshot's volume", v.id), ("the clone", k.id)] {
+            let a = cl.attach(id).await.unwrap();
+            let mut want = data.clone();
+            // A version of its own first, so that there is one to drop from.
+            a.write(size - 4096, vec![5; 4096]).await.unwrap();
+            want[LEN - 4096..].fill(5);
+            // Blocks 2 and 3 (a reference) and 40 (plain) by a write, 18
+            // and 19 (a reference) and 50 (plain) by a write-zeroes.
+            for (b, n) in [(2usize, 2usize), (40, 1)] {
+                a.write(b as u64 * 4096, vec![0; n * 4096]).await.unwrap();
+                want[b * 4096..(b + n) * 4096].fill(0);
+            }
+            for (b, n) in [(18usize, 2usize), (50, 1)] {
+                a.zero(b as u64 * 4096, n as u64 * 4096, true)
+                    .await
+                    .unwrap();
+                want[b * 4096..(b + n) * 4096].fill(0);
+            }
+            let got = a.read(0, size).await.unwrap();
+            let wrong: Vec<usize> = (0..LEN / 4096)
+                .filter(|b| got[b * 4096..(b + 1) * 4096] != want[b * 4096..(b + 1) * 4096])
+                .collect();
+            assert!(
+                wrong.is_empty(),
+                "{what}: blocks {wrong:?} read the older data"
+            );
+            a.detach().await.unwrap();
+        }
+    });
+    c.stop();
+}
+
 /// Dedup DD3 (34-dedup.md §37.10.5, §37.10.7; D555): a sweep measures
 /// what dedup saved in the pool, as the leader answers it; `undo` is
 /// refused while dedup is on; with it off, rounds of `undo` give every
