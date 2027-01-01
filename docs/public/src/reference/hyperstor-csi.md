@@ -5,6 +5,8 @@ The Kubernetes CSI driver for hyperstor volumes (stage C1).
 socket, for Kubernetes' sidecars (external-provisioner, -attacher and
 -resizer), and calls the cluster API as a management client. `node`, on
 each Kubernetes node, serves the volumes staged there as ublk devices.
+[Kubernetes](../admin-guide/kubernetes.md) installs both with the Helm
+chart.
 
 ```text
 usage: hyperstor-csi controller --endpoint unix:///PATH --api ADDR[,ADDR...] --identity DIR [--identity-secret [NS/]NAME] --cluster-id ID [--node-identities] [--namespace NS] [--driver-name NAME] | node --endpoint unix:///PATH --node-id NAME --meta ADDR[,ADDR...] [--identity DIR [--api ADDR[,ADDR...]] [--namespace NS]] [--hold-outage SECS] [--driver-name NAME]

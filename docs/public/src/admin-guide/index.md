@@ -44,6 +44,7 @@ devices, pools and networks can be added and removed while it runs.
 | [Planning a cluster](planning.md) | Nodes, devices, failure domains, pools, device classes, capacity, networks |
 | [The map service](map-service.md) | Running `hyperstor-meta`, leases, members, making a host a member or storage only, backups and recovery |
 | [Storage nodes](storage-nodes.md) | Running `hyperstord`, devices, CPUs, restarts |
+| [Kubernetes](kubernetes.md) | Hyperstor volumes for pods: the CSI driver, its Helm chart, upgrades and lost nodes |
 | [Failures and recovery](failures.md) | What happens when a node, device or client fails, or a device fills |
 | [Measuring performance](benchmarking.md) | `hyperstor-bench` |
 | [Troubleshooting](troubleshooting.md) | Common problems |

@@ -35,15 +35,22 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - controller
-            - --endpoint=unix:///csi/csi.sock
-            - --api={{ include "csi.api" . }}
-            - --identity=/identity
-            - --identity-secret={{ .Values.controller.identitySecret }}
-            - --cluster-id={{ required "clusterId is needed: the uid of the kube-system namespace, say" .Values.clusterId }}
-            - --driver-name={{ .Values.driverName }}
+            - --endpoint
+            - unix:///csi/csi.sock
+            - --api
+            - {{ include "csi.api" . | quote }}
+            - --identity
+            - /identity
+            - --identity-secret
+            - {{ .Values.controller.identitySecret | quote }}
+            - --cluster-id
+            - {{ required "clusterId is needed: the uid of the kube-system namespace, say" .Values.clusterId | quote }}
+            - --driver-name
+            - {{ .Values.driverName | quote }}
             {{- if .Values.nodeIdentities.enabled }}
             - --node-identities
-            - --namespace={{ include "csi.nodeNamespace" . }}
+            - --namespace
+            - {{ include "csi.nodeNamespace" . | quote }}
             {{- end }}
           securityContext: &locked
             allowPrivilegeEscalation: false

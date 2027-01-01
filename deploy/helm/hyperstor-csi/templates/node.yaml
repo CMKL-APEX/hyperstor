@@ -46,15 +46,23 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - node
-            - --endpoint=unix:///csi/csi.sock
-            - --node-id=$(NODE_NAME)
-            - --meta={{ include "csi.meta" . }}
-            - --hold-outage={{ .Values.node.holdOutageSeconds }}
-            - --driver-name={{ .Values.driverName }}
+            - --endpoint
+            - unix:///csi/csi.sock
+            - --node-id
+            - $(NODE_NAME)
+            - --meta
+            - {{ include "csi.meta" . | quote }}
+            - --hold-outage
+            - {{ .Values.node.holdOutageSeconds | quote }}
+            - --driver-name
+            - {{ .Values.driverName | quote }}
             {{- if .Values.nodeIdentities.enabled }}
-            - --identity=/state/identity
-            - --api={{ include "csi.api" . }}
-            - --namespace={{ include "csi.nodeNamespace" . }}
+            - --identity
+            - /state/identity
+            - --api
+            - {{ include "csi.api" . | quote }}
+            - --namespace
+            - {{ include "csi.nodeNamespace" . | quote }}
             {{- end }}
           env:
             - name: NODE_NAME
