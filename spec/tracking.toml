@@ -2472,8 +2472,17 @@ tests = [
 
 [[milestone.item]]
 what = "C2: snapshots and clones: snapshot names unique per volume, volumes from snapshots and from volumes"
-spec = ["31-csi.md §34.5", "D398"]
-status = "planned"
+spec = ["31-csi.md §34.5", "D398", "D600", "I680"]
+status = "done"
+tests = [
+    "hyperstor_csi::id::tests::snapshot_ids_and_clone_snapshots_parse_back",
+    "idempotency::snapshots_and_clones_retried_through_lost_answers_match_the_model",
+    "idempotency::a_source_that_is_missing_elsewhere_or_too_large_is_refused",
+    "cluster::a_snapshot_taken_once_is_found_by_its_name",
+    "cluster::a_source_read_only_by_trashed_clones_goes_to_the_trash",
+    "csi::snapshots_are_taken_once_and_made_into_volumes",
+    "csi::restored_and_cloned_volumes_mount_beside_their_source",
+]
 
 [[milestone.item]]
 what = "C3: node plugin restarts keep their devices: ublk user recovery and the plugin's state file"
@@ -2488,7 +2497,7 @@ status = "planned"
 [[milestone.item]]
 what = "C5: the image on GitHub's registry, the Helm chart, release CI, the Kubernetes suite on kind, the operator guide"
 spec = ["31-csi.md §34.7", "31-csi.md §34.8", "D396", "G71", "I679"]
-# Built: all of it for C1. To build: the suite's parts for C2–C4.
+# Built: all of it for C1 and C2. To build: the suite's parts for C3 and C4.
 status = "partial"
 
 [[milestone.item]]

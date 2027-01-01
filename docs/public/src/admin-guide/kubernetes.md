@@ -102,6 +102,63 @@ the claim's `storage` to grow it while it is in use. Deleting the claim
 moves the volume to the [trash](managing.md), from which `hsctl trash
 restore` brings it back while the pool's grace lasts.
 
+## Snapshots and clones
+
+A claim can start as a copy of another, in the same namespace and at
+least as large:
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data-copy
+spec:
+  storageClassName: hyperstor
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi
+  dataSource:
+    kind: PersistentVolumeClaim
+    name: data
+```
+
+VolumeSnapshots need Kubernetes' snapshot CRDs and its snapshot
+controller, once per Kubernetes cluster. Many distributions have them
+(`kubectl get crd volumesnapshots.snapshot.storage.k8s.io`); otherwise:
+
+```sh
+git clone --depth 1 --branch v8.7.1 https://github.com/kubernetes-csi/external-snapshotter
+kubectl apply -k external-snapshotter/client/config/crd
+kubectl apply -k external-snapshotter/deploy/kubernetes/snapshot-controller
+```
+
+Then turn them on in `values.yaml`, and `helm upgrade`:
+
+```yaml
+snapshots:
+  enabled: true
+  classes:
+    - name: hyperstor
+```
+
+```yaml
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata:
+  name: data-monday
+spec:
+  volumeSnapshotClassName: hyperstor
+  source:
+    persistentVolumeClaimName: data
+```
+
+To restore it, make a claim whose `dataSource` has `apiGroup:
+snapshot.storage.k8s.io`, `kind: VolumeSnapshot` and the snapshot's name.
+A snapshot, or a claim that was copied, isn't deleted while a copy still
+reads it; see [Snapshots and
+clones](../reference/hyperstor-csi.md#snapshots-and-clones).
+
 ## Upgrading, and restarting nodes
 
 **Stopping a node's plugin stops the volumes it serves:** pods there see
@@ -136,5 +193,6 @@ if it isn't coming back: its host certificate is then revoked.
 |---|---|
 | Node plugin pods not ready | `kubectl -n hyperstor-csi logs POD -c hyperstor-csi`: waiting for its token means the controller isn't making them; check its log and `realm client-tokens` |
 | A claim stays `Pending` | `kubectl describe pvc`: the pool, the project, or a name the controller's realm doesn't reach (`outside_realm`) |
+| A PersistentVolume stays `Released`, or a VolumeSnapshotContent stays | `kubectl describe` it: snapshots or copies that still need it (`hsctl snapshot list --id VOLUME`); delete them first, or flatten the copy |
 | A pod stays `ContainerCreating` | `kubectl describe pod`: a volume held by a VM or `hyperstor-ublk` is refused, naming the holder |
 | A node joined once and lost its certificate | `hsctl cert revoke --host NODE`; the controller makes it a new token |

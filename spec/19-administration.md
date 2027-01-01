@@ -565,6 +565,12 @@ Deletes are soft (D54):
   allowed), or at once by `purge` (step-up).
 - `restore` brings it back under its name, or a new one if the name
   was reused.
+- **A volume or snapshot a live volume reads through can't go there.**
+  What only volumes in the trash read can (D600): purges look again and
+  are refused while anything reads it, so the clone can still be
+  restored, and then keeps its source from being purged. The purger takes
+  a volume, its clones and their snapshots one at a time, the first
+  trashed first.
 - **A full pool** (D27) purges the oldest trash first only when the
   pool policy allows it (`trash_on_full = purge|keep`, default `keep`):
   keeping it never loses data an operator may still want; purging keeps

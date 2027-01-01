@@ -40,6 +40,7 @@ diagnose() {
   set +e
   step "what went wrong"
   kubectl get nodes,pods,pvc,pv,volumeattachments -A -o wide
+  kubectl get volumesnapshots,volumesnapshotcontents -A -o wide
   kubectl get events -A --sort-by=.lastTimestamp | tail -40
   for c in controller node; do
     kubectl -n $NS logs -l app.kubernetes.io/component=$c --all-containers --prefix --tail=60
@@ -95,6 +96,16 @@ mkdir "$WORK/image" && cp "$BIN/hyperstor-csi" "$WORK/image/"
 docker build -q -t $IMAGE -f "$REPO/deploy/images/hyperstor-csi/Dockerfile" "$WORK/image"
 kind load docker-image --name hs $IMAGE
 
+step "Kubernetes' snapshot controller"
+SNAPSHOTTER=v8.7.1
+git clone -q --depth 1 --branch $SNAPSHOTTER \
+  https://github.com/kubernetes-csi/external-snapshotter "$WORK/snapshotter"
+kubectl apply -k "$WORK/snapshotter/client/config/crd"
+kubectl apply -k "$WORK/snapshotter/deploy/kubernetes/snapshot-controller"
+# Its manifest names the release before.
+kubectl -n kube-system set image deployment/snapshot-controller \
+  snapshot-controller=registry.k8s.io/sig-storage/snapshot-controller:$SNAPSHOTTER
+
 step "the chart"
 kubectl create namespace $NS
 kubectl label namespace $NS pod-security.kubernetes.io/enforce=privileged
@@ -110,6 +121,9 @@ image: {tag: kind}
 node:
   # The control plane's node has no ublk devices here.
   tolerations: []
+snapshots:
+  enabled: true
+  classes: [{name: hs-snap}]
 storageClasses:
   - {name: hs-ext4, pool: 1, project: $PROJECT, default: false}
   - {name: hs-xfs, pool: 1, project: $PROJECT, fsType: xfs}
@@ -132,8 +146,14 @@ can() { kubectl auth can-i "$1" "$2" -n "$3" --as="system:serviceaccount:$NS:csi
 [[ $(can get secret/hyperstor-csi-controller $NS node) == no ]] || die "node plugins can read the controller's key"
 [[ $(can list secrets $NS-nodes node) == no ]] || die "node plugins can list the nodes' tokens"
 
-# claim NAME CLASS SIZE [MODE] [ACCESS]
+# claim NAME CLASS SIZE [MODE] [ACCESS] [SOURCE], the source as
+# VolumeSnapshot/NAME or PersistentVolumeClaim/NAME
 claim() {
+  local from=""
+  case ${6:-} in
+    VolumeSnapshot/*) from="dataSource: {apiGroup: snapshot.storage.k8s.io, kind: VolumeSnapshot, name: ${6#*/}}" ;;
+    PersistentVolumeClaim/*) from="dataSource: {kind: PersistentVolumeClaim, name: ${6#*/}}" ;;
+  esac
   kubectl apply -f - <<END
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -143,6 +163,7 @@ spec:
   volumeMode: ${4:-Filesystem}
   accessModes: [${5:-ReadWriteOnce}]
   resources: {requests: {storage: $3}}
+  $from
 END
 }
 # pod NAME CLAIM NODE [block]
@@ -168,6 +189,9 @@ ready() { kubectl wait --for=condition=Ready "pod/$1" --timeout=180s; }
 # No spaces: what runs in a pod.
 in_pod() { local p=$1; shift; kubectl exec "$p" -- sh -ec "$*"; }
 
+# grown POD MIB: its filesystem is larger than that.
+grown() { (($(in_pod "$1" 'df -BM --output=size /data | tail -1 | tr -dc 0-9') > $2)); }
+
 for fs in ext4 xfs; do
   step "$fs: written on one node, read on the other, grown online"
   claim data-$fs hs-$fs 400Mi
@@ -178,10 +202,40 @@ for fs in ext4 xfs; do
   pod b-$fs data-$fs hs-worker2; ready b-$fs
   in_pod b-$fs 'sha256sum -c /data/sum'
   kubectl patch pvc data-$fs -p '{"spec":{"resources":{"requests":{"storage":"800Mi"}}}}'
-  grown() { (($(in_pod "$1" 'df -BM --output=size /data | tail -1 | tr -dc 0-9') > 650)); }
-  until_ok "$fs grown" 180 grown b-$fs
+  until_ok "$fs grown" 180 grown b-$fs 650
   in_pod b-$fs 'sha256sum -c /data/sum'
 done
+
+for fs in ext4 xfs; do
+  step "$fs: a snapshot restored larger, and a clone beside its source"
+  kubectl apply -f - <<END
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata: {name: snap-$fs}
+spec:
+  volumeSnapshotClassName: hs-snap
+  source: {persistentVolumeClaimName: data-$fs}
+END
+  kubectl wait --for=jsonpath='{.status.readyToUse}'=true volumesnapshot/snap-$fs --timeout=120s
+  in_pod b-$fs 'echo later > /data/later; sync'
+  claim restored-$fs hs-$fs 1200Mi Filesystem ReadWriteOnce VolumeSnapshot/snap-$fs
+  claim cloned-$fs hs-$fs 800Mi Filesystem ReadWriteOnce PersistentVolumeClaim/data-$fs
+  pod r-$fs restored-$fs hs-worker; pod k-$fs cloned-$fs hs-worker2
+  ready r-$fs; ready k-$fs
+  in_pod r-$fs 'sha256sum -c /data/sum; test ! -e /data/later; echo mine > /data/mine; sync'
+  grown r-$fs 1000 || die "the restored $fs wasn't grown"
+  in_pod k-$fs 'sha256sum -c /data/sum; grep -q later /data/later; test ! -e /data/mine'
+done
+
+step "a snapshot goes once what was restored from it is deleted"
+kubectl delete volumesnapshot snap-ext4 --wait=false
+sleep 10
+content=$(kubectl get volumesnapshotcontent -o json |
+  jq -r '.items[] | select(.spec.volumeSnapshotRef.name == "snap-ext4") | .metadata.name')
+[[ -n $content ]] || die "the snapshot went from under a restored volume"
+kubectl delete pod r-ext4 k-ext4 --wait
+kubectl delete pvc restored-ext4 cloned-ext4 --wait
+until_ok "the snapshot deleted" 300 bash -c "! kubectl get volumesnapshotcontent $content"
 
 step "raw block"
 claim raw hs-ext4 64Mi Block

@@ -168,6 +168,10 @@ hsctl trash purge --id ID --wait 600   # gone now (a fresh login, through mgmt)
 hsctl trash settings --pool 1 --grace 604800   # keep a week
 ```
 
+A volume or snapshot whose only clones are in the trash can be deleted
+too; it is purged after them, and if you restore such a clone, its source
+stays in the trash until the clone is flattened or purged.
+
 A restored volume whose name another volume took meanwhile comes back
 as `NAME-restored`. `--on-full purge` lets a full pool purge its oldest
 trash rather than refuse new data: while a pool is past `full`
@@ -518,6 +522,7 @@ hsctl snapshot delete --id ID --epoch E
 A snapshot of an attached volume pauses its client's writes while it is
 cut, at most 2 s. A snapshot that a clone or a rollback still reads from
 can't be deleted (reason `in_use`): flatten or delete the clone first.
+`hsctl snapshot list` without `--id` lists every volume's.
 To test a volume as a block device on a host, serve it with
 [`hyperstor-ublk`](../reference/hyperstor-ublk.md). All options are in
 the [`hsctl` reference](../reference/hsctl.md).
