@@ -301,7 +301,12 @@ its peers wait. Each storage node logs:
   (asleep, or blocked in the kernel); then the longest single task poll,
   with the source line that started the task, and the longest call into
   io_uring. A long poll points at that task; a long wait for a CPU, or
-  both of a node's devices held at once, points at the host.
+  both of a node's devices held at once, points at the host. The line
+  ends with what the thread did: CPU time in the program and in the
+  kernel, page faults, index pages found in the cache, taken in and
+  evicted (and how many it passed to find those), and checkpoints
+  started, with their time and pages. They count from the last look, at
+  most about 10 ms before the hold.
 - `device D: a commit of N list(s) waited N ms for the device` when the
   device took 100 ms or more to write and flush a commit. The thread goes
   on serving meanwhile, so this alone doesn't make a node flap; requests

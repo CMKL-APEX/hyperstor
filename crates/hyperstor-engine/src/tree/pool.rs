@@ -8,7 +8,7 @@
 //! memory budget across a device's trees comes with X4.
 
 use super::page::{self, Header, PAGE};
-use crate::{AlignedBuf, BlockDev, EngineError, WriteBuf};
+use crate::{AlignedBuf, BlockDev, EngineError, WriteBuf, work};
 use hyperstor_codec::IoBuf;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -209,6 +209,7 @@ impl Pool {
         if let Some(&f) = self.table.get(&pno) {
             self.frames[f].used = true;
             self.stats.hits += 1;
+            work::add(|w| &w.lookups, 1);
             return Ok(FrameId(f));
         }
         if self.no_reads {
@@ -448,6 +449,7 @@ impl Pool {
             .collect();
         self.dirty = 0;
         self.stats.writes += out.len() as u64;
+        work::add(|w| &w.staged, out.len() as u64);
         if self.frames.len() > self.capacity {
             self.set_capacity(self.capacity);
         }
@@ -505,6 +507,7 @@ impl Pool {
         let f = self.free_frame()?;
         self.frames[f].buf[..PAGE].copy_from_slice(page);
         self.stats.taken += 1;
+        work::add(|w| &w.taken, 1);
         self.install(f, pno, false);
         self.frames[f].sealed = true;
         Ok(true)
@@ -553,11 +556,13 @@ impl Pool {
         let spare_inner = self
             .inner_failed_at
             .is_none_or(|at| self.stats.evictions >= at + INNER_RETRY);
+        let mut passed = 0;
         for spare in [spare_inner, false] {
             if !spare && spare_inner {
                 self.inner_failed_at = Some(self.stats.evictions);
             }
             for _ in 0..2 * self.frames.len() {
+                passed += 1;
                 let f = self.hand;
                 self.hand = (self.hand + 1) % self.frames.len();
                 let fr = &mut self.frames[f];
@@ -574,6 +579,8 @@ impl Pool {
                 let pno = fr.pno.take().expect("every frame is in use here");
                 self.table.remove(&pno);
                 self.stats.evictions += 1;
+                work::add(|w| &w.passed, passed);
+                work::add(|w| &w.evicted, 1);
                 return Ok(f);
             }
             if !spare {
@@ -584,6 +591,7 @@ impl Pool {
         // than fail a change; the shard's next round sees the pressure and
         // checkpoints, and later evictions bring the pool back (D442).
         self.stats.overflows += 1;
+        work::add(|w| &w.passed, passed);
         self.frames.push(Frame {
             buf: AlignedBuf::zeroed(PAGE),
             pno: None,
@@ -741,6 +749,38 @@ mod tests {
 
     /// I537: inner pages stay cached while leaves can be evicted, and a
     /// pool of nothing but inner pages still evicts them.
+    /// #793: what a hold's log line says of the cache: one miss with every
+    /// page in use passes them all, the next one only its own.
+    #[test]
+    fn a_thread_counts_the_pages_passed_to_evict_one() {
+        let mut p = pool(16);
+        let mut image = vec![0u8; 20 * PAGE];
+        for n in 0..20u64 {
+            let b = &mut image[n as usize * PAGE..][..PAGE];
+            Header::new(Kind::MapLeaf, 0, 0, 1).put(b);
+            page::seal(b, n, 0x5a17);
+        }
+        let at = |n: u64| &image[n as usize * PAGE..][..PAGE];
+        let start = work::so_far();
+        for n in 0..16 {
+            p.insert_read(n, at(n), None).unwrap();
+        }
+        p.get(3).unwrap();
+        let w = work::so_far().since(&start);
+        assert_eq!((w.taken, w.lookups, w.evicted, w.passed), (16, 1, 0, 0));
+        for passed in [17, 1] {
+            let before = work::so_far();
+            p.insert_read(
+                16 + u64::from(passed == 1),
+                at(16 + u64::from(passed == 1)),
+                None,
+            )
+            .unwrap();
+            let w = work::so_far().since(&before);
+            assert_eq!((w.evicted, w.passed), (1, passed));
+        }
+    }
+
     #[test]
     fn inner_pages_stay_while_leaves_can_go() {
         let mut p = pool(4);

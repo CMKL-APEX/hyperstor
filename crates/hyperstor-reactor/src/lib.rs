@@ -22,6 +22,9 @@ pub mod file;
 pub mod net;
 pub mod passthrough;
 pub mod time;
+mod usage;
+
+pub use usage::{ThreadUsage, thread_usage};
 
 use io_uring::{IoUring, opcode, squeue, types};
 use std::cell::{Cell, RefCell};
