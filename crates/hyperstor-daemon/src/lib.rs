@@ -2401,12 +2401,17 @@ impl ShardState {
         // Read again on every tick, one pread each.
         let sched = std::fs::File::open("/proc/thread-self/schedstat").ok();
         let mut before = sched.as_ref().and_then(thread_sched);
+        let mut usage = hyperstor_reactor::thread_usage();
+        let mut work = hyperstor_engine::work::so_far();
         hyperstor_reactor::take_slowest();
         loop {
             let t = std::time::Instant::now();
             sleep(TICK).await;
             let window = t.elapsed();
             let now = sched.as_ref().and_then(thread_sched);
+            let usage_was = std::mem::replace(&mut usage, hyperstor_reactor::thread_usage());
+            let work_now = hyperstor_engine::work::so_far();
+            let work_was = std::mem::replace(&mut work, work_now);
             // The engine's index reads, when the shard is free to look at
             // without waiting (R0).
             let index_now = self.shard.peek().map(|sh| sh.index_reads());
@@ -2426,10 +2431,11 @@ impl ShardState {
                     _ => String::new(),
                 };
                 eprintln!(
-                    "hyperstord: device {}: reactor held {} ms: {}{index}",
+                    "hyperstord: device {}: reactor held {} ms: {}{index}{}",
                     self.me,
                     late.as_millis(),
-                    held_by(window, sched, &slowest)
+                    held_by(window, sched, &slowest),
+                    held_doing(&usage.since(&usage_was), &work.since(&work_was))
                 );
             }
             before = now;
@@ -10157,6 +10163,41 @@ fn held_by(
     out + &format!("longest io_uring_enter {} ms", ms(slowest.enter))
 }
 
+/// What a reactor did while it was held (#793), for the end of the line:
+/// its CPU time in the program and in the kernel, page faults, and the
+/// engine's work on the index, each part only if there was any.
+fn held_doing(
+    usage: &hyperstor_reactor::ThreadUsage,
+    work: &hyperstor_engine::work::Work,
+) -> String {
+    let mut out = format!(
+        "; CPU {} ms in the program, {} ms in the kernel",
+        usage.user.as_millis(),
+        usage.kernel.as_millis()
+    );
+    if usage.faults + usage.read_faults > 0 {
+        out += &format!(
+            "; {} page fault(s), {} read from a device",
+            usage.faults + usage.read_faults,
+            usage.read_faults
+        );
+    }
+    if work.lookups + work.taken + work.passed > 0 {
+        out += &format!(
+            "; index pages: {} found in the cache, {} taken in, {} evicted after passing {}",
+            work.lookups, work.taken, work.evicted, work.passed
+        );
+    }
+    if !work.staging.is_zero() {
+        out += &format!(
+            "; checkpoints started in {} ms with {} page(s)",
+            work.staging.as_millis(),
+            work.staged
+        );
+    }
+    out
+}
+
 /// Whether a read was abandoned on the read timeout (D190), which alone
 /// doesn't fail the device.
 fn timed_out(e: &EngineError) -> bool {
@@ -10913,6 +10954,40 @@ mod tests {
         assert!(now - late < hour, "one pass back to back");
         assert!(pass(&mut pace, &mut now, Duration::from_secs(1)) > Duration::ZERO);
         assert!(now - late > 23 * hour, "then spread out again");
+    }
+
+    /// #793: after where the time went, what it went on.
+    #[test]
+    fn a_hold_says_what_the_thread_did() {
+        use super::held_doing;
+        use hyperstor_engine::work::Work;
+        use hyperstor_reactor::ThreadUsage;
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(
+            held_doing(&ThreadUsage::default(), &Work::default()),
+            "; CPU 0 ms in the program, 0 ms in the kernel"
+        );
+        let usage = ThreadUsage {
+            user: ms(210),
+            kernel: ms(40),
+            faults: 9,
+            read_faults: 1,
+        };
+        let work = Work {
+            lookups: 5,
+            taken: 4,
+            evicted: 3,
+            passed: 70_000,
+            staged: 9000,
+            staging: ms(90),
+        };
+        assert_eq!(
+            held_doing(&usage, &work),
+            "; CPU 210 ms in the program, 40 ms in the kernel; \
+             10 page fault(s), 1 read from a device; \
+             index pages: 5 found in the cache, 4 taken in, 3 evicted after passing 70000; \
+             checkpoints started in 90 ms with 9000 page(s)"
+        );
     }
 
     #[test]

@@ -4342,6 +4342,7 @@ impl Shard {
     /// changed since the last one began (D105): a page nothing changed
     /// since then holds what replay from here needs.
     fn checkpoint_start(&mut self) -> Result<(), EngineError> {
+        let _timed = crate::work::Staging::start();
         self.stage_deferred();
         // Freed so far: discarded once this checkpoint is named (D275).
         if let Some(d) = self.discards.as_mut() {

@@ -16,6 +16,7 @@ pub mod probe;
 pub mod shard;
 pub mod tree;
 pub mod types;
+pub mod work;
 
 pub use align::{AlignedBuf, BLOCK, WriteBuf};
 pub use blockmap::DensePolicy;

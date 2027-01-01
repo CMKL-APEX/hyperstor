@@ -158,6 +158,16 @@ tests = [
 ]
 
 [[milestone.item]]
+what = "A held reactor's log line also says what the time went on: CPU time in the program and in the kernel, page faults, and the engine's work on the index (#793)"
+spec = ["I678"]
+status = "done"
+tests = [
+    "hyperstor_daemon::tests::a_hold_says_what_the_thread_did",
+    "hyperstor_engine::tree::pool::tests::a_thread_counts_the_pages_passed_to_evict_one",
+    "hyperstor_reactor::usage::tests::a_threads_usage_counts_its_own_work",
+]
+
+[[milestone.item]]
 what = "Recovery, backfill, repair and deep scrub read on the ring, with a share of reads of their own; a push whose object is written meanwhile is read again"
 spec = ["I257"]
 status = "done"
