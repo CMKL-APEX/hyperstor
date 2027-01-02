@@ -9589,6 +9589,84 @@ fn random_faults(seed: u64) {
     copies_agree(&map, devs, &chunks);
 }
 
+/// Reads racing a PG split (#849): a read that waited for its PG to peer,
+/// at the epoch the split's mark set, while the primary moved the PG's
+/// objects to its new sibling found none and answered zeros; and peering
+/// compared the members with a primary that no longer had them, and
+/// deleted theirs. Peering ends late, as across hosts, and members pause
+/// late; chunks written before the split are read over and over while the
+/// pool splits, and no copy is replaced by none.
+#[test]
+fn reads_racing_a_split_find_their_data() {
+    use std::time::Duration;
+    const CHUNKS: u64 = 256;
+    const LEN: usize = 4096;
+    let c = Cluster::start(4, 1);
+    let meta = c.meta_addr;
+    with_client(meta, 5, |cl| async move {
+        wait_settled(&cl).await;
+        for n in 0..CHUNKS {
+            let at = n * CHUNK as u64;
+            cl.write(POOL, 1, at, pattern(n, LEN)).await.unwrap();
+        }
+    });
+    for d in [0, 1000, 2000, 3000] {
+        c.commit_delays.set_peering(d, Duration::from_millis(20));
+        c.commit_delays
+            .set_member_splits(d, Duration::from_millis(400));
+    }
+    let pushes = |c: &Cluster| -> u64 {
+        (c.nodes.iter().flatten())
+            .map(|n| {
+                let m = &n.metrics[0].1;
+                m.peer_pushes.load(std::sync::atomic::Ordering::Relaxed)
+            })
+            .sum()
+    };
+    let before = pushes(&c);
+    c.split(POOL, 128);
+    let (reads, wrong) = with_client(meta, 6, |cl| async move {
+        let readers: Vec<_> = (0..32u64)
+            .map(|r| {
+                let cl = cl.clone();
+                spawn(async move {
+                    let (mut reads, mut wrong) = (0u64, Vec::new());
+                    let mut n = r;
+                    while cl.map().pools[&POOL].pg_count != 128 {
+                        let at = n * CHUNK as u64;
+                        let got = cl.read(POOL, 1, at, LEN as u64).await.unwrap();
+                        if got != pattern(n, LEN) {
+                            wrong.push((n, got.iter().all(|b| *b == 0)));
+                        }
+                        reads += 1;
+                        n = (n + 32) % CHUNKS;
+                        if r == 0 {
+                            cl.refresh_map().await.unwrap();
+                        }
+                    }
+                    (reads, wrong)
+                })
+            })
+            .collect();
+        let (mut reads, mut wrong) = (0, Vec::new());
+        for h in readers {
+            let (r, w) = h.await;
+            reads += r;
+            wrong.extend(w);
+        }
+        (reads, wrong)
+    });
+    let pushed = pushes(&c) - before;
+    c.stop();
+    eprintln!("{reads} reads, {pushed} copies replaced by peering");
+    assert!(
+        wrong.is_empty(),
+        "{} of {reads} reads wrong (chunk, zeros): {wrong:?}",
+        wrong.len()
+    );
+    assert_eq!(pushed, 0, "nothing was written: peering replaces no copy");
+}
+
 /// Writes racing a PG split (24-pools-and-devices.md §27.5, D187; #330):
 /// a primary that paused a PG to split it while a write waited (for
 /// peering at the epoch the split's mark set) listed the PG's objects

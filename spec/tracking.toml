@@ -2273,6 +2273,7 @@ status = "done"
 tests = [
     "engine::take_moves_an_object_whole",
     "cluster::writes_racing_a_split_are_kept",
+    "cluster::reads_racing_a_split_find_their_data",
     "hyperstor_placement::tests::keys_route_as_chunks_or_names_and_split_in_two",
     "hyperstor_daemon::tests::a_pg_splits_into_itself_and_its_sibling",
     "hyperstor_map::tests::a_split_flips_pg_by_pg_then_doubles_the_count",
