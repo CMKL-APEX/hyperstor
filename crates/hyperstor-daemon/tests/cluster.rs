@@ -29,6 +29,8 @@ enum MetaCmd {
     Stop,
     /// Takes a device out of placement, or brings it in (`out`, `in`).
     SetIn(u32, bool),
+    /// Answers with the new pool's id once its map is published (D236).
+    CreatePool(hyperstor_meta::NewPool, std::sync::mpsc::Sender<u32>),
     /// Deletes a pool (D181).
     DeletePool(u32),
     /// The PGs scrub reported inconsistent.
@@ -614,6 +616,11 @@ impl Cluster {
                         MetaCmd::Stop => break,
                         MetaCmd::SetIn(d, up_in) => {
                             meta.set_device_in(d, up_in).unwrap();
+                        }
+                        MetaCmd::CreatePool(new, tx) => {
+                            let (pool, _, epoch, _) = meta.create_pool(new).unwrap();
+                            meta.published_by(epoch).await.unwrap();
+                            let _ = tx.send(pool);
                         }
                         MetaCmd::DeletePool(pool) => {
                             meta.delete_pool(pool).unwrap();
@@ -1975,6 +1982,78 @@ fn clients_follow_map_changes() {
             assert!(!on0, "PG {pool}.{n}");
         }
     }
+}
+
+/// A vhost client can attach through `.meta` while its map still lacks
+/// the disk's pool. Each operation gets its own client so the first
+/// successful lookup can't teach the others about the pool.
+#[test]
+fn clients_discover_a_pool_created_after_connecting() {
+    let c = Cluster::start(3, 1);
+    let meta = c.meta_addr;
+    let tx = c.meta_tx.clone();
+    with_client(meta, 5, move |boot| async move {
+        wait_settled(&boot).await;
+        let writer = Client::connect(meta, 6).await.unwrap();
+        let reader = Client::connect(meta, 7).await.unwrap();
+        let discard = Client::connect(meta, 8).await.unwrap();
+        let zero = Client::connect(meta, 9).await.unwrap();
+        let new = hyperstor_meta::NewPool {
+            name: "extra".into(),
+            kind: hyperstor_meta::PoolKind::Replicated,
+            size: 1,
+            min_size: 1,
+            pg_count: Some(16),
+            chunk_size: CHUNK,
+            domain: hyperstor_placement::Domain::Host,
+            classes: vec!["file".into()],
+            force: false,
+            autoscale: false,
+            cache_grace: None,
+        };
+        let (reply, rx) = std::sync::mpsc::channel();
+        assert!(tx.send(MetaCmd::CreatePool(new, reply)).is_ok());
+        let pool = rx.recv().unwrap();
+
+        // A fresh client prepares the image and its linked boot disk.
+        let seed = Client::connect(meta, 10).await.unwrap();
+        let image = seed.create_volume(pool, 4096, None, "image").await.unwrap();
+        let a = seed.attach(image.id).await.unwrap();
+        let data = pattern(1, 4096);
+        a.write(0, data.clone()).await.unwrap();
+        a.detach().await.unwrap();
+        let s = seed.snapshot(image.id, "golden").await.unwrap();
+        let disk = seed
+            .clone_snapshot(image.id, s.epoch, "root", None)
+            .await
+            .unwrap();
+        assert!(!boot.map().pools.contains_key(&pool));
+        let a = boot.attach(disk.id).await.unwrap();
+        assert_eq!(a.read(0, 4096).await.unwrap(), data);
+        a.write(0, pattern(2, 4096)).await.unwrap();
+        a.detach().await.unwrap();
+
+        // Discard exposes the parent again. Write-zeroes hides it.
+        let a = discard.attach(disk.id).await.unwrap();
+        a.zero(0, 4096, false).await.unwrap();
+        assert_eq!(a.read(0, 4096).await.unwrap(), data);
+        a.detach().await.unwrap();
+        let a = zero.attach(disk.id).await.unwrap();
+        a.zero(0, 4096, true).await.unwrap();
+        assert_eq!(a.read(0, 4096).await.unwrap(), vec![0; 4096]);
+        a.detach().await.unwrap();
+
+        // Plain I/O, across a chunk boundary.
+        let off = u64::from(CHUNK) - 4096;
+        let bytes = pattern(3, 8192);
+        writer.write(pool, 1, off, bytes.clone()).await.unwrap();
+        assert_eq!(reader.read(pool, 1, off, 8192).await.unwrap(), bytes);
+        assert!(matches!(
+            reader.read(pool + 1, 1, 0, 4096).await,
+            Err(hyperstor_client::ClientError::NoPool(id)) if id == pool + 1
+        ));
+    });
+    c.stop();
 }
 
 /// Checks that every copy in each PG's acting set holds the same data for
