@@ -232,6 +232,15 @@ impl Conn {
         self.kick.write(1).unwrap();
     }
 
+    /// Gives the ring a new kick, which the service takes as a stop of the
+    /// ring and a start, without waiting for its requests.
+    fn new_kick(&mut self) {
+        let kick = EventFd::new(0).unwrap();
+        self.front.set_vring_kick(0, &kick).unwrap();
+        kick.write(1).unwrap();
+        self.kick = kick;
+    }
+
     /// Turns dirty logging on as Pylon does: the log covers guest memory
     /// only, and the used ring is logged at its private address. The file
     /// is longer than the log, to show a mark past its end.
@@ -458,4 +467,66 @@ fn requests_of_a_closed_connection_touch_nothing_later() {
          {private}; blocks where an older write replaced a newer one: {older:?}"
     );
     assert!(!ram && !private && older.is_empty());
+}
+
+/// A ring stopped while its requests are held for longer than the service
+/// waits for them (35 s): from the stop's answer on, they leave guest
+/// memory alone. Started again, on the same connection, the ring runs them
+/// from the in-flight record, each completing once; so it does when it is
+/// stopped and started without a wait, with requests still under way.
+#[test]
+fn a_ring_stopped_with_requests_held_starts_again() {
+    const WRITES: u16 = 8;
+    let (read_to, write_from) = (0x40_0000u64, 0x10_0000u64);
+    let block = |k: u16| 4096 * (k as u64 + 1);
+    let mut c = Cluster::all_in_one("ringstop", 3);
+    let svc = Service::start(&c, "ring-s", &["--hold-outage", "300"]);
+    let socket = attached(&c, &svc, "64M");
+    let mut m = Memory::new();
+    let mut conn = Conn::open(&socket, &m, None);
+    m.put(write_from, &pattern(1, 4096));
+    m.post(0, T_OUT, 0, &[(write_from, 4096)]);
+    conn.kick();
+    assert_eq!(m.wait(1, SHORT), [(0, S_OK)]);
+
+    for round in 0..2u8 {
+        outage(&mut c);
+        let data = |k: u16| pattern(10 * (round + 1) + k as u8, 4096);
+        for k in 0..WRITES {
+            m.put(write_from + block(k), &data(k));
+            m.post(k, T_OUT, block(k), &[(write_from + block(k), 4096)]);
+        }
+        m.put(read_to, &[0xee; 4096]);
+        m.post(WRITES, T_IN, 0, &[(read_to, 4096)]);
+        conn.kick();
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(m.used_idx(), m.used, "all held");
+        if round == 0 {
+            let base = conn.front.get_vring_base(0).unwrap();
+            assert_eq!(base as u16, m.avail);
+            let before = (m.get(0, RAM), m.get(PRIVATE, PRIVATE_LEN));
+            back(&mut c);
+            std::thread::sleep(Duration::from_secs(10));
+            assert!(m.get(0, RAM) == before.0, "guest memory after the stop");
+            assert!(m.get(PRIVATE, PRIVATE_LEN) == before.1, "the rings' region");
+            conn.front.set_vring_base(0, base as u16).unwrap();
+            conn.new_kick();
+            conn.front.set_vring_enable(0, true).unwrap();
+        } else {
+            conn.new_kick();
+            back(&mut c);
+        }
+        let mut done = m.wait(WRITES + 1, Duration::from_secs(120));
+        done.sort();
+        assert_eq!(done, (0..=WRITES).map(|k| (k, S_OK)).collect::<Vec<_>>());
+        assert!(m.get(read_to, 4096) == pattern(1, 4096), "the read's data");
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(m.used_idx(), m.used, "nothing completes twice");
+        for k in 0..WRITES {
+            m.post(k, T_IN, block(k), &[(read_to, 4096)]);
+            conn.kick();
+            assert_eq!(m.wait(1, SHORT), [(k, S_OK)]);
+            assert!(m.get(read_to, 4096) == data(k), "round {round}, block {k}");
+        }
+    }
 }

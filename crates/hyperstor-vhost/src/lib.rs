@@ -1678,6 +1678,7 @@ async fn serve_disk(
         }
         let Ok(keep) = s.try_clone() else { continue };
         *conn.borrow_mut() = Some(keep);
+        device::settled(volume, &stopping).await;
         let size = svc.status(volume).await.map_or(0, |(_, size, _)| size);
         let mut ended = device::serve_connection(volume, size, svc.opts.queues, s).await;
         // Placed at its first memory table, and again, once, if its
