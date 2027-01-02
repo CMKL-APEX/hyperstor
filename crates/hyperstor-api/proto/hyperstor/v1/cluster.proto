@@ -592,6 +592,17 @@ message Pool {
   optional uint64 dedup_referenced_bytes = 28 [json_name = "dedup_referenced_bytes"];
   optional uint64 dedup_content_bytes = 29 [json_name = "dedup_content_bytes"];
   optional uint64 dedup_sweep = 30 [json_name = "dedup_sweep"];
+  // While dedup is on: what its passes still have to read this round (D589),
+  // the bytes of cold chunks not read within the round. 0 when they have
+  // caught up; absent while a storage node that leads PGs of the pool
+  // hasn't said.
+  optional uint64 dedup_backlog_bytes = 31 [json_name = "dedup_backlog_bytes"];
+  // While that isn't 0: bytes read a second lately, all devices together;
+  // the seconds left at that rate, for the device that takes longest; and
+  // when, in Unix seconds, there was last nothing to read.
+  optional uint64 dedup_backlog_rate = 32 [json_name = "dedup_backlog_rate"];
+  optional uint64 dedup_backlog_secs = 33 [json_name = "dedup_backlog_secs"];
+  optional uint64 dedup_backlog_since = 34 [json_name = "dedup_backlog_since"];
 }
 
 // A pool's scrub settings (28-scrub.md §31.2, 04-decisions.md D224).

@@ -318,6 +318,11 @@ fn dedup_is_turned_on_and_off_with_hsctl() {
         s.out
     );
     assert!(c.ctl(&["pools"]).ok().has(", saved "));
+    // What the passes still have to read (D589): nothing, before long.
+    wait_for("the passes caught up", 120, || {
+        let text = c.ctl(&["pools"]).ok();
+        text.has("pool 1: dedup caught up").then_some(())
+    });
     let refused = c.ctl(&["pool", "dedup", "undo", "--pool", "1"]).expect(1);
     assert!(refused.has("has dedup on"), "{}", refused.out);
     // Cancelled, a sweep's operation says it was abandoned (D587). It may
