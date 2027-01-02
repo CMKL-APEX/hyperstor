@@ -7,6 +7,7 @@ import { Health } from "../gen/hyperstor/v1/cluster_pb";
 import { PgGrid } from "../PgGrid";
 import { Link } from "react-router-dom";
 import { Findings, Sparkline, fmtRate, fmtUs, recent, useDevicePerf } from "../perf";
+import { percentile } from "../stats";
 import { Card, ErrorText, Pill, Space, fmtBytes, usePoll } from "../ui";
 
 export const healthTone = (h: Health) =>
@@ -76,7 +77,9 @@ export default function Overview() {
       r: rate("hyperstor_requests_total", { kind: "read" }),
       wb: rate("hyperstor_request_bytes_total", { kind: "write" }),
       rb: rate("hyperstor_request_bytes_total", { kind: "read" }),
+      wp75: quantile(nodes, before?.nodes, "write", 0.75),
       wp99: quantile(nodes, before?.nodes, "write", 0.99),
+      rp75: quantile(nodes, before?.nodes, "read", 0.75),
       rp99: quantile(nodes, before?.nodes, "read", 0.99),
       data,
       used: data - free,
@@ -174,7 +177,9 @@ export default function Overview() {
           <Tile value={m ? m.r.toFixed(m.r >= 100 ? 0 : 1) : "–"} label="reads / s" />
           <Tile value={m ? `${fmtBytes(m.wb)}/s` : "–"} label="written" />
           <Tile value={m ? `${fmtBytes(m.rb)}/s` : "–"} label="read" />
+          <Tile value={m ? fmtLat(m.wp75) : "–"} label="write p75" />
           <Tile value={m ? fmtLat(m.wp99) : "–"} label="write p99" />
+          <Tile value={m ? fmtLat(m.rp75) : "–"} label="read p75" />
           <Tile value={m ? fmtLat(m.rp99) : "–"} label="read p99" />
           <Tile
             value={m && m.data ? `${(100 * used).toFixed(1)} %` : "–"}
@@ -212,13 +217,16 @@ function LoadCard() {
   const series = [...steps.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => v);
   const now = (data ?? []).map((d) => recent(d));
   const ops = now.reduce((a, r) => a + r.ops, 0);
-  const worst = Math.max(0, ...now.map((r) => Math.max(r.readP99, r.commitP99)));
+  const worst75 = Math.max(0, ...now.map((r) => Math.max(r.readP75, r.commitP75)));
+  const worst99 = Math.max(0, ...now.map((r) => Math.max(r.readP99, r.commitP99)));
   return (
     <Card title="Load" actions={<Link to="/advisor" className="text-sm text-sky-700 dark:text-sky-300 hover:underline">Advisor</Link>}>
       <ErrorText error={error} />
       <div className="flex flex-wrap items-center gap-6" data-testid="load">
         <Tile value={data ? fmtRate(ops) : "–"} label="requests / s, last minute" />
-        <Tile value={data ? fmtUs(worst) : "–"} label="slowest device p99" />
+        <Tile value={data ? fmtRate(percentile(series, 0.75)) : "–"} label="requests / s, p75 of 15 minutes" />
+        <Tile value={data ? fmtUs(worst75) : "–"} label="slowest device p75" />
+        <Tile value={data ? fmtUs(worst99) : "–"} label="slowest device p99" />
         <div>
           <Sparkline values={series} width={240} height={40} label="requests per second, 15 minutes" />
           <div className="text-xs text-slate-500">requests / s, 15 minutes</div>
