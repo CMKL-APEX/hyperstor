@@ -6656,7 +6656,7 @@ impl ShardState {
         m.index_sync_read_us[i].fetch_add((total.1 / 1000).saturating_sub(counted_us), Relaxed);
     }
 
-    /// The shard now, as [`ShardCell::borrow`], with the index pages read
+    /// The shard now, as [`ShardCell::borrow`](shard_cell::ShardCell::borrow), with the index pages read
     /// through it counted against `path` (#843): what looks an object up
     /// in place uses this, not the bare shard, whose reads are `other`.
     /// Not held across an `.await`, nor while another count of the same
@@ -6665,7 +6665,7 @@ impl ShardState {
         self.looking(path, self.shard.borrow())
     }
 
-    /// [`Self::look`] once no commit is in flight, as [`ShardCell::get`].
+    /// [`Self::look`] once no commit is in flight, as [`ShardCell::get`](shard_cell::ShardCell::get).
     pub(crate) async fn look_idle(&self, path: IndexPath) -> Look<'_> {
         self.looking(path, self.shard.get().await)
     }
