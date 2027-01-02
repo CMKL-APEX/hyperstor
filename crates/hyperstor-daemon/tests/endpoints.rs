@@ -49,6 +49,9 @@ struct Rig {
     /// Each device's endpoints, by node.
     endpoints: Vec<Vec<SocketAddr>>,
     handles: Vec<NodeHandle>,
+    commit_delays: Arc<faults::CommitDelays>,
+    /// Sets a device in or out.
+    set_in: std::sync::mpsc::Sender<(u32, bool)>,
     stop_tx: std::sync::mpsc::Sender<()>,
     meta_thread: std::thread::JoinHandle<()>,
 }
@@ -64,7 +67,7 @@ impl Rig {
         peer_timeout: Duration,
         partitions: Option<Arc<faults::Partitions>>,
     ) -> Rig {
-        Rig::start_with(nodes, copies, per, peer_timeout, partitions, None)
+        Rig::start_with(nodes, copies, per, peer_timeout, partitions, None, 16)
     }
 
     /// [`Rig::start`], and with `fabric`, each node's endpoint i on
@@ -78,6 +81,7 @@ impl Rig {
         peer_timeout: Duration,
         partitions: Option<Arc<faults::Partitions>>,
         fabric: Option<hyperstor_fabric::reconcile::Policy>,
+        pgs: u32,
     ) -> Rig {
         let meta_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let meta_addr = meta_l.local_addr().unwrap();
@@ -112,14 +116,16 @@ impl Rig {
                     .unwrap();
             }
         }
-        let mut pool = replicated_pool(POOL, "vol", copies, 16);
+        let mut pool = replicated_pool(POOL, "vol", copies, pgs);
         pool.min_size = 1;
         pool.chunk_size = CHUNK;
         pool.autoscale = false;
         map.add_pool(pool);
         map.ensure_meta_pool();
         map.recompute();
+        let commit_delays = Arc::new(faults::CommitDelays::default());
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let (set_in, ins) = std::sync::mpsc::channel::<(u32, bool)>();
         let meta_thread = std::thread::spawn(move || {
             block_on(async move {
                 let meta = hyperstor_meta::Meta::with_lease(map, Duration::from_millis(400));
@@ -133,6 +139,9 @@ impl Rig {
                 spawn(meta.clone().liveness(Duration::from_millis(700)));
                 spawn(meta.clone().publisher());
                 while stop_rx.try_recv().is_err() {
+                    while let Ok((d, up_in)) = ins.try_recv() {
+                        meta.set_device_in(d, up_in).unwrap();
+                    }
                     hyperstor_reactor::time::sleep(Duration::from_millis(50)).await;
                 }
             })
@@ -151,7 +160,7 @@ impl Rig {
                     index_cache: 0,
                     perf_every: Duration::ZERO,
                     usage_every: Duration::ZERO,
-                    commit_delays: None,
+                    commit_delays: Some(commit_delays.clone()),
                     pings: None,
                     older: None,
                     sealing: None,
@@ -179,6 +188,8 @@ impl Rig {
             meta_addr,
             endpoints,
             handles,
+            set_in,
+            commit_delays,
             stop_tx,
             meta_thread,
         }
@@ -427,7 +438,7 @@ fn a_compute_port_is_lent_while_idle_and_left_when_busy() {
         revoke_ms: 600,
         ..Policy::default()
     };
-    let rig = Rig::start_with(true, 3, 2, Duration::ZERO, None, Some(policy));
+    let rig = Rig::start_with(true, 3, 2, Duration::ZERO, None, Some(policy), 16);
     let meta_addr = rig.meta_addr;
     std::thread::spawn(move || {
         block_on(async move {
@@ -525,4 +536,144 @@ fn a_compute_port_is_lent_while_idle_and_left_when_busy() {
     .join()
     .unwrap();
     rig.stop();
+}
+
+/// Live writes during backfills, to devices with `per` endpoints each:
+/// every other block of a volume is written, then devices are taken out
+/// and brought back while the blocks between are written once each.
+/// Returns how many blocks read back as something else, and how many of
+/// those as zeros.
+fn writes_lost_to_backfills(per: u16, older: bool) -> (usize, usize) {
+    const CHUNKS: usize = 20;
+    const B: usize = 4096;
+    let rig = Rig::start_with(true, 2, per, Duration::ZERO, None, None, 2);
+    rig.commit_delays.set_unordered(older);
+    // Commits as slow as a drive's, so a push waits for one at the device.
+    for d in [0, 1000, 2000] {
+        rig.commit_delays.set(d, Duration::from_millis(10));
+    }
+    let (meta_addr, set_in) = (rig.meta_addr, rig.set_in.clone());
+    let metrics: Vec<_> = (rig.handles.iter())
+        .map(|h| h.metrics[0].1.clone())
+        .collect();
+    let pushes = move || -> u64 {
+        (metrics.iter())
+            .map(|m| m.pushes.load(std::sync::atomic::Ordering::Relaxed))
+            .sum()
+    };
+    let lost = std::thread::spawn(move || {
+        block_on(async move {
+            let cl = Client::connect(meta_addr, 7).await.unwrap();
+            wait_map(&cl, "nodes up", |m| m.nodes.values().all(|n| n.up)).await;
+            let blocks = CHUNKS * CHUNK as usize / B;
+            let fill = |b: usize| vec![1 + (b % 251) as u8; B];
+            let mut want = vec![0u8; blocks * B];
+            for b in (0..blocks).step_by(2) {
+                want[b * B..][..B].copy_from_slice(&fill(b));
+            }
+            // As runs of one block, so the blocks between stay holes.
+            for c in 0..CHUNKS {
+                let hs: Vec<_> = (0..blocks / CHUNKS)
+                    .step_by(2)
+                    .map(|i| {
+                        let (cl, b) = (cl.clone(), c * (blocks / CHUNKS) + i);
+                        let d = fill(b);
+                        spawn(async move { cl.write(POOL, 1, (b * B) as u64, d).await.unwrap() })
+                    })
+                    .collect();
+                for h in hs {
+                    h.await;
+                }
+            }
+            // The blocks between, in an order that spreads over chunks.
+            let mut left: Vec<usize> = (0..blocks / CHUNKS / 2)
+                .flat_map(|i| (0..CHUNKS).map(move |c| c * (blocks / CHUNKS) + 2 * i + 1))
+                .collect();
+            left.reverse();
+            'moves: for round in 0.. {
+                let dev = (round / 2 % 3) * 1000;
+                let up_in = round % 2 == 1;
+                cl.refresh_map().await.unwrap();
+                let (t, epoch) = (std::time::Instant::now(), cl.map().epoch);
+                set_in.send((dev, up_in)).unwrap();
+                // Written from the backfill's first push on.
+                let was = pushes();
+                while pushes() == was && t.elapsed() < Duration::from_secs(3) {
+                    hyperstor_reactor::time::sleep(Duration::from_micros(200)).await;
+                }
+                let before = left.len();
+                loop {
+                    let hs: Vec<_> = (0..40)
+                        .filter_map(|_| (before - left.len() < 800).then(|| left.pop())?)
+                        .map(|b| {
+                            let d = fill(b);
+                            want[b * B..][..B].copy_from_slice(&d);
+                            let cl = cl.clone();
+                            spawn(
+                                async move { cl.write(POOL, 1, (b * B) as u64, d).await.unwrap() },
+                            )
+                        })
+                        .collect();
+                    for h in hs {
+                        h.await;
+                    }
+                    cl.refresh_map().await.unwrap();
+                    let m = cl.map();
+                    let clean = m.pgs.values().all(|p| p.acting == p.up);
+                    if clean && m.epoch > epoch && t.elapsed() > Duration::from_millis(200) {
+                        break;
+                    }
+                    assert!(t.elapsed().as_secs() < 30, "still backfilling");
+                }
+                eprintln!(
+                    "round {round}: {} writes in {:?}",
+                    before - left.len(),
+                    t.elapsed()
+                );
+                if left.is_empty() && round >= 5 && up_in {
+                    break 'moves;
+                }
+            }
+            let got = cl.read(POOL, 1, 0, want.len() as u64).await.unwrap();
+            let bad: Vec<usize> = (0..blocks)
+                .filter(|b| got[b * B..][..B] != want[b * B..][..B])
+                .collect();
+            let zeros = bad
+                .iter()
+                .filter(|b| got[*b * B..][..B].iter().all(|x| *x == 0))
+                .count();
+            (bad.len(), zeros)
+        })
+    })
+    .join()
+    .unwrap();
+    rig.stop();
+    lost
+}
+
+/// A backfill's pushes and the writes that go on meanwhile reach the
+/// device being filled in the order they were sent, however many endpoints
+/// it has: on two connections a write could overtake a push of the chunk
+/// as it was before, which then undid it.
+#[test]
+fn no_write_is_lost_to_a_backfill_over_two_endpoints() {
+    let lost: Vec<_> = (0..2).map(|_| writes_lost_to_backfills(2, false)).collect();
+    assert_eq!(lost, [(0, 0); 2], "(blocks lost, of them zeros) a run");
+}
+
+/// The same with one endpoint each.
+#[test]
+fn no_write_is_lost_to_a_backfill_over_one_endpoint() {
+    let lost: Vec<_> = (0..2).map(|_| writes_lost_to_backfills(1, false)).collect();
+    assert_eq!(lost, [(0, 0); 2], "(blocks lost, of them zeros) a run");
+}
+
+/// The same over two endpoints, from primaries of builds before the fix:
+/// the device being filled refuses a push that a write over the other
+/// connection may have overtaken, and the backfill compares again. So a
+/// roll is safe from its first node on, which older primaries refill.
+#[test]
+fn a_filled_device_refuses_pushes_writes_overtook() {
+    let lost = writes_lost_to_backfills(2, true);
+    assert_eq!(lost, (0, 0), "blocks lost, of them zeros");
 }

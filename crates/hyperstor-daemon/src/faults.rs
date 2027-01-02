@@ -202,9 +202,21 @@ pub struct CommitDelays {
     reads: Mutex<std::collections::HashMap<u32, Duration>>,
     peering: Mutex<std::collections::HashMap<u32, Duration>>,
     member_splits: Mutex<std::collections::HashMap<u32, Duration>>,
+    unordered: std::sync::atomic::AtomicBool,
 }
 
 impl CommitDelays {
+    /// Makes primaries send a PG's pushes and writes to a device over
+    /// whichever connection each picks, as builds from before #845 do.
+    pub fn set_unordered(&self, on: bool) {
+        self.unordered
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn unordered(&self) -> bool {
+        self.unordered.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn set(&self, device: u32, d: Duration) {
         let mut m = self.by_device.lock().unwrap();
         if d.is_zero() {
