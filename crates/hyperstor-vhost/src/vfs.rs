@@ -8,7 +8,7 @@
 //! A mount lives on one reactor, the one its connection was placed on
 //! (D292), and stays there: its opens are that reactor's.
 
-use crate::device::{Segments, Shared, read_stream, write_stream};
+use crate::device::{Ring, Segments, read_stream, write_stream};
 use hyperstor_fuse::Tree;
 use hyperstor_fuse::virtio::MAX_REQUEST;
 use std::cell::RefCell;
@@ -80,19 +80,17 @@ pub fn config(tag: &str, queues: u16) -> Vec<u8> {
 /// Serves one chain: the guest's request in its readable part, the answer
 /// written to its writable part. Returns the bytes written, 0 for a
 /// request answered with nothing (or that couldn't be read).
-pub(crate) async fn serve(
-    shared: &Shared,
-    fs: &FsDev,
-    mem: &GuestMemoryMmap,
-    segs: &Segments,
-) -> u32 {
+pub(crate) async fn serve(ring: &Ring, fs: &FsDev, mem: &GuestMemoryMmap, segs: &Segments) -> u32 {
     let readable = Segments::total(&segs.readable);
     let writable = Segments::total(&segs.writable);
     // Taken from the connection's budget while it is held (I375).
-    let budget = crate::device::lock(shared).budget().clone();
+    let budget = crate::device::lock(ring.shared()).budget().clone();
     let _taken = budget
         .take(readable.min(MAX_REQUEST as u64) + writable)
         .await;
+    if ring.stopped() {
+        return 0;
+    }
     let Some(msg) = read_stream(mem, &segs.readable, 0, readable.min(MAX_REQUEST as u64)) else {
         return 0;
     };
@@ -107,7 +105,7 @@ pub(crate) async fn serve(
             return 0;
         }
     }
-    match write_stream(shared, mem, &segs.writable, 0, &answer) {
+    match write_stream(ring, mem, &segs.writable, 0, &answer) {
         Some(()) => answer.len() as u32,
         None => 0,
     }

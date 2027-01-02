@@ -28,6 +28,12 @@
 //! `GET_VRING_BASE` first finishes the requests it has in flight, so their
 //! completions are on the used ring, and logged, before the frontend has
 //! its state.
+//!
+//! A request still held when its ring stops, or its connection closes, is
+//! given up ([`Ring::stopped`]): it is tried no more and leaves the
+//! guest's memory alone (#847). What it already sent to the cluster can't
+//! be called back, so the disk's next requests wait for it: a ring
+//! started again in [`start`], a new connection in [`settled`].
 
 #[path = "dirty.rs"]
 pub mod dirty;
@@ -108,6 +114,44 @@ impl Disk {
         let id = self.volume.volume().id;
         crate::errors::note(id, &self.errors, op, (off, len), &f);
         (blk::S_IOERR, 1)
+    }
+
+    /// The answer to a request that wasn't served: none once its ring has
+    /// stopped, which is no failure of the disk's.
+    fn unserved(&self, op: &'static str, off: u64, len: u64, u: Unserved) -> Option<(u8, u32)> {
+        match u {
+            Unserved::Stopped => None,
+            Unserved::Failed(f) => Some(self.failed(op, off, len, f)),
+        }
+    }
+}
+
+/// Why a request wasn't served.
+enum Unserved {
+    /// Its ring has stopped since: nobody waits for an answer.
+    Stopped,
+    Failed(Failed),
+}
+
+/// The ring a request was taken from, in the generation it was taken in.
+pub(crate) struct Ring {
+    shared: Shared,
+    index: usize,
+    generation: u64,
+}
+
+impl Ring {
+    pub(crate) fn shared(&self) -> &Shared {
+        &self.shared
+    }
+
+    /// Whether the ring has stopped since the request was taken. The
+    /// guest's memory may be in other use from then on, and the frontend
+    /// may have the request run again: looked at after every wait, before
+    /// that memory is used or anything is sent. Rings stop on the reactor
+    /// that serves their requests, so the answer holds until the next wait.
+    pub(crate) fn stopped(&self) -> bool {
+        lock(&self.shared).vrings[self.index].generation != self.generation
     }
 }
 
@@ -262,9 +306,10 @@ fn why(e: &ClientError) -> Option<Why> {
 /// the cluster can't serve it, each counted from the first such failure.
 /// Past either the guest sees `IOERR`: virtio-blk has no status for "no
 /// space" or "try later". `attempt` answers `Err(None)` when the guest's
-/// buffers can't be read; it reads the data from guest memory each time,
-/// which stays the guest's until the request completes.
-async fn held<T, F, Fut>(disk: &Disk, mut attempt: F) -> Result<T, Failed>
+/// buffers can't be read, or when it found the ring stopped; it reads the
+/// data from guest memory each time, which stays the guest's until the
+/// request completes or its ring stops. Then it is tried no more (#847).
+async fn held<T, F, Fut>(ring: &Ring, disk: &Disk, mut attempt: F) -> Result<T, Unserved>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, Option<ClientError>>>,
@@ -273,9 +318,16 @@ where
     let mut outage: Option<Instant> = None;
     let mut holding: Option<Holding> = None;
     loop {
-        let e = match attempt().await {
+        if ring.stopped() {
+            return Err(Unserved::Stopped);
+        }
+        let tried = attempt().await;
+        if ring.stopped() {
+            return Err(Unserved::Stopped);
+        }
+        let e = match tried {
             Ok(t) => return Ok(t),
-            Err(None) => return Err(Failed::guest_memory()),
+            Err(None) => return Err(Unserved::Failed(Failed::guest_memory())),
             Err(Some(e)) => e,
         };
         let Some(w) = why(&e) else {
@@ -283,7 +335,7 @@ where
             if holding.is_some() {
                 f.text = format!("held, then failed otherwise: {e}");
             }
-            return Err(f);
+            return Err(Unserved::Failed(f));
         };
         let (since, limit) = match w {
             Why::Space => (*space.get_or_insert_with(Instant::now), disk.hold),
@@ -293,7 +345,7 @@ where
         if left.is_zero() {
             let mut f = Failed::from(&e);
             f.text = format!("held {} s: {e}", limit.as_secs());
-            return Err(f);
+            return Err(Unserved::Failed(f));
         }
         if holding.as_ref().is_none_or(|h| h.1 != w) {
             // The other kind let go first, so the logs pair up.
@@ -374,28 +426,40 @@ async fn read_at(v: &Attached, off: u64, len: u64) -> Result<Vec<u8>, ClientErro
 
 /// Writes `data` (whole sectors) at `off`: whole volume blocks as they
 /// are; a partial block at either end read, merged and written with them.
-async fn write_at(disk: &Disk, off: u64, data: Vec<u8>) -> Result<(), ClientError> {
+/// `Err(None)`, with nothing sent, once `ring` has stopped.
+async fn write_at(
+    ring: &Ring,
+    disk: &Disk,
+    off: u64,
+    data: Vec<u8>,
+) -> Result<(), Option<ClientError>> {
     let v = &disk.volume;
     let len = data.len() as u64;
     let (start, end) = blk::blocks(off, len);
     let _held = disk.locks.lock(start, end).await;
+    if ring.stopped() {
+        return Err(None);
+    }
     if start == off && end == off + len {
-        return v.write(off, data).await;
+        return v.write(off, data).await.map_err(Some);
     }
     let block = blk::BLOCK as usize;
     let mut buf = vec![0u8; (end - start) as usize];
     if off != start {
-        let b = v.read(start, blk::BLOCK).await?;
+        let b = v.read(start, blk::BLOCK).await.map_err(Some)?;
         buf[..block].copy_from_slice(&b);
     }
     if off + len != end && (off == start || end - start > blk::BLOCK) {
-        let b = v.read(end - blk::BLOCK, blk::BLOCK).await?;
+        let b = v.read(end - blk::BLOCK, blk::BLOCK).await.map_err(Some)?;
         let n = buf.len();
         buf[n - block..].copy_from_slice(&b);
     }
+    if ring.stopped() {
+        return Err(None);
+    }
     let at = (off - start) as usize;
     buf[at..at + data.len()].copy_from_slice(&data);
-    v.write(start, buf).await
+    v.write(start, buf).await.map_err(Some)
 }
 
 type Mem = Arc<GuestMemoryMmap>;
@@ -417,6 +481,9 @@ struct Vring {
     taken: usize,
     /// Taking no more requests: a `GET_VRING_BASE` waits for those taken.
     stopping: bool,
+    /// To start once the requests stopped rings left have ended
+    /// ([`State::left`]).
+    waiting: bool,
     /// The generation whose start ran the in-flight recovery (D145). A
     /// ring started again in the same generation, after a move's park
     /// (D292), keeps its place and runs nothing again: the requests it
@@ -457,6 +524,9 @@ pub(crate) struct State {
     place: Option<crate::numa::Policy>,
     /// Requests taken and not yet completed, which a move waits for.
     running: usize,
+    /// Those of them whose ring has stopped since. One may have a write on
+    /// its way to the cluster, so a disk's ring starts after them (#847).
+    left: usize,
     /// Rings stopped taking requests for a move: their tasks end, and
     /// [`resume`] starts them again.
     parked: bool,
@@ -586,6 +656,36 @@ pub fn wake_rings(volume: u128) {
     }
 }
 
+/// Waits until the requests `volume`'s closed connections left have ended
+/// (#847), or `stopping`. One may have a write on its way to the cluster,
+/// on whichever reactor served it, and that write must not land after one
+/// the next connection is told is done. They end by themselves: held ones
+/// at their next look at their ring, sent ones when the client answers or
+/// gives up (30 s, D296).
+pub async fn settled(volume: u128, stopping: &Cell<bool>) {
+    let mut said = false;
+    loop {
+        let left: usize = CONNECTIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(v, _)| *v == volume)
+            .filter_map(|(_, w)| w.upgrade())
+            .map(|s| lock(&s).running)
+            .sum();
+        if left == 0 || stopping.get() {
+            return;
+        }
+        if !said {
+            said = true;
+            eprintln!(
+                "hyperstor-vhost: volume {volume:032x}: a new connection waits for {left} requests the last one left"
+            );
+        }
+        sleep(Duration::from_millis(1)).await;
+    }
+}
+
 /// Lets go of this reactor's disk for `volume`, returning it.
 pub fn drop_disk(volume: u128) -> Option<Rc<Disk>> {
     DISKS.with(|d| d.borrow_mut().remove(&volume))
@@ -604,6 +704,7 @@ impl State {
                 counter: 0,
                 taken: 0,
                 stopping: false,
+                waiting: false,
                 recovered: None,
                 broken: false,
                 used_gpa: 0,
@@ -623,6 +724,7 @@ impl State {
             placed: false,
             place: None,
             running: 0,
+            left: 0,
             parked: false,
             watch: None,
             budget: Budget::new(crate::budget::CONNECTION_BYTES),
@@ -698,9 +800,11 @@ impl State {
         let v = &mut self.vrings[index];
         v.generation += 1;
         v.stopping = false;
+        v.waiting = false;
         v.broken = false;
-        // Completions of the old generation are dropped (I161), and
-        // counted no more.
+        // Completions of the old generation are dropped (I161), and its
+        // requests counted apart until they end.
+        self.left += v.taken;
         v.taken = 0;
         if v.running {
             v.running = false;
@@ -728,7 +832,8 @@ fn kick(f: &File) {
 
 /// Starts ring `index` if it can run: memory is set, it has a kick, it is
 /// enabled (or the protocol features, which start rings disabled, weren't
-/// negotiated), and it isn't running already.
+/// negotiated), and it isn't running already. A disk's ring waits for the
+/// requests stopped rings left: [`complete`] starts it after the last.
 fn start(shared: &Shared, index: usize) {
     let mut s = lock(shared);
     let can = s.placed
@@ -737,8 +842,14 @@ fn start(shared: &Shared, index: usize) {
         && (s.vrings[index].enabled || !s.protocol_acked());
     let event_idx = s.event_idx();
     let mem = s.mem.clone();
+    // A filesystem's request can wait for as long as another holds a lock.
+    let wait = s.left > 0 && s.fs.is_none();
     let v = &mut s.vrings[index];
     if !can || v.running || v.kick.is_none() {
+        return;
+    }
+    v.waiting = wait;
+    if wait {
         return;
     }
     let Some(mem) = mem else { return };
@@ -806,21 +917,18 @@ fn start(shared: &Shared, index: usize) {
         );
     }
     for head in again {
+        let ring = Ring {
+            shared: shared.clone(),
+            index,
+            generation,
+        };
         match chain_segments(&mem, table, size, head) {
             Some(segs) => {
-                hyperstor_reactor::spawn(serve(
-                    shared.clone(),
-                    dev.clone(),
-                    index,
-                    generation,
-                    mem.clone(),
-                    head,
-                    segs,
-                ));
+                hyperstor_reactor::spawn(serve(ring, dev.clone(), mem.clone(), head, segs));
             }
             // Not a chain we can read: given back empty, as one can't be
             // answered.
-            None => complete(shared, index, generation, &mem, head, 0),
+            None => complete(&ring, &mem, head, 0),
         }
     }
     hyperstor_reactor::spawn(run(shared.clone(), dev, index, generation));
@@ -1102,15 +1210,12 @@ fn drain(shared: &Shared, dev: &Dev, index: usize, generation: u64) -> Drained {
         }
         drop(s);
         for (head, segs) in taken {
-            hyperstor_reactor::spawn(serve(
-                shared.clone(),
-                dev.clone(),
+            let ring = Ring {
+                shared: shared.clone(),
                 index,
                 generation,
-                mem.clone(),
-                head,
-                segs,
-            ));
+            };
+            hyperstor_reactor::spawn(serve(ring, dev.clone(), mem.clone(), head, segs));
         }
         if !more {
             return Drained::Done(took);
@@ -1177,17 +1282,21 @@ pub(crate) fn read_stream(
 
 /// Writes `data` at `at` of the stream of `segs`, marking the pages
 /// written in the connection's dirty-page log while it has one on (D349).
+/// Writes nothing, and answers None, once `ring` has stopped (#847).
 pub(crate) fn write_stream(
-    shared: &Shared,
+    ring: &Ring,
     mem: &GuestMemoryMmap,
     segs: &[(GuestAddress, u32)],
     mut at: u64,
     data: &[u8],
 ) -> Option<()> {
+    if ring.stopped() {
+        return None;
+    }
     // Looked at as the guest's memory is written: this reactor serves the
     // connection's requests and its vhost-user messages alike, so logging
     // can't turn on in between.
-    let log = lock(shared).dirty();
+    let log = lock(&ring.shared).dirty();
     let mut done = 0usize;
     for &(addr, n) in segs {
         let n = n as u64;
@@ -1211,21 +1320,13 @@ pub(crate) fn write_stream(
 }
 
 /// Does one request (the chain at `head`) and completes it.
-async fn serve(
-    shared: Shared,
-    dev: Dev,
-    index: usize,
-    generation: u64,
-    mem: Mem,
-    head: u16,
-    segs: Segments,
-) {
+async fn serve(ring: Ring, dev: Dev, mem: Mem, head: u16, segs: Segments) {
     let mem = &*mem;
     let disk = match dev {
         Dev::Disk(d) => d,
         Dev::Fs(fs) => {
-            let used = crate::vfs::serve(&shared, &fs, mem, &segs).await;
-            return complete(&shared, index, generation, mem, head, used);
+            let used = crate::vfs::serve(&ring, &fs, mem, &segs).await;
+            return complete(&ring, mem, head, used);
         }
     };
     let readable_len = Segments::total(&segs.readable);
@@ -1256,7 +1357,7 @@ async fn serve(
     let (status, used) = match req {
         None | Some(Err(Bad::Malformed)) => {
             // No status byte to answer in: give the chain back, empty.
-            return complete(&shared, index, generation, mem, head, 0);
+            return complete(&ring, mem, head, 0);
         }
         // Past the volume or the limits it advertises: refused before a
         // buffer is allocated or guest memory read.
@@ -1273,14 +1374,17 @@ async fn serve(
             disk.failed(op, off, len, f)
         }
         Some(Ok(r)) => {
-            let budget = lock(&shared).budget.clone();
-            run_request(&shared, &disk, &budget, mem, &segs, r, writable_len).await
+            let budget = lock(&ring.shared).budget.clone();
+            match run_request(&ring, &disk, &budget, mem, &segs, r, writable_len).await {
+                Some(answer) => answer,
+                None => return complete(&ring, mem, head, 0),
+            }
         }
     };
-    if write_stream(&shared, mem, &segs.writable, writable_len - 1, &[status]).is_none() {
-        return complete(&shared, index, generation, mem, head, 0);
+    if write_stream(&ring, mem, &segs.writable, writable_len - 1, &[status]).is_none() {
+        return complete(&ring, mem, head, 0);
     }
-    complete(&shared, index, generation, mem, head, used);
+    complete(&ring, mem, head, used);
 }
 
 /// The most bytes a read or write of `len` at `off` holds in buffers at
@@ -1294,16 +1398,16 @@ fn buffer_bytes(off: u64, len: u64) -> u64 {
 /// Returns the status and how many bytes were written into the chain.
 /// Each buffer is taken from the connection's `budget` while it is held,
 /// and only then (I375): a write waiting for space between attempts
-/// holds none.
+/// holds none. None once `ring` has stopped: there is nobody to answer.
 async fn run_request(
-    shared: &Shared,
+    ring: &Ring,
     disk: &Disk,
     budget: &Budget,
     mem: &GuestMemoryMmap,
     segs: &Segments,
     req: Request,
     writable_len: u64,
-) -> (u8, u32) {
+) -> Option<(u8, u32)> {
     match req {
         // In pieces of at most `blk::PIECE`, one after another: a request
         // holds one piece's buffer at a time, however long it is, taken
@@ -1316,16 +1420,16 @@ async fn run_request(
                     let _taken = budget.take(buffer_bytes(at, n)).await;
                     read_at(&disk.volume, at, n).await.map_err(Some)
                 };
-                let data = match held(disk, read).await {
+                let data = match held(ring, disk, read).await {
                     Ok(data) => data,
-                    Err(f) => return disk.failed("read", at, n, f),
+                    Err(u) => return disk.unserved("read", at, n, u),
                 };
-                if write_stream(shared, mem, &segs.writable, at - off, &data).is_none() {
-                    return disk.failed("read", at, n, Failed::guest_memory());
+                if write_stream(ring, mem, &segs.writable, at - off, &data).is_none() {
+                    return Some(disk.failed("read", at, n, Failed::guest_memory()));
                 }
                 at += n;
             }
-            (blk::S_OK, writable_len as u32)
+            Some((blk::S_OK, writable_len as u32))
         }
         Request::Write { off, len } => {
             let mut at = off;
@@ -1333,28 +1437,31 @@ async fn run_request(
                 let n = blk::piece(at, off + len);
                 let write = || async {
                     let _taken = budget.take(buffer_bytes(at, n)).await;
+                    if ring.stopped() {
+                        return Err(None);
+                    }
                     let data = read_stream(mem, &segs.readable, 16 + (at - off), n).ok_or(None)?;
-                    write_at(disk, at, data).await.map_err(Some)
+                    write_at(ring, disk, at, data).await
                 };
-                if let Err(f) = held(disk, write).await {
-                    return disk.failed("write", at, n, f);
+                if let Err(u) = held(ring, disk, write).await {
+                    return disk.unserved("write", at, n, u);
                 }
                 at += n;
             }
-            (blk::S_OK, 1)
+            Some((blk::S_OK, 1))
         }
         // Writes are acknowledged once every copy has them (10-volumes.md
         // §10.1): nothing to flush.
-        Request::Flush => (blk::S_OK, 1),
+        Request::Flush => Some((blk::S_OK, 1)),
         Request::GetId => {
-            match write_stream(shared, mem, &segs.writable, 0, &blk::id(&disk.serial)) {
-                Some(()) => (blk::S_OK, writable_len as u32),
-                None => disk.failed("get_id", 0, 0, Failed::guest_memory()),
+            match write_stream(ring, mem, &segs.writable, 0, &blk::id(&disk.serial)) {
+                Some(()) => Some((blk::S_OK, writable_len as u32)),
+                None => Some(disk.failed("get_id", 0, 0, Failed::guest_memory())),
             }
         }
-        Request::WriteZeroes(ranges) => zero_ranges(disk, budget, ranges, true).await,
-        Request::Discard(ranges) => zero_ranges(disk, budget, ranges, false).await,
-        Request::Unsupported(_) => (blk::S_UNSUPP, 1),
+        Request::WriteZeroes(ranges) => zero_ranges(ring, disk, budget, ranges, true).await,
+        Request::Discard(ranges) => zero_ranges(ring, disk, budget, ranges, false).await,
+        Request::Unsupported(_) => Some((blk::S_UNSUPP, 1)),
     }
 }
 
@@ -1362,13 +1469,14 @@ async fn run_request(
 /// whole volume blocks are dropped, not written (04-decisions.md D357,
 /// D358); a partial block at either end is written with zeros by a
 /// write-zeroes, and left as it is by a discard, which promises no
-/// contents.
+/// contents. None once `ring` has stopped.
 async fn zero_ranges(
+    ring: &Ring,
     disk: &Disk,
     budget: &Budget,
     ranges: Vec<(u64, u64)>,
     fill: bool,
-) -> (u8, u32) {
+) -> Option<(u8, u32)> {
     let op = if fill { "write_zeroes" } else { "discard" };
     for (off, len) in ranges {
         let end = off + len;
@@ -1385,12 +1493,10 @@ async fn zero_ranges(
             for (from, to) in parts.into_iter().filter(|(f, t)| f < t) {
                 let zero = || async {
                     let _taken = budget.take(buffer_bytes(from, to - from)).await;
-                    write_at(disk, from, vec![0; (to - from) as usize])
-                        .await
-                        .map_err(Some)
+                    write_at(ring, disk, from, vec![0; (to - from) as usize]).await
                 };
-                if let Err(f) = held(disk, zero).await {
-                    return disk.failed(op, from, to - from, f);
+                if let Err(u) = held(ring, disk, zero).await {
+                    return disk.unserved(op, from, to - from, u);
                 }
             }
         }
@@ -1398,32 +1504,40 @@ async fn zero_ranges(
             // Ordered with a partial block's read, merge and write.
             let drop = || async {
                 let _held = disk.locks.lock(a, b).await;
+                if ring.stopped() {
+                    return Err(None);
+                }
                 disk.volume.zero(a, b - a, fill).await.map_err(Some)
             };
-            if let Err(f) = held(disk, drop).await {
-                return disk.failed(op, a, b - a, f);
+            if let Err(u) = held(ring, disk, drop).await {
+                return disk.unserved(op, a, b - a, u);
             }
         }
     }
-    (blk::S_OK, 1)
+    Some((blk::S_OK, 1))
 }
 
 /// Puts the chain on the used ring, and signals the guest if it wants to
 /// know. A chain of a ring that has stopped since is dropped: the
-/// frontend has taken the ring back.
-pub(crate) fn complete(
-    shared: &Shared,
-    index: usize,
-    generation: u64,
-    mem: &GuestMemoryMmap,
-    head: u16,
-    used: u32,
-) {
+/// frontend has taken the ring back. The last of those starts the rings
+/// that waited for them.
+fn complete(ring: &Ring, mem: &GuestMemoryMmap, head: u16, used: u32) {
+    let (shared, index) = (&ring.shared, ring.index);
     let mut s = lock(shared);
     s.running = s.running.saturating_sub(1);
     let inflight = s.inflight.clone();
     let v = &mut s.vrings[index];
-    if v.generation != generation {
+    if v.generation != ring.generation {
+        s.left = s.left.saturating_sub(1);
+        if s.left == 0 {
+            let waiting: Vec<usize> = (0..s.vrings.len())
+                .filter(|&i| s.vrings[i].waiting)
+                .collect();
+            drop(s);
+            for i in waiting {
+                start(shared, i);
+            }
+        }
         return;
     }
     v.taken = v.taken.saturating_sub(1);
@@ -1963,10 +2077,14 @@ async fn finish_taken(shared: &Shared, index: usize) {
     let t = Instant::now();
     while lock(shared).vrings[index].taken > 0 {
         if t.elapsed() > STOP_WAIT {
+            // Locked once: a lock taken among the message's arguments is
+            // held to its end, and a second one there never returns.
+            let (what, taken) = {
+                let s = lock(shared);
+                (s.what(), s.vrings[index].taken)
+            };
             eprintln!(
-                "hyperstor-vhost: {}: ring {index} stopped with {} requests in flight after {} s",
-                lock(shared).what(),
-                lock(shared).vrings[index].taken,
+                "hyperstor-vhost: {what}: ring {index} stopped with {taken} requests in flight after {} s",
                 STOP_WAIT.as_secs()
             );
             return;

@@ -96,6 +96,15 @@ vhost-user-blk for VMs, the NVMe-oF target, the host read cache, and later front
   in-flight record starts at the used ring's index, not at the base it is
   given when that is further on: Cloud Hypervisor gives the available
   index, past requests the source never took (I681).
+- **A stopped ring's requests leave guest memory alone** (#847, I690).
+  A request still held when its connection closes, or when its ring's
+  stop has waited 35 s, is given up: it isn't tried again, and neither
+  its data nor its status is written. So once `GET_VRING_BASE` is
+  answered, the service writes that ring's buffers no more. A write
+  already sent to the cluster can't be called back, so the disk's next
+  requests, from the ring started again or from a new connection, wait
+  until it has ended. Why: a guest that is reset during an outage uses
+  its memory anew, and writes the same blocks again.
 - **Who opens a disk** (D355, I430). Each volume's socket belongs
   to the user whose `attach` made it, the control socket's peer, or to
   the user root names with `attach --for USER`: mode 0660, that user's

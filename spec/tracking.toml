@@ -825,6 +825,17 @@ status = "done"
 tests = ["vhost::a_detach_leaves_a_connected_disk_alone"]
 
 [[milestone.item]]
+what = "Requests held when a ring stops or its connection closes are given up, and later ones wait for what they sent"
+spec = ["11-frontends.md §11.1", "I690"]
+status = "done"
+tests = [
+    "vhost_private_ring::requests_of_a_closed_connection_touch_nothing_later",
+    "vhost_private_ring::a_ring_stopped_with_requests_held_starts_again",
+    "vhost_private_ring::a_private_rings_requests_survive_a_killed_service",
+    "vhost_private_ring::a_ring_outside_guest_memory_is_served_and_logged",
+]
+
+[[milestone.item]]
 what = "hyperstor-vhost for live migration: dirty-page logging (LOG_SHMFD, VHOST_F_LOG_ALL) and ring stops that finish their requests in flight"
 spec = ["D349", "I420", "11-frontends.md §11.1"]
 status = "done"
