@@ -619,7 +619,8 @@ commands, for security administrators.
 # An offer to the whole directory: no --tenant.
 hsctl admission offer --directory https://id.uni.example/d/uni     --url https://storage.example.org:8852 --admit approval --cap ssd=500G,hdd=4T
 # Prints gxo_...: the directory's owner redeems it at the directory:
-#   gxctl directory trust-cluster --offer gxo_...
+#   gxctl directory trust-cluster
+# Paste gxo_... token when prompted.
 # A lab's administrator opts in at the directory (gxctl tenant opt-in
 # LAB --cluster ID); under --admit approval it waits here:
 hsctl admission pending
