@@ -2328,6 +2328,7 @@ tests = [
     "endpoints::a_failed_endpoint_is_down_and_its_node_stays_up",
     "endpoints::no_write_is_lost_to_a_backfill_over_two_endpoints",
     "endpoints::no_write_is_lost_to_a_backfill_over_one_endpoint",
+    "endpoints::a_filled_device_refuses_pushes_writes_overtook",
     "endpoints::a_fenced_holder_is_refused_on_every_network",
 ]
 

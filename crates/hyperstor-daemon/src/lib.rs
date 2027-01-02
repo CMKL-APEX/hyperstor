@@ -1153,6 +1153,13 @@ struct ShardState {
     /// on, and how many users it has ([`Ordered`]): its writes to that
     /// device take it too, so none overtakes a push.
     ordered: RefCell<OrderedConns>,
+    /// Objects of PGs this device is being filled with that were written
+    /// lately, by which served connections and when ([`Self::overtaken`]).
+    written_over: RefCell<HashMap<ObjKey, Vec<(u64, std::time::Instant)>>>,
+    /// The PG epochs a push was refused in for it, logged once each.
+    overtaken_told: RefCell<HashSet<(u32, u32, u64)>>,
+    /// Numbers the connections served.
+    served: Cell<u64>,
     /// Best-effort writes still in flight to each backfill target.
     fill_inflight: RefCell<HashMap<(u32, u32, u32), u32>>,
     /// Backfill targets whose copy is complete (or being reported): every
@@ -1366,6 +1373,10 @@ struct Quiesce {
 /// How long a primary waits for a replica to answer a replicated change
 /// before reporting it too slow for the PG (04-decisions.md D91).
 pub const REPL_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long after a write over one connection a push of its object over
+/// another is refused ([`ShardState::overtaken`]): longer than a push may
+/// take ([`CALL_TIMEOUT`]).
+const OVERTAKEN_FOR: Duration = Duration::from_secs(15);
 
 /// The most objects a scrub's second look holds against writes (I506):
 /// a PG whose copies differ in more is compared without holding the rest.
@@ -2254,6 +2265,9 @@ impl ShardState {
             answering: Cell::new(0),
             index_seen: Cell::new(None),
             ordered: RefCell::new(HashMap::new()),
+            written_over: RefCell::new(HashMap::new()),
+            overtaken_told: RefCell::new(HashSet::new()),
+            served: Cell::new(0),
             fill_inflight: RefCell::new(HashMap::new()),
             required: RefCell::new(std::collections::HashSet::new()),
             lease_until: Cell::new(None),
@@ -3153,6 +3167,13 @@ impl ShardState {
         Ok(c)
     }
 
+    /// Test hook: pushes and writes each pick a connection, as in a build
+    /// from before [`Ordered`].
+    fn unordered(&self) -> bool {
+        let d = self.commit_delays.borrow();
+        d.as_ref().is_some_and(|d| d.unordered())
+    }
+
     /// The connection for pushes of PG `pool`.`pg` to `device`, which its
     /// writes to the device take too while the answer is held
     /// ([`Ordered`]). None if the device can't be reached, or the one
@@ -3160,6 +3181,10 @@ impl ShardState {
     /// again.
     async fn order(&self, pool: u32, pg: u32, device: u32) -> Option<Ordered<'_>> {
         let k = (pool, pg, device);
+        if self.unordered() {
+            let conn = self.peer(self.addr_of(&self.map(), device)?).await.ok()?;
+            return Some(Ordered { st: self, k, conn });
+        }
         let join = || {
             let mut o = self.ordered.borrow_mut();
             let (conn, users) = o.get_mut(&k)?;
@@ -3427,6 +3452,10 @@ impl ShardState {
         let mut rdma_checked = 0;
         // Whether its caller asked to move it (`StartRdma`), moved or not.
         let mut rdma_asked = false;
+        // Which connection this is, for pushes and writes over different
+        // ones (#845).
+        let conn = self.served.get() + 1;
+        self.served.set(conn);
         loop {
             let Ok((h, msg, payload)) = link.read_request().await else {
                 link.shutdown();
@@ -3879,7 +3908,7 @@ impl ShardState {
                 } => {
                     metrics::ShardMetrics::add(&self.metrics.repls, 1);
                     metrics::ShardMetrics::add(&self.metrics.repl_bytes, payload.len() as u64);
-                    self.repl(h.req, to, key, off, crcs, payload, tx.clone())
+                    self.repl(h.req, conn, to, key, off, crcs, payload, tx.clone())
                         .await
                 }
                 Msg::Exec { to, key } => {
@@ -3943,7 +3972,8 @@ impl ShardState {
                     });
                 }
                 Msg::ReplExec { to, key, .. } => {
-                    self.repl_exec(h.req, to, key, payload, tx.clone()).await
+                    self.repl_exec(h.req, conn, to, key, payload, tx.clone())
+                        .await
                 }
                 Msg::Lookup {
                     to,
@@ -3962,12 +3992,14 @@ impl ShardState {
                 Msg::PushObject { to, key } => {
                     metrics::ShardMetrics::add(&self.metrics.pushes, 1);
                     metrics::ShardMetrics::add(&self.metrics.push_bytes, payload.len() as u64);
-                    self.push_object(h.req, to, key, payload, tx.clone()).await
+                    self.push_object(h.req, conn, to, key, payload, tx.clone())
+                        .await
                 }
                 Msg::PushKv { to, key } => {
                     metrics::ShardMetrics::add(&self.metrics.pushes, 1);
                     metrics::ShardMetrics::add(&self.metrics.push_bytes, payload.len() as u64);
-                    self.push_kv(h.req, to, key, payload, tx.clone()).await
+                    self.push_kv(h.req, conn, to, key, payload, tx.clone())
+                        .await
                 }
                 // Reads wait for the device off the connection's loop, so a
                 // connection has many in flight (D190); each answer goes by
@@ -4273,7 +4305,8 @@ impl ShardState {
                 Msg::Push { to, key, crcs } => {
                     metrics::ShardMetrics::add(&self.metrics.pushes, 1);
                     metrics::ShardMetrics::add(&self.metrics.push_bytes, payload.len() as u64);
-                    self.push(h.req, to, key, crcs, payload, tx.clone()).await
+                    self.push(h.req, conn, to, key, crcs, payload, tx.clone())
+                        .await
                 }
                 _ => reply(&err(Code::Invalid, &self.map(), "unsupported request"), &[]),
             }
@@ -6336,6 +6369,7 @@ impl ShardState {
     async fn repl_exec(
         self: &Rc<Self>,
         req: u64,
+        conn: u64,
         to: Target,
         key: WireKey,
         payload: IoBuf,
@@ -6381,6 +6415,7 @@ impl ShardState {
             .into_iter()
             .filter_map(|o| engine_op(&okey, o))
             .collect();
+        self.note_written(conn, &okey);
         let local = self.enqueue(OpList { key: okey, ops });
         spawn(async move {
             send(match local.await {
@@ -6462,11 +6497,71 @@ impl ShardState {
         }
     }
 
+    /// Notes that connection `conn` writes `key`, if this device is being
+    /// filled with its PG.
+    fn note_written(&self, conn: u64, key: &ObjKey) {
+        let filled = self
+            .map()
+            .pg(key.pool, key.pg)
+            .is_some_and(|p| !p.acting.contains(&self.me));
+        if !filled {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let recent =
+            |w: &mut Vec<(u64, std::time::Instant)>| w.retain(|(_, t)| now - *t < OVERTAKEN_FOR);
+        let mut o = self.written_over.borrow_mut();
+        // Swept each time it would grow past a power of two.
+        if o.len() >= 1024 && o.len().is_power_of_two() && !o.contains_key(key) {
+            o.retain(|_, w| {
+                recent(w);
+                !w.is_empty()
+            });
+        }
+        let w = o.entry(key.clone()).or_default();
+        recent(w);
+        match w.iter_mut().find(|(c, _)| *c == conn) {
+            Some(e) => e.1 = now,
+            None => w.push((conn, now)),
+        }
+    }
+
+    /// The answer to a push of `key` over connection `conn` that a write
+    /// over another may have overtaken: the push would undo it (#845). A
+    /// primary from before [`Ordered`] may send them so. Refused, its
+    /// backfill starts over and compares again; one that shares the
+    /// writes' connection is never refused.
+    fn overtaken(&self, conn: u64, to: &Target, key: &ObjKey) -> Option<Msg> {
+        let now = std::time::Instant::now();
+        let other = (self.written_over.borrow().get(key)?.iter())
+            .any(|(c, t)| *c != conn && now - *t < OVERTAKEN_FOR);
+        if !other {
+            return None;
+        }
+        if (self.overtaken_told.borrow_mut()).insert((to.pool, to.pg, to.pg_epoch)) {
+            eprintln!(
+                "hyperstord: device {}: PG {}.{} (PG epoch {}): refused a copy of {}, written \
+                 meanwhile over another connection; its primary compares again",
+                self.me,
+                to.pool,
+                to.pg,
+                to.pg_epoch,
+                object_text(key)
+            );
+        }
+        Some(err(
+            Code::Unavailable,
+            &self.map(),
+            "written meanwhile over another connection",
+        ))
+    }
+
     /// Replaces an object with a primary's whole copy: refill, repair and
     /// peering (09-replication.md §8.5).
     async fn push_object(
         self: &Rc<Self>,
         req: u64,
+        conn: u64,
         to: Target,
         key: WireKey,
         payload: IoBuf,
@@ -6489,6 +6584,10 @@ impl ShardState {
             return send(err(Code::Invalid, &self.map(), "bad namespace"));
         };
         self.shard.idle().await;
+        // No wait from here to the queueing.
+        if let Some(m) = self.overtaken(conn, &to, &okey) {
+            return send(m);
+        }
         let (lists, token) = self.object_lists(&okey, obj, None);
         let done: Vec<_> = lists.into_iter().map(|l| self.enqueue(l)).collect();
         let me = self.clone();
@@ -6522,6 +6621,7 @@ impl ShardState {
     async fn push_kv(
         self: &Rc<Self>,
         req: u64,
+        conn: u64,
         to: Target,
         key: WireKey,
         payload: IoBuf,
@@ -6540,6 +6640,10 @@ impl ShardState {
             return send(err(Code::Invalid, &self.map(), "bad namespace"));
         };
         self.shard.idle().await;
+        // No wait from here to the queueing.
+        if let Some(m) = self.overtaken(conn, &to, &okey) {
+            return send(m);
+        }
         let done: Vec<_> = self
             .kv_lists(&okey, kv)
             .into_iter()
@@ -6675,6 +6779,7 @@ impl ShardState {
     async fn repl(
         self: &Rc<Self>,
         req: u64,
+        conn: u64,
         to: Target,
         key: WireKey,
         off: u64,
@@ -6699,6 +6804,7 @@ impl ShardState {
             return send(err(Code::Invalid, &self.map(), "bad namespace"));
         };
         spans.mark();
+        self.note_written(conn, &okey);
         let local = self.enqueue(OpList {
             key: okey,
             ops: vec![Op::Write {
@@ -7175,9 +7281,11 @@ impl ShardState {
 
     /// Replaces an object with a primary's copy (backfill, 09-replication.md §8.5).
     /// Namespace 0 means: delete every object of the PG first.
+    #[allow(clippy::too_many_arguments)]
     async fn push(
         self: &Rc<Self>,
         req: u64,
+        conn: u64,
         to: Target,
         key: WireKey,
         crcs: Vec<u32>,
@@ -7206,6 +7314,10 @@ impl ShardState {
             let Ok(okey) = engine_key(&to, &key) else {
                 return send(err(Code::Invalid, &self.map(), "bad namespace"));
             };
+            // No wait from here to the queueing.
+            if let Some(m) = self.overtaken(conn, &to, &okey) {
+                return send(m);
+            }
             let mut ops = vec![Op::Delete];
             if !data.is_empty() {
                 ops.push(Op::Write {

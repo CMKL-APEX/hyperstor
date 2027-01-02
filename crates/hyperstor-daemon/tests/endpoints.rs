@@ -543,10 +543,11 @@ fn a_compute_port_is_lent_while_idle_and_left_when_busy() {
 /// and brought back while the blocks between are written once each.
 /// Returns how many blocks read back as something else, and how many of
 /// those as zeros.
-fn writes_lost_to_backfills(per: u16) -> (usize, usize) {
+fn writes_lost_to_backfills(per: u16, older: bool) -> (usize, usize) {
     const CHUNKS: usize = 20;
     const B: usize = 4096;
     let rig = Rig::start_with(true, 2, per, Duration::ZERO, None, None, 2);
+    rig.commit_delays.set_unordered(older);
     // Commits as slow as a drive's, so a push waits for one at the device.
     for d in [0, 1000, 2000] {
         rig.commit_delays.set(d, Duration::from_millis(10));
@@ -656,13 +657,23 @@ fn writes_lost_to_backfills(per: u16) -> (usize, usize) {
 /// as it was before, which then undid it.
 #[test]
 fn no_write_is_lost_to_a_backfill_over_two_endpoints() {
-    let lost: Vec<_> = (0..2).map(|_| writes_lost_to_backfills(2)).collect();
+    let lost: Vec<_> = (0..2).map(|_| writes_lost_to_backfills(2, false)).collect();
     assert_eq!(lost, [(0, 0); 2], "(blocks lost, of them zeros) a run");
 }
 
 /// The same with one endpoint each.
 #[test]
 fn no_write_is_lost_to_a_backfill_over_one_endpoint() {
-    let lost: Vec<_> = (0..2).map(|_| writes_lost_to_backfills(1)).collect();
+    let lost: Vec<_> = (0..2).map(|_| writes_lost_to_backfills(1, false)).collect();
     assert_eq!(lost, [(0, 0); 2], "(blocks lost, of them zeros) a run");
+}
+
+/// The same over two endpoints, from primaries of builds before the fix:
+/// the device being filled refuses a push that a write over the other
+/// connection may have overtaken, and the backfill compares again. So a
+/// roll is safe from its first node on, which older primaries refill.
+#[test]
+fn a_filled_device_refuses_pushes_writes_overtook() {
+    let lost = writes_lost_to_backfills(2, true);
+    assert_eq!(lost, (0, 0), "blocks lost, of them zeros");
 }
