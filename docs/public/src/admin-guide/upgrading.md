@@ -142,6 +142,27 @@ Not released yet: this lists what `main` changes since v0.0.9.
   - set `--hole-repair repair` again once every storage node is upgraded.
     It needn't wait for the check: this release never repairs from a copy
     that can't be read.
+- **Writes lost while a copy is rebuilt, on devices with endpoints**
+  ([#845](https://github.com/CMKL-APEX/hyperstor/issues/845)). In v0.0.7
+  to v0.0.9, a write made while its data is being copied to a device
+  could be undone by the older copy, though it was acknowledged. It then
+  reads as zeros or as older data. It takes a device with
+  [endpoints](planning.md#several-networks): two of them, or one that
+  goes down or comes back meanwhile; scrub's repairs need only one.
+  Devices without endpoints aren't affected. If yours have them:
+  - before the upgrade, set every replicated pool to `hsctl scrub set
+    --pool P --hole-repair report`, and back to `repair` once every
+    storage node is upgraded;
+  - upgrade one storage host at a time, and wait until `hsctl status`
+    shows every placement group clean before the next. An upgraded host
+    is safe to rebuild; one still on the old build isn't, so restart
+    nothing else meanwhile;
+  - a rebuild may take longer than usual until all are upgraded. Upgraded
+    nodes log `refused a copy of ... written meanwhile over another
+    connection` when they prevent such a loss;
+  - writes already lost can't be found from storage: the copies may all
+    agree. Check what matters from inside: filesystems, databases'
+    own checks, or a comparison with backups.
 - **Zeros written while a device was away**
   ([#833](https://github.com/CMKL-APEX/hyperstor/issues/833)). In v0.0.9,
   a device that was away while a guest wrote zeros over data that a
