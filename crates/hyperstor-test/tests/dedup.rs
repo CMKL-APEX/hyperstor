@@ -694,8 +694,17 @@ fn a_rolling_upgrade_heals_copies_and_crashes_no_node() {
         p[k].as_u64()
             .or_else(|| p[k].as_str().and_then(|s| s.parse().ok()))
     };
-    wait_for("both volumes deduplicated", 300, || {
-        (bytes(&c, "dedup_referenced_bytes")? >= 48 << 20).then_some(())
+    // And two of other data, which stays deduplicated: one gets a snapshot
+    // and a clone (#835).
+    let other = noise(11, 24 << 20);
+    let kept = [make(&c, "kept"), make(&c, "twin")];
+    std::fs::write(&src, &other).unwrap();
+    for id in &kept {
+        write(&c, id).ok();
+    }
+    std::fs::write(&src, &data).unwrap();
+    wait_for("the volumes deduplicated", 300, || {
+        (bytes(&c, "dedup_referenced_bytes")? >= 96 << 20).then_some(())
     });
     c.ctl(&["pool", "set", "--pool", "1", "--dedup", "off"])
         .ok();
@@ -707,7 +716,7 @@ fn a_rolling_upgrade_heals_copies_and_crashes_no_node() {
     c.start_node(2);
     wait_for("node 2 back", 120, || c.settled().then_some(()));
     wait_for("the content freed", 300, || {
-        (bytes(&c, "dedup_content_bytes")? < 24 << 20).then_some(())
+        (bytes(&c, "dedup_content_bytes")? < 48 << 20).then_some(())
     });
     std::thread::sleep(std::time::Duration::from_secs(10));
     println!(
@@ -721,31 +730,37 @@ fn a_rolling_upgrade_heals_copies_and_crashes_no_node() {
     // node in turn is down.
     let base = make(&c, "base");
     write(&c, &base).ok();
-    c.ctl(&["snapshot", "create", "--id", &base, "--name", "s"])
-        .ok();
-    let list = c.ctl(&["snapshot", "list", "--id", &base, "--json"]).ok();
-    let v: serde_json::Value = serde_json::from_str(&list.out).unwrap();
-    let epoch = &v["snapshots"][0]["epoch"];
-    let epoch = epoch
-        .as_u64()
-        .or_else(|| epoch.as_str().and_then(|s| s.parse().ok()))
-        .unwrap()
-        .to_string();
-    let clone = |c: &Cluster, name: &str| {
+    let snapshot = |c: &Cluster, id: &str| {
+        c.ctl(&["snapshot", "create", "--id", id, "--name", "s"])
+            .ok();
+        let list = c.ctl(&["snapshot", "list", "--id", id, "--json"]).ok();
+        let v: serde_json::Value = serde_json::from_str(&list.out).unwrap();
+        let epoch = &v["snapshots"][0]["epoch"];
+        epoch
+            .as_u64()
+            .or_else(|| epoch.as_str().and_then(|s| s.parse().ok()))
+            .unwrap()
+            .to_string()
+    };
+    let clone = |c: &Cluster, id: &str, epoch: &str, name: &str| {
         let r = c
-            .ctl(&[
-                "clone-volume",
-                "--id",
-                &base,
-                "--epoch",
-                &epoch,
-                "--name",
-                name,
-            ])
+            .ctl(&["clone-volume", "--id", id, "--epoch", epoch, "--name", name])
             .ok();
         r.out.split_whitespace().nth(1).unwrap().to_string()
     };
-    let mut zeroed: Vec<Zeroed> = [base.clone(), clone(&c, "k")]
+    let epoch = snapshot(&c, &base);
+    let kept_epoch = snapshot(&c, &kept[0]);
+    let mut over_shared: Vec<Zeroed> = [
+        kept[0].clone(),
+        clone(&c, &kept[0], &kept_epoch, "kept-clone"),
+    ]
+    .into_iter()
+    .map(|id| Zeroed {
+        id,
+        model: other.clone(),
+    })
+    .collect();
+    let mut zeroed: Vec<Zeroed> = [base.clone(), clone(&c, &base, &epoch, "k")]
         .into_iter()
         .map(|id| Zeroed {
             id,
@@ -880,13 +895,30 @@ fn a_rolling_upgrade_heals_copies_and_crashes_no_node() {
                 c.ctl(&["scrub", "start", "--pool", "1", "--wait", "120"])
                     .ok();
             }
+            // Zeros over deduplicated data, which the older build loses
+            // wherever they are written: on this one only, with every node
+            // up, and below with each one down.
+            if way == "up" {
+                for z in &mut over_shared {
+                    z.zero(&c, 0);
+                }
+            }
             // As each node's absence has the other copies read.
             for n in 0..4 {
                 if n < 3 {
                     harvest(&c, n, &mut healed);
                     c.kill_node(n);
+                    if way == "up" {
+                        for z in &mut over_shared {
+                            z.zero(&c, 1 + n as usize);
+                        }
+                    }
                 }
-                let wrong: Vec<usize> = zeroed.iter().map(|z| z.wrong(&c)).collect();
+                let wrong: Vec<usize> = zeroed
+                    .iter()
+                    .chain(&over_shared)
+                    .map(|z| z.wrong(&c))
+                    .collect();
                 println!("ROLL {way}: with node {n} down (3: none), wrong: {wrong:?}");
                 wrongs.extend(wrong);
                 if n < 3 {
@@ -920,7 +952,7 @@ fn a_rolling_upgrade_heals_copies_and_crashes_no_node() {
     );
     // The snapshot still reads its own data.
     let snap = Zeroed {
-        id: clone(&c, "k2"),
+        id: clone(&c, &base, &epoch, "k2"),
         model: data.clone(),
     };
     assert_eq!(snap.wrong(&c), 0, "the snapshot changed");
