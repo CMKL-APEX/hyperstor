@@ -122,15 +122,26 @@ Not released yet: this lists what `main` changes since v0.0.9.
   keep a copy that a later sweep makes unreadable. This release stops
   that, and replaces such copies from good ones. On a cluster that has
   used dedup:
-  - before the upgrade, set those pools to `hsctl scrub set --pool P
-    --hole-repair report`. In v0.0.9 that repair can replace a good copy
-    with one that can't be read;
+  - **before the upgrade, set those pools to `hsctl scrub set --pool P
+    --hole-repair report`. Don't skip this.** In v0.0.9 that repair can
+    replace a good copy with one that can't be read. And while hosts of
+    both builds run, v0.0.9 takes upgraded devices' deduplicated copies
+    for ones that differ, so it would rewrite them by the thousand;
+  - expect v0.0.9 hosts to log many lines `hold blocks of zeros where
+    device D's copy has holes (0 blocks against ...); report only` once
+    the first host is upgraded. They stop with the last host;
   - upgrade every storage node soon after the first. Sweeps don't
     complete, and give no space back, until all are upgraded;
   - then check every copy
     ([Checking copies](../reference/hyperstord.md#check-copies)). Only
-    upgraded nodes can be checked safely. Once it lists none, set
-    `--hole-repair repair` again.
+    upgraded nodes can be checked safely. It reads all the data, which
+    can take a day or more; runs on separate ranges of placement groups,
+    one a host, go on side by side. Until it lists none, don't restart
+    storage hosts, and cancel the pool's `dedup-sweep` operations
+    (`hsctl op cancel`);
+  - set `--hole-repair repair` again once every storage node is upgraded.
+    It needn't wait for the check: this release never repairs from a copy
+    that can't be read.
 - **Zeros written while a device was away**
   ([#833](https://github.com/CMKL-APEX/hyperstor/issues/833)). In v0.0.9,
   a device that was away while a guest wrote zeros over data that a
