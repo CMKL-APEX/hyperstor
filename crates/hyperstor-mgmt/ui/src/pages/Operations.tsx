@@ -3,7 +3,8 @@
 // stop part way (operators). In a realm, those on its tenants' volumes
 // and one's own (D283).
 import { useState } from "react";
-import { ops } from "../api";
+import { cluster, ops } from "../api";
+import { backlogText, catchingUp } from "../dedup";
 import { OperationState, type Operation } from "../gen/hyperstor/v1/admin_pb";
 import { ActionDialog, Card, Cli, ErrorText, Pill, Table, fmtTime, realmOf, td, useCan, usePoll, useRealm, Button } from "../ui";
 
@@ -22,10 +23,19 @@ export default function Operations() {
   const can = useCan();
   const realm = useRealm();
   const list = usePoll(async () => (await ops.listOperations({})).operations, 2000);
+  // Dedup's passes aren't operations, as they never end; what they still
+  // have to read shows here while there is any (D589). Not in a realm,
+  // which has no pools of its own.
+  const pools = usePoll(async () => (realm ? [] : (await cluster.getStatus({})).pools.filter(catchingUp)), 10000);
   const [cancel, setCancel] = useState<Operation | null>(null);
   return (
     <Card title="Operations">
       <ErrorText error={list.error} />
+      {(pools.data ?? []).map((p) => (
+        <p key={p.id} className="text-sm mb-2" data-testid={`dedup-backlog-${p.id}`}>
+          Dedup catch-up, pool {p.id} {p.name}: {backlogText(p, fmtTime)}
+        </p>
+      ))}
       <Table
         head={["Id", "Kind", "Target", ...(realm ? [] : ["Realm"]), "State", "Progress", "Started", "Finished", "By", "Message", ""]}
         empty="No operations."

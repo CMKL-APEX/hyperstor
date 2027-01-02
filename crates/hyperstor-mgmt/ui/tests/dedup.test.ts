@@ -2,7 +2,7 @@
 // as, what its settings dialog sends, and when an undo may start and at
 // what rate, and when a sweep may be started now.
 import { describe, expect, test } from "bun:test";
-import { bytesText, dedupChange, dedupForm, dedupSettings, savedCell, sweepBlocked, undoBlocked, undoRequest, type DedupPool } from "../src/dedup";
+import { backlogText, bytesText, catchingUp, dedupChange, dedupForm, dedupSettings, leftText, savedCell, sweepBlocked, undoBlocked, undoRequest, type DedupPool } from "../src/dedup";
 
 const pool = (on: boolean, measured?: [bigint, bigint], more: Partial<DedupPool> = {}): DedupPool => ({
   id: 1,
@@ -103,6 +103,17 @@ describe("dedup", () => {
     expect(dedupChange(pool(false), { ...f, everyHours: "1", rateMib: "8" })?.req.dedupRateMib).toBe(8);
     // The floor is 1 MiB/s (D566).
     expect(dedupChange(pool(false), { ...f, rateMib: "1" })?.req.dedupRateMib).toBe(1);
+  });
+
+  test("what the passes still have to read, as hsctl's (D589)", () => {
+    const at = (t: bigint) => `T${t}`;
+    expect(backlogText(pool(true), at)).toBeNull();
+    const caughtUp = pool(true, undefined, { dedupBacklogBytes: 0n });
+    expect([backlogText(caughtUp, at), catchingUp(caughtUp)]).toEqual(["caught up", false]);
+    const p = pool(true, undefined, { dedupBacklogBytes: 3n << 30n, dedupBacklogRate: 64n << 20n, dedupBacklogSecs: 11100n, dedupBacklogSince: 7n });
+    expect(catchingUp(p)).toBe(true);
+    expect(backlogText(p, at)).toBe("catching up: 3.0 GiB to read, about 3 h 5 min left at 64.0 MiB/s, since T7");
+    expect([45, 60, 61, 3600, 187200].map(leftText)).toEqual(["45 s", "1 min", "2 min", "1 h 0 min", "2 d 4 h"]);
   });
 
   test("an undo waits for dedup off", () => {

@@ -432,6 +432,18 @@ Candidates cost about 1.2 GiB of table per TiB of unique cold data at
 those not refreshed in two sweeps nor in two of the pool's rounds (D563),
 since a unit is looked up once a round.
 
+**What is left to read** (D589, built in I687). Passes aren't operations,
+as they never end. Each device counts, per pool with dedup on, the bytes
+its passes would read now: the chunk versions of the PGs it leads that
+are cold and weren't passed within the round. It looks through its PGs at
+least every 10 minutes, beside a running pass, and takes off what a pass reads.
+It reports them to the map service's leader every few seconds, with the
+rate it read at lately. `GetStatus` gives per pool their sum, the time
+left of the slowest device, and when there was last nothing to read;
+nothing while a device that leads PGs of the pool hasn't reported for a
+minute. Heads not yet cold aren't counted. The reports are memory of one
+lead, and a follower asks the leader.
+
 #### 37.10.4 Reads, writes and the engine's other paths
 
 Built in DD0 (I604, I605, I606), as below. Every reader but a client's

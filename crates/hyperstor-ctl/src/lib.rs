@@ -114,6 +114,39 @@ fn dedup_saved(p: &pb::Pool) -> Option<String> {
     ))
 }
 
+/// What dedup's passes still have to read in a pool (D589): `None` where
+/// the cluster doesn't say.
+fn dedup_backlog(p: &pb::Pool) -> Option<String> {
+    let bytes = p.dedup_backlog_bytes?;
+    if bytes == 0 {
+        return Some("dedup caught up: no cold data left to read this round".into());
+    }
+    let mut t = format!("dedup catching up: {} to read", bytes_text(bytes));
+    if let (Some(r), Some(s)) = (p.dedup_backlog_rate, p.dedup_backlog_secs) {
+        t.push_str(&format!(
+            ", about {} left at {}/s",
+            left_text(s),
+            bytes_text(r)
+        ));
+    }
+    if let Some(at) = p.dedup_backlog_since {
+        t.push_str(&format!(", since {}", utc(at)));
+    }
+    Some(t)
+}
+
+/// A time left, in its two largest units: `45 s`, `12 min`, `3 h 5 min`,
+/// `2 d 4 h`. An estimate, so minutes are rounded up.
+fn left_text(secs: u64) -> String {
+    let m = secs.div_ceil(60);
+    match (secs, m) {
+        (0..60, _) => format!("{secs} s"),
+        (_, 0..60) => format!("{m} min"),
+        (_, 60..1440) => format!("{} h {} min", m / 60, m % 60),
+        _ => format!("{} d {} h", m / 1440, m % 1440 / 60),
+    }
+}
+
 /// A device's space after a removal: used of total, and the share.
 pub fn fill_text(used: u64, total: u64) -> String {
     format!(
@@ -218,6 +251,9 @@ pub fn pools_text(s: &pb::GetStatusResponse) -> String {
                 line.push_str(&format!(", {saved}"));
             }
             let _ = writeln!(o, "{line}");
+            if let Some(b) = dedup_backlog(p) {
+                let _ = writeln!(o, "pool {}: {b}", p.id);
+            }
         } else if let Some(saved) = dedup_saved(p).filter(|_| p.dedup_content_bytes > Some(0)) {
             // Dedup off with content left: references read as before, and
             // sweeps free what nothing names (D555), at the rate the pool
@@ -2858,6 +2894,38 @@ pub fn networks_said(networks: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// D589: what the passes still have to read, and how long it takes.
+    #[test]
+    fn pools_show_dedup_catching_up() {
+        let text = |bytes: Option<u64>| {
+            pools_text(&pb::GetStatusResponse {
+                pools: vec![pb::Pool {
+                    id: 1,
+                    dedup_cold_after: Some(60),
+                    dedup_backlog_bytes: bytes,
+                    dedup_backlog_rate: Some(64 << 20),
+                    dedup_backlog_secs: Some(11_100),
+                    dedup_backlog_since: Some(0),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+        assert!(!text(None).contains("catch"), "not known");
+        let t = text(Some(0));
+        assert!(
+            t.contains("pool 1: dedup caught up: no cold data left to read this round\n"),
+            "{t}"
+        );
+        let t = text(Some(3 << 30));
+        assert!(
+            t.contains("pool 1: dedup catching up: 3.0 GiB to read, about 3 h 5 min left at 64.0 MiB/s, since 1970-01-01"),
+            "{t}"
+        );
+        let left: Vec<String> = [45, 60, 61, 3600, 187_200].map(left_text).into();
+        assert_eq!(left, ["45 s", "1 min", "2 min", "1 h 0 min", "2 d 4 h"]);
+    }
+
     /// Dedup's savings (D555): with dedup on, on its line; with it off,
     /// only while content objects are left; nothing before a sweep
     /// measured.

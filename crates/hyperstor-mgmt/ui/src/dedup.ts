@@ -9,7 +9,8 @@ import type { Pool } from "./gen/hyperstor/v1/cluster_pb";
 export type DedupPool = Pick<
   Pool,
   "id" | "dedupColdAfter" | "dedupEveryHours" | "dedupRateMib" | "dedupReferencedBytes" | "dedupContentBytes" | "dedupSweep"
->;
+> &
+  Partial<Pick<Pool, "dedupBacklogBytes" | "dedupBacklogRate" | "dedupBacklogSecs" | "dedupBacklogSince">>;
 
 /** What `SetPool` takes when nothing is said (D503, D546). */
 export const DEFAULTS = { coldAfter: 86400, everyHours: 24, rateMib: 64 } as const;
@@ -57,6 +58,30 @@ export function savedCell(p: DedupPool): string | null {
   const s = savedText(p);
   if (dedupOn(p)) return s ?? "not measured yet: the next sweep measures it";
   return s != null && (p.dedupContentBytes ?? 0n) > 0n ? s : null;
+}
+
+/** A time left in its two largest units, as hsctl's `left_text`. */
+export function leftText(secs: bigint | number): string {
+  const s = Number(secs);
+  if (s < 60) return `${s} s`;
+  const m = Math.ceil(s / 60);
+  if (m < 60) return `${m} min`;
+  if (m < 1440) return `${Math.floor(m / 60)} h ${m % 60} min`;
+  return `${Math.floor(m / 1440)} d ${Math.floor((m % 1440) / 60)} h`;
+}
+
+/** Whether dedup's passes have cold data left to read this round (D589). */
+export const catchingUp = (p: DedupPool) => (p.dedupBacklogBytes ?? 0n) > 0n;
+
+/** What dedup's passes still have to read (D589); null where the cluster
+ * doesn't say. `when` prints the Unix time it started. */
+export function backlogText(p: DedupPool, when: (unix: bigint) => string): string | null {
+  if (p.dedupBacklogBytes == null) return null;
+  if (!catchingUp(p)) return "caught up";
+  const parts = [`catching up: ${bytesText(p.dedupBacklogBytes)} to read`];
+  if (p.dedupBacklogRate != null && p.dedupBacklogSecs != null) parts.push(`about ${leftText(p.dedupBacklogSecs)} left at ${bytesText(p.dedupBacklogRate)}/s`);
+  if (p.dedupBacklogSince != null) parts.push(`since ${when(p.dedupBacklogSince)}`);
+  return parts.join(", ");
 }
 
 /** Why an undo can't start now, or null if it can (D555: refused while

@@ -1057,6 +1057,20 @@ pub enum Msg {
     SlowStateOk {
         slow: Vec<(u32, bool)>,
     },
+    /// Node to map service: what `device`'s dedup passes still have to
+    /// read in each pool with dedup on that it leads PGs of (D589). A map
+    /// service from before it answers it as unknown, which changes nothing.
+    DedupBacklog {
+        device: u32,
+        pools: Vec<PoolBacklog>,
+    },
+    /// Member to the leader, for `GetStatus` on a follower: every device's
+    /// [`Msg::DedupBacklog`] of late. A leader from before it answers an
+    /// error, and the follower shows none.
+    BacklogState,
+    BacklogStateOk {
+        backlogs: Vec<(u32, PoolBacklog)>,
+    },
     /// Follower to leader: the shard format each device reported (D274),
     /// for a follower's status (#497). A leader from before it answers
     /// with an error.
@@ -1502,6 +1516,40 @@ mod kind {
     pub const FS_IDMAP_OK: u16 = 143;
     pub const REFERRING: u16 = 144;
     pub const REFERRING_OK: u16 = 145;
+    pub const DEDUP_BACKLOG: u16 = 146;
+    pub const BACKLOG_STATE: u16 = 147;
+    pub const BACKLOG_STATE_OK: u16 = 148;
+}
+
+/// What one device's dedup passes still have to read in a pool (D589).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolBacklog {
+    pub pool: u32,
+    /// Bytes of the chunk versions due this round and not read yet.
+    pub bytes: u64,
+    /// What its passes read a second lately, or may read if none ran yet.
+    pub rate: u64,
+    /// How long ago, in seconds, there was last nothing to read; 0 while
+    /// there is nothing.
+    pub since_secs: u32,
+}
+
+impl PoolBacklog {
+    fn enc(&self, e: &mut Enc) {
+        e.u32(self.pool)
+            .u64(self.bytes)
+            .u64(self.rate)
+            .u32(self.since_secs);
+    }
+
+    fn dec(d: &mut Dec<'_>) -> Result<PoolBacklog, DecodeError> {
+        Ok(PoolBacklog {
+            pool: d.u32()?,
+            bytes: d.u64()?,
+            rate: d.u64()?,
+            since_secs: d.u32()?,
+        })
+    }
 }
 
 /// A pool's sweeps as [`Msg::DedupSweepOk`] describes them to a node of
@@ -1674,6 +1722,7 @@ impl Msg {
             | Msg::StuckStateOk { .. }
             | Msg::DriveStateOk { .. }
             | Msg::SlowStateOk { .. }
+            | Msg::BacklogStateOk { .. }
             | Msg::FormatStateOk { .. }
             | Msg::TimestampsOk { .. }
             | Msg::SafePointOk { .. }
@@ -1752,6 +1801,7 @@ impl Msg {
             | Msg::DeviceSpace { .. }
             | Msg::DeviceKind { .. }
             | Msg::DeviceFormat { .. }
+            | Msg::DedupBacklog { .. }
             | Msg::PgSplit { .. } => Sender::Node,
             Msg::Fence { .. }
             | Msg::MapPush { .. }
@@ -1760,6 +1810,7 @@ impl Msg {
             | Msg::StuckState
             | Msg::DriveState
             | Msg::SlowState
+            | Msg::BacklogState
             | Msg::FormatState => Sender::Meta,
             // The map service asks too: promotion (D359) and a PG's
             // objects (#535).
@@ -1796,6 +1847,7 @@ impl Msg {
             | Msg::DeviceSpace { device, .. }
             | Msg::DeviceKind { device, .. }
             | Msg::DeviceFormat { device, .. }
+            | Msg::DedupBacklog { device, .. }
             | Msg::Unauthenticated { device, .. }
             | Msg::PgSplit { device, .. } => Some(Claim::Device(*device)),
             Msg::PerfReport { report } => Some(Claim::Device(report.device)),
@@ -1970,6 +2022,9 @@ impl Msg {
             Msg::DeviceSlow { .. } => DEVICE_SLOW,
             Msg::SlowState => SLOW_STATE,
             Msg::SlowStateOk { .. } => SLOW_STATE_OK,
+            Msg::DedupBacklog { .. } => DEDUP_BACKLOG,
+            Msg::BacklogState => BACKLOG_STATE,
+            Msg::BacklogStateOk { .. } => BACKLOG_STATE_OK,
             Msg::DriveStateOk { .. } => DRIVE_STATE_OK,
             Msg::FormatState => FORMAT_STATE,
             Msg::FormatStateOk { .. } => FORMAT_STATE_OK,
@@ -2046,6 +2101,7 @@ impl Msg {
                 | Msg::StuckStateOk { .. }
                 | Msg::DriveStateOk { .. }
                 | Msg::SlowStateOk { .. }
+                | Msg::BacklogStateOk { .. }
                 | Msg::FormatStateOk { .. }
                 | Msg::TimestampsOk { .. }
                 | Msg::SafePointOk { .. }
@@ -2509,6 +2565,16 @@ impl Msg {
                 e.u32(*device);
             }
             Msg::SlowState => {}
+            Msg::DedupBacklog { device, pools } => {
+                e.u32(*device).seq(pools, |e, p| p.enc(e));
+            }
+            Msg::BacklogState => {}
+            Msg::BacklogStateOk { backlogs } => {
+                e.seq(backlogs, |e, (d, p)| {
+                    e.u32(*d);
+                    p.enc(e);
+                });
+            }
             Msg::SlowStateOk { slow } => {
                 e.seq(slow, |e, (d, held)| {
                     e.u32(*d).u8(*held as u8);
@@ -3192,6 +3258,14 @@ impl Msg {
             },
             DEVICE_SLOW => Msg::DeviceSlow { device: d.u32()? },
             SLOW_STATE => Msg::SlowState,
+            DEDUP_BACKLOG => Msg::DedupBacklog {
+                device: d.u32()?,
+                pools: d.seq(24, PoolBacklog::dec)?,
+            },
+            BACKLOG_STATE => Msg::BacklogState,
+            BACKLOG_STATE_OK => Msg::BacklogStateOk {
+                backlogs: d.seq(28, |d| Ok((d.u32()?, PoolBacklog::dec(d)?)))?,
+            },
             SLOW_STATE_OK => Msg::SlowStateOk {
                 slow: d.seq(5, |d| Ok((d.u32()?, d.u8()? != 0)))?,
             },
@@ -4662,6 +4736,27 @@ mod tests {
                 formats: vec![(2, 2), (3, 4)],
             },
             Msg::DeviceSlow { device: 2002 },
+            Msg::DedupBacklog {
+                device: 1001,
+                pools: vec![PoolBacklog {
+                    pool: 3,
+                    bytes: 5 << 30,
+                    rate: 64 << 20,
+                    since_secs: 7200,
+                }],
+            },
+            Msg::BacklogState,
+            Msg::BacklogStateOk {
+                backlogs: vec![(
+                    1001,
+                    PoolBacklog {
+                        pool: 3,
+                        bytes: 0,
+                        rate: 1,
+                        since_secs: 0,
+                    },
+                )],
+            },
             Msg::SlowState,
             Msg::SlowStateOk {
                 slow: vec![(2, false), (1001, true)],
