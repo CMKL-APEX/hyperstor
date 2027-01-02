@@ -36,6 +36,7 @@ pub struct Service {
     child: Child,
     pub dir: PathBuf,
     args: Vec<String>,
+    program: PathBuf,
 }
 
 impl Service {
@@ -43,6 +44,12 @@ impl Service {
     /// temporary one (removed with it): a Unix socket's path has at most
     /// 107 bytes, which a scratch root's path can take up on its own (CI).
     pub fn start(c: &Cluster, name: &str, extra: &[&str]) -> Service {
+        Self::start_program(c, name, extra, bin_dir().join("hyperstor-vhost"))
+    }
+
+    /// [`Service::start`] with another build of `hyperstor-vhost`, as on
+    /// a host that isn't upgraded yet.
+    pub fn start_program(c: &Cluster, name: &str, extra: &[&str], program: PathBuf) -> Service {
         let dir = std::env::temp_dir().join(format!("hsv-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut args: Vec<String> = ["serve", "--meta", &c.map, "--dir", dir.to_str().unwrap()]
@@ -51,14 +58,15 @@ impl Service {
             .collect();
         args.extend(extra.iter().map(|a| a.to_string()));
         Service {
-            child: Self::spawn(&args),
+            child: Self::spawn(&program, &args),
             dir,
             args,
+            program,
         }
     }
 
-    fn spawn(args: &[String]) -> Child {
-        let mut child = Command::new(bin_dir().join("hyperstor-vhost"))
+    fn spawn(program: &Path, args: &[String]) -> Child {
+        let mut child = Command::new(program)
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -105,7 +113,7 @@ impl Service {
 
     /// Starts it again after [`Service::pause`] or [`Service::kill`].
     pub fn resume(&mut self) {
-        self.child = Self::spawn(&self.args);
+        self.child = Self::spawn(&self.program, &self.args);
     }
 
     /// The volumes it serves, as `list` answers.
