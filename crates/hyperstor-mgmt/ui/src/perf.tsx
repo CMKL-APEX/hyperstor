@@ -6,11 +6,9 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { cluster } from "./api";
+import { BUCKETS_US, quantile } from "./stats";
 import { Card, Cli, ErrorText, Pill, Table, td, usePoll } from "./ui";
 import type { DevicePerf, Finding, PerfSample, ServiceTime } from "./gen/hyperstor/v1/cluster_pb";
-
-/** Upper bounds of the service-time buckets, µs; the last is slower. */
-export const BUCKETS_US = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
 
 export function fmtUs(us: number): string {
   if (!us) return "-";
@@ -23,20 +21,7 @@ export function fmtRate(n: number): string {
 
 const MIB = 1048576;
 
-/** The time under which a share `q` of I/Os completed. */
-export function quantile(buckets: number[], max: number, q: number): number {
-  const n = buckets.reduce((a, b) => a + b, 0);
-  if (!n) return 0;
-  const want = Math.max(1, Math.ceil(n * q));
-  let seen = 0;
-  for (let i = 0; i < buckets.length; i++) {
-    seen += buckets[i];
-    if (seen >= want) return Math.min(BUCKETS_US[i] ?? max, Math.max(max, 1));
-  }
-  return max;
-}
-
-/** The last `n` samples merged: requests/s, MiB/s, p99s, most in flight. */
+/** The last `n` samples merged: requests/s, MiB/s, p75s and p99s, most in flight. */
 export function recent(d: DevicePerf, n = 12) {
   const s = d.samples.slice(-n);
   const avg = (f: (x: PerfSample) => number) => (s.length ? s.reduce((a, x) => a + f(x), 0) / s.length : 0);
@@ -49,13 +34,17 @@ export function recent(d: DevicePerf, n = 12) {
       t.buckets.forEach((c, i) => (b[i] += c));
       max = Math.max(max, t.maxUs);
     }
-    return quantile(b, max, 0.99);
+    return { p75: quantile(b, max, 0.75), p99: quantile(b, max, 0.99) };
   };
+  const reads = merge((x) => x.reads);
+  const commits = merge((x) => x.commits);
   return {
     ops: avg((x) => x.readOps + x.writeOps),
     mib: avg((x) => x.readBytes + x.writeBytes) / MIB,
-    readP99: merge((x) => x.reads),
-    commitP99: merge((x) => x.commits),
+    readP75: reads.p75,
+    readP99: reads.p99,
+    commitP75: commits.p75,
+    commitP99: commits.p99,
     inflight: Math.max(0, ...s.map((x) => x.inflightMax)),
   };
 }

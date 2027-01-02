@@ -110,7 +110,7 @@ impl ShardState {
             let mut seen = HashMap::new();
             for (pool, pg, count) in mine {
                 let keys: Vec<ObjKey> = {
-                    let sh = self.shard.get().await;
+                    let sh = self.look_idle(IndexPath::Background).await;
                     let from = ObjKey::new(pool, pg, Namespace::Kv, Vec::new(), 0);
                     let to = ObjKey::new(pool, pg, Namespace::S3, Vec::new(), 0);
                     sh.list(&from, &to)
@@ -210,7 +210,7 @@ impl ShardState {
     async fn kv_local(&self, k: &ObjKey) -> Option<Local> {
         let id = u128::from_be_bytes(k.name.as_slice().try_into().ok()?);
         // Once no commit is in flight: commits leave the reactor (I199).
-        let sh = self.shard.get().await;
+        let sh = self.look_idle(IndexPath::Background).await;
         // Counts of part of a table mean nothing (D595).
         if crate::replacing(&sh, k).is_some() {
             return None;
@@ -257,7 +257,7 @@ impl ShardState {
             swept = std::time::Instant::now();
             let keys: Vec<ObjKey> = {
                 let map = self.map();
-                let sh = self.shard.get().await;
+                let sh = self.look_idle(IndexPath::Background).await;
                 map.pgs
                     .iter()
                     .filter(|(_, i)| i.primary() == Some(self.me))

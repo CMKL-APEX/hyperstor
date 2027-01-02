@@ -23532,11 +23532,69 @@ fn dedup_passes_read_the_index_through_the_ring() {
     );
     // The gauges work out `other` once a second.
     std::thread::sleep(std::time::Duration::from_millis(1500));
-    assert_eq!(
-        sum(&|m| m.index_sync_reads_other.load(Relaxed)),
-        0,
-        "nothing unlabelled"
-    );
+    for (i, m) in metrics.iter().enumerate() {
+        let by_path: Vec<u64> = m.index_sync_reads.iter().map(|a| a.load(Relaxed)).collect();
+        assert_eq!(
+            m.index_sync_reads_other.load(Relaxed),
+            0,
+            "device {i}: nothing unlabelled; by path {by_path:?}"
+        );
+    }
+    c.stop();
+}
+
+/// #843: what the daemon looks up in place also counts its index reads
+/// against a path. Here a volume's header, whose page a small index cache
+/// dropped while other volumes' chunks were written: its attach, lease
+/// checks and detach read it again, and none of it is `other`.
+#[test]
+fn index_reads_of_a_volumes_header_are_labelled() {
+    use std::sync::atomic::Ordering::Relaxed;
+    const CHUNKS: u64 = 4_000;
+    TREE_FORMAT.with(|f| f.set(true));
+    INDEX_CACHE.with(|c| c.set(1));
+    let c = Cluster::start(3, 1);
+    let meta = c.meta_addr;
+    let metrics: Vec<_> = c
+        .nodes
+        .iter()
+        .flatten()
+        .flat_map(|n| n.metrics.iter().map(|(_, m)| m.clone()))
+        .collect();
+    with_client(meta, 5, move |cl| async move {
+        let big = cl
+            .create_volume(POOL, CHUNKS * CHUNK as u64, None, "big")
+            .await
+            .unwrap();
+        let mut small = Vec::new();
+        for i in 0..8 {
+            let name = format!("small{i}");
+            let v = cl
+                .create_volume(POOL, CHUNK as u64, None, &name)
+                .await
+                .unwrap();
+            small.push(v.id);
+        }
+        let a = cl.attach(big.id).await.unwrap();
+        for ch in 0..CHUNKS {
+            a.write(ch * CHUNK as u64, vec![1; 4096]).await.unwrap();
+        }
+        for id in small {
+            let v = cl.attach(id).await.unwrap();
+            v.detach().await.unwrap();
+        }
+        a.detach().await.unwrap();
+    });
+    // The gauges work out `other` once a second.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    for (i, m) in metrics.iter().enumerate() {
+        let by_path: Vec<u64> = m.index_sync_reads.iter().map(|a| a.load(Relaxed)).collect();
+        assert_eq!(
+            m.index_sync_reads_other.load(Relaxed),
+            0,
+            "device {i}: nothing unlabelled; by path {by_path:?}"
+        );
+    }
     c.stop();
 }
 

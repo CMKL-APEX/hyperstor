@@ -236,6 +236,12 @@ test("the load and the drives are shown", async ({ page }) => {
   // The Overview's load, and the Advisor (D222).
   await page.getByRole("link", { name: "Overview" }).click();
   await expect(page.getByTestId("load")).toContainText("requests / s");
+  for (const tile of ["requests / s, p75 of 15 minutes", "slowest device p75", "slowest device p99"]) {
+    await expect(page.getByTestId("load")).toContainText(tile);
+  }
+  for (const tile of ["write p75", "write p99", "read p75", "read p99"]) {
+    await expect(page.getByText(tile, { exact: true })).toBeVisible();
+  }
   await page.getByRole("link", { name: "Advisor" }).first().click();
   await expect(page.getByTestId("findings")).toBeVisible();
   await expect(page.getByText("hsctl advise")).toBeVisible();
