@@ -345,6 +345,11 @@ and `pool set --pgs`, the placement count rising, and the autoscaler
 (D184). Clients switch to a split PG's sibling PG by PG (D187). Merges
 (stage 6) come when needed.
 
+- **A request caught by a split is refused** and retried (#849, I691): a
+  primary looks again, after its last wait, whether the PG began to split
+  or changed epoch, before it answers from the PG's objects or pushes its
+  copy. Why: the objects that moved would look missing, so a read would
+  give zeros and peering would delete the members' copies.
 - **Target:** about 100 PGs per device the pool may use (§5.1), counting
   each copy. A pool on 6 devices with 3 copies wants about 200 PGs, so
   256; the same pool on 60 devices, 2,048.
