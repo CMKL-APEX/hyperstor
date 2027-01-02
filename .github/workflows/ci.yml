@@ -15,6 +15,10 @@ on:
   schedule:
     - cron: "17 19 * * *"
   workflow_dispatch:
+    inputs:
+      crash_seeds:
+        description: "Crash-test seeds (empty: 300; the nightly run takes 5000)"
+        default: ""
 
 # The jobs only read the repository.
 permissions:
@@ -27,13 +31,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
-# The tests run on the project's self-hosted runner, labelled hyperstor-ci
-# (#237, #262); the other jobs on GitHub's, so they don't queue behind
-# them. Pull requests from forks test on GitHub's runners too: the
-# repository is public, and a fork's code (build scripts, tests, this
-# file) would otherwise run on the runner's host. The steps for the
-# self-hosted runner (tmpfs scratch, 8 tests at once, Chromium's libraries
-# installed by hand) check runner.environment.
+# Every job runs on GitHub's runners. The repository is public, so a pull
+# request's code never runs on a host of the project's.
 jobs:
   # Formatting: rustfmt's defaults (rustfmt.toml), checked, not applied.
   fmt:
@@ -137,13 +136,12 @@ jobs:
 
   test:
 
-    # On the self-hosted runner, except for forks' pull requests.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "linux", "X64", "hyperstor-ci"]') || 'ubuntu-26.04' }}
-    # A run takes about 40 minutes (2026-11-27: the build, the tests'
-    # build, then the tests and the browser's); a test that hangs (a
-    # cluster test waiting on a node) fails the job instead of holding the
-    # runner for 6 hours.
-    timeout-minutes: 60
+    runs-on: ubuntu-26.04
+    # A run takes about 73 minutes, with 300 crash seeds or 5,000
+    # (2027-01-02: 10 the build, 60 the tests and their build, 2 the
+    # browser's). A test that hangs (a cluster test waiting on a node)
+    # fails the job instead of holding the runner for 6 hours.
+    timeout-minutes: 110
 
     steps:
     - uses: actions/checkout@v7
@@ -169,18 +167,6 @@ jobs:
         GOBIN: ${{ runner.temp }}/csi-test
         CGO_ENABLED: "0"
       run: go install github.com/kubernetes-csi/csi-test/v5/cmd/csi-sanity@v5.7.0
-    # The self-hosted runner's disk is a Hyperstor volume, slow to sync
-    # (about 2.7 ms a write): end-to-end clusters starting together took
-    # over 20 s to open their devices and their map services never elected
-    # a leader. Their scratch (target/tmp/e2e) needs no durability, so it
-    # goes to tmpfs there; O_DIRECT on tmpfs needs Linux 6.6 or later.
-    - name: End-to-end scratch on tmpfs
-      if: runner.environment == 'self-hosted'
-      run: |
-        d="/dev/shm/hyperstor-e2e-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB"
-        mkdir -p "$d" target/tmp
-        rm -rf target/tmp/e2e
-        ln -sfn "$d" target/tmp/e2e
     # Kernel TLS (data-path encryption, 30-data-path-tls.md) needs the
     # `tls` module, and Linux loads a TCP ULP on demand only for a process
     # with CAP_NET_ADMIN; the tests run without it. Some of GitHub's VMs
@@ -188,21 +174,19 @@ jobs:
     # driver), others don't, so the kernel TLS tests failed on some runs
     # with ENOENT.
     - name: Load the kernel TLS module
-      if: runner.environment == 'github-hosted'
       run: sudo modprobe tls && grep -w '^tls' /proc/modules
-    # Tests at once: one per CPU by default, 4 on GitHub's runners; 8 on
-    # the self-hosted one, which has 32 CPUs.
+    # Tests at once: one per CPU, which is 4.
     - name: Run tests
       id: tests
       env:
-        HS_CRASH_SEEDS: ${{ github.event_name == 'schedule' && '5000' || '' }}
+        HS_CRASH_SEEDS: ${{ github.event_name == 'schedule' && '5000' || inputs.crash_seeds }}
         HS_S3_SDK_PYTHON: ${{ runner.temp }}/s3sdk/bin/python
         HS_S3_SDK_REQUIRED: "1"
         HS_CSI_SANITY: ${{ runner.temp }}/csi-test/csi-sanity
         HS_CSI_SANITY_REQUIRED: "1"
       run: |
         set -o pipefail
-        cargo test --workspace --release --no-fail-fast ${{ runner.environment == 'self-hosted' && '-- --test-threads 8' || '' }} 2>&1 | tee target/test.log
+        cargo test --workspace --release --no-fail-fast 2>&1 | tee target/test.log
     # The web UI (crates/hyperstor-mgmt/ui): built, then driven in a
     # browser against a cluster installed from the binaries just built
     # (crates/hyperstor-mgmt/e2e). Its results join the tracking check.
@@ -229,11 +213,9 @@ jobs:
       id: browser
       if: (success() || failure()) && steps.ui.outcome == 'success'
       working-directory: crates/hyperstor-mgmt/e2e
-      # Chromium's system libraries: installed with apt on GitHub's runners,
-      # once by hand on the self-hosted one, so its jobs need no sudo.
       run: |
         bun install --frozen-lockfile
-        bunx playwright install ${{ runner.environment == 'github-hosted' && '--with-deps' || '' }} chromium
+        bunx playwright install --with-deps chromium
         bunx playwright test
     - uses: actions/upload-artifact@v7
       if: failure() && steps.browser.outcome == 'failure'
@@ -258,6 +240,3 @@ jobs:
       with:
         name: test-log
         path: target/test.log
-    - name: Remove the end-to-end scratch from tmpfs
-      if: always() && runner.environment == 'self-hosted'
-      run: rm -rf "/dev/shm/hyperstor-e2e-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" target/tmp/e2e
