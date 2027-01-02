@@ -2077,10 +2077,14 @@ async fn finish_taken(shared: &Shared, index: usize) {
     let t = Instant::now();
     while lock(shared).vrings[index].taken > 0 {
         if t.elapsed() > STOP_WAIT {
+            // Locked once: a lock taken among the message's arguments is
+            // held to its end, and a second one there never returns.
+            let (what, taken) = {
+                let s = lock(shared);
+                (s.what(), s.vrings[index].taken)
+            };
             eprintln!(
-                "hyperstor-vhost: {}: ring {index} stopped with {} requests in flight after {} s",
-                lock(shared).what(),
-                lock(shared).vrings[index].taken,
+                "hyperstor-vhost: {what}: ring {index} stopped with {taken} requests in flight after {} s",
                 STOP_WAIT.as_secs()
             );
             return;
