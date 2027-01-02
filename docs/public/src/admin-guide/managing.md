@@ -963,7 +963,10 @@ throttled). The leader keeps 15 minutes in memory, so these commands
 ask it (from another member they fail with `not_leader`); longer history
 is in [Prometheus and Grafana](#prometheus-and-grafana).
 
-The web UI shows the same: the PG grid's **Reads** and **Writes** views
+The web UI shows the same: on the Overview, the cluster's requests per
+second with their 75th percentile over the 15 minutes, the slowest
+device's p75 and p99, and the requests' own write and read p75 and p99;
+the PG grid's **Reads** and **Writes** views
 on the Pools page, a sortable matrix of every device and a panel per
 device on the Nodes page (charts, a heatmap of service time, and I/Os in
 flight against p99, where a drive's knee shows), the busiest volumes

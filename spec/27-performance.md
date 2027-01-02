@@ -154,7 +154,7 @@ snoozed for a day in the browser that shows it.
 | Pools → PG grid | State (with data, D155), Reads or Writes, shaded quiet to busiest; a picked PG's rates, device and top volumes |
 | Nodes | A matrix of every device's last minute (requests, MiB/s, read and commit p99, in flight, temperature, wear), sortable, each cell shaded within its column; a device's panel with its drive, charts of requests, bytes and p99, a heatmap of service time by bucket over 15 minutes, and in flight against p99 |
 | Volumes | The busiest volumes now; **Move to pool**, or copy, with its command |
-| Overview | Requests per second over 15 minutes, the slowest device's p99, the top 3 findings |
+| Overview | Requests per second over the last minute and 15 minutes, with the 15 minutes' p75; the slowest device's p75 and p99; the top 3 findings. Beside them, write and read p75 and p99 between two scrapes of the nodes' metrics |
 | Advisor | Every finding, with its numbers, what to do and its command |
 | `hsctl` | `pg-grid --heat read\|write [--pg N]`, `perf [--device D]`, `top-volumes [--limit N]`, `advise` |
 
