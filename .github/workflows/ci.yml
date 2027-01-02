@@ -137,9 +137,11 @@ jobs:
   test:
 
     runs-on: ubuntu-26.04
-    # A test that hangs (a cluster test waiting on a node) fails the job
-    # instead of holding the runner for 6 hours.
-    timeout-minutes: 120
+    # A run takes about 73 minutes, with 300 crash seeds or 5,000
+    # (2027-01-02: 10 the build, 60 the tests and their build, 2 the
+    # browser's). A test that hangs (a cluster test waiting on a node)
+    # fails the job instead of holding the runner for 6 hours.
+    timeout-minutes: 110
 
     steps:
     - uses: actions/checkout@v7
