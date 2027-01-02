@@ -73,6 +73,9 @@ snapshot, and writes to the volume never change its snapshots.
 The client already retries what is worth retrying, refreshing its map
 between attempts:
 
+- Before splitting volume I/O, a client missing the pool in its map
+  refreshes the map once before returning `NoPool`. This lets it use
+  pools created after it connected.
 - A PG that can't serve yet: too few copies reachable (`Unavailable`),
   a primary that moved, or a map the node has and the client hasn't
   yet. These happen while a PG splits or a failed node is replaced, and

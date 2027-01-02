@@ -1030,7 +1030,7 @@ impl Client {
         self.capabilities.borrow_mut().remove(&(lineage, branch));
     }
 
-    /// Installs `m` if it is newer than the map held (a pushed map).
+    /// Installs `m` if it is newer than the map held (pushed or fetched).
     pub fn install_map(&self, m: ClusterMap) {
         if m.epoch > self.map.borrow().epoch {
             *self.map.borrow_mut() = Rc::new(m);
@@ -1115,7 +1115,7 @@ impl Client {
             Msg::Map { epoch, map } if epoch > have => {
                 let m = ClusterMap::decode(&map)
                     .map_err(|e| ClientError::Rpc(RpcError::Protocol(e.to_string())))?;
-                *self.map.borrow_mut() = Rc::new(m);
+                self.install_map(m);
             }
             Msg::Map { .. } => {}
             Msg::Error { code, detail, .. } => return Err(ClientError::Server { code, detail }),
@@ -1674,9 +1674,20 @@ impl Client {
         }
     }
 
-    /// Splits `[off, off + len)` of a volume at chunk boundaries:
-    /// (chunk, offset in chunk, offset in the request, length).
-    fn pieces(
+    /// A pool created after this client connected may not be in its
+    /// map yet. Fetch once before treating the pool as absent, as
+    /// `send_primary` does when routing a request.
+    async fn pool_chunk_size(&self, pool: u32) -> Result<u64, ClientError> {
+        let cached = || self.map().pools.get(&pool).map(|p| u64::from(p.chunk_size));
+        if let Some(size) = cached() {
+            return Ok(size);
+        }
+        self.refresh_map().await?;
+        cached().ok_or(ClientError::NoPool(pool))
+    }
+
+    /// Validates a range and resolves its pool before splitting it.
+    async fn volume_pieces(
         &self,
         pool: u32,
         off: u64,
@@ -1685,12 +1696,13 @@ impl Client {
         if !off.is_multiple_of(BLOCK) || !len.is_multiple_of(BLOCK) {
             return Err(ClientError::Unaligned);
         }
-        let cs = self
-            .map()
-            .pools
-            .get(&pool)
-            .ok_or(ClientError::NoPool(pool))?
-            .chunk_size as u64;
+        let cs = self.pool_chunk_size(pool).await?;
+        Ok(Self::pieces(cs, off, len))
+    }
+
+    /// Splits `[off, off + len)` of a volume at chunk boundaries:
+    /// (chunk, offset in chunk, offset in the request, length).
+    fn pieces(cs: u64, off: u64, len: u64) -> Vec<(u64, u64, u64, u64)> {
         let mut out = Vec::new();
         let mut at = off;
         while at < off + len {
@@ -1700,7 +1712,7 @@ impl Client {
             out.push((chunk, in_chunk, at - off, n));
             at += n;
         }
-        Ok(out)
+        out
     }
 
     /// Writes `data` at `off` of volume `lineage` in `pool`. Returns once
@@ -1746,7 +1758,7 @@ impl Client {
         // A large write is timed stage by stage, where stages are
         // ([`stage`]).
         let whole = stage::start(data.len());
-        let pieces = self.pieces(pool, off, data.len() as u64)?;
+        let pieces = self.volume_pieces(pool, off, data.len() as u64).await?;
         // Each piece is sent from `data` as it is when large (HS5b, I324).
         let data = hyperstor_codec::IoBuf::from(data);
         let handles: Vec<_> = pieces
@@ -1820,7 +1832,7 @@ impl Client {
         len: u64,
         fill: bool,
     ) -> Result<(), ClientError> {
-        let pieces = self.pieces(pool, off, len)?;
+        let pieces = self.volume_pieces(pool, off, len).await?;
         let handles: Vec<_> = pieces
             .into_iter()
             .map(|(chunk, coff, roff, n)| {
@@ -1887,7 +1899,7 @@ impl Client {
         // A large read is timed stage by stage, where stages are
         // ([`stage`]).
         let whole = stage::start(len as usize);
-        let pieces = self.pieces(pool, off, len)?;
+        let pieces = self.volume_pieces(pool, off, len).await?;
         let handles: Vec<_> = pieces
             .into_iter()
             .map(|(chunk, coff, roff, n)| {
@@ -2030,7 +2042,7 @@ impl Client {
         // Timed as a plain read is ([`Self::read`]), when it reads data.
         let large = move |n: u64| if data { n as usize } else { 0 };
         let whole = stage::start(large(len));
-        let pieces = self.pieces(pool, off, len)?;
+        let pieces = self.volume_pieces(pool, off, len).await?;
         let layers: Rc<Vec<(u32, u64, u64)>> = Rc::new(layers.to_vec());
         let handles: Vec<_> = pieces
             .into_iter()
