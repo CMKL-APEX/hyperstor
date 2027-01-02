@@ -2865,8 +2865,30 @@ impl ShardState {
                 ));
             }
             self.unpeered.borrow_mut().remove(&k);
+            // It may have begun to split while it peered (#849).
+            self.unsplit(to)?;
         }
         Ok(pg.clone())
+    }
+
+    /// Whether the PG still holds its objects as [`Self::check`] found it:
+    /// not being split, nor split since, which moves some to its sibling
+    /// (#849). Looked at after the last wait before an answer that an
+    /// object missing here would make wrong, or a push that would delete
+    /// it elsewhere. Refused requests are retried, on the map as it is
+    /// then: a PG stays marked here until the map flips it, to a new epoch.
+    fn unsplit(&self, to: &Target) -> Result<(), Msg> {
+        let map = self.map();
+        if self.splitting.borrow().contains_key(&(to.pool, to.pg)) {
+            return Err(err(Code::Unavailable, &map, "PG splitting"));
+        }
+        if map
+            .pg(to.pool, to.pg)
+            .is_none_or(|p| p.epoch != to.pg_epoch)
+        {
+            return Err(err(Code::StaleMap, &map, "PG epoch changed"));
+        }
+        Ok(())
     }
 
     /// Peering (09-replication.md §8.4, I61): before a primary serves a PG at
@@ -2968,6 +2990,11 @@ impl ShardState {
                 let Some(parts) = self.push_parts(to, &key, false, refs).await else {
                     return false;
                 };
+                // Split meanwhile, this copy lacks what moved: pushed, its
+                // lack would delete the member's (#849).
+                if self.unsplit(&to).is_err() {
+                    return false;
+                }
                 if !push_all(&conn, parts).await {
                     return false;
                 }
@@ -4939,6 +4966,9 @@ impl ShardState {
         let keys = self
             .off_reactor(IndexPath::Client, |sh| sh.list(&lo, &hi))
             .await;
+        if let Err(m) = self.unsplit(&to) {
+            return m;
+        }
         let size = 1u64 << fence.shift;
         for k in keys {
             let Some((c, b)) = FileChunk::parse(&k.name) else {
@@ -5128,7 +5158,13 @@ impl ShardState {
             unlock(self);
             return fail(m);
         }
-        let effects = match decide(self, &okey).await {
+        let decided = decide(self, &okey).await;
+        // Decided on an object a split had moved (#849).
+        if let Err(m) = self.unsplit(&to) {
+            unlock(self);
+            return fail(m);
+        }
+        let effects = match decided {
             Ok(e) => e,
             Err(m) => {
                 unlock(self);
@@ -5399,6 +5435,9 @@ impl ShardState {
             .into_iter()
             .map(|i| i.map_or((u32::MAX, 0), |i| (keyed[i].1, keyed[i].0.version)))
             .collect();
+        if let Err(m) = self.unsplit(&to) {
+            return (m, IoBuf::default());
+        }
         if !data {
             return (
                 Msg::ReadAtOk {
@@ -5413,6 +5452,9 @@ impl ShardState {
                 sh.read_layered_payload_begin(&keys, off, len)
             })
             .await;
+        if let Err(m) = self.unsplit(&to) {
+            return (m, IoBuf::default());
+        }
         let (data, crcs, wrefs) = match r {
             // The engine's buffer as it is, and the CRCs its blocks were
             // checked against, each one its layer's.
@@ -5487,6 +5529,9 @@ impl ShardState {
             .into_iter()
             .filter(|v| *v >= from && *v <= upto)
             .collect();
+        if let Err(m) = self.unsplit(&to) {
+            return m;
+        }
         for v in versions {
             let k = WireKey {
                 version: v,
@@ -6461,6 +6506,9 @@ impl ShardState {
             }
             self.shard.idle().await;
         }
+        if let Err(m) = self.unsplit(&to) {
+            return (m, Vec::new());
+        }
         let sh = self.look(IndexPath::Client);
         let Some(st) = sh.stat(&okey) else {
             return (Msg::LookupOk { found: false }, Vec::new());
@@ -7025,6 +7073,9 @@ impl ShardState {
             .into_iter()
             .map(|(k, d)| (wire_key(&k), d))
             .collect();
+        if let Err(m) = self.unsplit(&to) {
+            return (m, Vec::new());
+        }
         (Msg::DigestsOk, encode_digests(&entries))
     }
 
@@ -7041,6 +7092,9 @@ impl ShardState {
             .into_iter()
             .map(|(k, h)| (wire_key(&k), h))
             .collect();
+        if let Err(m) = self.unsplit(&to) {
+            return (m, Vec::new());
+        }
         (Msg::HoldsOk, encode_holds(&entries))
     }
 
@@ -9280,6 +9334,8 @@ impl ShardState {
         }
         self.drained().await;
         let mine: HashMap<ObjKey, u64> = self.local_digests(pool, pg).await.into_iter().collect();
+        // What a split moved meanwhile isn't missing (#849).
+        self.unsplit(&to).ok()?;
         let mut out = vec![mine.clone()];
         out.extend(
             theirs
@@ -9350,6 +9406,9 @@ impl ShardState {
         }
         self.drained().await;
         let mine = self.local_holds(pool, pg).await.into_iter().collect();
+        if self.unsplit(&to).is_err() {
+            return Err("the PG began to split".into());
+        }
         let mut out = vec![mine];
         out.extend(theirs);
         Ok(out)
@@ -9526,6 +9585,9 @@ impl ShardState {
                 ok = false;
                 continue;
             };
+            if self.unsplit(&to).is_err() {
+                return false;
+            }
             let landed = push_all(conn, parts).await;
             eprintln!(
                 "hyperstord: {why}: pool {} PG {}: {} device {d}'s copy of object {} with this primary's",
@@ -10151,7 +10213,11 @@ impl ShardState {
                 Vec::new(),
             );
         }
-        match self.push_of(to, &okey, false).await {
+        let copy = self.push_of(to, &okey, false).await;
+        if let Err(m) = self.unsplit(&to) {
+            return (m, Vec::new());
+        }
+        match copy {
             Some((Msg::Push { .. }, _)) => (Msg::FetchOk { found: false }, Vec::new()),
             Some((_, payload)) => (Msg::FetchOk { found: true }, payload),
             None => (
@@ -10170,6 +10236,21 @@ impl ShardState {
     /// fetching holds the key's exec lock, so no write changes the copy
     /// between parts.
     async fn fetch_part(
+        &self,
+        to: Target,
+        key: WireKey,
+        first: bool,
+        kv_from: Vec<u8>,
+    ) -> (Msg, Vec<u8>) {
+        let answer = self.fetch_part_held(to, key, first, kv_from).await;
+        if let Err(m) = self.unsplit(&to) {
+            return (m, Vec::new());
+        }
+        answer
+    }
+
+    /// [`Self::fetch_part`], not looking whether the PG split meanwhile.
+    async fn fetch_part_held(
         &self,
         to: Target,
         key: WireKey,
@@ -10311,6 +10392,10 @@ impl ShardState {
                     break;
                 }
             }
+        }
+        // Found missing, it may have moved with a split (#849).
+        if let Err(m) = self.unsplit(&to) {
+            return (m, IoBuf::default());
         }
         let (data, crcs, wrefs) = match r {
             // The engine's buffer as it is, and the CRCs its blocks were
