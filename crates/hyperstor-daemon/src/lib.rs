@@ -684,6 +684,32 @@ pub const PERF_EVERY: Duration = Duration::from_secs(5);
 /// How often a node reports its network ports (26-networks.md §29.8).
 pub const PORTS_EVERY: Duration = Duration::from_secs(10);
 
+/// By (pool, PG, device): the connection pushes go over, and its users.
+type OrderedConns = HashMap<(u32, u32, u32), (Conn, usize)>;
+
+/// One user's share of the connection a PG's pushes to a device go over
+/// ([`ShardState::order`]). A push carries an object as it was when read,
+/// so a write sent after it must arrive after it: on another connection
+/// (a second endpoint, or the device's address when its endpoint is down)
+/// it could arrive first, and the push would undo it.
+struct Ordered<'a> {
+    st: &'a ShardState,
+    k: (u32, u32, u32),
+    conn: Conn,
+}
+
+impl Drop for Ordered<'_> {
+    fn drop(&mut self) {
+        let mut o = self.st.ordered.borrow_mut();
+        if let Some((_, users)) = o.get_mut(&self.k) {
+            *users -= 1;
+            if *users == 0 {
+                o.remove(&self.k);
+            }
+        }
+    }
+}
+
 /// One backfill's bytes in its target's [`BACKFILL_BUDGET`], given back
 /// once answered, or when the backfill gives up.
 struct Held<'a> {
@@ -1123,6 +1149,10 @@ struct ShardState {
     /// Bytes of backfill pushes on the wire, by target device
     /// ([`BACKFILL_BUDGET`]).
     backfill_bytes: RefCell<HashMap<u32, usize>>,
+    /// The connection that carries a PG's pushes to a device while any go
+    /// on, and how many users it has ([`Ordered`]): its writes to that
+    /// device take it too, so none overtakes a push.
+    ordered: RefCell<OrderedConns>,
     /// Best-effort writes still in flight to each backfill target.
     fill_inflight: RefCell<HashMap<(u32, u32, u32), u32>>,
     /// Backfill targets whose copy is complete (or being reported): every
@@ -2223,6 +2253,7 @@ impl ShardState {
             backfill_retry: RefCell::new(HashMap::new()),
             answering: Cell::new(0),
             index_seen: Cell::new(None),
+            ordered: RefCell::new(HashMap::new()),
             fill_inflight: RefCell::new(HashMap::new()),
             required: RefCell::new(std::collections::HashSet::new()),
             lease_until: Cell::new(None),
@@ -3120,6 +3151,63 @@ impl ShardState {
             return Err(hyperstor_client::refuse_revoked(&c, addr).into());
         }
         Ok(c)
+    }
+
+    /// The connection for pushes of PG `pool`.`pg` to `device`, which its
+    /// writes to the device take too while the answer is held
+    /// ([`Ordered`]). None if the device can't be reached, or the one
+    /// others push over has just broken: they fail, and then it is made
+    /// again.
+    async fn order(&self, pool: u32, pg: u32, device: u32) -> Option<Ordered<'_>> {
+        let k = (pool, pg, device);
+        let join = || {
+            let mut o = self.ordered.borrow_mut();
+            let (conn, users) = o.get_mut(&k)?;
+            if conn.is_dead() {
+                return Some(None);
+            }
+            *users += 1;
+            Some(Some(Ordered {
+                st: self,
+                k,
+                conn: conn.clone(),
+            }))
+        };
+        if let Some(o) = join() {
+            return o;
+        }
+        let addr = self.addr_of(&self.map(), device)?;
+        let conn = self.peer(addr).await.ok()?;
+        // Another may have begun meanwhile.
+        if let Some(o) = join() {
+            return o;
+        }
+        self.ordered.borrow_mut().insert(k, (conn.clone(), 1));
+        Some(Ordered { st: self, k, conn })
+    }
+
+    /// The connection for a write of PG `to` to `device`: the one pushes
+    /// to it go over, if any do, else one picked for this write.
+    async fn write_conn(
+        &self,
+        map: &ClusterMap,
+        to: &Target,
+        device: u32,
+    ) -> Option<Result<Conn, ClientError>> {
+        let t = std::time::Instant::now();
+        loop {
+            let pushing = (self.ordered.borrow())
+                .get(&(to.pool, to.pg, device))
+                .map(|(c, _)| c.clone());
+            match pushing {
+                Some(c) if !c.is_dead() || t.elapsed() > REPL_TIMEOUT => return Some(Ok(c)),
+                // Broken: its pushes fail now, and then it is let go.
+                Some(_) => sleep(Duration::from_millis(1)).await,
+                None => break,
+            }
+        }
+        let addr = self.addr_of(map, device)?;
+        Some(self.peer(addr).await)
     }
 
     /// Where to reach `device` for one request: among its endpoints on
@@ -4259,7 +4347,7 @@ impl ShardState {
                 ));
             }
         }
-        if let Err(m) = self.replicas_current(&to, &fills) {
+        if let Err(m) = self.replicas_current(&to, &conns, &fills) {
             return send(m);
         }
         // Being repaired from a member (`repair_own`): queued now, the
@@ -4554,7 +4642,15 @@ impl ShardState {
     ///   member at a new epoch. A best-effort copy sent to it isn't waited
     ///   for; one it refused would leave the PG's new member, and so
     ///   possibly its new primary, without an acknowledged write.
-    fn replicas_current(&self, to: &Target, fills: &[(u32, Conn)]) -> Result<(), Msg> {
+    /// - Pushes to one of the replicas began, over another connection: the
+    ///   write could arrive before a push of its object as it was before
+    ///   it, which would undo it there ([`Ordered`]).
+    fn replicas_current(
+        &self,
+        to: &Target,
+        conns: &[(u32, Conn)],
+        fills: &[(u32, Conn)],
+    ) -> Result<(), Msg> {
         let map = self.map();
         if map
             .pg(to.pool, to.pg)
@@ -4571,6 +4667,16 @@ impl ShardState {
             .any(|(d, _)| required.contains(&(to.pool, to.pg, *d)))
         {
             return Err(err(Code::Unavailable, &map, "a backfill ended"));
+        }
+        let ordered = self.ordered.borrow();
+        if !ordered.is_empty()
+            && conns.iter().chain(fills).any(|(d, c)| {
+                ordered
+                    .get(&(to.pool, to.pg, *d))
+                    .is_some_and(|(o, _)| !o.same(c))
+            })
+        {
+            return Err(err(Code::Unavailable, &map, "a copy is being pushed"));
         }
         Ok(())
     }
@@ -4607,10 +4713,10 @@ impl ShardState {
             .filter(|d| **d != NO_DEVICE)
             .chain(required.iter())
         {
-            let Some(addr) = self.addr_of(&map, *d) else {
+            let Some(conn) = self.write_conn(&map, to, *d).await else {
                 return Err(err(Code::Unavailable, &map, "replica has no address"));
             };
-            match self.peer(addr).await {
+            match conn {
                 Ok(c) => conns.push((*d, c)),
                 Err(e) => {
                     // An acting member this primary can't reach is taken
@@ -4625,12 +4731,9 @@ impl ShardState {
         }
         let mut fills = Vec::new();
         for d in filling.into_iter().filter(|d| !required.contains(d)) {
-            match self.addr_of(&map, d) {
-                Some(addr) => match self.peer(addr).await {
-                    Ok(c) => fills.push((d, c)),
-                    Err(_) => self.fill_failed(to.pool, to.pg, d),
-                },
-                None => self.fill_failed(to.pool, to.pg, d),
+            match self.write_conn(&map, to, d).await {
+                Some(Ok(c)) => fills.push((d, c)),
+                _ => self.fill_failed(to.pool, to.pg, d),
             }
         }
         Ok((conns, fills))
@@ -5007,7 +5110,7 @@ impl ShardState {
             unlock(self);
             return Box::pin(async { Ok(()) });
         }
-        if let Err(m) = self.replicas_current(&to, &fills) {
+        if let Err(m) = self.replicas_current(&to, &conns, &fills) {
             unlock(self);
             return fail(m);
         }
@@ -8062,7 +8165,23 @@ impl ShardState {
             });
             done
         };
-        if self.backfill_once(pool, pg, target, pg_epoch).await {
+        // Held until the backfill is reported: its pushes, and the writes
+        // the target gets meanwhile, go over one connection, in order.
+        let order = self.order(pool, pg, target).await;
+        let copied = match &order {
+            // Writes sent before, perhaps over another connection, have
+            // landed first: they aren't waited for when answered to clients,
+            // so one could still come after a push that holds a newer.
+            Some(o) => {
+                self.fills_answered(k).await
+                    && (self.backfill_once(pool, pg, target, pg_epoch, &o.conn)).await
+            }
+            None => {
+                crate::diag!("conn {}.{} {}", pool, pg, target; "backfill of PG {pool}.{pg}: device {target} can't be reached");
+                false
+            }
+        };
+        if copied {
             // From here on every write must reach the target. Then wait for
             // the best-effort writes already sent to it: if any failed, the
             // copy is incomplete and the backfill starts over.
@@ -8110,20 +8229,17 @@ impl ShardState {
         self.backfills.borrow_mut().remove(&k);
     }
 
-    async fn backfill_once(&self, pool: u32, pg: u32, target: u32, pg_epoch: u64) -> bool {
+    /// One attempt at a backfill, over `conn`, which the PG's writes to
+    /// `target` take too meanwhile ([`Ordered`]).
+    async fn backfill_once(
+        &self,
+        pool: u32,
+        pg: u32,
+        target: u32,
+        pg_epoch: u64,
+        conn: &Conn,
+    ) -> bool {
         let map = self.map();
-        let Some(addr) = self.addr_of(&map, target) else {
-            crate::diag!("addr {}.{} {}", pool, pg, target; "backfill of PG {pool}.{pg}: device {target} has no address in map {}", map.epoch);
-            return false;
-        };
-        let conn = match self.peer(addr).await {
-            Ok(c) => c,
-            Err(e) => {
-                crate::diag!("conn {}.{} {}", pool, pg, target; "backfill of PG {pool}.{pg}: connecting to device {target} at {addr}: {e:?}");
-                let _ = e;
-                return false;
-            }
-        };
         let to = Target {
             pool,
             pg,
@@ -8226,7 +8342,7 @@ impl ShardState {
         }
         // And those whose digests agree, but the target's refers to content
         // this copy doesn't: no sweep marks that content (#827, D601).
-        match self.strays_of(&conn, to).await {
+        match self.strays_of(conn, to).await {
             Ok(strays) => {
                 for k in strays {
                     if self.content_whole(&k).await {
@@ -8246,7 +8362,7 @@ impl ShardState {
         // before protocol 34, which settling can't ask.
         // Only copies of a replicated pool can be settled.
         let uneven = match self.map().pools.get(&pool).map(|p| p.kind) {
-            Some(hyperstor_meta::PoolKind::Replicated) => self.uneven_with(&conn, to).await,
+            Some(hyperstor_meta::PoolKind::Replicated) => self.uneven_with(conn, to).await,
             _ => Vec::new(),
         };
         for k in uneven.iter().filter(|k| !keys.contains(k)) {
@@ -8311,7 +8427,7 @@ impl ShardState {
                     parts: std::mem::take(&mut ends),
                     end: None,
                 };
-                if !push_all(&conn, ends).await {
+                if !push_all(conn, ends).await {
                     return false;
                 }
             }
@@ -8341,7 +8457,7 @@ impl ShardState {
             parts: ends,
             end: None,
         };
-        if !push_all(&conn, ends).await {
+        if !push_all(conn, ends).await {
             return false;
         }
         // One line per pass that changed the target's copy (#546): a
@@ -8475,6 +8591,19 @@ impl ShardState {
         {
             sleep(Duration::from_millis(1)).await;
         }
+    }
+
+    /// Waits, at most [`REPL_TIMEOUT`], until every best-effort write sent
+    /// to backfill target `k` has been answered; whether they all were.
+    async fn fills_answered(&self, k: (u32, u32, u32)) -> bool {
+        let t = std::time::Instant::now();
+        while self.fill_inflight.borrow().get(&k).is_some_and(|n| *n > 0) {
+            if t.elapsed() > REPL_TIMEOUT {
+                return false;
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+        true
     }
 
     /// Holds `key` against writes from this primary, as a repair does
@@ -9260,23 +9389,21 @@ impl ShardState {
             );
             return false;
         }
-        let map = self.map();
         let mut ok = true;
         for d in devices {
-            let Some(addr) = map.device_addr(*d) else {
+            // Held until the push has landed: writes to the device go over
+            // the same connection, after it.
+            let Some(order) = self.order(to.pool, to.pg, *d).await else {
                 ok = false;
                 continue;
             };
-            let Ok(conn) = self.peer(addr).await else {
-                ok = false;
-                continue;
-            };
+            let conn = &order.conn;
             let refs = conn.version() >= hyperstor_proto::REFS_VERSION;
             let Some(parts) = self.push_parts(to, key, false, refs).await else {
                 ok = false;
                 continue;
             };
-            let landed = push_all(&conn, parts).await;
+            let landed = push_all(conn, parts).await;
             eprintln!(
                 "hyperstord: {why}: pool {} PG {}: {} device {d}'s copy of object {} with this primary's",
                 to.pool,

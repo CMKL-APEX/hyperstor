@@ -2326,6 +2326,8 @@ tests = [
     "hyperstor_map::network_tests::senders_skip_endpoints_down_and_keep_pinging_them",
     "hyperstor_meta::tests::two_reports_mark_an_endpoint_down_not_its_node",
     "endpoints::a_failed_endpoint_is_down_and_its_node_stays_up",
+    "endpoints::no_write_is_lost_to_a_backfill_over_two_endpoints",
+    "endpoints::no_write_is_lost_to_a_backfill_over_one_endpoint",
     "endpoints::a_fenced_holder_is_refused_on_every_network",
 ]
 

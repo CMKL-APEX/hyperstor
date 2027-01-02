@@ -237,8 +237,13 @@ and never waits on the control plane.
   set cheap.
 - **Moving.** A request in flight finishes on its path. Retries and new
   requests may take another. Why it is safe: every message carries its
-  epoch, PG and request id and never relies on order between messages
-  (13-protocol.md §13.2), so which path carried it doesn't matter.
+  epoch, PG and request id (13-protocol.md §13.2), and a write to a
+  block is answered before the next one to it is sent.
+- **Except while copies are pushed.** A backfill or a scrub's repair
+  pushes an object as it was when read, so a write sent after the push
+  must arrive after it. While a PG's pushes to a device go on, its writes
+  to that device take the pushes' connection (#845, I689; open for
+  review).
 - **Different hosts (D213).** A host with only a slow network reaches
   the others over it, and its PGs are as slow as that link. Placement
   doesn't weigh network speed: the operator keeps such hosts out of
