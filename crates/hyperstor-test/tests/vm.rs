@@ -959,7 +959,9 @@ impl Drop for Vmm {
 /// A guest with a busy disk, moved back and forth between two hosts'
 /// services as glidex moves it (D350, D351), keeps its disk after every
 /// move (#826): each of its writers goes on, and reads back what it wrote.
-/// `HS_MOVES` sets how many (8).
+/// `HS_MOVES` sets how many (8). `HS_VHOST_OTHER` names another build's
+/// `hyperstor-vhost` for the second host, as while a cluster is upgraded:
+/// odd moves then go to that build, even ones back from it.
 #[test]
 fn a_migrated_guests_busy_disk_goes_on() {
     if std::env::var("HS_VM").is_err() {
@@ -973,10 +975,19 @@ fn a_migrated_guests_busy_disk_goes_on() {
         .ctl(&["create-volume", "--size", "64M", "--name", "move"])
         .ok();
     let vol = made.out.split_whitespace().nth(1).unwrap().to_string();
+    let other = std::env::var_os("HS_VHOST_OTHER").map(PathBuf::from);
     let svc = [
         Service::start(&c, "move-a", &[]),
-        Service::start(&c, "move-b", &[]),
+        match &other {
+            Some(program) => Service::start_program(&c, "move-b", &[], program.clone()),
+            None => Service::start(&c, "move-b", &[]),
+        },
     ];
+    let way = |n: usize| match (&other, n % 2) {
+        (None, _) => "",
+        (Some(_), 1) => " (to the other build)",
+        (Some(_), _) => " (from the other build)",
+    };
     let ctl = |s: &Service, op: &str, args: serde_json::Value| {
         let r = s.ctl(serde_json::json!({"id": 1, "op": op, "args": args}));
         assert!(r.get("ok").is_some(), "{op}: {r}");
@@ -1073,8 +1084,8 @@ fn a_migrated_guests_busy_disk_goes_on() {
         ctl(dst, "promote", serde_json::json!({"volume": vol}));
         ctl(src, "detach", serde_json::json!({"volume": vol}));
         vmm = to;
-        goes_on(&format!("move {n}"));
-        eprintln!("move {n}: {:?}", rounds());
+        goes_on(&format!("move {n}{}", way(n)));
+        eprintln!("move {n}{}: {:?}", way(n), rounds());
     }
     drop(vmm);
 }
