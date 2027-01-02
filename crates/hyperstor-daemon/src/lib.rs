@@ -388,15 +388,23 @@ impl IndexPath {
     }
 }
 
-/// Counts index reads against a path until dropped ([`ShardState::noting`]).
-struct IndexNote<'a> {
+/// The shard, looked at in place, its index reads counted against a path
+/// until dropped ([`ShardState::look`]).
+pub(crate) struct Look<'a> {
     st: &'a ShardState,
-    sh: &'a hyperstor_engine::Shard,
+    sh: std::cell::Ref<'a, hyperstor_engine::Shard>,
     path: IndexPath,
     before: (u64, u64),
 }
 
-impl Drop for IndexNote<'_> {
+impl std::ops::Deref for Look<'_> {
+    type Target = hyperstor_engine::Shard;
+    fn deref(&self) -> &Self::Target {
+        &self.sh
+    }
+}
+
+impl Drop for Look<'_> {
     fn drop(&mut self) {
         self.st
             .index_note(self.path, self.before, self.sh.index_reads());
@@ -2619,8 +2627,7 @@ impl ShardState {
         // The PG takes no more writes while it splits.
         self.drained().await;
         let lists = {
-            let sh = self.shard.borrow();
-            let _n = self.noting(IndexPath::Background, &sh);
+            let sh = self.look(IndexPath::Background);
             split_lists(&sh, pool, pg, pg_count)
         };
         if lists.is_empty() {
@@ -2665,8 +2672,7 @@ impl ShardState {
             return *g;
         }
         let kept = self
-            .shard
-            .get()
+            .look_idle(IndexPath::Client)
             .await
             .kv_get(&cache_gens_key(), &cache_gen_name(pool, pg))
             .and_then(|v| v.try_into().ok())
@@ -2687,8 +2693,7 @@ impl ShardState {
             .map(|s| s.marked.clone())
             .unwrap_or_default();
         let held: Vec<u32> = self
-            .shard
-            .get()
+            .look_idle(IndexPath::Background)
             .await
             .held_pgs()
             .into_iter()
@@ -2704,8 +2709,7 @@ impl ShardState {
             let flipped = pg >= n || p.split.as_ref().is_some_and(|s| s.done.contains(&pg));
             let count = if flipped { n * 2 } else { n };
             let none = {
-                let sh = self.shard.get().await;
-                let _n = self.noting(IndexPath::Background, &sh);
+                let sh = self.look_idle(IndexPath::Background).await;
                 split_lists(&sh, p.id, pg, count).is_empty()
             };
             if none {
@@ -2887,7 +2891,7 @@ impl ShardState {
             let mut mine = table[0].get(&key).copied();
             if mine == Some(DAMAGED) {
                 self.shard.idle().await;
-                if !self.half_replaced(&key) {
+                if !self.half_replaced(&key, IndexPath::Background) {
                     continue;
                 }
                 for (i, m) in table.iter().enumerate().skip(1) {
@@ -4314,7 +4318,7 @@ impl ShardState {
             None
         } else {
             zero_blocks(&data, &crcs).and_then(|z| {
-                let sh = self.shard.peek()?;
+                let sh = self.looking(IndexPath::Client, self.shard.peek()?);
                 zero_write_effects(&sh, &okey, off, &data, &crcs, &z)
             })
         };
@@ -4684,7 +4688,7 @@ impl ShardState {
                             // Decided here, on the object and its chunk as they
                             // are now (D357).
                             WireOp::ZeroRange { off, len, fill } => {
-                                let sh = me.shard.borrow();
+                                let sh = me.look(IndexPath::Client);
                                 let more = zero_range_effects(
                                     &sh,
                                     okey,
@@ -4745,7 +4749,7 @@ impl ShardState {
         let answered = Cell::new(false);
         let took = self
             .decide_and_apply(instance, to, key.clone(), |me, okey| {
-                let (at, done) = fence_state(&me.shard.borrow(), okey);
+                let (at, done) = fence_state(&me.look(IndexPath::Client), okey);
                 if at > version || (at == version && done) {
                     me.set_fence(okey, to.pg_epoch, at, done);
                     answered.set(true);
@@ -4763,8 +4767,7 @@ impl ShardState {
                 if epoch > 0 {
                     use hyperstor_proto::space::{CUTS_ATTR, Cut, add_cut, decode_cuts};
                     let mut cuts = me
-                        .shard
-                        .borrow()
+                        .look(IndexPath::Client)
                         .attrs(okey)
                         .and_then(|a| a.get(CUTS_ATTR))
                         .map(|b| decode_cuts(b))
@@ -4823,7 +4826,7 @@ impl ShardState {
             // truncate keeps whole, written again with zeros from the cut.
             let at = from.saturating_sub(start);
             let decide = async |me: &Self, okey: &ObjKey| -> Result<Vec<WireOp>, Msg> {
-                let Some(size) = me.shard.borrow().stat(okey).map(|s| s.size) else {
+                let Some(size) = me.look(IndexPath::Client).stat(okey).map(|s| s.size) else {
                     return Ok(Vec::new());
                 };
                 if start >= from && start.saturating_add(1 << fence.shift) <= end {
@@ -4867,11 +4870,13 @@ impl ShardState {
         }
         let done = self
             .decide_and_apply(instance, to, key.clone(), |me, okey| {
-                Ok(if fence_state(&me.shard.borrow(), okey).0 == version {
-                    vec![WireOp::SetAttr(FENCE_DONE.to_vec(), vec![1])]
-                } else {
-                    Vec::new()
-                })
+                Ok(
+                    if fence_state(&me.look(IndexPath::Client), okey).0 == version {
+                        vec![WireOp::SetAttr(FENCE_DONE.to_vec(), vec![1])]
+                    } else {
+                        Vec::new()
+                    },
+                )
             })
             .await
             .await;
@@ -4900,8 +4905,7 @@ impl ShardState {
             return;
         }
         let (version, done) = {
-            let sh = self.shard.get().await;
-            let _n = self.noting(IndexPath::Client, &sh);
+            let sh = self.look_idle(IndexPath::Client).await;
             fence_state(&sh, key)
         };
         // A fence that took a version meanwhile knows better.
@@ -4973,7 +4977,7 @@ impl ShardState {
             }
             self.exec_locks.borrow_mut().insert(okey.clone());
             self.drained().await;
-            if !self.half_replaced(&okey) {
+            if !self.half_replaced(&okey, IndexPath::Client) {
                 break;
             }
             // Never decided on part of a table (D595).
@@ -5121,7 +5125,7 @@ impl ShardState {
         layers: &[(u32, u64, u64)],
     ) -> Result<Vec<(ObjKey, u32)>, ()> {
         let ns = Namespace::from_u8(base.ns).map_err(|_| ())?;
-        let sh = self.shard.borrow();
+        let sh = self.look(IndexPath::Client);
         let mut keys = Vec::new();
         for (branch, oldest, newest) in layers {
             let k = ObjKey::new(to.pool, to.pg, ns, branch_name(&base.name, *branch), 0);
@@ -5253,8 +5257,7 @@ impl ShardState {
         let keys: Vec<ObjKey> = keyed.iter().map(|(k, _)| k.clone()).collect();
         // Where each block comes from, for the client's cache (D102).
         let sources = self
-            .shard
-            .get()
+            .look_idle(IndexPath::Client)
             .await
             .layer_sources(&keys, off, len)
             .into_iter()
@@ -5342,8 +5345,7 @@ impl ShardState {
             return err(Code::Invalid, &self.map(), "bad namespace");
         };
         let versions: Vec<u64> = self
-            .shard
-            .get()
+            .look_idle(IndexPath::Client)
             .await
             .versions(&okey)
             .into_iter()
@@ -5378,7 +5380,7 @@ impl ShardState {
     ) -> Msg {
         let decide = async move |me: &Self, okey: &ObjKey| {
             let (parents, runs) = {
-                let sh = me.shard.borrow();
+                let sh = me.look(IndexPath::Client);
                 let mut parents = Vec::new();
                 let ns = okey.ns;
                 for (branch, oldest, newest) in &layers {
@@ -5483,8 +5485,7 @@ impl ShardState {
             };
         }
         let now = self
-            .shard
-            .get()
+            .look_idle(IndexPath::Client)
             .await
             .attrs(&okey)
             .map_or(0, header_version);
@@ -5581,8 +5582,7 @@ impl ShardState {
                 .get(&okey)
                 .is_some_and(|q| q.token == token);
             let leased = self
-                .shard
-                .get()
+                .look_idle(IndexPath::Client)
                 .await
                 .attrs(&okey)
                 .is_some_and(|a| a.contains_key(LEASE_ATTR));
@@ -5634,8 +5634,7 @@ impl ShardState {
         };
         // Who must drain: the holder, and every delegate under its lease.
         let pending: Vec<u64> = self
-            .shard
-            .get()
+            .look_idle(IndexPath::Client)
             .await
             .attrs(&okey)
             .map_or_else(Vec::new, |a| {
@@ -5751,7 +5750,7 @@ impl ShardState {
         let version = Rc::new(Cell::new(0));
         let v2 = version.clone();
         let decide = move |me: &Self, okey: &ObjKey| {
-            let sh = me.shard.borrow();
+            let sh = me.look(IndexPath::Client);
             let attrs = match sh.attrs(okey) {
                 Some(a) if sh.stat(okey).is_some() => a,
                 _ => return Err(err(Code::NotFound, &me.map(), "no such volume")),
@@ -5890,7 +5889,7 @@ impl ShardState {
         let version = Rc::new(Cell::new(0));
         let v2 = version.clone();
         let decide = move |me: &Self, okey: &ObjKey| {
-            let sh = me.shard.borrow();
+            let sh = me.look(IndexPath::Client);
             let Some(attrs) = sh.attrs(okey) else {
                 return Ok(Vec::new());
             };
@@ -5937,7 +5936,7 @@ impl ShardState {
         let version = Rc::new(Cell::new(0));
         let v2 = version.clone();
         let decide = move |me: &Self, okey: &ObjKey| {
-            let sh = me.shard.borrow();
+            let sh = me.look(IndexPath::Client);
             let attrs = match sh.attrs(okey) {
                 Some(a) if sh.stat(okey).is_some() => a,
                 _ => return Err(err(Code::NotFound, &me.map(), "no such volume")),
@@ -6005,7 +6004,7 @@ impl ShardState {
         let version = Rc::new(Cell::new(0));
         let v2 = version.clone();
         let decide = move |me: &Self, okey: &ObjKey| {
-            let sh = me.shard.borrow();
+            let sh = me.look(IndexPath::Client);
             let attrs = match sh.attrs(okey) {
                 Some(a) if sh.stat(okey).is_some() => a,
                 _ => return Err(err(Code::NotFound, &me.map(), "no such volume")),
@@ -6121,10 +6120,8 @@ impl ShardState {
                 results.push((LEASE_RETRY, 0));
                 continue;
             };
-            let sh = self.shard.get().await;
-            let n = self.noting(IndexPath::Client, &sh);
+            let sh = self.look_idle(IndexPath::Client).await;
             let attrs = sh.attrs(&okey).filter(|_| sh.stat(&okey).is_some());
-            drop(n);
             let version = attrs.map_or(0, header_version);
             let holder = attrs
                 .and_then(|a| a.get(LEASE_ATTR))
@@ -6149,7 +6146,7 @@ impl ShardState {
 
     /// Whether `ops`' assertions hold for the object as it is now.
     fn assertions_hold(&self, key: &ObjKey, ops: &[WireOp]) -> Result<(), String> {
-        let sh = self.shard.borrow();
+        let sh = self.look(IndexPath::Client);
         let exists = sh.stat(key).is_some();
         for op in ops {
             match op {
@@ -6319,15 +6316,14 @@ impl ShardState {
             self.read_marked(&to, &okey, read_ts).await;
         }
         self.shard.idle().await;
-        while self.half_replaced(&okey) {
+        while self.half_replaced(&okey, IndexPath::Client) {
             // Never part of a table (D595).
             if let Err(m) = self.heal(to, &okey).await {
                 return (m, Vec::new());
             }
             self.shard.idle().await;
         }
-        let sh = self.shard.borrow();
-        let _n = self.noting(IndexPath::Client, &sh);
+        let sh = self.look(IndexPath::Client);
         let Some(st) = sh.stat(&okey) else {
             return (Msg::LookupOk { found: false }, Vec::new());
         };
@@ -6660,16 +6656,30 @@ impl ShardState {
         m.index_sync_read_us[i].fetch_add((total.1 / 1000).saturating_sub(counted_us), Relaxed);
     }
 
-    /// Counts the index pages read in this thread's calls on `sh` from now
-    /// until the guard drops against `path` (I577): for a call that reads
-    /// the shard in place, with returns at several points. Never nested in
-    /// another count, or its reads would be counted twice.
-    fn noting<'a>(&'a self, path: IndexPath, sh: &'a hyperstor_engine::Shard) -> IndexNote<'a> {
-        IndexNote {
+    /// The shard now, as [`ShardCell::borrow`], with the index pages read
+    /// through it counted against `path` (#843): what looks an object up
+    /// in place uses this, not the bare shard, whose reads are `other`.
+    /// Not held across an `.await`, nor while another count of the same
+    /// reads runs, or they would be counted twice.
+    pub(crate) fn look(&self, path: IndexPath) -> Look<'_> {
+        self.looking(path, self.shard.borrow())
+    }
+
+    /// [`Self::look`] once no commit is in flight, as [`ShardCell::get`].
+    pub(crate) async fn look_idle(&self, path: IndexPath) -> Look<'_> {
+        self.looking(path, self.shard.get().await)
+    }
+
+    fn looking<'a>(
+        &'a self,
+        path: IndexPath,
+        sh: std::cell::Ref<'a, hyperstor_engine::Shard>,
+    ) -> Look<'a> {
+        Look {
             st: self,
+            before: sh.index_reads(),
             sh,
             path,
-            before: sh.index_reads(),
         }
     }
 
@@ -6895,7 +6905,7 @@ impl ShardState {
     async fn digest(&self, key: &ObjKey) -> Option<u64> {
         let d = self.content_digest(key).await?;
         // No wait since it was taken: of the same copy.
-        Some(if self.half_replaced(key) {
+        Some(if self.half_replaced(key, IndexPath::Walk) {
             DAMAGED
         } else if d == DAMAGED {
             DAMAGED + 1
@@ -6905,9 +6915,10 @@ impl ShardState {
     }
 
     /// Whether this device's copy of `key` is being replaced in parts, or
-    /// was left so (D595). Only where the shard may be borrowed.
-    fn half_replaced(&self, key: &ObjKey) -> bool {
-        replacing(&self.shard.borrow(), key).is_some()
+    /// was left so (D595), its index reads counted against `path`. Only
+    /// where the shard may be borrowed.
+    fn half_replaced(&self, key: &ObjKey, path: IndexPath) -> bool {
+        replacing(&self.look(path), key).is_some()
     }
 
     /// Ends the replacement `token` of `key` once every part of it is
@@ -6916,7 +6927,7 @@ impl ShardState {
     /// has begun.
     async fn replaced(&self, key: &ObjKey, token: &[u8]) -> bool {
         self.drained().await;
-        match replacing(&self.shard.borrow(), key) {
+        match replacing(&self.look(IndexPath::Background), key) {
             None => return true,
             Some(t) if t != token => return false,
             Some(_) => {}
@@ -6950,7 +6961,7 @@ impl ShardState {
             if self.exec_locks.borrow().contains(key) {
                 continue;
             }
-            if !self.half_replaced(key) {
+            if !self.half_replaced(key, IndexPath::Client) {
                 return Ok(());
             }
             if tried {
@@ -7077,8 +7088,7 @@ impl ShardState {
             return send(m);
         }
         let lists: Vec<OpList> = if key.ns == 0 {
-            self.shard
-                .borrow()
+            self.look(IndexPath::Background)
                 .list_pg(to.pool, to.pg)
                 .into_iter()
                 .map(|k| OpList {
@@ -8403,7 +8413,7 @@ impl ShardState {
         .await;
         self.shard.idle().await;
         // Half replaced: not a copy to give anyone (D595).
-        if self.half_replaced(key) {
+        if self.half_replaced(key, IndexPath::Background) {
             return None;
         }
         match (r, held) {
@@ -8428,7 +8438,7 @@ impl ShardState {
                 // again, as the caller uses the shard before its next
                 // `.await` (#827).
                 self.shard.idle().await;
-                if self.half_replaced(key) {
+                if self.half_replaced(key, IndexPath::Background) {
                     return None;
                 }
                 runs.extend(found.iter().map(|(lb, r)| (*lb, r.crcs.len() as u64)));
@@ -8511,8 +8521,7 @@ impl ShardState {
             return self.push_from(to, key, legacy, read).map(whole);
         }
         let limit = self.push_part_bytes.get();
-        let sh = self.shard.borrow();
-        let _n = self.noting(IndexPath::Background, &sh);
+        let sh = self.look(IndexPath::Background);
         let mut attrs: Vec<(Vec<u8>, Vec<u8>)> = sh
             .attrs(key)
             .map(|a| a.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
@@ -8611,8 +8620,7 @@ impl ShardState {
             };
             return Some((m, Vec::new()));
         };
-        let sh = self.shard.borrow();
-        let _n = self.noting(IndexPath::Background, &sh);
+        let sh = self.look(IndexPath::Background);
         if legacy {
             // A node from before whole objects (a rolling upgrade): data
             // only, as before. It would fill holes with zeros, so an
@@ -9939,8 +9947,7 @@ impl ShardState {
             Vec::new(),
         );
         if !first {
-            let sh = self.shard.get().await;
-            let _n = self.noting(IndexPath::Background, &sh);
+            let sh = self.look_idle(IndexPath::Background).await;
             if sh.stat(&okey).is_none() {
                 return absent;
             }
@@ -9971,8 +9978,7 @@ impl ShardState {
                 );
             }
         };
-        let sh = self.shard.borrow();
-        let _n = self.noting(IndexPath::Background, &sh);
+        let sh = self.look(IndexPath::Background);
         let (kv, next) = kv_part(&sh, &okey, &kv_from, self.push_part_bytes.get());
         let obj = WireObject {
             size,
