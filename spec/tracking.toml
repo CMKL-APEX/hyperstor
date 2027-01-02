@@ -969,6 +969,19 @@ tests = [
 ]
 
 [[milestone.item]]
+what = "Dedup's passes: what each pool still has to read, the time left and since when, in status, hsctl pools, the Pools page and the Operations page"
+spec = ["34-dedup.md §37.10.3", "D589", "I687"]
+status = "done"
+tests = [
+    "cluster::a_dedup_backlog_falls_as_passes_read_and_ends_at_nothing",
+    "hyperstor_daemon::dedup::tests::due_is_what_a_pass_would_read",
+    "hyperstor_daemon::dedup::tests::a_backlog_shrinks_as_it_is_read_and_starts_anew_after_nothing",
+    "hyperstor_meta::api::tests::a_pools_dedup_backlog_sums_its_leading_devices",
+    "hyperstor_ctl::tests::pools_show_dedup_catching_up",
+    "ui::dedup::what_the_passes_still_have_to_read_as_hsctl_s_d589",
+]
+
+[[milestone.item]]
 what = "`hyperstord check-copies`: a read-only check of every copy of a pool's volume data, for copies that refer to deduplicated content that is gone (#827)"
 spec = ["I682"]
 status = "done"
@@ -2326,6 +2339,9 @@ tests = [
     "hyperstor_map::network_tests::senders_skip_endpoints_down_and_keep_pinging_them",
     "hyperstor_meta::tests::two_reports_mark_an_endpoint_down_not_its_node",
     "endpoints::a_failed_endpoint_is_down_and_its_node_stays_up",
+    "endpoints::no_write_is_lost_to_a_backfill_over_two_endpoints",
+    "endpoints::no_write_is_lost_to_a_backfill_over_one_endpoint",
+    "endpoints::a_filled_device_refuses_pushes_writes_overtook",
     "endpoints::a_fenced_holder_is_refused_on_every_network",
 ]
 
@@ -2729,9 +2745,9 @@ tests = ["hyperstor_daemon::metrics::tests::index_reads_no_path_counted_never_go
 
 [[milestone.item]]
 what = "Every index read in a reactor's own calls has a label (open, strays among them), and a peer's catching up lists and compares PGs in batches (I577)"
-spec = ["I577", "I535", "D462"]
+spec = ["I577", "I688", "I535", "D462"]
 status = "done"
-tests = ["cluster::index_reads_at_start_and_a_peers_restart_are_labelled"]
+tests = ["cluster::index_reads_at_start_and_a_peers_restart_are_labelled", "cluster::index_reads_of_a_volumes_header_are_labelled"]
 
 [[milestone.item]]
 what = "#571 R2: leaf sizing and PG walks (holds, digests) read the index pages they miss in batches through the reactor's io_uring and run again, falling back to their own reads after a few rounds (D462, D464)"

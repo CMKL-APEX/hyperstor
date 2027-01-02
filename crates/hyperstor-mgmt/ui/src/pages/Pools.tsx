@@ -12,13 +12,13 @@
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { cluster } from "../api";
-import { dedupChange, dedupForm, dedupOn, dedupSettings, savedCell, sweepBlocked, undoBlocked, undoRequest, type DedupForm } from "../dedup";
+import { backlogText, dedupChange, dedupForm, dedupOn, dedupSettings, savedCell, sweepBlocked, undoBlocked, undoRequest, type DedupForm } from "../dedup";
 import type { Device, Pool, Volume } from "../gen/hyperstor/v1/cluster_pb";
 import { PgGrid, type GridView } from "../PgGrid";
 import { PgObjects } from "../PgObjects";
 import { PgScrubDetail, ScrubCard, usePgScrubs } from "../Scrub";
 import { fmtRate } from "../perf";
-import { ActionDialog, Button, Card, Cli, ErrorText, Field, Space, Table, input, td, useCan, usePoll } from "../ui";
+import { ActionDialog, Button, Card, Cli, ErrorText, Field, Space, Table, fmtTime, input, td, useCan, usePoll } from "../ui";
 
 type Dialog =
   | { kind: "create" }
@@ -284,6 +284,11 @@ export default function Pools() {
                       {saved != null && (
                         <div className="text-xs whitespace-normal max-w-64" data-testid={`pool-${p.id}-saved`} title="Saved by dedup: bytes referenced less bytes held in content objects, at the pool's last sweep (D555)">
                           {saved}
+                        </div>
+                      )}
+                      {backlogText(p, fmtTime) != null && (
+                        <div className="text-xs whitespace-normal max-w-64" data-testid={`pool-${p.id}-backlog`} title="Cold data dedup's passes haven't read within the round; the time left is that of the slowest device (D589)">
+                          {backlogText(p, fmtTime)}
                         </div>
                       )}
                     </>

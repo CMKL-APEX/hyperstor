@@ -471,6 +471,17 @@ hsctl pool dedup undo --pool 1 --wait 3600 # give the blocks back (optional)
   both become references. Change them on a pool with dedup on with
   `hsctl pool set --pool 1 --dedup on --dedup-rate 32`: the settings not
   given stay.
+- **How far the passes are** shows in `hsctl pools` and `hsctl status`
+  (and `--json`, `dedup_backlog_bytes`): `dedup catching up: 1.2 TiB to
+  read, about 5 h 20 min left at 64.0 MiB/s, since 2027-01-02 08:00:00`, or
+  `dedup caught up`. It counts the cold chunks not read within the
+  round, holes included; data still waiting for `--cold-after` isn't
+  counted, so a pool just turned on, or whose nodes restarted, may say
+  it caught up and then find more. The time left is that of the slowest
+  device at the rate it read lately: an estimate. Each device looks
+  again at least every 10 minutes. Nothing is shown while a node that leads
+  placement groups of the pool hasn't reported, as in the first minutes
+  of a start, or runs an earlier build.
 - **A restart starts the cold-after wait again.** A storage node keeps
   the wait in memory, so after it restarts, a volume's current data is
   deduplicated only once it has gone unwritten for `--cold-after` from
@@ -490,7 +501,9 @@ hsctl pool dedup undo --pool 1 --wait 3600 # give the blocks back (optional)
   is greyed out while dedup is on. **Sweep now** starts the pool's next
   sweep; it is greyed out for a pool with dedup off that holds no
   content objects. The undo shows on the **Operations**
-  page, where it can be cancelled.
+  page, where it can be cancelled. That page also has a *Dedup
+  catch-up* line for each pool whose passes have data left to read;
+  passes aren't operations, as they go on while dedup is on.
 
 ## Deleting a pool
 

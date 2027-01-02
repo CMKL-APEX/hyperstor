@@ -211,6 +211,16 @@ members, as long as there are at least `min_size` of them. Below
     acknowledged and reached only some copies. Until the next scrub, a
     read may then give the zeros or the older data, by which copy leads.
 
+- **A push and the writes after it share a connection** (#845, I689).
+  Backfill and scrub's repairs push an object as it was when read, while
+  writes to it go on. While they push to a device, the PG's writes to it
+  take the same connection, whatever endpoints it has. A write about to
+  go over another is refused, and its client retries. Why: a write that
+  overtook a push would be undone by it. A device being filled also
+  refuses a push of an object written in the last 15 s over another
+  connection, as a primary from before this may send; the backfill then
+  compares again.
+
 ### 8.6 Erasure-coded pools (D6)
 
 - A chunk is striped over the `k` data shards in stripe units of

@@ -971,6 +971,52 @@ pub fn dedup_accounting(
     }
 }
 
+/// What dedup's passes still have to read in each pool with dedup on
+/// (D589), from what the devices leading its PGs reported lately: the
+/// bytes and rates summed; the time left that of the device that takes
+/// longest, as each reads its own PGs; the start the earliest. A pool with
+/// such a device not heard from (or of an older build) is left without.
+pub fn dedup_backlog(
+    s: &mut pb::GetStatusResponse,
+    map: &ClusterMap,
+    backlogs: &[(u32, hyperstor_proto::PoolBacklog)],
+    now_unix: u64,
+) {
+    for p in &mut s.pools {
+        if map.pools.get(&p.id).is_none_or(|i| i.dedup.is_none()) {
+            continue;
+        }
+        let leading: std::collections::BTreeSet<u32> = map
+            .pgs
+            .iter()
+            .filter(|((pool, _), _)| *pool == p.id)
+            .filter_map(|(_, info)| info.primary())
+            .collect();
+        let (mut bytes, mut rate, mut left, mut since) = (0u64, 0u64, 0u64, 0u32);
+        let all = leading.iter().all(|d| {
+            let Some((_, b)) = backlogs.iter().find(|(x, b)| x == d && b.pool == p.id) else {
+                return false;
+            };
+            if b.bytes > 0 {
+                bytes += b.bytes;
+                rate += b.rate;
+                left = left.max(b.bytes.div_ceil(b.rate.max(1)));
+                since = since.max(b.since_secs);
+            }
+            true
+        });
+        if !all || leading.is_empty() {
+            continue;
+        }
+        p.dedup_backlog_bytes = Some(bytes);
+        if bytes > 0 {
+            p.dedup_backlog_rate = Some(rate);
+            p.dedup_backlog_secs = Some(left);
+            p.dedup_backlog_since = Some(now_unix.saturating_sub(u64::from(since)));
+        }
+    }
+}
+
 /// Each pool's usable total and free bytes (D156), from what its devices
 /// reported: the devices placement may use for it, grouped by its failure
 /// domain, as much as it can hold with one shard of each PG per domain
@@ -1595,6 +1641,7 @@ impl ClusterService for Api {
                 stuck(&mut s, &v.stuck);
                 drives(&mut s, &v.drives);
                 slow(&mut s, &v.slow);
+                dedup_backlog(&mut s, &map, &v.backlogs, crate::unix_now());
                 // Devices' shard formats (D274), a follower's too (#497).
                 for d in s.nodes.iter_mut().flat_map(|n| n.devices.iter_mut()) {
                     d.format = v.formats.get(&d.id).map(|&f| f as u32);
@@ -5708,6 +5755,59 @@ mod tests {
         // Out of placement, it no longer counts.
         m.devices.get_mut(&devices[2]).unwrap().up_in = false;
         assert_eq!(pool(&status(&m, &space), 1), (Some(1200), Some(600)));
+    }
+
+    /// D589: a pool's dedup backlog is the sum of what the devices that
+    /// lead its PGs said, with the slowest device's time and the earliest
+    /// start; absent while one of them hasn't said, or dedup is off.
+    #[test]
+    fn a_pools_dedup_backlog_sums_its_leading_devices() {
+        use hyperstor_proto::PoolBacklog;
+        let mut m = crate::parse_cluster(
+            "cluster 5\nnode 0 rack 0 127.0.0.1:9100\nnode 1 rack 1 127.0.0.1:9101\n\
+             node 2 rack 1 127.0.0.1:9102\n\
+             pool 1 vol replicated size 3 min 2 pgs 64 domain host\n",
+        )
+        .unwrap();
+        let of = |m: &crate::ClusterMap, b: &[(u32, PoolBacklog)]| {
+            let none = Default::default();
+            let mut s = super::status(m, None, &none, &Default::default(), "");
+            super::dedup_backlog(&mut s, m, b, 10_000);
+            let p = s.pools.iter().find(|p| p.id == 1).unwrap();
+            (
+                p.dedup_backlog_bytes,
+                p.dedup_backlog_rate,
+                p.dedup_backlog_secs,
+                p.dedup_backlog_since,
+            )
+        };
+        let b = |bytes, rate, since_secs| PoolBacklog {
+            pool: 1,
+            bytes,
+            rate,
+            since_secs,
+        };
+        let d: Vec<u32> = m.devices.keys().copied().collect();
+        let all = [
+            (d[0], b(1000, 10, 50)),
+            (d[1], b(900, 3, 700)),
+            (d[2], b(0, 99, 0)),
+        ];
+        let none = (None, None, None, None);
+        assert_eq!(of(&m, &all), none, "dedup is off");
+        m.pools.get_mut(&1).unwrap().dedup = Some(crate::DedupSettings {
+            cold_after: 60,
+            every_hours: 24,
+            rate_mib: 64,
+        });
+        assert_eq!(
+            of(&m, &all),
+            (Some(1900), Some(13), Some(300), Some(9300)),
+            "the one that is done counts for nothing"
+        );
+        assert_eq!(of(&m, &all[..2]), none, "one leads PGs and hasn't said");
+        let done = d.iter().map(|d| (*d, b(0, 5, 0))).collect::<Vec<_>>();
+        assert_eq!(of(&m, &done), (Some(0), None, None, None));
     }
 
     /// D159: no failure domain counts for more than one shard of each PG,

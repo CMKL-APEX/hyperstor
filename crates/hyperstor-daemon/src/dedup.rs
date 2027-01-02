@@ -267,6 +267,79 @@ pub(crate) struct State {
     swept_at: Cell<Option<Instant>>,
     /// Bytes `undo` rewrote back into blocks of their own (D555).
     pub undone: Cell<u64>,
+    /// What the passes still have to read in each pool with dedup on
+    /// (D589).
+    backlog: RefCell<BTreeMap<u32, Backlog>>,
+}
+
+/// How often at most a pool's PGs are looked through for chunk versions
+/// due (D589); a pool with a short `cold-after` is as often as it is
+/// passed over, a quarter of that.
+const SURVEY_EVERY: Duration = Duration::from_secs(600);
+
+/// How much reading a device's rate is taken over (D589).
+const RATE_OVER: Duration = Duration::from_secs(60);
+
+/// What this device's passes still have to read in a pool (D589).
+#[derive(Debug, Default)]
+struct Backlog {
+    /// Bytes due in each PG, as last looked through, less what was read
+    /// since.
+    due: BTreeMap<u32, u64>,
+    /// When they last rose from nothing.
+    since: Option<Instant>,
+    /// When every PG was last looked through; none before the first time.
+    surveyed: Option<Instant>,
+    /// Bytes read lately, and the time it took.
+    read: (u64, Duration),
+}
+
+impl Backlog {
+    fn bytes(&self) -> u64 {
+        self.due.values().sum()
+    }
+
+    /// Notes `bytes` due in `pg`, in place of what was.
+    fn set(&mut self, pg: u32, bytes: u64, now: Instant) {
+        if bytes == 0 {
+            self.due.remove(&pg);
+        } else {
+            self.due.insert(pg, bytes);
+        }
+        self.mark(now);
+    }
+
+    /// Notes `bytes` of `pg` read, which took `took`. Half the history goes
+    /// each time it covers [`RATE_OVER`], so the rate follows the last
+    /// minute or two.
+    fn took(&mut self, pg: u32, bytes: u64, took: Duration, now: Instant) {
+        if let Some(d) = self.due.get_mut(&pg) {
+            *d = d.saturating_sub(bytes);
+            if *d == 0 {
+                self.due.remove(&pg);
+            }
+        }
+        self.read.0 += bytes;
+        self.read.1 += took;
+        if self.read.1 >= RATE_OVER {
+            self.read = (self.read.0 / 2, self.read.1 / 2);
+        }
+        self.mark(now);
+    }
+
+    fn mark(&mut self, now: Instant) {
+        if self.due.is_empty() {
+            self.since = None;
+        } else {
+            self.since.get_or_insert(now);
+        }
+    }
+
+    /// Bytes a second read lately; none before anything was.
+    fn rate(&self) -> Option<u64> {
+        let secs = self.read.1.as_secs_f64();
+        (self.read.0 > 0 && secs > 0.0).then(|| (self.read.0 as f64 / secs).max(1.0) as u64)
+    }
 }
 
 /// Content objects as (domain, content id).
@@ -345,6 +418,7 @@ impl ShardState {
     pub(crate) async fn dedup_passes(self: Rc<Self>) {
         loop {
             self.dedup_sweeps().await;
+            self.survey_backlogs().await;
             // A pool turned on is noticed within this.
             let mut wait = Duration::from_secs(10);
             for (pool, d) in self.dedup_pools() {
@@ -434,14 +508,7 @@ impl ShardState {
         if !self.shard.get().await.has_references() {
             return;
         }
-        let map = self.map();
-        let pgs: Vec<u32> = map
-            .pgs
-            .iter()
-            .filter(|((p, _), info)| *p == pool && info.primary() == Some(self.me))
-            .map(|((_, pg), _)| *pg)
-            .collect();
-        for pg in pgs {
+        for pg in self.led_pgs(pool) {
             if !self.dedup_pg(pool, pg, d).await {
                 return;
             }
@@ -471,25 +538,10 @@ impl ShardState {
     async fn dedup_pg(&self, pool: u32, pg: u32, d: DedupSettings) -> bool {
         let cold = Duration::from_secs(d.cold_after.into());
         let round = round(d);
-        // Listed a slice at a time (#770): in one poll, a large PG's
-        // listing, with a map of its heads and the forgetting below, held
-        // a pilot device's reactor for 270–350 ms.
-        let mut keys: Vec<ObjKey> = Vec::new();
-        loop {
-            let after = keys.last().cloned();
-            let slice = self
-                .off_reactor(crate::IndexPath::Dedup, |sh| {
-                    sh.list_pg_slice(pool, pg, Some(Namespace::Vol), after.as_ref(), PG_SLICE)
-                })
-                .await;
-            let more = slice.len() == PG_SLICE;
-            keys.extend(slice);
-            if !more {
-                break;
-            }
-            hyperstor_reactor::yield_now().await;
-        }
+        let keys = self.volume_chunks(pool, pg).await;
         let now = Instant::now();
+        // Chunk versions due that couldn't be dealt with whole: still due.
+        let mut left = 0;
         let mut pacer = crate::Pacer::new();
         for i in 0..keys.len() {
             pacer.pace().await;
@@ -498,6 +550,7 @@ impl ShardState {
             let swept = self.dedup.swept_at.get();
             if swept.is_none_or(|t| t.elapsed() >= SWEEP_LOOK) {
                 self.dedup_sweeps().await;
+                self.survey_backlogs().await;
             }
             let k = &keys[i];
             // A batch's index pages read through the ring together, before
@@ -529,8 +582,10 @@ impl ShardState {
                 Some(false) => continue,
                 None => {}
             }
-            let Some(rev) = self
-                .off_reactor(crate::IndexPath::Dedup, |sh| sh.stat(k).map(|s| s.revision))
+            let Some((rev, size)) = self
+                .off_reactor(crate::IndexPath::Dedup, |sh| {
+                    sh.stat(k).map(|s| (s.revision, read_size(s.size)))
+                })
                 .await
             else {
                 continue;
@@ -555,15 +610,172 @@ impl ShardState {
             let Some(now_d) = self.dedup_now(pool) else {
                 return false;
             };
-            if self.dedup_chunk(k, now_d.rate_mib).await && !self.dedup.told.borrow().contains(k) {
+            let began = Instant::now();
+            let whole = self.dedup_chunk(k, now_d.rate_mib).await;
+            let done = Instant::now();
+            if whole && !self.dedup.told.borrow().contains(k) {
                 self.dedup
                     .passed
                     .borrow_mut()
-                    .insert(k.clone(), (rev, Instant::now()));
+                    .insert(k.clone(), (rev, done));
+            } else {
+                left += size;
             }
+            self.dedup
+                .backlog
+                .borrow_mut()
+                .entry(pool)
+                .or_default()
+                .took(pg, size, done - began, done);
         }
+        self.dedup
+            .backlog
+            .borrow_mut()
+            .entry(pool)
+            .or_default()
+            .set(pg, left, Instant::now());
         self.forget_gone(pool, pg, &keys).await;
         true
+    }
+
+    /// PG `pool`.`pg`'s volume chunk versions, in order, listed a slice at
+    /// a time (#770): in one poll, a large PG's listing, with a map of its
+    /// heads and the forgetting after a pass, held a pilot device's reactor
+    /// for 270–350 ms.
+    async fn volume_chunks(&self, pool: u32, pg: u32) -> Vec<ObjKey> {
+        let mut keys: Vec<ObjKey> = Vec::new();
+        loop {
+            let after = keys.last().cloned();
+            let slice = self
+                .off_reactor(crate::IndexPath::Dedup, |sh| {
+                    sh.list_pg_slice(pool, pg, Some(Namespace::Vol), after.as_ref(), PG_SLICE)
+                })
+                .await;
+            let more = slice.len() == PG_SLICE;
+            keys.extend(slice);
+            if !more {
+                return keys;
+            }
+            hyperstor_reactor::yield_now().await;
+        }
+    }
+
+    /// Looks through the PGs this device leads of each pool with dedup on
+    /// for what its passes still have to read (D589), where that wasn't
+    /// done for [`SURVEY_EVERY`]. Beside the passes, which take their PGs
+    /// one after another, hours each in a pool just turned on.
+    async fn survey_backlogs(&self) {
+        let pools = self.dedup_pools();
+        self.dedup
+            .backlog
+            .borrow_mut()
+            .retain(|p, _| pools.iter().any(|(x, _)| x == p));
+        if !self.shard.get().await.has_references() {
+            return;
+        }
+        for (pool, d) in pools {
+            let every = SURVEY_EVERY.min(Duration::from_secs(u64::from(d.cold_after / 4).max(1)));
+            let at = self
+                .dedup
+                .backlog
+                .borrow()
+                .get(&pool)
+                .and_then(|b| b.surveyed);
+            if at.is_some_and(|t| t.elapsed() < every) {
+                continue;
+            }
+            let pgs = self.led_pgs(pool);
+            for pg in &pgs {
+                let bytes = self.due_in(pool, *pg, d).await;
+                let mut all = self.dedup.backlog.borrow_mut();
+                all.entry(pool).or_default().set(*pg, bytes, Instant::now());
+            }
+            let now = Instant::now();
+            let mut all = self.dedup.backlog.borrow_mut();
+            let b = all.entry(pool).or_default();
+            b.due.retain(|pg, _| pgs.contains(pg));
+            b.mark(now);
+            b.surveyed = Some(now);
+        }
+    }
+
+    /// The bytes of PG `pool`.`pg`'s chunk versions that a pass would read
+    /// now ([`due`]), from the index.
+    async fn due_in(&self, pool: u32, pg: u32, d: DedupSettings) -> u64 {
+        let cold = Duration::from_secs(d.cold_after.into());
+        let round = round(d);
+        let keys = self.volume_chunks(pool, pg).await;
+        let now = Instant::now();
+        let mut bytes = 0;
+        for from in (0..keys.len()).step_by(crate::WALK_BATCH) {
+            let batch: Vec<(usize, &ObjKey)> = (from..(from + crate::WALK_BATCH).min(keys.len()))
+                .map(|i| (i, &keys[i]))
+                .filter(|(i, k)| {
+                    self.passed_over(k, is_head(&keys, *i), now, cold, round)
+                        .is_none()
+                })
+                .collect();
+            if batch.is_empty() {
+                continue;
+            }
+            let stats = self
+                .off_reactor(crate::IndexPath::Dedup, |sh| {
+                    batch
+                        .iter()
+                        .map(|(_, k)| sh.stat(k).map(|s| (s.revision, read_size(s.size))))
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            for ((i, k), stat) in batch.into_iter().zip(stats) {
+                let Some((rev, size)) = stat else { continue };
+                let (seen, passed) = (self.dedup.seen.borrow(), self.dedup.passed.borrow());
+                let seen = is_head(&keys, i).then(|| seen.get(k).copied());
+                let passed = passed
+                    .get(k)
+                    .copied()
+                    .filter(|_| !self.dedup.told.borrow().contains(k));
+                if due(rev, seen, passed, (now, cold, round)) {
+                    bytes += size;
+                }
+            }
+            hyperstor_reactor::yield_now().await;
+        }
+        bytes
+    }
+
+    /// The PGs of `pool` this device is primary of.
+    fn led_pgs(&self, pool: u32) -> Vec<u32> {
+        self.map()
+            .pgs
+            .iter()
+            .filter(|((p, _), info)| *p == pool && info.primary() == Some(self.me))
+            .map(|((_, pg), _)| *pg)
+            .collect()
+    }
+
+    /// What this device's passes still have to read, for the map service
+    /// (D589): none for a pool not looked through yet.
+    pub(crate) fn backlogs(&self) -> Vec<hyperstor_proto::PoolBacklog> {
+        let all = self.dedup.backlog.borrow();
+        self.dedup_pools()
+            .into_iter()
+            .filter_map(|(pool, d)| {
+                let b = all.get(&pool)?;
+                b.surveyed?;
+                let allowed = f64::from(d.rate_mib.max(1)) * f64::from(1 << 20);
+                let second = Duration::from_secs(1);
+                let slower = self
+                    .governor
+                    .stretch(second, f64::from(d.rate_mib))
+                    .as_secs_f64();
+                Some(hyperstor_proto::PoolBacklog {
+                    pool,
+                    bytes: b.bytes(),
+                    rate: b.rate().unwrap_or_else(|| (allowed / slower) as u64).max(1),
+                    since_secs: b.since.map_or(0, |t| t.elapsed().as_secs() as u32),
+                })
+            })
+            .collect()
     }
 
     /// Forgets what PG `pool`.`pg` no longer holds (`held`, sorted): its
@@ -2109,9 +2321,83 @@ fn passed_over(
     (passed && !told.contains(k)).then_some(true)
 }
 
+/// The bytes a pass reads of a chunk version of `size` bytes: its blocks
+/// from the first to the last, holes and references with them.
+fn read_size(size: u64) -> u64 {
+    size.div_ceil(4096) * 4096
+}
+
+/// Whether a pass at `now` reads a chunk version at revision `rev` (D589):
+/// a head only once it was `seen` at that revision `cold` ago (`seen` is
+/// None for a snapshot's version, which is always cold); and neither where
+/// it was `passed` at it within `round`.
+fn due(
+    rev: u64,
+    seen: Option<Option<(u64, Instant)>>,
+    passed: Option<(u64, Instant)>,
+    (now, cold, round): (Instant, Duration, Duration),
+) -> bool {
+    // A head not seen yet is seen now: cold at once only without a wait.
+    let warm = seen.is_some_and(|s| match s {
+        Some((r, at)) if r == rev => now.duration_since(at) < cold,
+        _ => !cold.is_zero(),
+    });
+    !warm && passed.is_none_or(|(r, at)| r != rev || now.duration_since(at) >= round)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D589: what counts as still to read is what a pass would read.
+    #[test]
+    fn due_is_what_a_pass_would_read() {
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        let at = |secs| (t + s(secs), s(100), s(1000));
+        // A snapshot's version: cold from the start, due until passed, and
+        // again after its round or a change.
+        assert!(due(1, None, None, at(0)));
+        assert!(!due(1, None, Some((1, t)), at(999)));
+        assert!(due(1, None, Some((1, t)), at(1000)));
+        assert!(due(2, None, Some((1, t)), at(1)));
+        // A head: not before it was seen unchanged for `cold-after`.
+        assert!(!due(1, Some(None), None, at(5000)));
+        assert!(!due(1, Some(Some((1, t))), None, at(99)));
+        assert!(due(1, Some(Some((1, t))), None, at(100)));
+        assert!(!due(2, Some(Some((1, t))), None, at(100)));
+        assert!(!due(1, Some(Some((1, t))), Some((1, t)), at(100)));
+        // Without a wait, a pass reads a head as it first sees it.
+        let now = (t, s(0), s(1000));
+        assert!(due(1, Some(None), None, now) && due(2, Some(Some((1, t))), None, now));
+    }
+
+    /// D589: bytes read come off what is due; the start is when it last
+    /// rose from nothing; the rate follows the last minute or two.
+    #[test]
+    fn a_backlog_shrinks_as_it_is_read_and_starts_anew_after_nothing() {
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        let mut b = Backlog::default();
+        assert_eq!((b.bytes(), b.since, b.rate()), (0, None, None));
+        b.set(1, 300, t);
+        b.set(2, 100, t + s(1));
+        assert_eq!((b.bytes(), b.since), (400, Some(t)));
+        b.took(1, 300, s(3), t + s(4));
+        assert_eq!((b.bytes(), b.since, b.rate()), (100, Some(t), Some(100)));
+        // Read though it wasn't counted as due: no other PG's comes off.
+        b.took(3, 50, s(1), t + s(5));
+        assert_eq!(b.bytes(), 100);
+        b.set(2, 0, t + s(6));
+        assert_eq!((b.bytes(), b.since), (0, None));
+        b.set(2, 10, t + s(9));
+        assert_eq!(b.since, Some(t + s(9)));
+        for _ in 0..10 {
+            b.took(2, 10_000, s(60), t + s(10));
+        }
+        let r = b.rate().unwrap();
+        assert!((160..=170).contains(&r), "{r}");
+    }
 
     fn cand(at: u64, t: Instant, sweep: u64) -> Candidate {
         (at, t, sweep, None)

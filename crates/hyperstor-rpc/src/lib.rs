@@ -876,6 +876,11 @@ impl Conn {
         Conn { inner, addr }
     }
 
+    /// Whether `other` is this very connection, not one to the same peer.
+    pub fn same(&self, other: &Conn) -> bool {
+        Rc::ptr_eq(&self.inner, &other.inner)
+    }
+
     pub fn is_dead(&self) -> bool {
         self.inner.dead.get()
     }
