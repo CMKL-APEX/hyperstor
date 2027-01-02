@@ -293,6 +293,8 @@ fn outage(c: &mut Cluster) {
 
 fn back(c: &mut Cluster) {
     c.start_meta();
+    // A node, or the service started next, exits if nothing answers there.
+    c.meta_serving();
     for n in 0..3 {
         c.start_node(n);
     }
