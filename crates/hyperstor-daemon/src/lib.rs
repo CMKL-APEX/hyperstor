@@ -7613,6 +7613,17 @@ impl ShardState {
                         format: self.format.get(),
                     })
                     .await;
+                // What its dedup passes still have to read (D589), likewise.
+                let pools = self.backlogs();
+                if !pools.is_empty() {
+                    let _ = self
+                        .client
+                        .call_meta(&Msg::DedupBacklog {
+                            device: self.me,
+                            pools,
+                        })
+                        .await;
+                }
                 let r = self
                     .client
                     .call_meta(&Msg::DeviceSpace {

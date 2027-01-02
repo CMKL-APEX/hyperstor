@@ -55,6 +55,8 @@ enum MetaCmd {
     SweepEvery(std::time::Duration),
     /// Each pool's sweeps, with what the last measured (D555).
     Sweeps(std::sync::mpsc::Sender<std::collections::BTreeMap<u32, hyperstor_meta::sweeps::Sweep>>),
+    /// What each device's passes still have to read, as it said (D589).
+    Backlogs(std::sync::mpsc::Sender<Vec<(u32, hyperstor_proto::PoolBacklog)>>),
     /// `StartDedupSweep` on a pool (D571).
     SweepNow(u32, std::sync::mpsc::Sender<Result<(u64, bool), String>>),
     /// A pool's sweep's progress (D586), abandoning it first if asked
@@ -654,6 +656,9 @@ impl Cluster {
                         MetaCmd::Sweeps(tx) => {
                             let _ = tx.send(meta.dedup_sweeps());
                         }
+                        MetaCmd::Backlogs(tx) => {
+                            let _ = tx.send(meta.backlogs_now(std::time::Instant::now()));
+                        }
                         MetaCmd::SweepNow(pool, tx) => {
                             let meta = meta.clone();
                             spawn(async move {
@@ -1096,6 +1101,26 @@ impl Cluster {
         let (tx, rx) = std::sync::mpsc::channel();
         assert!(self.meta_tx.send(MetaCmd::Sweeps(tx)).is_ok());
         rx.recv().unwrap()
+    }
+
+    /// The bytes dedup's passes still have to read in `pool`, the time left
+    /// and the rate (D589), as `GetStatus` shows them; None while a device
+    /// that leads PGs hasn't said.
+    fn backlog(&self, pool: u32) -> Option<(u64, u64, u64)> {
+        use hyperstor_meta::api;
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(self.meta_tx.send(MetaCmd::Backlogs(tx)).is_ok());
+        let (map, none) = (self.published(), Default::default());
+        let mut s = api::status(&map, None, &none, &Default::default(), "");
+        api::dedup_backlog(&mut s, &map, &rx.recv().unwrap(), unix_now());
+        let p = s.pools.iter().find(|p| p.id == pool).unwrap();
+        let bytes = p.dedup_backlog_bytes?;
+        assert_eq!(p.dedup_backlog_since.is_some(), bytes > 0);
+        Some((
+            bytes,
+            p.dedup_backlog_secs.unwrap_or(0),
+            p.dedup_backlog_rate.unwrap_or(0),
+        ))
     }
 
     /// Starts `pool`'s next dedup sweep now (D571): the sweep running and
@@ -25373,6 +25398,76 @@ fn a_long_pass_holds_no_pools_sweep_back() {
         assert!(t.elapsed().as_secs() < 180, "not complete: {s:?}");
         std::thread::sleep(Duration::from_millis(100));
     }
+    c.stop();
+}
+
+/// What dedup's passes still have to read is shown while they catch up
+/// (D589): of 96 MiB of cold data read at 1 MiB/s a device, what is left
+/// falls to nothing, with a rate near that one and a time left that fits
+/// it; nothing is shown once dedup is off.
+#[test]
+fn a_dedup_backlog_falls_as_passes_read_and_ends_at_nothing() {
+    use std::time::{Duration, Instant};
+    const CHUNKS: u64 = 96;
+    const MIB: u64 = 1 << 20;
+    TREE_FORMAT.with(|f| f.set(true));
+    let c = Cluster::start(4, 1);
+    with_client(c.meta_addr, 5, move |cl| async move {
+        let len = CHUNKS * u64::from(CHUNK);
+        let v = cl.create_volume(POOL, len, None, "cold").await.unwrap();
+        let a = cl.attach(v.id).await.unwrap();
+        for i in 0..CHUNKS {
+            let data = pattern(8000 + i, CHUNK as usize);
+            a.write(i * u64::from(CHUNK), data).await.unwrap();
+        }
+        a.detach().await.unwrap();
+    });
+    assert_eq!(c.backlog(POOL), None, "dedup is off");
+    let t = Instant::now();
+    while let Err(e) = c.dedup_change(
+        POOL,
+        hyperstor_meta::DedupChange::On {
+            cold_after: Some(0),
+            every_hours: None,
+            rate_mib: Some(1),
+        },
+    ) {
+        assert!(t.elapsed().as_secs() < 30, "dedup on: {e}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let (t, mut seen) = (Instant::now(), Vec::new());
+    loop {
+        assert!(t.elapsed().as_secs() < 180, "never caught up: {seen:?}");
+        if let Some(b) = c.backlog(POOL)
+            && seen.last().is_none_or(|(_, l)| *l != b)
+        {
+            seen.push((t.elapsed().as_secs(), b));
+            // Nothing due before the heads were first seen: not the end.
+            if b.0 == 0 && seen.iter().any(|(_, b)| b.0 > 0) {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    println!("(s, (bytes, seconds left, bytes a second)): {seen:?}");
+    let due: Vec<(u64, u64, u64)> = seen.iter().map(|(_, b)| *b).filter(|b| b.0 > 0).collect();
+    let most = due.iter().map(|b| b.0).max().unwrap();
+    assert!(
+        (CHUNKS * MIB / 2..=CHUNKS * MIB).contains(&most),
+        "{most} at most"
+    );
+    let top = due.iter().position(|b| b.0 == most).unwrap();
+    assert!(due[top..].is_sorted_by(|a, b| a.0 >= b.0), "{due:?}");
+    assert!(due.len() - top >= 3, "seen falling: {due:?}");
+    for (bytes, left, rate) in &due {
+        assert!(*rate <= 5 * MIB, "4 devices at 1 MiB/s: {rate}");
+        assert!(*left >= bytes / rate, "the slowest device's: {left} s");
+    }
+    c.dedup(POOL, None).unwrap();
+    while c.published().pools[&POOL].dedup.is_some() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(c.backlog(POOL), None, "dedup is off again");
     c.stop();
 }
 

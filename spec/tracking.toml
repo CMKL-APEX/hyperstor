@@ -969,6 +969,19 @@ tests = [
 ]
 
 [[milestone.item]]
+what = "Dedup's passes: what each pool still has to read, the time left and since when, in status, hsctl pools, the Pools page and the Operations page"
+spec = ["34-dedup.md §37.10.3", "D589", "I687"]
+status = "done"
+tests = [
+    "cluster::a_dedup_backlog_falls_as_passes_read_and_ends_at_nothing",
+    "hyperstor_daemon::dedup::tests::due_is_what_a_pass_would_read",
+    "hyperstor_daemon::dedup::tests::a_backlog_shrinks_as_it_is_read_and_starts_anew_after_nothing",
+    "hyperstor_meta::api::tests::a_pools_dedup_backlog_sums_its_leading_devices",
+    "hyperstor_ctl::tests::pools_show_dedup_catching_up",
+    "ui::dedup::what_the_passes_still_have_to_read_as_hsctl_s_d589",
+]
+
+[[milestone.item]]
 what = "`hyperstord check-copies`: a read-only check of every copy of a pool's volume data, for copies that refer to deduplicated content that is gone (#827)"
 spec = ["I682"]
 status = "done"

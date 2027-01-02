@@ -1753,6 +1753,9 @@ pub struct Meta {
     /// Devices reporting slow reads (D543): the leader fails one slow
     /// alone, and none while most are slow.
     slow: RefCell<slow::SlowDevices>,
+    /// Each device's last [`hyperstor_proto::Msg::DedupBacklog`] and when
+    /// (D589): memory for one lead, as nodes send them again.
+    backlogs: RefCell<BTreeMap<u32, (Instant, Vec<hyperstor_proto::PoolBacklog>)>>,
     /// The bytes on each PG's primary, with the device that reported
     /// them (D155): the leader's, in memory only.
     usage: RefCell<BTreeMap<(u32, u32), (u32, u64)>>,
@@ -2104,7 +2107,13 @@ pub struct LeaderView {
     /// Devices reporting slow reads, and whether their failure is held
     /// because most devices are slow too (D543).
     pub slow: Vec<(u32, bool)>,
+    /// What each device's dedup passes still have to read (D589).
+    pub backlogs: Vec<(u32, hyperstor_proto::PoolBacklog)>,
 }
+
+/// How long a device's report of its dedup backlog counts (D589): sent
+/// every few seconds while a pool has dedup on.
+const BACKLOG_FOR: Duration = Duration::from_secs(60);
 
 /// How long a follower keeps the leader's view: `GetStatus` is polled
 /// every few seconds by each UI tab.
@@ -2268,6 +2277,7 @@ impl Meta {
             inconsistent: RefCell::new(BTreeMap::new()),
             stuck: RefCell::new(BTreeMap::new()),
             slow: RefCell::new(slow::SlowDevices::default()),
+            backlogs: RefCell::default(),
             usage: RefCell::new(BTreeMap::new()),
             usage_version: Cell::new(wall_nanos()),
             volume_space: RefCell::new(space::Space::default()),
@@ -3910,7 +3920,18 @@ impl Meta {
             drives: self.drives_not_answering(),
             formats: self.device_formats(),
             slow: self.slow_now(now),
+            backlogs: self.backlogs_now(now),
         }
+    }
+
+    /// What each device's dedup passes still have to read, as reported
+    /// within [`BACKLOG_FOR`] (D589): known to the leader only.
+    pub fn backlogs_now(&self, now: Instant) -> Vec<(u32, hyperstor_proto::PoolBacklog)> {
+        let mut all = self.backlogs.borrow_mut();
+        all.retain(|_, (at, _)| now.duration_since(*at) < BACKLOG_FOR);
+        all.iter()
+            .flat_map(|(d, (_, pools))| pools.iter().map(|p| (*d, *p)))
+            .collect()
     }
 
     /// The devices reporting slow reads now, each with whether its
@@ -3975,7 +3996,12 @@ impl Meta {
                 Ok((hyperstor_proto::Msg::SlowStateOk { slow }, _)) => slow,
                 _ => Vec::new(),
             };
-            Some((state, stuck, drives, formats, slow))
+            // And dedup's backlogs (D589): a leader from before shows none.
+            let backlogs = match c.call(&hyperstor_proto::Msg::BacklogState, &[]).await {
+                Ok((hyperstor_proto::Msg::BacklogStateOk { backlogs }, _)) => backlogs,
+                _ => Vec::new(),
+            };
+            Some((state, stuck, drives, formats, slow, backlogs))
         };
         let Ok(Some((
             (
@@ -3991,6 +4017,7 @@ impl Meta {
             drives,
             formats,
             slow,
+            backlogs,
         ))) = hyperstor_reactor::time::timeout(LEADER_VIEW_FOR, asked).await
         else {
             return None;
@@ -4010,6 +4037,7 @@ impl Meta {
             drives,
             formats: formats.into_iter().collect(),
             slow,
+            backlogs,
         };
         *self.leader_view.borrow_mut() = Some((Instant::now(), v.clone()));
         Some(v)
@@ -7930,6 +7958,7 @@ impl Meta {
                     | Msg::DeviceSpace { .. }
                     | Msg::DeviceKind { .. }
                     | Msg::DeviceFormat { .. }
+                    | Msg::DedupBacklog { .. }
                     | Msg::PgSplit { .. }
                     | Msg::CacheRelease { .. }
                     | Msg::LeaderState
@@ -7940,6 +7969,7 @@ impl Meta {
                     | Msg::DriveState
                     | Msg::DeviceSlow { .. }
                     | Msg::SlowState
+                    | Msg::BacklogState
                     | Msg::FormatState
                     | Msg::ScrubAges { .. }
                     | Msg::PgUsage { .. }
@@ -8205,6 +8235,19 @@ impl Meta {
                 }
                 Msg::Noted {
                     map_epoch: map.epoch,
+                }
+            }
+            Ok(Msg::BacklogState) => Msg::BacklogStateOk {
+                backlogs: self.backlogs_now(Instant::now()),
+            },
+            Ok(Msg::DedupBacklog { device, pools }) => {
+                if self.map.borrow().devices.contains_key(&device) {
+                    self.backlogs
+                        .borrow_mut()
+                        .insert(device, (Instant::now(), pools));
+                }
+                Msg::Noted {
+                    map_epoch: self.published.borrow().epoch,
                 }
             }
             Ok(Msg::SlowState) => Msg::SlowStateOk {
